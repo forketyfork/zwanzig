@@ -1,4 +1,5 @@
 const std = @import("std");
+const compat = @import("../../compat.zig");
 const ids = @import("../../ids.zig");
 const Cfg = @import("../../cfg.zig").Cfg;
 const ProgramState = @import("../state.zig").ProgramState;
@@ -24,7 +25,7 @@ pub fn mixin(comptime _Engine: type) type {
             const data = tree.nodes.items(.data);
             const tags = tree.nodes.items(.tag);
             if (defer_node >= data.len) return;
-            const body_node = @intFromEnum(data[defer_node].opt_token_and_node[1]);
+            const body_node = @intFromEnum(compat.errdeferData(data[defer_node]).body_node);
             if (body_node == 0) return;
             const parent_map = try self.getParentMap(tree);
             const scope_node = findErrdeferScope(tags, parent_map, defer_node);

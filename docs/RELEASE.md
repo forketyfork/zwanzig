@@ -19,8 +19,8 @@
 ## Frontend artifacts
 
 The release workflow builds one archive per supported platform for each
-embedded frontend: Zig 0.15.2 and Zig 0.16.0. The frontend is part of every
-archive name (`zig-0.15.2` or `zig-0.16.0`), and the workflow validates both
+embedded frontend: Zig 0.15.2, Zig 0.16.0, and Zig 0.17.0. The frontend is part of every
+archive name (`zig-0.15.2`, `zig-0.16.0`, or `zig-0.17.0`), and the workflow validates all
 frontends before publishing any assets.
 
 The Zig 0.15.2 artifact is maintained through v0.17.x. v0.18.0 is the first

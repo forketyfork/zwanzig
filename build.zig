@@ -6,7 +6,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const log_level = b.option(std.log.Level, "log-level", "Set log level") orelse .info;
     const version = readPackageVersion(b);
-    const main_source = if (builtin.zig_version.minor == 16)
+    const main_source = if (builtin.zig_version.minor >= 16)
         b.path("src/main_0_16.zig")
     else
         b.path("src/main.zig");
@@ -39,7 +39,9 @@ pub fn build(b: *std.Build) void {
     // Create a run step
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| {
+    if (builtin.zig_version.minor >= 17) {
+        run_cmd.addPassthruArgs();
+    } else if (b.args) |args| {
         run_cmd.addArgs(args);
     }
 
@@ -89,7 +91,7 @@ pub fn build(b: *std.Build) void {
 
 fn readPackageVersion(b: *std.Build) []const u8 {
     const zon_path = "build.zig.zon";
-    const zon_contents: [:0]u8 = if (builtin.zig_version.minor == 16)
+    const zon_contents: [:0]u8 = if (builtin.zig_version.minor >= 16)
         std.Io.Dir.cwd().readFileAllocOptions(
             b.graph.io,
             zon_path,
@@ -117,6 +119,24 @@ fn readPackageVersion(b: *std.Build) []const u8 {
     const PackageMetadata = struct {
         version: []const u8,
     };
+
+    if (builtin.zig_version.minor >= 17) {
+        var arena_state: std.heap.ArenaAllocator = .init(b.allocator);
+        defer arena_state.deinit();
+        var diagnostics: std.zon.parse.Diagnostics = undefined;
+        const parsed = std.zon.parse.fromSlice(PackageMetadata, .{
+            .gpa = b.allocator,
+            .arena = arena_state.allocator(),
+            .source = zon_contents,
+            .diagnostics = &diagnostics,
+            .ignore_unknown_fields = true,
+        }) catch |err| {
+            std.debug.panic("failed to parse {s}: {s}", .{ zon_path, @errorName(err) });
+        };
+        return b.allocator.dupe(u8, parsed.version) catch {
+            std.debug.panic("failed to allocate package version", .{});
+        };
+    }
 
     const parsed = if (builtin.zig_version.minor == 16)
         std.zon.parse.fromSliceAlloc(
@@ -180,7 +200,12 @@ fn addFixtureChecks(b: *std.Build, step: *std.Build.Step, target: std.Build.Reso
         target,
         optimize,
         "test/fixtures/frontend_matrix",
-        if (builtin.zig_version.minor == 16) "zig_0_16.zig" else "zig_0_15.zig",
+        switch (builtin.zig_version.minor) {
+            15 => "zig_0_15.zig",
+            16 => "zig_0_16.zig",
+            17 => "zig_0_17.zig",
+            else => @compileError("unsupported Zig version"),
+        },
     );
 
     const fixture_dirs = [_][]const u8{
@@ -195,7 +220,7 @@ fn addFixtureChecks(b: *std.Build, step: *std.Build.Step, target: std.Build.Reso
     };
 
     for (fixture_dirs) |dir_path| {
-        if (builtin.zig_version.minor == 16) {
+        if (builtin.zig_version.minor >= 16) {
             var dir = std.Io.Dir.cwd().openDir(b.graph.io, dir_path, .{ .iterate = true }) catch continue;
             defer dir.close(b.graph.io);
 

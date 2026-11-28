@@ -1,4 +1,5 @@
 const std = @import("std");
+const compat = @import("compat.zig");
 const diagnostic = @import("diagnostic.zig");
 const zir_bridge_mod = @import("zir_bridge.zig");
 const log = std.log.scoped(.source);
@@ -59,7 +60,7 @@ pub const Source = struct {
 
     pub fn ast(self: *Source) !*const std.zig.Ast {
         if (self.cached_ast == null) {
-            const parsed = try std.zig.Ast.parse(self.allocator, self.content, .zig);
+            const parsed = try compat.parseAst(self.allocator, self.content);
             self.cached_ast = parsed;
         }
         return &self.cached_ast.?;

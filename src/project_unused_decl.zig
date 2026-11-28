@@ -121,7 +121,7 @@ const ProjectContext = struct {
         const content = compat.readFileAlloc(self.io_context, self.allocator, build_path, max_size) catch return;
         defer self.allocator.free(content.ptr[0 .. content.len + 1]);
 
-        var tree = try std.zig.Ast.parse(self.allocator, content, .zig);
+        var tree = try compat.parseAst(self.allocator, content);
         defer tree.deinit(self.allocator);
 
         try self.collectBuildRootSourceFilesFromTree(&tree, build_path);
@@ -174,7 +174,7 @@ pub fn analyze(
         const content = try compat.readFileAlloc(io_context, allocator, path, max_size);
         errdefer allocator.free(content.ptr[0 .. content.len + 1]);
 
-        var tree = try std.zig.Ast.parse(allocator, content, .zig);
+        var tree = try compat.parseAst(allocator, content);
         errdefer tree.deinit(allocator);
 
         var suppressions = try suppression.parseSuppressions(allocator, content);

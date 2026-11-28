@@ -1,4 +1,5 @@
 const std = @import("std");
+const compat = @import("../compat.zig");
 const Rule = @import("../rule.zig").Rule;
 const Source = @import("../source.zig").Source;
 const Diagnostic = @import("../diagnostic.zig").Diagnostic;
@@ -201,7 +202,7 @@ pub const DeinitLifecycleRule = struct {
         fn extractDeferredMethodCall(self: *const Scanner, stmt: u32) RuleError!?MethodCall {
             const body: u32 = switch (self.tags[stmt]) {
                 .@"defer" => @intFromEnum(self.datas[stmt].node),
-                .@"errdefer" => @intFromEnum(self.datas[stmt].opt_token_and_node[1]),
+                .@"errdefer" => @intFromEnum(compat.errdeferData(self.datas[stmt]).body_node),
                 else => return null,
             };
             if (body == 0 or body >= self.tags.len) return null;

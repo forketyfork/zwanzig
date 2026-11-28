@@ -1,4 +1,5 @@
 const std = @import("std");
+const compat = @import("../compat.zig");
 const Rule = @import("../rule.zig").Rule;
 const Source = @import("../source.zig").Source;
 const Diagnostic = @import("../diagnostic.zig").Diagnostic;
@@ -19,7 +20,7 @@ pub const EmptyErrdeferRule = struct {
         for (tags, 0..) |tag, i| {
             if (tag == .@"errdefer") {
                 const errdefer_node: u32 = @intCast(i);
-                const errdefer_body = data[errdefer_node].opt_token_and_node[1];
+                const errdefer_body = compat.errdeferData(data[errdefer_node]).body_node;
 
                 const errdefer_body_idx = @intFromEnum(errdefer_body);
                 if (empty_block.isEmptyBlock(tags, data, errdefer_body_idx)) {

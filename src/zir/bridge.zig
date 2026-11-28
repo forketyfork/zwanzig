@@ -322,10 +322,7 @@ pub const ZirBridge = struct {
                 return found;
             }
 
-            zir.findTrackable(allocator, &contents, decl_inst) catch return null;
-            for (contents.explicit_types.items) |type_inst| {
-                compat.zir.appendDecls(allocator, zir, type_inst, &pending) catch return null;
-            }
+            compat.zir.appendNestedDecls(allocator, zir, &contents, decl_inst, &pending) catch return null;
         }
 
         return null;
@@ -473,7 +470,6 @@ pub const ZirBridge = struct {
 
             .block,
             .block_inline,
-            .c_import,
             .typeof_builtin,
             .loop,
             => {
@@ -540,19 +536,22 @@ pub const ZirBridge = struct {
                 const body = zir.bodySlice(inst_data.index, inst_data.len);
                 return findZirInstForNodeInBody(allocator, zir, target_offset, body, defers);
             },
-            .defer_err_code => {
-                const inst_data = data.defer_err_code;
-                const extra = zir.extraData(Zir.Inst.DeferErrCode, inst_data.payload_index).data;
-                const gop = defers.getOrPut(allocator, extra.index) catch {
-                    const body = zir.bodySlice(extra.index, extra.len);
+            else => {
+                if (compat.zir.isCImportTag(tag)) {
+                    const inst_data = data.pl_node;
+                    const extra = zir.extraData(Zir.Inst.Block, inst_data.payload_index);
+                    const body = zir.bodySlice(extra.end, extra.data.body_len);
                     return findZirInstForNodeInBody(allocator, zir, target_offset, body, defers);
-                };
-                if (gop.found_existing) return null;
-                const body = zir.bodySlice(extra.index, extra.len);
-                return findZirInstForNodeInBody(allocator, zir, target_offset, body, defers);
+                }
+                if (compat.zir.deferErrCodeBody(zir, tag, data)) |defer_body| {
+                    const gop = defers.getOrPut(allocator, defer_body.index) catch {
+                        return findZirInstForNodeInBody(allocator, zir, target_offset, defer_body.body, defers);
+                    };
+                    if (gop.found_existing) return null;
+                    return findZirInstForNodeInBody(allocator, zir, target_offset, defer_body.body, defers);
+                }
+                return null;
             },
-
-            else => return null,
         }
     }
 
@@ -1122,7 +1121,7 @@ test "ZirBridge rejects source with AstGen compile errors" {
     // Each frontend rejects a builtin introduced by the other frontend. The
     // parser accepts both spellings, so the error is recorded in ZIR and must
     // be checked explicitly rather than mistaken for valid type information.
-    const code: [:0]const u8 = if (builtin.zig_version.minor == 16)
+    const code: [:0]const u8 = if (builtin.zig_version.minor >= 16)
         "const T = @Type(.{});"
     else
         "const T = @Int(.signed, 8);";

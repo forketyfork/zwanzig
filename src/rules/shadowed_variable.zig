@@ -1,4 +1,5 @@
 const std = @import("std");
+const compat = @import("../compat.zig");
 const Rule = @import("../rule.zig").Rule;
 const Source = @import("../source.zig").Source;
 const Diagnostic = @import("../diagnostic.zig").Diagnostic;
@@ -435,15 +436,13 @@ pub const ShadowedVariableRule = struct {
         }
 
         fn scanErrdefer(self: *ShadowScanner, node: u32) RuleError!void {
-            const data = self.tree.nodes.items(.data)[node].opt_token_and_node;
-            const payload_token = data[0].unwrap();
-            const expr_node = data[1];
+            const errdefer_data = compat.errdeferData(self.tree.nodes.items(.data)[node]);
 
             try self.pushScope();
-            if (payload_token) |tok| {
+            if (errdefer_data.payload_token) |tok| {
                 try self.addPayloadName(tok);
             }
-            try self.scanNode(@intFromEnum(expr_node));
+            try self.scanNode(@intFromEnum(errdefer_data.body_node));
             self.popScope();
         }
 

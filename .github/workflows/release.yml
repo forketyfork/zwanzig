@@ -19,6 +19,7 @@ jobs:
         zig_version:
           - '0.15.2'
           - '0.16.0'
+          - '0.17.0'
     steps:
       - uses: actions/checkout@v7
 
@@ -59,6 +60,18 @@ jobs:
             archive_ext: tar.gz
           - os: windows-latest
             zig_version: '0.16.0'
+            asset_suffix: windows-x86_64
+            archive_ext: zip
+          - os: ubuntu-latest
+            zig_version: '0.17.0'
+            asset_suffix: linux-x86_64
+            archive_ext: tar.gz
+          - os: macos-latest
+            zig_version: '0.17.0'
+            asset_suffix: macos-aarch64
+            archive_ext: tar.gz
+          - os: windows-latest
+            zig_version: '0.17.0'
             asset_suffix: windows-x86_64
             archive_ext: zip
 
