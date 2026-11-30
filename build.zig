@@ -89,10 +89,21 @@ pub fn build(b: *std.Build) void {
     addFixtureChecks(b, check_fixtures_step, target, optimize);
 }
 
+/// Directory of this package's build root. When zwanzig is built as a
+/// dependency, the process working directory is the root project, not zwanzig.
+fn buildRootDir(b: *std.Build) if (builtin.zig_version.minor >= 16) std.Io.Dir else std.fs.Dir {
+    return if (builtin.zig_version.minor >= 17) b.root.root_dir.handle else b.build_root.handle;
+}
+
+fn buildRootSubPath(b: *std.Build, sub_path: []const u8) []const u8 {
+    if (builtin.zig_version.minor < 17) return sub_path;
+    return (b.root.join(b.allocator, sub_path) catch @panic("OOM")).sub_path;
+}
+
 fn readPackageVersion(b: *std.Build) []const u8 {
-    const zon_path = "build.zig.zon";
+    const zon_path = buildRootSubPath(b, "build.zig.zon");
     const zon_contents: [:0]u8 = if (builtin.zig_version.minor >= 16)
-        std.Io.Dir.cwd().readFileAllocOptions(
+        buildRootDir(b).readFileAllocOptions(
             b.graph.io,
             zon_path,
             b.allocator,
@@ -103,7 +114,7 @@ fn readPackageVersion(b: *std.Build) []const u8 {
             std.debug.panic("failed to read {s}: {s}", .{ zon_path, @errorName(err) });
         }
     else
-        std.fs.cwd().readFileAllocOptions(
+        buildRootDir(b).readFileAllocOptions(
             b.allocator,
             zon_path,
             1024 * 1024,
@@ -221,7 +232,7 @@ fn addFixtureChecks(b: *std.Build, step: *std.Build.Step, target: std.Build.Reso
 
     for (fixture_dirs) |dir_path| {
         if (builtin.zig_version.minor >= 16) {
-            var dir = std.Io.Dir.cwd().openDir(b.graph.io, dir_path, .{ .iterate = true }) catch continue;
+            var dir = buildRootDir(b).openDir(b.graph.io, buildRootSubPath(b, dir_path), .{ .iterate = true }) catch continue;
             defer dir.close(b.graph.io);
 
             var iter = dir.iterate();
@@ -231,7 +242,7 @@ fn addFixtureChecks(b: *std.Build, step: *std.Build.Step, target: std.Build.Reso
                 addFixtureCheck(b, step, target, optimize, dir_path, entry.name);
             }
         } else {
-            var dir = std.fs.cwd().openDir(dir_path, .{ .iterate = true }) catch continue;
+            var dir = buildRootDir(b).openDir(dir_path, .{ .iterate = true }) catch continue;
             defer dir.close();
 
             var iter = dir.iterate();
