@@ -224,18 +224,90 @@ pub fn resolveResultLocationType(
     return null;
 }
 
+/// Memoized results of `ProjectTypeResolver`, shared by every resolver of one
+/// project pass. Every result depends only on the file and the node or name it
+/// is asked about, so each is computed once. Without the memo, the project-wide
+/// `unused-decl` pass resolved the same receivers again for each declaration,
+/// and each reference resolved every earlier binding with its name.
+pub const ProjectTypeCache = struct {
+    arena: std.heap.ArenaAllocator,
+    per_file: []PerFile,
+
+    pub const Error = std.mem.Allocator.Error;
+
+    const Binding = struct {
+        /// Byte offset of the name token; bindings are compared by position only.
+        start: usize,
+        name_token: std.zig.Ast.TokenIndex,
+        kind: union(enum) {
+            var_decl: u32,
+            param_type: u32,
+        },
+    };
+
+    const PerFile = struct {
+        expr_types: std.AutoHashMapUnmanaged(u32, ?ResolvedType) = .empty,
+        type_node_types: std.AutoHashMapUnmanaged(u32, ?ResolvedType) = .empty,
+        binding_types: std.AutoHashMapUnmanaged(std.zig.Ast.TokenIndex, ?ResolvedType) = .empty,
+        named_decl_types: std.StringHashMapUnmanaged(?ResolvedType) = .empty,
+        /// Variable and parameter bindings of the file by name, sorted by `start`;
+        /// null until the file is first asked about a binding.
+        bindings_by_name: ?std.StringHashMapUnmanaged([]const Binding) = null,
+    };
+
+    /// The files of the resolvers that use the cache must outlive it.
+    pub fn init(allocator: std.mem.Allocator, file_count: usize) Error!ProjectTypeCache {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const per_file = try arena.allocator().alloc(PerFile, file_count);
+        @memset(per_file, .{});
+        return .{ .arena = arena, .per_file = per_file };
+    }
+
+    pub fn deinit(self: *ProjectTypeCache) void {
+        self.arena.deinit();
+    }
+};
+
 pub const ProjectTypeResolver = struct {
     files: []const import_resolver.File,
     file_index: usize,
+    cache: *ProjectTypeCache,
+
+    pub const Error = ProjectTypeCache.Error;
+    const Binding = ProjectTypeCache.Binding;
 
     fn currentFile(self: ProjectTypeResolver) import_resolver.File {
         return self.files[self.file_index];
     }
 
-    pub fn resolveExprType(self: ProjectTypeResolver, node: usize) ?ResolvedType {
+    fn forFile(self: ProjectTypeResolver, file_index: usize) ProjectTypeResolver {
+        return .{ .files = self.files, .file_index = file_index, .cache = self.cache };
+    }
+
+    fn perFile(self: ProjectTypeResolver) *ProjectTypeCache.PerFile {
+        return &self.cache.per_file[self.file_index];
+    }
+
+    fn arena(self: ProjectTypeResolver) std.mem.Allocator {
+        return self.cache.arena.allocator();
+    }
+
+    pub fn resolveExprType(self: ProjectTypeResolver, node: usize) Error!?ResolvedType {
+        const tags = self.currentFile().tree.nodes.items(.tag);
+        if (node >= tags.len) return null;
+
+        const key: u32 = @intCast(node);
+        if (self.perFile().expr_types.get(key)) |cached| return cached;
+        const resolved = try self.computeExprType(node);
+        // Resolution may have grown the map, so insert only now.
+        try self.perFile().expr_types.put(self.arena(), key, resolved);
+        return resolved;
+    }
+
+    fn computeExprType(self: ProjectTypeResolver, node: usize) Error!?ResolvedType {
         const tree = self.currentFile().tree;
         const tags = tree.nodes.items(.tag);
-        if (node >= tags.len) return null;
 
         switch (tags[node]) {
             .identifier => {
@@ -247,7 +319,7 @@ pub const ProjectTypeResolver = struct {
                 const field_access = datas[node].node_and_token;
                 const lhs = @intFromEnum(field_access[0]);
                 const member_name = import_resolver.normalizeIdentifier(tree.tokenSlice(field_access[1]));
-                const base_type = self.resolveExprType(lhs) orelse return null;
+                const base_type = try self.resolveExprType(lhs) orelse return null;
                 return self.resolveMemberType(base_type, member_name);
             },
             .call,
@@ -273,10 +345,20 @@ pub const ProjectTypeResolver = struct {
         }
     }
 
-    pub fn resolveTypeNode(self: ProjectTypeResolver, node: usize) ?ResolvedType {
+    pub fn resolveTypeNode(self: ProjectTypeResolver, node: usize) Error!?ResolvedType {
+        const tags = self.currentFile().tree.nodes.items(.tag);
+        if (node >= tags.len) return null;
+
+        const key: u32 = @intCast(node);
+        if (self.perFile().type_node_types.get(key)) |cached| return cached;
+        const resolved = try self.computeTypeNode(node);
+        try self.perFile().type_node_types.put(self.arena(), key, resolved);
+        return resolved;
+    }
+
+    fn computeTypeNode(self: ProjectTypeResolver, node: usize) Error!?ResolvedType {
         const tree = self.currentFile().tree;
         const tags = tree.nodes.items(.tag);
-        if (node >= tags.len) return null;
 
         switch (tags[node]) {
             .identifier => {
@@ -288,7 +370,7 @@ pub const ProjectTypeResolver = struct {
                 const field_access = datas[node].node_and_token;
                 const lhs = @intFromEnum(field_access[0]);
                 const member_name = import_resolver.normalizeIdentifier(tree.tokenSlice(field_access[1]));
-                const base_type = self.resolveTypeNode(lhs) orelse self.resolveExprType(lhs) orelse return null;
+                const base_type = try self.resolveTypeNode(lhs) orelse try self.resolveExprType(lhs) orelse return null;
                 return self.resolveMemberType(base_type, member_name);
             },
             .ptr_type,
@@ -315,32 +397,85 @@ pub const ProjectTypeResolver = struct {
         full: std.zig.Ast.full.VarDecl,
         decl_file_index: usize,
         method_name: []const u8,
-    ) bool {
+    ) Error!bool {
         const type_node = full.ast.type_node.unwrap() orelse return false;
-        const expected_type = self.resolveTypeNode(@intFromEnum(type_node)) orelse return false;
-        if (expected_type.file_index != decl_file_index) return false;
-        if (expected_type.type_name != null) return false;
-
         const init_node = full.ast.init_node.unwrap() orelse return false;
-        return self.initializerReferencesExpectedTypeMethod(@intFromEnum(init_node), method_name);
+        // Cheap syntactic test first: most typed declarations never call `.method_name()`.
+        if (!self.initializerReferencesExpectedTypeMethod(@intFromEnum(init_node), method_name)) return false;
+
+        const expected_type = try self.resolveTypeNode(@intFromEnum(type_node)) orelse return false;
+        if (expected_type.file_index != decl_file_index) return false;
+        return expected_type.type_name == null;
     }
 
-    fn resolveNameType(self: ProjectTypeResolver, name: []const u8, reference_node: usize) ?ResolvedType {
-        if (self.resolveNearestBindingType(name, reference_node)) |resolved| return resolved;
-        if (self.resolveNamedDeclType(self.file_index, name)) |resolved| return resolved;
+    fn resolveNameType(self: ProjectTypeResolver, name: []const u8, reference_node: usize) Error!?ResolvedType {
+        if (try self.resolveNearestBindingType(name, reference_node)) |resolved| return resolved;
+        if (try self.resolveNamedDeclType(self.file_index, name)) |resolved| return resolved;
         if (std.mem.eql(u8, name, import_resolver.fileStem(self.currentFile().path))) {
             return .{ .file_index = self.file_index };
         }
         return null;
     }
 
-    fn resolveNearestBindingType(self: ProjectTypeResolver, name: []const u8, reference_node: usize) ?ResolvedType {
+    /// The type of the binding named `name` that starts last at or before the
+    /// reference, among those whose type resolves. Scopes are not considered.
+    fn resolveNearestBindingType(self: ProjectTypeResolver, name: []const u8, reference_node: usize) Error!?ResolvedType {
         const tree = self.currentFile().tree;
-        const tags = tree.nodes.items(.tag);
         const reference_start = import_resolver.nodeStart(tree, reference_node) orelse return null;
 
-        var best_start: usize = 0;
-        var best_type: ?ResolvedType = null;
+        const bindings_by_name = try self.bindingsByName();
+        const bindings = bindings_by_name.get(name) orelse return null;
+
+        var index = bindingsStartingAtOrBefore(bindings, reference_start);
+        while (index > 0) {
+            index -= 1;
+            if (try self.resolveBindingType(bindings[index])) |resolved| return resolved;
+        }
+        return null;
+    }
+
+    /// Number of leading `bindings` whose `start` is at most `position`.
+    fn bindingsStartingAtOrBefore(bindings: []const Binding, position: usize) usize {
+        var low: usize = 0;
+        var high: usize = bindings.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (bindings[middle].start <= position) low = middle + 1 else high = middle;
+        }
+        return low;
+    }
+
+    fn resolveBindingType(self: ProjectTypeResolver, binding: Binding) Error!?ResolvedType {
+        if (self.perFile().binding_types.get(binding.name_token)) |cached| return cached;
+
+        const tree = self.currentFile().tree;
+        const resolved = switch (binding.kind) {
+            .var_decl => |node| blk: {
+                const full = tree.fullVarDecl(@enumFromInt(node)) orelse break :blk null;
+                const name = import_resolver.normalizeIdentifier(tree.tokenSlice(binding.name_token));
+                break :blk try self.resolveVarDeclType(full, node, name);
+            },
+            .param_type => |node| try self.resolveTypeNode(node),
+        };
+        try self.perFile().binding_types.put(self.arena(), binding.name_token, resolved);
+        return resolved;
+    }
+
+    fn bindingsByName(self: ProjectTypeResolver) Error!*const std.StringHashMapUnmanaged([]const Binding) {
+        const per_file = self.perFile();
+        if (per_file.bindings_by_name == null) per_file.bindings_by_name = try self.collectBindings();
+        return &per_file.bindings_by_name.?;
+    }
+
+    /// Every variable declaration and every named function or function-type
+    /// parameter of the file, grouped by name.
+    fn collectBindings(self: ProjectTypeResolver) Error!std.StringHashMapUnmanaged([]const Binding) {
+        const allocator = self.arena();
+        const tree = self.currentFile().tree;
+        const tags = tree.nodes.items(.tag);
+        const token_starts = tree.tokens.items(.start);
+
+        var lists: std.StringHashMapUnmanaged(std.ArrayList(Binding)) = .empty;
 
         for (tags, 0..) |tag, node_index| {
             switch (tag) {
@@ -352,91 +487,79 @@ pub const ProjectTypeResolver = struct {
                     const full = tree.fullVarDecl(@enumFromInt(node_index)) orelse continue;
                     const name_token = full.ast.mut_token + 1;
                     if (name_token >= tree.tokens.len or tree.tokenTag(name_token) != .identifier) continue;
-                    const decl_name = import_resolver.normalizeIdentifier(tree.tokenSlice(name_token));
-                    if (!std.mem.eql(u8, decl_name, name)) continue;
-
-                    const start = tree.tokens.items(.start)[name_token];
-                    if (start > reference_start or start < best_start) continue;
-                    if (self.resolveVarDeclType(full, node_index, decl_name)) |resolved| {
-                        best_start = start;
-                        best_type = resolved;
-                    }
+                    try appendBinding(allocator, &lists, tree, .{
+                        .start = token_starts[name_token],
+                        .name_token = name_token,
+                        .kind = .{ .var_decl = @intCast(node_index) },
+                    });
                 },
-                .fn_decl,
+                // A `fn_decl` is not listed: its prototype is a node of its own.
                 .fn_proto,
                 .fn_proto_simple,
                 .fn_proto_one,
                 .fn_proto_multi,
                 => {
-                    if (self.resolveFnParamBindingType(@intCast(node_index), name, reference_start, &best_start)) |resolved| {
-                        best_type = resolved;
+                    var buffer: [1]std.zig.Ast.Node.Index = undefined;
+                    const proto = switch (tag) {
+                        .fn_proto => tree.fnProto(@enumFromInt(node_index)),
+                        .fn_proto_simple => tree.fnProtoSimple(&buffer, @enumFromInt(node_index)),
+                        .fn_proto_one => tree.fnProtoOne(&buffer, @enumFromInt(node_index)),
+                        .fn_proto_multi => tree.fnProtoMulti(@enumFromInt(node_index)),
+                        else => unreachable,
+                    };
+                    for (proto.ast.params) |param_node| {
+                        const param_index = @intFromEnum(param_node);
+                        if (param_index >= tags.len) continue;
+
+                        if (import_resolver.isVarDeclTag(tags[param_index])) {
+                            const full = tree.fullVarDecl(param_node) orelse continue;
+                            const name_token = full.ast.mut_token + 1;
+                            if (name_token >= tree.tokens.len or tree.tokenTag(name_token) != .identifier) continue;
+                            try appendBinding(allocator, &lists, tree, .{
+                                .start = token_starts[name_token],
+                                .name_token = name_token,
+                                .kind = .{ .var_decl = @intCast(param_index) },
+                            });
+                            continue;
+                        }
+
+                        const name_token = import_resolver.paramNameTokenBeforeType(tree, param_index) orelse continue;
+                        try appendBinding(allocator, &lists, tree, .{
+                            .start = token_starts[name_token],
+                            .name_token = @intCast(name_token),
+                            .kind = .{ .param_type = @intCast(param_index) },
+                        });
                     }
                 },
                 else => {},
             }
         }
 
-        return best_type;
+        var bindings_by_name: std.StringHashMapUnmanaged([]const Binding) = .empty;
+        try bindings_by_name.ensureTotalCapacity(allocator, lists.count());
+        var entries = lists.iterator();
+        while (entries.next()) |entry| {
+            const items = entry.value_ptr.items;
+            std.mem.sort(Binding, items, {}, bindingStartLessThan);
+            bindings_by_name.putAssumeCapacity(entry.key_ptr.*, items);
+        }
+        return bindings_by_name;
     }
 
-    fn resolveFnParamBindingType(
-        self: ProjectTypeResolver,
-        node: u32,
-        name: []const u8,
-        reference_start: usize,
-        best_start: *usize,
-    ) ?ResolvedType {
-        const tree = self.currentFile().tree;
-        const tags = tree.nodes.items(.tag);
-        if (node >= tags.len) return null;
+    fn appendBinding(
+        allocator: std.mem.Allocator,
+        lists: *std.StringHashMapUnmanaged(std.ArrayList(Binding)),
+        tree: *const std.zig.Ast,
+        binding: Binding,
+    ) Error!void {
+        const name = import_resolver.normalizeIdentifier(tree.tokenSlice(binding.name_token));
+        const entry = try lists.getOrPut(allocator, name);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(allocator, binding);
+    }
 
-        if (tags[node] == .fn_decl) {
-            const proto_node = @intFromEnum(tree.nodes.items(.data)[node].node_and_node[0]);
-            return self.resolveFnParamBindingType(@intCast(proto_node), name, reference_start, best_start);
-        }
-
-        var buffer: [1]std.zig.Ast.Node.Index = undefined;
-        const proto = switch (tags[node]) {
-            .fn_proto => tree.fnProto(@enumFromInt(node)),
-            .fn_proto_simple => tree.fnProtoSimple(&buffer, @enumFromInt(node)),
-            .fn_proto_one => tree.fnProtoOne(&buffer, @enumFromInt(node)),
-            .fn_proto_multi => tree.fnProtoMulti(@enumFromInt(node)),
-            else => return null,
-        };
-
-        var best_type: ?ResolvedType = null;
-        for (proto.ast.params) |param_node| {
-            const param_index = @intFromEnum(param_node);
-            if (param_index >= tags.len) continue;
-
-            if (import_resolver.isVarDeclTag(tags[param_index])) {
-                const full = tree.fullVarDecl(param_node) orelse continue;
-                const name_token = full.ast.mut_token + 1;
-                if (name_token >= tree.tokens.len or tree.tokenTag(name_token) != .identifier) continue;
-                const param_name = import_resolver.normalizeIdentifier(tree.tokenSlice(name_token));
-                if (!std.mem.eql(u8, param_name, name)) continue;
-
-                const start = tree.tokens.items(.start)[name_token];
-                if (start > reference_start or start < best_start.*) continue;
-                if (self.resolveVarDeclType(full, param_index, param_name)) |resolved| {
-                    best_start.* = start;
-                    best_type = resolved;
-                }
-                continue;
-            }
-
-            const name_token = import_resolver.paramNameTokenBeforeType(tree, param_index) orelse continue;
-            const param_name = import_resolver.normalizeIdentifier(tree.tokenSlice(@intCast(name_token)));
-            if (!std.mem.eql(u8, param_name, name)) continue;
-
-            const start = tree.tokens.items(.start)[name_token];
-            if (start > reference_start or start < best_start.*) continue;
-            if (self.resolveTypeNode(param_index)) |resolved| {
-                best_start.* = start;
-                best_type = resolved;
-            }
-        }
-        return best_type;
+    fn bindingStartLessThan(_: void, a: Binding, b: Binding) bool {
+        return a.start < b.start;
     }
 
     fn resolveVarDeclType(
@@ -444,9 +567,9 @@ pub const ProjectTypeResolver = struct {
         full: std.zig.Ast.full.VarDecl,
         node_index: usize,
         decl_name: []const u8,
-    ) ?ResolvedType {
+    ) Error!?ResolvedType {
         if (full.ast.type_node.unwrap()) |type_node| {
-            if (self.resolveTypeNode(@intFromEnum(type_node))) |resolved| return resolved;
+            if (try self.resolveTypeNode(@intFromEnum(type_node))) |resolved| return resolved;
         }
 
         const init_node = full.ast.init_node.unwrap() orelse return null;
@@ -464,7 +587,7 @@ pub const ProjectTypeResolver = struct {
         return self.resolveInitializerType(init_index);
     }
 
-    fn resolveInitializerType(self: ProjectTypeResolver, node: usize) ?ResolvedType {
+    fn resolveInitializerType(self: ProjectTypeResolver, node: usize) Error!?ResolvedType {
         const tree = self.currentFile().tree;
         const tags = tree.nodes.items(.tag);
         if (node >= tags.len) return null;
@@ -502,45 +625,11 @@ pub const ProjectTypeResolver = struct {
         node: usize,
         method_name: []const u8,
     ) bool {
-        const tree = self.currentFile().tree;
-        const tags = tree.nodes.items(.tag);
-        if (node >= tags.len) return false;
-
-        return switch (tags[node]) {
-            .call,
-            .call_comma,
-            .call_one,
-            .call_one_comma,
-            => self.callUsesImplicitResultMethod(@intCast(node), method_name),
-            .@"try",
-            .address_of,
-            .deref,
-            .optional_type,
-            => self.initializerReferencesExpectedTypeMethod(@intFromEnum(tree.nodes.items(.data)[node].node), method_name),
-            .grouped_expression,
-            .unwrap_optional,
-            => self.initializerReferencesExpectedTypeMethod(@intFromEnum(tree.nodes.items(.data)[node].node_and_token[0]), method_name),
-            .@"catch" => self.initializerReferencesExpectedTypeMethod(@intFromEnum(tree.nodes.items(.data)[node].node_and_node[0]), method_name),
-            else => false,
-        };
+        const name = implicitResultMethodName(self.currentFile().tree, node) orelse return false;
+        return std.mem.eql(u8, name, method_name);
     }
 
-    fn callUsesImplicitResultMethod(self: ProjectTypeResolver, node: u32, method_name: []const u8) bool {
-        const tree = self.currentFile().tree;
-        const tags = tree.nodes.items(.tag);
-        if (node >= tags.len) return false;
-
-        var buffer: [1]std.zig.Ast.Node.Index = undefined;
-        const call = tree.fullCall(&buffer, @enumFromInt(node)) orelse return false;
-        const callee = @intFromEnum(call.ast.fn_expr);
-        if (callee >= tags.len or tags[callee] != .enum_literal) return false;
-
-        const token = tree.nodes.items(.main_token)[callee];
-        if (token >= tree.tokens.len) return false;
-        return std.mem.eql(u8, import_resolver.normalizeIdentifier(tree.tokenSlice(token)), method_name);
-    }
-
-    fn resolveCallType(self: ProjectTypeResolver, node: u32) ?ResolvedType {
+    fn resolveCallType(self: ProjectTypeResolver, node: u32) Error!?ResolvedType {
         const tree = self.currentFile().tree;
         const tags = tree.nodes.items(.tag);
         if (node >= tags.len) return null;
@@ -551,12 +640,12 @@ pub const ProjectTypeResolver = struct {
         if (callee >= tags.len) return null;
         if (tags[callee] == .field_access) {
             const lhs = @intFromEnum(tree.nodes.items(.data)[callee].node_and_token[0]);
-            return self.resolveTypeNode(lhs) orelse self.resolveExprType(lhs);
+            return try self.resolveTypeNode(lhs) orelse try self.resolveExprType(lhs);
         }
         return null;
     }
 
-    fn resolveStructInitType(self: ProjectTypeResolver, node: u32) ?ResolvedType {
+    fn resolveStructInitType(self: ProjectTypeResolver, node: u32) Error!?ResolvedType {
         const tree = self.currentFile().tree;
         var buffer: [2]std.zig.Ast.Node.Index = undefined;
         const init = tree.fullStructInit(&buffer, @enumFromInt(node)) orelse return null;
@@ -564,7 +653,7 @@ pub const ProjectTypeResolver = struct {
         return self.resolveTypeNode(@intFromEnum(type_node));
     }
 
-    fn resolveBuiltinType(self: ProjectTypeResolver, node: u32) ?ResolvedType {
+    fn resolveBuiltinType(self: ProjectTypeResolver, node: u32) Error!?ResolvedType {
         const tree = self.currentFile().tree;
         if (import_resolver.importPathFromBuiltinCall(tree, node)) |import_path| {
             if (import_resolver.resolveImportToFileIndex(self.files, self.currentFile().path, import_path)) |file_index| {
@@ -577,18 +666,23 @@ pub const ProjectTypeResolver = struct {
         return null;
     }
 
-    fn resolveMemberType(self: ProjectTypeResolver, base_type: ResolvedType, member_name: []const u8) ?ResolvedType {
-        const member_resolver = ProjectTypeResolver{
-            .files = self.files,
-            .file_index = base_type.file_index,
-        };
-        if (member_resolver.resolveNamedDeclType(base_type.file_index, member_name)) |resolved| return resolved;
+    fn resolveMemberType(self: ProjectTypeResolver, base_type: ResolvedType, member_name: []const u8) Error!?ResolvedType {
+        const member_resolver = self.forFile(base_type.file_index);
+        if (try member_resolver.resolveNamedDeclType(base_type.file_index, member_name)) |resolved| return resolved;
         return member_resolver.resolveFieldType(base_type, member_name);
     }
 
-    fn resolveNamedDeclType(self: ProjectTypeResolver, file_index: usize, name: []const u8) ?ResolvedType {
-        const file = self.files[file_index];
-        const tree = file.tree;
+    fn resolveNamedDeclType(self: ProjectTypeResolver, file_index: usize, name: []const u8) Error!?ResolvedType {
+        const nested_resolver = self.forFile(file_index);
+        const per_file = nested_resolver.perFile();
+        if (per_file.named_decl_types.get(name)) |cached| return cached;
+        const resolved = try nested_resolver.computeNamedDeclType(name);
+        try per_file.named_decl_types.put(self.arena(), name, resolved);
+        return resolved;
+    }
+
+    fn computeNamedDeclType(self: ProjectTypeResolver, name: []const u8) Error!?ResolvedType {
+        const tree = self.currentFile().tree;
         const tags = tree.nodes.items(.tag);
 
         for (tree.rootDecls()) |decl_idx| {
@@ -600,13 +694,12 @@ pub const ProjectTypeResolver = struct {
             const decl_name = import_resolver.normalizeIdentifier(tree.tokenSlice(name_token));
             if (!std.mem.eql(u8, decl_name, name)) continue;
 
-            const nested_resolver = ProjectTypeResolver{ .files = self.files, .file_index = file_index };
-            if (nested_resolver.resolveVarDeclType(full, node_index, decl_name)) |resolved| return resolved;
+            if (try self.resolveVarDeclType(full, node_index, decl_name)) |resolved| return resolved;
         }
         return null;
     }
 
-    fn resolveFieldType(self: ProjectTypeResolver, base_type: ResolvedType, field_name: []const u8) ?ResolvedType {
+    fn resolveFieldType(self: ProjectTypeResolver, base_type: ResolvedType, field_name: []const u8) Error!?ResolvedType {
         if (base_type.type_name) |container_name| {
             if (self.findNamedContainerNode(base_type.file_index, container_name)) |container_node| {
                 return self.resolveContainerFieldType(base_type.file_index, container_node, field_name);
@@ -634,7 +727,7 @@ pub const ProjectTypeResolver = struct {
         return null;
     }
 
-    fn resolveRootFieldType(self: ProjectTypeResolver, file_index: usize, field_name: []const u8) ?ResolvedType {
+    fn resolveRootFieldType(self: ProjectTypeResolver, file_index: usize, field_name: []const u8) Error!?ResolvedType {
         const file = self.files[file_index];
         const tree = file.tree;
         const tags = tree.nodes.items(.tag);
@@ -646,14 +739,14 @@ pub const ProjectTypeResolver = struct {
                 .container_field,
                 .container_field_init,
                 .container_field_align,
-                => if (self.resolveContainerFieldNodeType(file_index, @intCast(node_index), field_name)) |resolved| return resolved,
+                => if (try self.resolveContainerFieldNodeType(file_index, @intCast(node_index), field_name)) |resolved| return resolved,
                 else => {},
             }
         }
         return null;
     }
 
-    fn resolveContainerFieldType(self: ProjectTypeResolver, file_index: usize, container_node: u32, field_name: []const u8) ?ResolvedType {
+    fn resolveContainerFieldType(self: ProjectTypeResolver, file_index: usize, container_node: u32, field_name: []const u8) Error!?ResolvedType {
         const file = self.files[file_index];
         const tree = file.tree;
 
@@ -661,12 +754,12 @@ pub const ProjectTypeResolver = struct {
         const container = tree.fullContainerDecl(&buffer, @enumFromInt(container_node)) orelse return null;
         for (container.ast.members) |member_node| {
             const member = @intFromEnum(member_node);
-            if (self.resolveContainerFieldNodeType(file_index, @intCast(member), field_name)) |resolved| return resolved;
+            if (try self.resolveContainerFieldNodeType(file_index, @intCast(member), field_name)) |resolved| return resolved;
         }
         return null;
     }
 
-    fn resolveContainerFieldNodeType(self: ProjectTypeResolver, file_index: usize, node: u32, field_name: []const u8) ?ResolvedType {
+    fn resolveContainerFieldNodeType(self: ProjectTypeResolver, file_index: usize, node: u32, field_name: []const u8) Error!?ResolvedType {
         const file = self.files[file_index];
         const tree = file.tree;
         const tags = tree.nodes.items(.tag);
@@ -678,7 +771,7 @@ pub const ProjectTypeResolver = struct {
         if (name_token >= tree.tokens.len or tree.tokenTag(name_token) != .identifier) return null;
         if (!std.mem.eql(u8, import_resolver.normalizeIdentifier(tree.tokenSlice(name_token)), field_name)) return null;
 
-        const nested_resolver = ProjectTypeResolver{ .files = self.files, .file_index = file_index };
+        const nested_resolver = self.forFile(file_index);
         if (field.ast.type_expr.unwrap()) |type_node| {
             return nested_resolver.resolveTypeNode(@intFromEnum(type_node));
         }
@@ -809,6 +902,40 @@ fn returnTypeInfoFromFn(
     return typeInfoFromTypeNode(tree, tags, datas, ret_type_node);
 }
 
+/// The method an initializer calls on its result location type, such as
+/// `init` in `const list: List = try .init(allocator);`.
+pub fn implicitResultMethodName(tree: *const std.zig.Ast, node: usize) ?[]const u8 {
+    const tags = tree.nodes.items(.tag);
+    if (node >= tags.len) return null;
+
+    return switch (tags[node]) {
+        .call,
+        .call_comma,
+        .call_one,
+        .call_one_comma,
+        => {
+            var buffer: [1]std.zig.Ast.Node.Index = undefined;
+            const call = tree.fullCall(&buffer, @enumFromInt(node)) orelse return null;
+            const callee = @intFromEnum(call.ast.fn_expr);
+            if (callee >= tags.len or tags[callee] != .enum_literal) return null;
+
+            const token = tree.nodes.items(.main_token)[callee];
+            if (token >= tree.tokens.len) return null;
+            return import_resolver.normalizeIdentifier(tree.tokenSlice(token));
+        },
+        .@"try",
+        .address_of,
+        .deref,
+        .optional_type,
+        => implicitResultMethodName(tree, @intFromEnum(tree.nodes.items(.data)[node].node)),
+        .grouped_expression,
+        .unwrap_optional,
+        => implicitResultMethodName(tree, @intFromEnum(tree.nodes.items(.data)[node].node_and_token[0])),
+        .@"catch" => implicitResultMethodName(tree, @intFromEnum(tree.nodes.items(.data)[node].node_and_node[0])),
+        else => null,
+    };
+}
+
 fn isRootDeclNode(tree: *const std.zig.Ast, node_index: usize) bool {
     for (tree.rootDecls()) |decl| {
         if (@intFromEnum(decl) == node_index) return true;
@@ -835,4 +962,70 @@ fn nodeIsAncestor(ancestor: u32, descendant: u32, parent_map: []const u32) bool 
         node = parent;
     }
     return false;
+}
+
+test "project type resolver picks the nearest earlier binding whose type resolves" {
+    const allocator = std.testing.allocator;
+    const sources = [_][:0]const u8{
+        \\const a = @import("a.zig");
+        \\const b = @import("b.zig");
+        \\const early = value.thing;
+        \\fn first(value: *a) void {
+        \\    _ = value.thing;
+        \\}
+        \\fn second(value: u32) void {
+        \\    _ = value.thing;
+        \\}
+        \\fn third(value: *b) void {
+        \\    _ = value.thing;
+        \\}
+        ,
+        "pub const thing = 1;\n",
+        "pub const thing = 2;\n",
+    };
+    const paths = [_][]const u8{ "main.zig", "a.zig", "b.zig" };
+
+    var trees: [sources.len]std.zig.Ast = undefined;
+    var parsed: usize = 0;
+    defer for (trees[0..parsed]) |*tree| tree.deinit(allocator);
+    var files: [sources.len]import_resolver.File = undefined;
+    for (sources, paths, 0..) |source, path, index| {
+        trees[index] = try @import("../compat.zig").parseAst(allocator, source);
+        parsed += 1;
+        files[index] = .{ .path = path, .tree = &trees[index] };
+    }
+
+    var cache = try ProjectTypeCache.init(allocator, files.len);
+    defer cache.deinit();
+    const resolver = ProjectTypeResolver{ .files = &files, .file_index = 0, .cache = &cache };
+
+    var receiver_files: std.ArrayList(?usize) = .empty;
+    defer receiver_files.deinit(allocator);
+    const tree = &trees[0];
+    for (tree.nodes.items(.tag), 0..) |tag, node| {
+        if (tag != .field_access) continue;
+        const receiver = @intFromEnum(tree.nodes.items(.data)[node].node_and_token[0]);
+        const resolved = try resolver.resolveExprType(receiver);
+        try receiver_files.append(allocator, if (resolved) |r| r.file_index else null);
+    }
+
+    // `early` precedes every binding; `second`'s `u32` does not resolve, so the
+    // earlier `*a` parameter applies; bindings after a reference never apply.
+    try std.testing.expectEqualSlices(?usize, &.{ null, 1, 1, 2 }, receiver_files.items);
+}
+
+test "nearest-binding search counts bindings that start at or before a position" {
+    const Binding = ProjectTypeCache.Binding;
+    const bindings = [_]Binding{
+        .{ .start = 10, .name_token = 1, .kind = .{ .param_type = 1 } },
+        .{ .start = 20, .name_token = 2, .kind = .{ .param_type = 2 } },
+        .{ .start = 30, .name_token = 3, .kind = .{ .param_type = 3 } },
+    };
+    const count = ProjectTypeResolver.bindingsStartingAtOrBefore;
+    try std.testing.expectEqual(@as(usize, 0), count(&.{}, 50));
+    try std.testing.expectEqual(@as(usize, 0), count(&bindings, 9));
+    try std.testing.expectEqual(@as(usize, 1), count(&bindings, 10));
+    try std.testing.expectEqual(@as(usize, 2), count(&bindings, 29));
+    try std.testing.expectEqual(@as(usize, 3), count(&bindings, 30));
+    try std.testing.expectEqual(@as(usize, 3), count(&bindings, 1000));
 }
