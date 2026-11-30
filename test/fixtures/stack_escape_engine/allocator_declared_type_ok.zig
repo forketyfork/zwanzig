@@ -38,6 +38,13 @@ const Builder = struct {
     }
 };
 
+const Pool = *std.mem.Allocator;
+
+fn throughPointerAlias(pool: Pool) !*Base {
+    const node = try pool.create(Node);
+    return &node.base;
+}
+
 fn annotatedLocal(backing: std.mem.Allocator) ![]u8 {
     const arena: Allocator = backing;
     const bytes = try arena.alloc(u8, 4);

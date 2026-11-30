@@ -3113,7 +3113,7 @@ pub const StackEscapeEngineChecker = struct {
         switch (tree.nodes.items(.tag)[type_node]) {
             .identifier => {
                 const init_node = typeAliasInit(ctx, type_node) orelse return false;
-                return isStdAllocatorType(ctx, init_node, depth - 1);
+                return isStdAllocatorType(ctx, pointeeOrSelf(ctx, init_node), depth - 1);
             },
             .field_access => {
                 const base, const field_token = tree.nodes.items(.data)[type_node].node_and_token;
