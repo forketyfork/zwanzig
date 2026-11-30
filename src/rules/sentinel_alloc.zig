@@ -7,6 +7,7 @@ const RuleError = @import("../rule.zig").RuleError;
 const TypeContext = @import("../type_context.zig").TypeContext;
 const ast_walk = @import("../ast_walk.zig");
 const call_utils = @import("../analysis/call_utils.zig");
+const type_exprs = @import("../analysis/type_exprs.zig");
 const ZirBridge = @import("../zir_bridge.zig").ZirBridge;
 const TypeInfo = @import("../zir_bridge.zig").TypeInfo;
 
@@ -230,7 +231,7 @@ pub const SentinelAllocRule = struct {
                     continue;
                 },
                 .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
-                    if (builtinCallName(tree, tags, token_tags, parent)) |name| {
+                    if (type_exprs.builtinCallName(tree, parent)) |name| {
                         if (std.mem.eql(u8, name, "@as")) {
                             var buf: [2]Ast.Node.Index = undefined;
                             const params = tree.builtinCallParams(&buf, @enumFromInt(parent)) orelse return null;
@@ -314,23 +315,6 @@ pub const SentinelAllocRule = struct {
             }
         }
         return null;
-    }
-
-    fn builtinCallName(
-        tree: *const Ast,
-        tags: []const Ast.Node.Tag,
-        token_tags: []const std.zig.Token.Tag,
-        node_idx: u32,
-    ) ?[]const u8 {
-        switch (tags[node_idx]) {
-            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {},
-            else => return null,
-        }
-
-        const builtin_token = tree.nodes.items(.main_token)[node_idx];
-        if (builtin_token >= token_tags.len) return null;
-        if (token_tags[builtin_token] != .builtin) return null;
-        return tree.tokenSlice(builtin_token);
     }
 
     fn isAssignTag(tag: Ast.Node.Tag) bool {
