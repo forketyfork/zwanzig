@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `stack-escape-engine` now tracks origins per struct field. Reading a field that holds caller memory from a struct that also holds a stack slice is no longer reported, and assigning a field (`h.local = input;`) replaces the field's old origin. Assigning a stack slice or pointer to a field (`h.safe = buf[0..];`) of a local struct, of an array element or through a pointer is now reported when the field or the struct is returned or captured, and so is the address of a field or array element in a nested local struct (`&h.inner.count`). (#140)
 - `stack-escape-engine` now reports slices and pointers to local arrays stored in a struct initializer that is returned or captured (for example `return .{ .view = buf[0..] };`). It no longer treats the address of an element or field reached through a local pointer, slice or heap allocation, or a scalar or scalar-array value read from a struct or slice, as stack-backed. It now also reports the address of a local slice's own `len` or `ptr`. (#138)
 - `stack-escape-engine` no longer reports functions that return a local array by value; returning a pointer or slice to a local array is still reported. (#134)
 - The default macOS development shell now uses Zig 0.16.0, avoiding the Zig 0.15.2 toolchain failure with current SDKs while retaining an explicit compatibility shell for the older frontend. (#81)

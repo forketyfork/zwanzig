@@ -40,14 +40,92 @@ pub const StackEscapeEngineChecker = struct {
         }
     };
 
+    /// Struct field chains longer than this are folded into their prefix of this length, which
+    /// keeps the set of tracked paths finite.
+    const max_path_depth = 4;
+
+    /// Field id of a name that no tracked path contains; a read through it sees only its prefix.
+    const untracked_field: u32 = std.math.maxInt(u32);
+
+    /// A chain of struct field names, each interned in `FieldNames`.
+    const FieldChain = struct {
+        len: u8 = 0,
+        names: [max_path_depth]u32 = [_]u32{0} ** max_path_depth,
+
+        /// The chain extended by `name`, or null when it is already at `max_path_depth`.
+        fn child(self: FieldChain, name: u32) ?FieldChain {
+            if (self.len == max_path_depth) return null;
+            var out = self;
+            out.names[out.len] = name;
+            out.len += 1;
+            return out;
+        }
+
+        fn prefix(self: FieldChain, len: u8) FieldChain {
+            var out: FieldChain = .{ .len = len };
+            @memcpy(out.names[0..len], self.names[0..len]);
+            return out;
+        }
+    };
+
+    /// A storage location tracked by the dataflow: a variable (`h`) or a field chain under it
+    /// (`h.inner.ptr`). For a pointer variable, the fields are those of its pointee.
+    const Path = struct {
+        var_id: ids.VarId,
+        fields: FieldChain = .{},
+
+        fn root(var_id: ids.VarId) Path {
+            return .{ .var_id = var_id };
+        }
+
+        fn prefix(self: Path, len: u8) Path {
+            return .{ .var_id = self.var_id, .fields = self.fields.prefix(len) };
+        }
+
+        fn parent(self: Path) Path {
+            return self.prefix(self.fields.len - 1);
+        }
+
+        /// True when `self` is `ancestor` or lies under it.
+        fn isWithin(self: Path, ancestor: Path) bool {
+            if (self.var_id != ancestor.var_id) return false;
+            if (self.fields.len < ancestor.fields.len) return false;
+            const len = ancestor.fields.len;
+            return std.mem.eql(u32, self.fields.names[0..len], ancestor.fields.names[0..len]);
+        }
+
+        /// `self` extended by `rel`; `clamped` tells that the result was cut at `max_path_depth`.
+        fn concat(self: Path, rel: FieldChain) struct { path: Path, clamped: bool } {
+            var out = self;
+            for (rel.names[0..rel.len]) |name| {
+                out.fields = out.fields.child(name) orelse return .{ .path = out, .clamped = true };
+            }
+            return .{ .path = out, .clamped = false };
+        }
+    };
+
+    /// The origin of one part of a value, at `rel` below the value itself. A value is described
+    /// by its own entry (empty `rel`) first, followed by entries for the fields that differ.
+    const FieldOrigin = struct {
+        rel: FieldChain,
+        origin: Origin,
+        /// Merged into what the path already holds instead of replacing it, because the
+        /// field chain was cut at `max_path_depth`.
+        weak: bool = false,
+    };
+
+    /// Origins per storage path. The origin at a path without an entry is that of its nearest
+    /// ancestor with one (see `effective`), so an entry exists only where a field differs from
+    /// the struct that holds it. `normalize` restores that invariant, which makes the
+    /// representation canonical, so `eql` can compare entries directly.
     const OriginState = struct {
         allocator: std.mem.Allocator,
-        origins: std.AutoHashMap(ids.VarId, Origin),
+        origins: std.AutoHashMap(Path, Origin),
 
         fn init(allocator: std.mem.Allocator) OriginState {
             return .{
                 .allocator = allocator,
-                .origins = std.AutoHashMap(ids.VarId, Origin).init(allocator),
+                .origins = std.AutoHashMap(Path, Origin).init(allocator),
             };
         }
 
@@ -56,12 +134,7 @@ pub const StackEscapeEngineChecker = struct {
         }
 
         fn clone(self: *const OriginState) !OriginState {
-            var copy = OriginState.init(self.allocator);
-            var iter = self.origins.iterator();
-            while (iter.next()) |entry| {
-                try copy.origins.put(entry.key_ptr.*, entry.value_ptr.*);
-            }
-            return copy;
+            return .{ .allocator = self.allocator, .origins = try self.origins.clone() };
         }
 
         fn eql(self: *const OriginState, other: *const OriginState) bool {
@@ -74,45 +147,121 @@ pub const StackEscapeEngineChecker = struct {
             return true;
         }
 
-        fn get(self: *const OriginState, var_id: ids.VarId) ?Origin {
-            return self.origins.get(var_id);
-        }
-
-        fn set(self: *OriginState, var_id: ids.VarId, origin: Origin) !void {
-            if (origin.kind == .unknown) {
-                _ = self.origins.remove(var_id);
-                return;
+        /// The origin of the pointers held directly at `path`, not counting fields with an
+        /// entry of their own.
+        fn effective(self: *const OriginState, path: Path) Origin {
+            var len = path.fields.len;
+            while (true) : (len -= 1) {
+                if (self.origins.get(path.prefix(len))) |origin| return origin;
+                if (len == 0) return Origin.unknown();
             }
-            try self.origins.put(var_id, origin);
         }
 
-        fn mergeWith(self: *OriginState, other: *const OriginState) !void {
-            var to_remove: std.ArrayList(ids.VarId) = .empty;
+        /// The origin of the whole value at `path`: its own and that of every field under it.
+        fn valueAt(self: *const OriginState, path: Path) Origin {
+            var result = self.effective(path);
+            var iter = self.origins.iterator();
+            while (iter.next()) |entry| {
+                if (entry.key_ptr.fields.len > path.fields.len and entry.key_ptr.isWithin(path)) {
+                    result = mergeOrigin(result, entry.value_ptr.*);
+                }
+            }
+            return result;
+        }
+
+        fn tracksVar(self: *const OriginState, var_id: ids.VarId) bool {
+            var iter = self.origins.keyIterator();
+            while (iter.next()) |key| {
+                if (key.var_id == var_id) return true;
+            }
+            return false;
+        }
+
+        /// Replaces the value at `path` with `value`, dropping what any field under `path` held.
+        fn assign(self: *OriginState, path: Path, value: []const FieldOrigin) !void {
+            var to_remove: std.ArrayList(Path) = .empty;
             defer to_remove.deinit(self.allocator);
+            var iter = self.origins.keyIterator();
+            while (iter.next()) |key| {
+                if (key.isWithin(path)) try to_remove.append(self.allocator, key.*);
+            }
+            for (to_remove.items) |key| {
+                _ = self.origins.remove(key);
+            }
+
+            for (value) |part| {
+                const target = path.concat(part.rel);
+                const origin = if (part.weak or target.clamped)
+                    mergeOrigin(self.effective(target.path), part.origin)
+                else
+                    part.origin;
+                try self.origins.put(target.path, origin);
+            }
+            try self.normalize();
+        }
+
+        /// Joins `value` into what `path` already holds: the result of an assignment that may
+        /// or may not have written this path.
+        fn assignWeak(self: *OriginState, path: Path, value: []const FieldOrigin) !void {
+            var written = try self.clone();
+            defer written.deinit();
+            try written.assign(path, value);
+            try self.mergeWith(&written);
+        }
+
+        /// Pointwise join: every path takes the merge of its effective origin on both sides.
+        fn mergeWith(self: *OriginState, other: *const OriginState) !void {
+            var merged = std.AutoHashMap(Path, Origin).init(self.allocator);
+            errdefer merged.deinit();
+
+            inline for (.{ self, other }) |side| {
+                var iter = side.origins.keyIterator();
+                while (iter.next()) |key| {
+                    if (merged.contains(key.*)) continue;
+                    try merged.put(key.*, mergeOrigin(self.effective(key.*), other.effective(key.*)));
+                }
+            }
+
+            self.origins.deinit();
+            self.origins = merged;
+            try self.normalize();
+        }
+
+        /// Drops entries that equal what their parent path already supplies.
+        fn normalize(self: *OriginState) !void {
+            var redundant: std.ArrayList(Path) = .empty;
+            defer redundant.deinit(self.allocator);
 
             var iter = self.origins.iterator();
             while (iter.next()) |entry| {
-                const other_origin = other.origins.get(entry.key_ptr.*) orelse Origin.unknown();
-                const merged = mergeOrigin(entry.value_ptr.*, other_origin);
-                if (merged.kind == .unknown) {
-                    try to_remove.append(self.allocator, entry.key_ptr.*);
-                } else {
-                    entry.value_ptr.* = merged;
-                }
+                const key = entry.key_ptr.*;
+                const inherited = if (key.fields.len == 0) Origin.unknown() else self.effective(key.parent());
+                if (originEqual(entry.value_ptr.*, inherited)) try redundant.append(self.allocator, key);
             }
+            for (redundant.items) |key| {
+                _ = self.origins.remove(key);
+            }
+        }
+    };
 
-            for (to_remove.items) |var_id| {
-                _ = self.origins.remove(var_id);
-            }
+    /// Interns struct field names so paths can be compared by integer.
+    const FieldNames = struct {
+        allocator: std.mem.Allocator,
+        ids: std.StringHashMapUnmanaged(u32) = .empty,
 
-            var other_iter = other.origins.iterator();
-            while (other_iter.next()) |entry| {
-                if (self.origins.get(entry.key_ptr.*) != null) continue;
-                const merged = mergeOrigin(Origin.unknown(), entry.value_ptr.*);
-                if (merged.kind != .unknown) {
-                    try self.origins.put(entry.key_ptr.*, merged);
-                }
-            }
+        fn deinit(self: *FieldNames) void {
+            self.ids.deinit(self.allocator);
+        }
+
+        fn intern(self: *FieldNames, name: []const u8) !u32 {
+            const entry = try self.ids.getOrPut(self.allocator, name);
+            if (!entry.found_existing) entry.value_ptr.* = @intCast(self.ids.count() - 1);
+            return entry.value_ptr.*;
+        }
+
+        /// The id of `name`, or `untracked_field` when no path has used it yet.
+        fn lookup(self: *const FieldNames, name: []const u8) u32 {
+            return self.ids.get(name) orelse untracked_field;
         }
     };
 
@@ -133,6 +282,10 @@ pub const StackEscapeEngineChecker = struct {
         helper_depth: u32,
         fqn_buffer: *[256]u8,
         comptime_params: ?*const std.AutoHashMap(ids.VarId, void),
+        field_names: *FieldNames,
+        unique_root_decls: *const std.StringHashMapUnmanaged(u32),
+        /// Locals whose storage may be reached through a pointer; see `collectAddressTaken`.
+        address_taken: *const std.AutoHashMap(ids.VarId, void),
     };
 
     fn checkAst(
@@ -144,10 +297,44 @@ pub const StackEscapeEngineChecker = struct {
         const tree = src.ast() catch return;
         const tags = tree.nodes.items(.tag);
 
+        var unique_root_decls: std.StringHashMapUnmanaged(u32) = .empty;
+        defer unique_root_decls.deinit(allocator);
+        try collectUniqueRootDecls(allocator, tree, &unique_root_decls);
+
         for (0..tags.len) |i| {
             if (tags[i] == .fn_decl) {
-                try analyzeFunction(src, allocator, ids.astId(@intCast(i)), diagnostics, context);
+                try analyzeFunction(src, allocator, ids.astId(@intCast(i)), diagnostics, context, &unique_root_decls);
             }
+        }
+    }
+
+    /// Maps each name that the file declares exactly once, at its root, to that declaration.
+    /// A name declared again in any nested scope is left out, since a use of it may refer to
+    /// the nested declaration.
+    fn collectUniqueRootDecls(
+        allocator: std.mem.Allocator,
+        tree: *const std.zig.Ast,
+        out: *std.StringHashMapUnmanaged(u32),
+    ) !void {
+        var counts: std.StringHashMapUnmanaged(u32) = .empty;
+        defer counts.deinit(allocator);
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            switch (tag) {
+                .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {},
+                else => continue,
+            }
+            const full = tree.fullVarDecl(@enumFromInt(i)) orelse continue;
+            const name_token = full.ast.mut_token + 1;
+            if (tree.tokenTag(name_token) != .identifier) continue;
+            const entry = try counts.getOrPut(allocator, tree.tokenSlice(name_token));
+            entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
+        }
+        for (tree.rootDecls()) |decl| {
+            const full = tree.fullVarDecl(decl) orelse continue;
+            const name_token = full.ast.mut_token + 1;
+            if (tree.tokenTag(name_token) != .identifier) continue;
+            const name = tree.tokenSlice(name_token);
+            if (counts.get(name) == 1) try out.put(allocator, name, @intFromEnum(decl));
         }
     }
 
@@ -157,6 +344,7 @@ pub const StackEscapeEngineChecker = struct {
         fn_node: ids.AstNodeId,
         diagnostics: *std.ArrayList(Diagnostic),
         context: checker_mod.CheckerContext,
+        unique_root_decls: *const std.StringHashMapUnmanaged(u32),
     ) CheckerError!void {
         var cfg_handle = (context.getOrBuildCfg(allocator, src, fn_node) catch return) orelse return;
         defer cfg_handle.deinit();
@@ -169,6 +357,11 @@ pub const StackEscapeEngineChecker = struct {
         var comptime_params = std.AutoHashMap(ids.VarId, void).init(allocator);
         defer comptime_params.deinit();
         try collectComptimeParams(tree, fn_node, &comptime_params);
+        var address_taken = std.AutoHashMap(ids.VarId, void).init(allocator);
+        defer address_taken.deinit();
+        try collectAddressTaken(tree, &resolver, &address_taken);
+        var field_names: FieldNames = .{ .allocator = allocator };
+        defer field_names.deinit();
         const helper_depth = if (context.config) |config|
             config.escape_max_depth orelse default_helper_depth
         else
@@ -183,6 +376,9 @@ pub const StackEscapeEngineChecker = struct {
             .helper_depth = helper_depth,
             .fqn_buffer = &fqn_buffer,
             .comptime_params = &comptime_params,
+            .field_names = &field_names,
+            .unique_root_decls = unique_root_decls,
+            .address_taken = &address_taken,
         };
 
         var call_cfg_map = std.AutoHashMap(u32, ids.CfgNodeId).init(allocator);
@@ -574,43 +770,53 @@ pub const StackEscapeEngineChecker = struct {
         var preds = try buildPredecessorLists(allocator, cfg);
         defer deinitNodeLists(allocator, &preds);
 
-        var worklist: std.ArrayList(ids.CfgNodeId) = .empty;
-        defer worklist.deinit(allocator);
-        for (cfg.nodes.items) |node| {
-            try worklist.append(allocator, node.index);
-        }
+        // Nodes are visited in reverse postorder, so a node first sees the states of all its
+        // forward predecessors. Visiting one before them would judge it on missing origins, and
+        // a heap origin that is missing makes `&heap[i]` look stack-backed; through a loop's back
+        // edge, such a stale stack origin would never be withdrawn.
+        const order = try reversePostorder(allocator, cfg, succs.items);
+        defer allocator.free(order);
+        const pending = try allocator.alloc(bool, node_count);
+        defer allocator.free(pending);
+        @memset(pending, true);
 
         var reported: std.AutoHashMap(u64, void) = std.AutoHashMap(u64, void).init(allocator);
         defer reported.deinit();
 
-        while (worklist.items.len > 0) {
-            const node_id = worklist.pop() orelse break;
-            const idx: usize = @intCast(ids.cfgIndex(node_id));
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (order) |node_id| {
+                const idx: usize = @intCast(ids.cfgIndex(node_id));
+                if (!pending[idx]) continue;
+                pending[idx] = false;
 
-            var in_state = try mergePredStates(allocator, preds.items[idx].items, out_states);
-            defer in_state.deinit();
+                var in_state = try mergePredStates(allocator, preds.items[idx].items, out_states);
+                defer in_state.deinit();
 
-            var new_out = try in_state.clone();
-            defer new_out.deinit();
+                var new_out = try in_state.clone();
+                defer new_out.deinit();
 
-            const node = cfg.getNode(node_id) orelse continue;
-            try applyTransfer(
-                allocator,
-                ctx,
-                node,
-                &in_state,
-                &new_out,
-                spawn_join_guaranteed,
-                diagnostics,
-                &reported,
-                .propagate,
-            );
+                const node = cfg.getNode(node_id) orelse continue;
+                try applyTransfer(
+                    allocator,
+                    ctx,
+                    node,
+                    &in_state,
+                    &new_out,
+                    spawn_join_guaranteed,
+                    diagnostics,
+                    &reported,
+                    .propagate,
+                );
 
-            if (!new_out.eql(&out_states[idx])) {
-                out_states[idx].deinit();
-                out_states[idx] = try new_out.clone();
-                for (succs.items[idx].items) |succ| {
-                    try worklist.append(allocator, succ.to);
+                if (!new_out.eql(&out_states[idx])) {
+                    out_states[idx].deinit();
+                    out_states[idx] = try new_out.clone();
+                    for (succs.items[idx].items) |succ| {
+                        pending[@intCast(ids.cfgIndex(succ.to))] = true;
+                    }
+                    changed = true;
                 }
             }
         }
@@ -637,6 +843,58 @@ pub const StackEscapeEngineChecker = struct {
                 .report,
             );
         }
+    }
+
+    /// Reverse postorder of the nodes reachable from the entry, followed by the unreachable ones.
+    fn reversePostorder(allocator: std.mem.Allocator, cfg: *const Cfg, succs: []const std.ArrayList(EdgeRef)) ![]ids.CfgNodeId {
+        const node_count = cfg.nodeCount();
+        const visited = try allocator.alloc(bool, node_count);
+        defer allocator.free(visited);
+        @memset(visited, false);
+
+        var postorder: std.ArrayList(ids.CfgNodeId) = .empty;
+        defer postorder.deinit(allocator);
+
+        const Frame = struct { node: ids.CfgNodeId, next_succ: usize };
+        var stack: std.ArrayList(Frame) = .empty;
+        defer stack.deinit(allocator);
+
+        if (node_count > 0) {
+            visited[@intCast(ids.cfgIndex(cfg.entry))] = true;
+            try stack.append(allocator, .{ .node = cfg.entry, .next_succ = 0 });
+        }
+        while (stack.items.len > 0) {
+            const frame = &stack.items[stack.items.len - 1];
+            const out_edges = succs[@intCast(ids.cfgIndex(frame.node))].items;
+            if (frame.next_succ < out_edges.len) {
+                const succ = out_edges[frame.next_succ].to;
+                frame.next_succ += 1;
+                const succ_idx: usize = @intCast(ids.cfgIndex(succ));
+                if (!visited[succ_idx]) {
+                    visited[succ_idx] = true;
+                    try stack.append(allocator, .{ .node = succ, .next_succ = 0 });
+                }
+            } else {
+                try postorder.append(allocator, frame.node);
+                _ = stack.pop();
+            }
+        }
+
+        const order = try allocator.alloc(ids.CfgNodeId, node_count);
+        var len: usize = 0;
+        var i = postorder.items.len;
+        while (i > 0) {
+            i -= 1;
+            order[len] = postorder.items[i];
+            len += 1;
+        }
+        for (cfg.nodes.items) |node| {
+            if (visited[@intCast(ids.cfgIndex(node.index))]) continue;
+            order[len] = node.index;
+            len += 1;
+        }
+        std.debug.assert(len == node_count);
+        return order;
     }
 
     fn mergePredStates(
@@ -682,17 +940,24 @@ pub const StackEscapeEngineChecker = struct {
                 const name_token = full.ast.mut_token + 1;
                 const token_tags = tree.tokens.items(.tag);
                 if (name_token >= token_tags.len or token_tags[name_token] != .identifier) return;
-                const var_id = ids.varId(name_token);
-                const origin = originOfExpr(ctx, in_state, init_idx, ctx.helper_depth);
-                try out_state.set(var_id, origin);
+                var value: std.ArrayList(FieldOrigin) = .empty;
+                defer value.deinit(allocator);
+                try collectValue(allocator, ctx, in_state, init_idx, .{}, &value);
+                try out_state.assign(Path.root(ids.varId(name_token)), value.items);
             },
             .assign => {
                 const pair = datas[ast_node].node_and_node;
                 const lhs_node = @intFromEnum(pair[0]);
                 const rhs_node = @intFromEnum(pair[1]);
-                const var_id = ctx.resolver.resolve(lhs_node) orelse return;
-                const origin = originOfExpr(ctx, in_state, rhs_node, ctx.helper_depth);
-                try out_state.set(var_id, origin);
+                const target = try assignTarget(ctx, lhs_node) orelse return;
+                var value: std.ArrayList(FieldOrigin) = .empty;
+                defer value.deinit(allocator);
+                try collectValue(allocator, ctx, in_state, rhs_node, .{}, &value);
+                if (target.strong) {
+                    try out_state.assign(target.path, value.items);
+                } else {
+                    try out_state.assignWeak(target.path, value.items);
+                }
             },
             .call => {
                 if (phase == .propagate) return;
@@ -1039,7 +1304,7 @@ pub const StackEscapeEngineChecker = struct {
 
     fn originFromIdentifier(ctx: *AnalysisContext, state: *const OriginState, ident_node: u32) Origin {
         if (ctx.resolver.resolve(ident_node)) |var_id| {
-            if (state.get(var_id)) |origin| return origin;
+            if (state.tracksVar(var_id)) return state.valueAt(Path.root(var_id));
         }
 
         if (isComptimeIdentifier(ctx, ident_node)) {
@@ -1104,9 +1369,7 @@ pub const StackEscapeEngineChecker = struct {
                 if (isTopLevelConst(ctx, base_node)) {
                     return .{ .kind = .static, .token = treeMainToken(tree, address_node) };
                 }
-                if (isLocalDecl(ctx, base_node) and !isHeapBacked(ctx, state, base_node) and
-                    declaredIndirection(ctx, base_node) != .pointer)
-                {
+                if (isFrameStorage(ctx, state, base_node, .field)) {
                     return .{ .kind = .stack, .token = treeMainToken(tree, address_node) };
                 }
                 const base_origin = originOfExpr(ctx, state, base_node, depth);
@@ -1122,9 +1385,7 @@ pub const StackEscapeEngineChecker = struct {
                 if (isTopLevelConst(ctx, base_node)) {
                     return .{ .kind = .static, .token = treeMainToken(tree, address_node) };
                 }
-                if (isLocalDecl(ctx, base_node) and !isHeapBacked(ctx, state, base_node) and
-                    declaredIndirection(ctx, base_node) == .none)
-                {
+                if (isFrameStorage(ctx, state, base_node, .element)) {
                     return .{ .kind = .stack, .token = treeMainToken(tree, address_node) };
                 }
                 const base_origin = originOfExpr(ctx, state, base_node, depth);
@@ -1267,8 +1528,245 @@ pub const StackEscapeEngineChecker = struct {
     /// so the field's own storage is not part of the result; see `originOfStorage`.
     fn originFromFieldAccess(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) Origin {
         if (isPointerFreeRead(ctx, expr_node)) return Origin.unknown();
+        if (readPath(ctx, expr_node)) |path| return state.valueAt(path);
         const base_node = @intFromEnum(ctx.tree.nodes.items(.data)[expr_node].node_and_token[0]);
         return originOfExpr(ctx, state, base_node, depth);
+    }
+
+    /// The tracked path that a variable or field chain such as `h.inner.ptr` reads from.
+    fn readPath(ctx: *AnalysisContext, expr_node: u32) ?Path {
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        if (expr_node >= tags.len) return null;
+
+        switch (tags[expr_node]) {
+            .identifier => return Path.root(ctx.resolver.resolve(expr_node) orelse return null),
+            .grouped_expression => return readPath(ctx, @intFromEnum(datas[expr_node].node_and_token[0])),
+            .field_access => {
+                const base = readPath(ctx, @intFromEnum(datas[expr_node].node_and_token[0])) orelse return null;
+                const name = ctx.field_names.lookup(tree.tokenSlice(datas[expr_node].node_and_token[1]));
+                // Past `max_path_depth`, the prefix holds the merged origin of everything below it.
+                return .{ .var_id = base.var_id, .fields = base.fields.child(name) orelse base.fields };
+            },
+            else => return null,
+        }
+    }
+
+    const AssignTarget = struct {
+        path: Path,
+        /// The assignment replaces what `path` held; otherwise it may write only part of it,
+        /// or the location may also be reached through an alias, and the old origin survives.
+        strong: bool,
+    };
+
+    /// The path an assignment writes. Writes to a variable or to a field chain of a local struct
+    /// replace the old origin. A write through an array element joins into the paths of the array
+    /// (`hs[i].ptr` into `hs.ptr`), since all elements share them; a write through a pointer, or to
+    /// a struct whose address is taken, joins too, since an alias may still observe the old origin.
+    fn assignTarget(ctx: *AnalysisContext, lhs_node: u32) !?AssignTarget {
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        if (lhs_node >= tags.len) return null;
+
+        switch (tags[lhs_node]) {
+            .identifier => {
+                const var_id = ctx.resolver.resolve(lhs_node) orelse return null;
+                return .{ .path = Path.root(var_id), .strong = true };
+            },
+            .grouped_expression => return assignTarget(ctx, @intFromEnum(datas[lhs_node].node_and_token[0])),
+            .field_access => {
+                const base_node = @intFromEnum(datas[lhs_node].node_and_token[0]);
+                const base = try assignTarget(ctx, base_node) orelse return null;
+                const name = try ctx.field_names.intern(tree.tokenSlice(datas[lhs_node].node_and_token[1]));
+                const fields = base.path.fields.child(name) orelse return .{ .path = base.path, .strong = false };
+                return .{
+                    .path = .{ .var_id = base.path.var_id, .fields = fields },
+                    .strong = base.strong and isByValueStorage(ctx, base_node),
+                };
+            },
+            .array_access => {
+                const base = try assignTarget(ctx, @intFromEnum(datas[lhs_node].node_and_node[0])) orelse return null;
+                return .{ .path = base.path, .strong = false };
+            },
+            else => return null,
+        }
+    }
+
+    /// True when `expr_node` names a struct held by value in a local variable whose address is
+    /// never taken, so that writing one of its fields cannot be observed through an alias. Each
+    /// step must resolve to a container type: a pointer, or a type that does not resolve, may
+    /// reach storage that an alias shares.
+    fn isByValueStorage(ctx: *AnalysisContext, expr_node: u32) bool {
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        if (expr_node >= tags.len) return false;
+
+        switch (tags[expr_node]) {
+            .identifier => {
+                const var_id = ctx.resolver.resolve(expr_node) orelse return false;
+                if (ctx.address_taken.contains(var_id)) return false;
+                if (!isLocalDecl(ctx, expr_node)) return false;
+                if (declaredTypeOf(ctx, expr_node, max_type_depth)) |type_node| {
+                    return containerOfType(ctx, type_node, max_type_depth) != null;
+                }
+                const decl_node = ctx.resolver.resolveDeclNode(expr_node) orelse return false;
+                const full = tree.fullVarDecl(@enumFromInt(decl_node)) orelse return false;
+                const init_node = full.ast.init_node.unwrap() orelse return false;
+                var buf: [2]std.zig.Ast.Node.Index = undefined;
+                return tree.fullStructInit(&buf, init_node) != null;
+            },
+            .grouped_expression => return isByValueStorage(ctx, @intFromEnum(datas[expr_node].node_and_token[0])),
+            .field_access => {
+                const type_node = declaredTypeOf(ctx, expr_node, max_type_depth) orelse return false;
+                if (containerOfType(ctx, type_node, max_type_depth) == null) return false;
+                return isByValueStorage(ctx, @intFromEnum(datas[expr_node].node_and_token[0]));
+            },
+            else => return false,
+        }
+    }
+
+    /// Appends the origins of the value of `expr_node`, placed at `rel`, keeping the struct
+    /// fields of initializers and of tracked paths apart.
+    fn collectValue(
+        allocator: std.mem.Allocator,
+        ctx: *AnalysisContext,
+        state: *const OriginState,
+        expr_node: u32,
+        rel: FieldChain,
+        out: *std.ArrayList(FieldOrigin),
+    ) !void {
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        if (expr_node >= tags.len) {
+            try out.append(allocator, .{ .rel = rel, .origin = Origin.unknown() });
+            return;
+        }
+
+        switch (tags[expr_node]) {
+            .grouped_expression => return collectValue(allocator, ctx, state, @intFromEnum(datas[expr_node].node_and_token[0]), rel, out),
+            .struct_init,
+            .struct_init_comma,
+            .struct_init_one,
+            .struct_init_one_comma,
+            .struct_init_dot,
+            .struct_init_dot_comma,
+            .struct_init_dot_two,
+            .struct_init_dot_two_comma,
+            => {
+                // Fields the initializer leaves out take their comptime defaults.
+                try out.append(allocator, .{ .rel = rel, .origin = Origin.unknown() });
+                var buf: [2]std.zig.Ast.Node.Index = undefined;
+                const struct_init = tree.fullStructInit(&buf, @enumFromInt(expr_node)) orelse return;
+                for (struct_init.ast.fields) |value_node| {
+                    const value_idx = @intFromEnum(value_node);
+                    const name_token = structInitFieldNameToken(tree, value_idx) orelse {
+                        try out.append(allocator, .{ .rel = rel, .origin = originOfExpr(ctx, state, value_idx, ctx.helper_depth), .weak = true });
+                        continue;
+                    };
+                    const name = try ctx.field_names.intern(tree.tokenSlice(name_token));
+                    if (rel.child(name)) |field_rel| {
+                        try collectValue(allocator, ctx, state, value_idx, field_rel, out);
+                    } else {
+                        try out.append(allocator, .{ .rel = rel, .origin = originOfExpr(ctx, state, value_idx, ctx.helper_depth), .weak = true });
+                    }
+                }
+            },
+            .identifier, .field_access => {
+                const source = readPath(ctx, expr_node) orelse return appendOrigin(allocator, ctx, state, expr_node, rel, out);
+                if (!state.tracksVar(source.var_id) or isPointerFreeRead(ctx, expr_node)) {
+                    return appendOrigin(allocator, ctx, state, expr_node, rel, out);
+                }
+                try out.append(allocator, .{ .rel = rel, .origin = state.effective(source) });
+                var iter = state.origins.iterator();
+                while (iter.next()) |entry| {
+                    const key = entry.key_ptr.*;
+                    if (key.fields.len <= source.fields.len or !key.isWithin(source)) continue;
+                    var field_rel = rel;
+                    var weak = false;
+                    for (key.fields.names[source.fields.len..key.fields.len]) |name| {
+                        field_rel = field_rel.child(name) orelse {
+                            weak = true;
+                            break;
+                        };
+                    }
+                    try out.append(allocator, .{ .rel = field_rel, .origin = entry.value_ptr.*, .weak = weak });
+                }
+            },
+            else => return appendOrigin(allocator, ctx, state, expr_node, rel, out),
+        }
+    }
+
+    fn appendOrigin(
+        allocator: std.mem.Allocator,
+        ctx: *AnalysisContext,
+        state: *const OriginState,
+        expr_node: u32,
+        rel: FieldChain,
+        out: *std.ArrayList(FieldOrigin),
+    ) !void {
+        try out.append(allocator, .{ .rel = rel, .origin = originOfExpr(ctx, state, expr_node, ctx.helper_depth) });
+    }
+
+    /// The name token of a struct initializer entry `.name = value`, given its value node.
+    fn structInitFieldNameToken(tree: *const std.zig.Ast, value_node: u32) ?u32 {
+        const first_token = tree.firstToken(@enumFromInt(value_node));
+        if (first_token < 3) return null;
+        const name_token = first_token - 2;
+        if (tree.tokenTag(name_token) != .identifier) return null;
+        if (tree.tokenTag(name_token - 1) != .period or tree.tokenTag(name_token + 1) != .equal) return null;
+        return name_token;
+    }
+
+    /// Records the locals whose storage a pointer may reach: those whose address, or the
+    /// address of a part, is taken, and receivers of method calls, which may take `*Self`.
+    fn collectAddressTaken(
+        tree: *const std.zig.Ast,
+        resolver: *const VarResolver,
+        out: *std.AutoHashMap(ids.VarId, void),
+    ) !void {
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        for (tags, 0..) |tag, i| {
+            const operand: u32 = switch (tag) {
+                .address_of => @intFromEnum(datas[i].node),
+                .call, .call_comma, .call_one, .call_one_comma => blk: {
+                    var call_buf: [1]std.zig.Ast.Node.Index = undefined;
+                    const full_call = tree.fullCall(&call_buf, @enumFromInt(i)) orelse continue;
+                    const callee: u32 = @intFromEnum(full_call.ast.fn_expr);
+                    if (tags[callee] != .field_access) continue;
+                    break :blk @intFromEnum(datas[callee].node_and_token[0]);
+                },
+                else => continue,
+            };
+            const root = storageRoot(tree, operand) orelse continue;
+            // Only identifiers inside the analyzed function resolve.
+            const var_id = resolver.resolve(root) orelse continue;
+            try out.put(var_id, {});
+        }
+    }
+
+    /// The identifier at the root of a chain of field accesses and element reads.
+    fn storageRoot(tree: *const std.zig.Ast, expr_node: u32) ?u32 {
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        var node = expr_node;
+        while (node < tags.len) {
+            switch (tags[node]) {
+                .identifier => return node,
+                .field_access, .grouped_expression, .unwrap_optional => node = @intFromEnum(datas[node].node_and_token[0]),
+                .array_access => node = @intFromEnum(datas[node].node_and_node[0]),
+                .slice, .slice_open, .slice_sentinel => {
+                    const slice = tree.fullSlice(@enumFromInt(node)) orelse return null;
+                    node = @intFromEnum(slice.ast.sliced);
+                },
+                else => return null,
+            }
+        }
+        return null;
     }
 
     const TypeShape = enum { pointer, slice, pointer_free, other };
@@ -1317,8 +1815,13 @@ pub const StackEscapeEngineChecker = struct {
     }
 
     /// The initializer of the `const Name = ...;` that a type identifier names, in its lexical scope.
+    /// The function's resolver covers its own body; a name used outside it, such as a field type
+    /// of a top-level struct, resolves only when the file declares that name once.
     fn typeAliasInit(ctx: *AnalysisContext, ident_node: u32) ?u32 {
-        const decl_node = ctx.resolver.resolveDeclNode(ident_node) orelse return null;
+        const decl_node = if (ctx.resolver.resolve(ident_node) == null)
+            ctx.unique_root_decls.get(ctx.tree.tokenSlice(ctx.tree.nodes.items(.main_token)[ident_node])) orelse return null
+        else
+            ctx.resolver.resolveDeclNode(ident_node) orelse return null;
         const full = ctx.tree.fullVarDecl(@enumFromInt(decl_node)) orelse return null;
         if (full.ast.type_node != .none) return null;
         const init_node = full.ast.init_node.unwrap() orelse return null;
@@ -1475,10 +1978,56 @@ pub const StackEscapeEngineChecker = struct {
         };
     }
 
+    const StorageAccess = enum { field, element };
+
+    /// True when `expr_node` is storage in this stack frame, so that the address of one of its
+    /// fields or elements points into the frame. A local or a by-value field chain under one
+    /// qualifies; reaching through a pointer, a slice's elements, or a heap-backed local does not.
+    fn isFrameStorage(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, access: StorageAccess) bool {
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        if (expr_node >= tags.len) return false;
+
+        switch (tags[expr_node]) {
+            .identifier => {
+                if (!isLocalDecl(ctx, expr_node) or isHeapBacked(ctx, state, expr_node)) return false;
+                const indirection = declaredIndirection(ctx, expr_node);
+                return switch (access) {
+                    .field => indirection != .pointer,
+                    .element => indirection == .none,
+                };
+            },
+            .grouped_expression => return isFrameStorage(ctx, state, @intFromEnum(datas[expr_node].node_and_token[0]), access),
+            .field_access => {
+                const type_node = declaredTypeOf(ctx, expr_node, max_type_depth) orelse return false;
+                const holds_storage = switch (access) {
+                    .field => typeShape(ctx, type_node, max_type_depth) != .pointer,
+                    .element => isArrayType(ctx, type_node, max_type_depth),
+                };
+                return holds_storage and isFrameStorage(ctx, state, @intFromEnum(datas[expr_node].node_and_token[0]), .field);
+            },
+            else => return false,
+        }
+    }
+
+    fn isArrayType(ctx: *AnalysisContext, type_node: u32, depth: u32) bool {
+        if (depth == 0) return false;
+        const tags = ctx.tree.nodes.items(.tag);
+        if (type_node >= tags.len) return false;
+        switch (tags[type_node]) {
+            .array_type, .array_type_sentinel => return true,
+            .identifier => {
+                const alias_init = typeAliasInit(ctx, type_node) orelse return false;
+                return isArrayType(ctx, alias_init, depth - 1);
+            },
+            else => return false,
+        }
+    }
+
     fn isHeapBacked(ctx: *AnalysisContext, state: *const OriginState, ident_node: u32) bool {
         const var_id = ctx.resolver.resolve(ident_node) orelse return false;
-        const origin = state.get(var_id) orelse return false;
-        return origin.kind == .heap;
+        return state.effective(Path.root(var_id)).kind == .heap;
     }
 
     /// Origin of a pointer or slice formed by borrowing from `expr_node`'s storage, as slicing does.

@@ -89,6 +89,18 @@ Track origin through:
 - slices and `@ptrCast`-like wrappers
 - address-of and deref
 
+Origins are kept per storage path: a variable (`h`) or a struct field chain
+under it (`h.inner.ptr`), up to four fields deep. A path without an entry
+inherits the origin of its nearest ancestor. Reading a field uses that field's
+origin; reading the whole value merges the origins of all paths under it. An
+assignment to a path replaces the origins under it only when no alias can
+observe the old value: the root is a local struct held by value, every step is
+a resolved struct type, and the local's address is never taken (by `&`, slicing
+or a method call). Otherwise the new origin is joined with the old one. Array
+elements are not split: a write through an element joins into the array's paths.
+At control-flow merges each path takes the join of its origins on all incoming
+edges, and nodes are visited in reverse postorder.
+
 Propagation should be depth-limited through helper calls (see below).
 
 ## Escape Sinks and Models
