@@ -5,8 +5,8 @@ const Guid = struct { a: u32 };
 
 const Holder = struct { guid: Guid };
 
-fn typeNamedValue() *const Guid {
-    const Interface = Holder{ .guid = .{ .a = 1 } };
+fn typeNamedValue(n: u32) *const Guid {
+    const Interface = Holder{ .guid = .{ .a = n } };
     return &Interface.guid;
 }
 
