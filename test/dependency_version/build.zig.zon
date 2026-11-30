@@ -1,0 +1,13 @@
+.{
+    .name = .dependency_version,
+    .version = "0.0.0-consumer",
+    .fingerprint = 0x5115c8856d4c0033,
+    .minimum_zig_version = "0.15.2",
+    .dependencies = .{
+        .zwanzig = .{ .path = "../.." },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+    },
+}

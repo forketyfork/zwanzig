@@ -366,14 +366,28 @@ fn run() !void {
 
 ### identifier-style
 
-Enforces Zig naming conventions:
+Enforces the naming conventions of the [Zig style guide](https://ziglang.org/documentation/master/#Names):
 
-- Types: PascalCase
-- Functions: camelCase
+- Types and other type-valued names: PascalCase. This covers:
+  - functions whose return type is `type` (`fn ArrayList(comptime T: type) type`);
+  - parameters of type `type`, with or without `comptime` (`T: type`);
+  - constants holding a type, local or container-level (`const Child = @typeInfo(P).pointer.child;`, `const Field = @FieldType(S, "a");`, `const Chosen: type = ...`); a C-style `*_t` name is also accepted.
+- Functions: camelCase. A function whose every `return` gives a struct with no fields (a namespace, as `std.log.scoped` does) may also use camelCase.
 - Variables/constants/parameters/payloads: snake_case (lowercase); SCREAMING_SNAKE_CASE only when mirroring established external conventions (e.g., `std.posix.ENOENT`)
 - Namespaces/modules declared as `const` structs may use lowercase (e.g., `std.mem`)
 - Quoted identifiers (e.g., `@"weird-name"`) are exempt from these checks
 - When type info is available, type aliases and function type aliases are treated as types and should use PascalCase; heuristics also treat C-style `*_t` aliases as types (lowercase `*_t` names are allowed when mirroring external conventions like `fd_t`)
+
+The rule works on syntax, so it recognizes a type-valued initializer only by its form: a container or type literal, a TitleCase name, field or callee, a TitleCase builtin (`@TypeOf`, `@FieldType`, `@Int`, ...), a type-valued field of `@typeInfo(...)` (`child`, `type`, `return_type`, `payload`, `error_set`, `tag_type`, `backing_integer`), or a `switch`/`if` whose branches are all types. Likewise, a lowercase name, field or callee is taken to be a value, because the style guide reserves TitleCase for types.
+
+When it cannot tell whether a `const` (or `comptime var`) holds a type, the rule accepts a PascalCase name instead of guessing. It skips:
+
+- `@import`, `@cImport`, `@field`, `@call` and `@compileError` results;
+- labeled blocks, array elements (`types[0]`) and other expressions it does not classify;
+- type-valued field names on a base it cannot resolve (`field.type` inside `inline for (@typeInfo(S).@"struct".fields) |field|`);
+- calls and references to ALL-CAPS names, which may be C types (`HANDLE`) or C constants (`IOR(...)`).
+
+A runtime `var` cannot hold a type, so PascalCase `var` names are always reported.
 
 **Bad:**
 ```zig
@@ -383,6 +397,11 @@ fn DoThing(BadParameter: ?i32) void {
     if (BadParameter) |Value| {
         _ = Value;
     }
+}
+
+fn wrapper(comptime t: type) type {
+    const elem = @typeInfo(t).pointer.child;
+    return struct { value: elem };
 }
 ```
 
@@ -394,6 +413,11 @@ fn doThing(good_param: ?i32) void {
     if (good_param) |value| {
         _ = value;
     }
+}
+
+fn Wrapper(comptime T: type) type {
+    const Elem = @typeInfo(T).pointer.child;
+    return struct { value: Elem };
 }
 ```
 

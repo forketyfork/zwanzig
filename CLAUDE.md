@@ -12,8 +12,8 @@ Zwanzig is a static analyzer and linter for Zig. It uses a modular rule-based ar
 zig build              # Build the project
 zig build test         # Run all tests
 zig build run -- <files>  # Run analyzer on files
-zig fmt src            # Format code with the canonical Zig 0.15.2 shell
-zig fmt --check src/   # Check canonical formatting
+zig fmt src            # Format code (run in the Zig 0.15.2 shell: nix develop .#zig015)
+zig fmt --check src/   # Check canonical formatting (same shell)
 ```
 
 With `just` (recommended):
@@ -40,8 +40,9 @@ For any code changes, run both tests and linting:
 All new rules/checkers must have test fixtures.
 
 All code must be formatted with `zig fmt` from Zig 0.15.2, which is the
-project's sole canonical formatter. The Zig 0.16.0 shell is used to validate
-the alternate embedded frontend; its formatter output is not authoritative.
+project's sole canonical formatter: use `nix develop .#zig015 -c zig fmt src`. The
+default Zig 0.16.0 shell is used to build, test and validate the current embedded
+frontend; its formatter output is not authoritative.
 
 Any changes or additions to the existing rules/checkers must be documented.
 
@@ -57,17 +58,19 @@ When asked to release: create a PR for the version bump, wait for required check
 
 ## Development Environment
 
-Uses Nix flakes for reproducible dev environments. The default shell uses Zig 0.15.2:
+Uses Nix flakes for reproducible dev environments. The default shell uses Zig 0.16.0:
 
 ```bash
 nix develop
 ```
 
-Use the Zig 0.16.0 shell to validate the alternate embedded frontend:
+The compatibility shell uses Zig 0.15.2, the canonical formatter and the legacy embedded frontend:
 
 ```bash
-nix develop .#zig016
+nix develop .#zig015
 ```
+
+Run a single command without entering a shell, e.g. `nix develop -c just test` or `nix develop .#zig015 -c zig fmt --check src/`.
 
 ## Infrastructure
 

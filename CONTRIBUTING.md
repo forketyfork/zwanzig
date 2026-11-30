@@ -2,7 +2,7 @@
 
 ## Getting started
 
-You'll need Zig 0.15.2 and Git.
+You'll need Git and either Nix (recommended) or Zig 0.15.2, 0.16.0, or 0.17.0. The default `nix develop` shell provides Zig 0.16.0; `nix develop .#zig015` provides Zig 0.15.2, the canonical formatter.
 
 ```bash
 git clone https://github.com/forketyfork/zwanzig.git
@@ -103,7 +103,7 @@ Document what your rule checks, why it matters, and show before/after examples.
 
 ## Code style
 
-- Run `nix develop -c just fmt` before committing
+- Run `nix develop .#zig015 -c just fmt` before committing; Zig 0.15.2 is the canonical formatter
 - Write self-documenting code; use comments sparingly
 - Keep functions small and focused
 
@@ -120,7 +120,7 @@ For any user-visible change, add a short entry to the `## [Unreleased]` section 
 1. Fork the repo
 2. Create a branch (`git checkout -b feature/my-rule`)
 3. Make changes
-4. Run `nix develop -c just test` and `nix develop -c just fmt`
+4. Run `nix develop -c just test` and `nix develop .#zig015 -c just fmt`
 5. Update `CHANGELOG.md` if your change is user-visible
 6. Commit with a clear message
 7. Open a PR
