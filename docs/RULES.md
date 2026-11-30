@@ -307,6 +307,8 @@ var buf: [2]Node.Index = undefined;
 const members = getMembers(tree, node_idx, &buf);
 ```
 
+Locals declared inside a `comptime { }` block, and `comptime var` locals, are not reported: their memory is managed by the compiler rather than the stack frame, so the returned pointer stays valid (the standard library's `meta.declList` relies on this). A runtime local in the same function is still reported, even when it shares a name with a comptime local.
+
 This rule complements `stack-escape-engine` by catching patterns where the escape happens through an intermediate function call that the dataflow analysis can't track.
 
 ### deinit-lifecycle
