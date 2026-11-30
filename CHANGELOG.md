@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The Zig 0.17 frontend now targets Zig 0.17.1 instead of Zig 0.17.0. Source builds require Zig 0.17.1, and release archives are named `zig-0.17.1`. (PR #PRNUM)
+- The Zig 0.17 frontend now targets Zig 0.17.1 instead of Zig 0.17.0. Source builds require Zig 0.17.1, and release archives are named `zig-0.17.1`. (PR #136)
 
 ### Fixed
 
