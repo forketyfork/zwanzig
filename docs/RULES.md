@@ -366,14 +366,28 @@ fn run() !void {
 
 ### identifier-style
 
-Enforces Zig naming conventions:
+Enforces the naming conventions of the [Zig style guide](https://ziglang.org/documentation/master/#Names):
 
-- Types: PascalCase
-- Functions: camelCase
+- Types and other type-valued names: PascalCase. This covers:
+  - functions whose return type is `type` (`fn ArrayList(comptime T: type) type`);
+  - parameters of type `type`, with or without `comptime` (`T: type`);
+  - constants holding a type, local or container-level (`const Child = @typeInfo(P).pointer.child;`, `const Field = @FieldType(S, "a");`, `const Chosen: type = ...`); a C-style `*_t` name is also accepted.
+- Functions: camelCase. A function whose every `return` gives a struct with no fields (a namespace, as `std.log.scoped` does) may also use camelCase.
 - Variables/constants/parameters/payloads: snake_case (lowercase); SCREAMING_SNAKE_CASE only when mirroring established external conventions (e.g., `std.posix.ENOENT`)
 - Namespaces/modules declared as `const` structs may use lowercase (e.g., `std.mem`)
 - Quoted identifiers (e.g., `@"weird-name"`) are exempt from these checks
 - When type info is available, type aliases and function type aliases are treated as types and should use PascalCase; heuristics also treat C-style `*_t` aliases as types (lowercase `*_t` names are allowed when mirroring external conventions like `fd_t`)
+
+The rule works on syntax, so it recognizes a type-valued initializer only by its form: a container or type literal, a TitleCase name, field or callee, a TitleCase builtin (`@TypeOf`, `@FieldType`, `@Int`, ...), a type-valued field of `@typeInfo(...)` (`child`, `type`, `return_type`, `payload`, `error_set`, `tag_type`, `backing_integer`), or a `switch`/`if` whose branches are all types. Likewise, a lowercase name, field or callee is taken to be a value, because the style guide reserves TitleCase for types.
+
+When it cannot tell whether a `const` (or `comptime var`) holds a type, the rule accepts a PascalCase name instead of guessing. It skips:
+
+- `@import`, `@cImport`, `@field`, `@call` and `@compileError` results;
+- labeled blocks, array elements (`types[0]`) and other expressions it does not classify;
+- type-valued field names on a base it cannot resolve (`field.type` inside `inline for (@typeInfo(S).@"struct".fields) |field|`);
+- calls and references to ALL-CAPS names, which may be C types (`HANDLE`) or C constants (`IOR(...)`).
+
+A runtime `var` cannot hold a type, so PascalCase `var` names are always reported.
 
 **Bad:**
 ```zig
@@ -383,6 +397,11 @@ fn DoThing(BadParameter: ?i32) void {
     if (BadParameter) |Value| {
         _ = Value;
     }
+}
+
+fn wrapper(comptime t: type) type {
+    const elem = @typeInfo(t).pointer.child;
+    return struct { value: elem };
 }
 ```
 
@@ -394,6 +413,11 @@ fn doThing(good_param: ?i32) void {
     if (good_param) |value| {
         _ = value;
     }
+}
+
+fn Wrapper(comptime T: type) type {
+    const Elem = @typeInfo(T).pointer.child;
+    return struct { value: Elem };
 }
 ```
 
@@ -748,7 +772,11 @@ Notes:
 - Joining must be guaranteed on all paths; a join in only some branches still reports an escape.
 - Capturing allocator-backed or static data does not trigger this rule.
 - Arrays are values: returning or capturing a local array itself (`return buf;`, `return grid[1];`, `return w.data;`, or a copy such as `const copy = buf;`) copies it and is not an escape. Only pointers and slices borrowed from local storage (`&buf`, `buf[0..]`, `&w.data`, `grid[1][0..]`) are reported, including when they pass through a local variable or an aggregate.
-- Struct initializers carry the origins of their field values, so `return .{ .view = buf[0..] };` is reported. A struct holds one origin for all its fields, so a pointer-free field read from a struct that also holds a stack pointer is judged by its declared type: scalars and arrays of scalars (including `slice.len` and `slice[i]` of scalar elements) carry no origin. A pointer-typed field of such a struct still inherits the struct's origin.
+- Struct initializers carry the origins of their field values, so `return .{ .view = buf[0..] };` is reported. Origins are tracked per field path (`h.view`, `h.inner.ptr`): reading one field sees only that field's origin, and returning or passing the whole struct sees all of them. A field read is also judged by its declared type: scalars and arrays of scalars (including `slice.len` and `slice[i]` of scalar elements) carry no origin.
+- Assigning a field (`h.view = input;` or `h.view = buf[0..];`) replaces that field's origin when `h` is a local struct whose address is never taken, no part of which is sliced, and whose method is never called. Otherwise, the assignment adds to the old origin, because a pointer to the struct may still observe it. Assignments through a pointer, such as `self.view = ...`, also add to the old origin. If a field is assigned on only some paths, or inside a loop, the origins of all paths are combined, so a stack origin that reaches the use on any path is reported.
+- The fields of a union share storage, so a union holds one origin for all its fields: after `u.a = &local;`, reading `u.b` is reported.
+- Writing an element of a slice or pointer (`heap[0] = 0;`) changes what the elements hold, not where the slice or pointer points.
+- Approximations: all elements of an array share one origin per field, so a write to `hs[0].ptr` is seen when `hs[1].ptr` is read, and does not replace what other writes stored. Field chains deeper than four fields share the origin of their four-field prefix. Writes through a second pointer to the same struct, such as `const p = &h; p.view = ...;`, are not seen through `h`. A union whose type is not declared in the same file is tracked like a struct, with one origin per field.
 - Taking an address through a local pointer or slice (`&item.field`, `&items[i]`) or a heap-backed local does not report the local itself; the address of a slice's own `len` or `ptr` does.
 - Escapes are judged once the origins have converged, not while they are still being propagated.
 

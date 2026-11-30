@@ -6,6 +6,7 @@ build:
 
 test:
     zig build test
+    ./scripts/check-dependency-version.sh
 
 run:
     zig build run

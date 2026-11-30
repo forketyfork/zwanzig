@@ -18,6 +18,10 @@ Source builds also support Zig 0.17.0 (for example via `zig build` and `zig buil
 
 Run `just test` and `just lint` in both shells when changing code that touches the embedded frontend or its compatibility adapters.
 
+## Building as a dependency
+
+Zwanzig can be built as a dependency of another project (for example, to run it from the consumer's `build.zig`). The build script must then read zwanzig's own files relative to its build root, never relative to the working directory, which is the consumer's project. `scripts/check-dependency-version.sh`, run by `just test`, builds zwanzig through the `test/dependency_version` consumer project and checks that `zwanzig --version` reports zwanzig's version rather than the consumer's.
+
 ## Formatting
 
 Zig 0.15.2 is the sole canonical formatter. Format and check source files

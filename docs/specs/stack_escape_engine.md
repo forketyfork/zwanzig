@@ -89,6 +89,33 @@ Track origin through:
 - slices and `@ptrCast`-like wrappers
 - address-of and deref
 
+Origins are kept per storage path: a variable (`h`) or a struct field chain
+under it (`h.inner.ptr`), up to four fields deep. A path without an entry
+inherits the origin of its nearest ancestor. Reading a field uses that field's
+origin; reading the whole value merges the origins of all paths under it. An
+assignment to a path replaces the origins under it only when no alias can
+observe the old value: the root is a local struct held by value, every step is
+a resolved struct type, and the local's address is never taken (by `&`, slicing
+or a method call). Otherwise the new origin is joined with the old one. All
+elements of an array, or of the memory a slice or pointer reaches, share one
+element path (`hs[].ptr`): a write through an element joins into it and leaves
+the origin of the array, slice or pointer itself unchanged. The fields of a
+union share storage, so a read or write of a union field uses the path of the
+union. At control-flow merges each path takes the join of its origins on all
+incoming edges, and nodes are visited in reverse postorder. The join keeps the
+earliest origin token of a kind, so its result does not depend on the order of
+its inputs.
+
+Taking the address of a field (`&h.inner.n`) or element (`&h.items[0].n`)
+points into the frame when every step holds its data by value. The declared
+type of each step decides; for a field whose type does not resolve, the
+variable's initializer does (a struct or array literal holds data by value, a
+pointer or slice does not). A declared type comes from a type annotation, a
+parameter, or the initializer: a method call on a container declared in the
+same file gives its return type, and `orelse`, `.?` and `try` unwrap it. When a
+step goes through a pointer, the address takes the origin of the pointer
+itself, not of what was stored through it.
+
 Propagation should be depth-limited through helper calls (see below).
 
 ## Escape Sinks and Models
