@@ -17,6 +17,10 @@ fn identity(n: i8) i8 {
     return n;
 }
 
+fn Make(comptime T: type) type {
+    return struct { v: T };
+}
+
 fn flat() *const [2]i8 {
     return &.{ 1, 2 };
 }
@@ -131,3 +135,8 @@ fn loadThroughConstPointer() *const [1]i8 {
 fn compileTimeCall() *const [1]i8 {
     return &.{@call(.compile_time, identity, .{1})};
 }
+
+fn typeFunctionCalls() *const [2]type {
+    return &.{ Make(u8), std.ArrayList(u8) };
+}
+

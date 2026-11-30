@@ -2904,33 +2904,26 @@ pub const StackEscapeEngineChecker = struct {
         }
     }
 
-    /// True unless an element of the array literal names a runtime value, as for a struct literal,
-    /// or evaluates a call at run time. Unlike the field values of a struct literal, which are
-    /// usually functions and constants, the elements of an array literal are often calls such as
-    /// `&.{ try parse(), 0 }`, and a call outside `comptime` yields a value the literal must
-    /// hold on the stack.
+    /// True unless an element of the array literal evaluates a runtime value; see `mentionsRuntimeValue`.
     fn isComptimeArrayLiteral(ctx: *AnalysisContext, array_node: u32) bool {
         const tree = ctx.tree;
         var buf: [2]std.zig.Ast.Node.Index = undefined;
         const array_init = tree.fullArrayInit(&buf, @enumFromInt(array_node)) orelse return false;
         for (array_init.ast.elements) |elem| {
-            if (mentionsRuntimeValue(ctx, @intFromEnum(elem), true)) return false;
+            if (mentionsRuntimeValue(ctx, @intFromEnum(elem))) return false;
         }
         return true;
     }
 
-    /// True unless a field value of the struct literal names a runtime value: a parameter or capture
-    /// that is not comptime, a `var` (global or local) that is read, or a `const` whose value is not
-    /// known from its literal syntax. Operands of `@TypeOf` are not evaluated and do not count.
-    /// The values of a literal like `&.{ .alloc = alloc, .free = free }` are usually functions
-    /// and constants that this analysis cannot classify, so a field value that is not provably
-    /// runtime does not make the literal stack-backed.
+    /// True unless a field value of the struct literal evaluates a runtime value; see `mentionsRuntimeValue`.
+    /// A value that cannot be classified, such as a function in a vtable literal
+    /// (`&.{ .alloc = alloc, .free = free }`), does not make the literal stack-backed.
     fn isComptimeStructLiteral(ctx: *AnalysisContext, struct_node: u32) bool {
         const tree = ctx.tree;
         var buf: [2]std.zig.Ast.Node.Index = undefined;
         const struct_init = tree.fullStructInit(&buf, @enumFromInt(struct_node)) orelse return false;
         for (struct_init.ast.fields) |field_value| {
-            if (mentionsRuntimeValue(ctx, @intFromEnum(field_value), false)) return false;
+            if (mentionsRuntimeValue(ctx, @intFromEnum(field_value))) return false;
         }
         return true;
     }
@@ -2940,8 +2933,6 @@ pub const StackEscapeEngineChecker = struct {
         /// Operand of the `&` being walked: the address of a global names static memory, whereas
         /// reading a mutable global yields a runtime value.
         address_operand: u32 = 0,
-        /// Whether a call, inline assembly and a builtin that reads machine state count as runtime values.
-        calls_are_runtime: bool,
         found: bool = false,
 
         fn scan(self: *@This(), node: u32) void {
@@ -2958,11 +2949,14 @@ pub const StackEscapeEngineChecker = struct {
                 .address_of => self.address_operand = @intFromEnum(tree.nodes.items(.data)[node].node),
                 // Everything under `comptime` is evaluated by the compiler.
                 .@"comptime" => return,
-                .call, .call_comma, .call_one, .call_one_comma, .asm_simple, .@"asm" => {
-                    if (self.calls_are_runtime) {
-                        self.found = true;
-                        return;
-                    }
+                .call, .call_comma, .call_one, .call_one_comma => {
+                    // The arguments of a type function are comptime-known.
+                    if (!isTypeFunctionCall(self.ctx, node)) self.found = true;
+                    return;
+                },
+                .asm_simple, .@"asm" => {
+                    self.found = true;
+                    return;
                 },
                 // A load from a mutable global is a runtime value although the address is not.
                 .deref => if (pointsToMutableGlobal(self.ctx, @intFromEnum(tree.nodes.items(.data)[node].node), max_type_depth)) {
@@ -2981,7 +2975,7 @@ pub const StackEscapeEngineChecker = struct {
                     // `@TypeOf` does not evaluate its operands.
                     const name = type_exprs.builtinCallName(tree, node) orelse "";
                     if (std.mem.eql(u8, name, "@TypeOf")) return;
-                    if (self.calls_are_runtime and (isRuntimeBuiltin(name) or isRuntimeBuiltinCall(tree, node, name))) {
+                    if (isRuntimeBuiltin(name) or isRuntimeBuiltinCall(tree, node, name)) {
                         self.found = true;
                         return;
                     }
@@ -3036,6 +3030,74 @@ pub const StackEscapeEngineChecker = struct {
             if (std.mem.eql(u8, name, candidate)) return true;
         }
         return false;
+    }
+
+    /// True when the call returns a type, which the compiler knows at compile time: `Make(u8)`,
+    /// `std.ArrayList(u8)`. The return type is read from the callee's declaration in this file,
+    /// following aliases. A callee declared elsewhere (`std.ArrayList`) is judged by its name:
+    /// the style guide, which `identifier-style` enforces, makes a function that returns `type`
+    /// TitleCase.
+    fn isTypeFunctionCall(ctx: *AnalysisContext, call_node: u32) bool {
+        const tree = ctx.tree;
+        var buf: [1]std.zig.Ast.Node.Index = undefined;
+        const call = tree.fullCall(&buf, @enumFromInt(call_node)) orelse return false;
+        const callee: u32 = @intFromEnum(call.ast.fn_expr);
+        if (calleeReturnsType(ctx, callee, max_type_depth)) |returns_type| return returns_type;
+
+        const tags = tree.nodes.items(.tag);
+        const name_token = switch (tags[callee]) {
+            .identifier => tree.nodes.items(.main_token)[callee],
+            .field_access => tree.nodes.items(.data)[callee].node_and_token[1],
+            else => return false,
+        };
+        return std.ascii.isUpper(tree.tokenSlice(name_token)[0]);
+    }
+
+    /// Whether the function that `callee` names returns `type`, or null when its declaration is
+    /// not in this file.
+    fn calleeReturnsType(ctx: *AnalysisContext, callee: u32, depth: u32) ?bool {
+        if (depth == 0) return null;
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        if (callee >= tags.len) return null;
+
+        switch (tags[callee]) {
+            .grouped_expression => return calleeReturnsType(ctx, @intFromEnum(tree.nodes.items(.data)[callee].node_and_token[0]), depth - 1),
+            .identifier => {
+                if (ctx.resolver.resolveDeclNode(callee)) |decl_node| {
+                    const full = tree.fullVarDecl(@enumFromInt(decl_node)) orelse return null;
+                    if (tree.tokenTag(full.ast.mut_token) != .keyword_const) return false;
+                    const init_node = full.ast.init_node.unwrap() orelse return null;
+                    return calleeReturnsType(ctx, @intFromEnum(init_node), depth - 1);
+                }
+                if (ctx.resolver.resolve(callee) != null) return null;
+                return rootCalleeReturnsType(ctx, tree.tokenSlice(tree.nodes.items(.main_token)[callee]), depth);
+            },
+            else => return null,
+        }
+    }
+
+    fn rootCalleeReturnsType(ctx: *AnalysisContext, name: []const u8, depth: u32) ?bool {
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        for (tree.rootDecls()) |decl| {
+            const decl_node = @intFromEnum(decl);
+            if (tags[decl_node] == .fn_decl) {
+                var buffer: [1]std.zig.Ast.Node.Index = undefined;
+                const proto_node = tree.nodes.items(.data)[decl_node].node_and_node[0];
+                const proto = tree.fullFnProto(&buffer, proto_node) orelse continue;
+                const name_token = proto.name_token orelse continue;
+                if (!std.mem.eql(u8, tree.tokenSlice(name_token), name)) continue;
+                const return_type = proto.ast.return_type.unwrap() orelse return false;
+                return isTypeKeyword(tree, @intFromEnum(return_type));
+            }
+            const full = tree.fullVarDecl(decl) orelse continue;
+            if (!std.mem.eql(u8, tree.tokenSlice(full.ast.mut_token + 1), name)) continue;
+            if (tree.tokenTag(full.ast.mut_token) != .keyword_const) return false;
+            const init_node = full.ast.init_node.unwrap() orelse return null;
+            return calleeReturnsType(ctx, @intFromEnum(init_node), depth - 1);
+        }
+        return null;
     }
 
     /// `@call` runs at run time unless its modifier is `.compile_time`.
@@ -3095,8 +3157,13 @@ pub const StackEscapeEngineChecker = struct {
         return ctx.tree.fullVarDecl(@enumFromInt(decl_node));
     }
 
-    fn mentionsRuntimeValue(ctx: *AnalysisContext, expr_node: u32, calls_are_runtime: bool) bool {
-        var finder = RuntimeLocalFinder{ .ctx = ctx, .calls_are_runtime = calls_are_runtime };
+    /// True when `expr_node` names a runtime value: a parameter or capture that is not `comptime`,
+    /// a `var` (global or local) that is read, a `const` whose value is not known from its literal
+    /// syntax, a load through a pointer to a global `var`, a call (outside `comptime` and
+    /// `@call(.compile_time, ...)`), inline assembly, or a builtin that reads machine state.
+    /// Operands of `@TypeOf` are not evaluated and do not count.
+    fn mentionsRuntimeValue(ctx: *AnalysisContext, expr_node: u32) bool {
+        var finder = RuntimeLocalFinder{ .ctx = ctx };
         finder.scan(expr_node);
         return finder.found;
     }
