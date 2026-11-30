@@ -50,7 +50,7 @@ pub const StackEscapeEngineChecker = struct {
     /// A chain of struct field names, each interned in `FieldNames`.
     const FieldChain = struct {
         len: u8 = 0,
-        names: [max_path_depth]u32 = [_]u32{0} ** max_path_depth,
+        names: [max_path_depth]u32 = @splat(0),
 
         /// The chain extended by `name`, or null when it is already at `max_path_depth`.
         fn child(self: FieldChain, name: u32) ?FieldChain {
