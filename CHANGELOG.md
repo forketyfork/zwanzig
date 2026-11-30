@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `stack-escape-engine` recognizes an allocator by its declared type (`gpa: std.mem.Allocator`, `arena: Allocator` with `const Allocator = std.mem.Allocator;`), not only by its name. The address of a field of memory it creates, such as `const node = try gpa.create(Node); return &node.base;`, is no longer reported. (#151, PR #PRNUM)
 - zwanzig no longer crashes on a function that contains a sentinel-terminated array type, such as `[3:0]u8`. The crash stopped the whole run, for example on the standard library's `fmt.zig`, `meta.zig` and `zon/parse.zig`. (#148, PR #154)
 - `identifier-style` follows the Zig style guide for type-valued names: functions returning `type`, parameters of type `type` (with or without `comptime`), and constants holding a type (`@FieldType`, `@typeInfo(T).pointer.child`, a `switch` over `@typeInfo`, a `: type` annotation) must be PascalCase. A function that returns a namespace may stay camelCase. A PascalCase constant whose initializer may hold a type (for example `@import(...)` or a labeled block) is no longer reported. (#146, PR #149)
 - `zwanzig --version` now reports zwanzig's own version when zwanzig is built as a dependency of another project, instead of the root project's version. (#137, PR #147)
