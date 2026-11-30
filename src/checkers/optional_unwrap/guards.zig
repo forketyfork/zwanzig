@@ -1,4 +1,5 @@
 const std = @import("std");
+const compat = @import("../../compat.zig");
 const ast_walk = @import("../../ast_walk.zig");
 const call_utils = @import("../../analysis/call_utils.zig");
 const ids = @import("../../ids.zig");
@@ -1130,7 +1131,7 @@ test "labeled block invariant guard" {
         \\}
     ;
 
-    var tree = try std.zig.Ast.parse(allocator, source, .zig);
+    var tree = try compat.parseAst(allocator, source);
     defer tree.deinit(allocator);
 
     const tags = tree.nodes.items(.tag);

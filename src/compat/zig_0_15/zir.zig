@@ -3,6 +3,11 @@ const std = @import("std");
 // Only the adapter matching the compiler frontend is selected by compat.zig.
 // zwanzig-disable: unused-decl
 
+pub const DeferBody = struct {
+    index: u32,
+    body: []const std.zig.Zir.Inst.Index,
+};
+
 pub fn structDeclHasBackingInt(small: std.zig.Zir.Inst.StructDecl.Small) bool {
     return small.has_backing_int;
 }
@@ -21,6 +26,20 @@ pub fn enumDeclHasTagType(small: std.zig.Zir.Inst.EnumDecl.Small) bool {
 
 pub fn enumDeclHasBodyLen(small: std.zig.Zir.Inst.EnumDecl.Small) bool {
     return small.has_body_len;
+}
+
+pub fn isCImportTag(tag: std.zig.Zir.Inst.Tag) bool {
+    return tag == .c_import;
+}
+
+pub fn deferErrCodeBody(zir: std.zig.Zir, tag: std.zig.Zir.Inst.Tag, data: std.zig.Zir.Inst.Data) ?DeferBody {
+    if (tag != .defer_err_code) return null;
+    const inst_data = data.defer_err_code;
+    const extra = zir.extraData(std.zig.Zir.Inst.DeferErrCode, inst_data.payload_index).data;
+    return .{
+        .index = extra.index,
+        .body = zir.bodySlice(extra.index, extra.len),
+    };
 }
 
 test "enum body length is independent from tag type" {
@@ -45,6 +64,19 @@ pub fn appendDecls(
     var iterator = zir.declIterator(type_inst);
     while (iterator.next()) |decl_inst| {
         try declarations.append(allocator, decl_inst);
+    }
+}
+
+pub fn appendNestedDecls(
+    allocator: std.mem.Allocator,
+    zir: std.zig.Zir,
+    contents: *std.zig.Zir.DeclContents,
+    decl_inst: std.zig.Zir.Inst.Index,
+    declarations: *std.ArrayList(std.zig.Zir.Inst.Index),
+) !void {
+    try zir.findTrackable(allocator, contents, decl_inst);
+    for (contents.explicit_types.items) |type_inst| {
+        try appendDecls(allocator, zir, type_inst, declarations);
     }
 }
 

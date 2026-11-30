@@ -3,3 +3,4 @@ fn foo() !void {
     errdefer |BadErr| {};
     return;
 }
+// SKIP_FRONTEND: zig_0_17

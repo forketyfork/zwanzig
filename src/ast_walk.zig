@@ -1,4 +1,5 @@
 const std = @import("std");
+const compat = @import("compat.zig");
 
 const Ast = std.zig.Ast;
 const log = std.log.scoped(.ast_walk);
@@ -233,7 +234,7 @@ pub fn walkChildren(
             return;
         },
         .@"errdefer" => {
-            const body = @intFromEnum(datas[node].opt_token_and_node[1]);
+            const body = @intFromEnum(compat.errdeferData(datas[node]).body_node);
             if (body != 0) {
                 try child_fn(tree, body, visitor);
             }
@@ -352,7 +353,6 @@ pub fn walkChildren(
         .mul,
         .div,
         .mod,
-        .array_mult,
         .mul_wrap,
         .mul_sat,
         .add,
@@ -386,7 +386,21 @@ pub fn walkChildren(
             }
             return;
         },
-        else => {},
+        else => {
+            if (compat.isArrayMultTag(tags[node])) {
+                const pair = datas[node].node_and_node;
+                const lhs = @intFromEnum(pair[0]);
+                const rhs = @intFromEnum(pair[1]);
+                if (lhs != 0) {
+                    try child_fn(tree, lhs, visitor);
+                    if (shouldStop(Visitor, visitor)) return;
+                }
+                if (rhs != 0) {
+                    try child_fn(tree, rhs, visitor);
+                }
+                return;
+            }
+        },
     }
 }
 
@@ -529,7 +543,7 @@ fn fillParentMapInternal(tree: *const Ast, node: u32, parent: u32, parent_map: [
             return;
         },
         .@"errdefer" => {
-            const body = @intFromEnum(datas[node].opt_token_and_node[1]);
+            const body = @intFromEnum(compat.errdeferData(datas[node]).body_node);
             if (body != 0) {
                 fillParentMapInternal(tree, body, node, parent_map);
             }

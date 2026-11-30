@@ -1,4 +1,5 @@
 const std = @import("std");
+const compat = @import("../compat.zig");
 const Rule = @import("../rule.zig").Rule;
 const Source = @import("../source.zig").Source;
 const Diagnostic = @import("../diagnostic.zig").Diagnostic;
@@ -1078,8 +1079,7 @@ pub const IdentifierStyleRule = struct {
         token_tags: []const std.zig.Token.Tag,
         token_starts: []const u32,
     ) RuleError!void {
-        const data = tree.nodes.items(.data)[node_idx].opt_token_and_node;
-        const payload_token = data[0].unwrap() orelse return;
+        const payload_token = compat.errdeferData(tree.nodes.items(.data)[node_idx]).payload_token orelse return;
         try checkPayloadToken(src, allocator, diagnostics, tree, token_tags, token_starts, payload_token, "payload");
     }
 

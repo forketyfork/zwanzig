@@ -30,6 +30,7 @@ fn frontendFixtureName(frontend: compat.Frontend) []const u8 {
     return switch (frontend) {
         .zig_0_15 => "zig_0_15.zig",
         .zig_0_16 => "zig_0_16.zig",
+        .zig_0_17 => "zig_0_17.zig",
     };
 }
 
@@ -63,14 +64,10 @@ test "frontend matrix preserves shared rule diagnostics" {
 
 test "frontend matrix provides type information only for the matching frontend" {
     const allocator = std.testing.allocator;
-    const matching_fixture = frontendFixtureName(compat.frontend);
-    const mismatching_fixture = frontendFixtureName(switch (compat.frontend) {
-        .zig_0_15 => .zig_0_16,
-        .zig_0_16 => .zig_0_15,
-    });
-
-    try runFrontendTypeInfoFixture(allocator, matching_fixture, true);
-    try runFrontendTypeInfoFixture(allocator, mismatching_fixture, false);
+    const all_frontends = [_]compat.Frontend{ .zig_0_15, .zig_0_16, .zig_0_17 };
+    for (all_frontends) |f| {
+        try runFrontendTypeInfoFixture(allocator, frontendFixtureName(f), f == compat.frontend);
+    }
 }
 
 test "dupe_import fixtures" {

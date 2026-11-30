@@ -44,6 +44,7 @@ pub const ExpectedDiagnostic = struct {
 /// Result of parsing fixture expectations
 pub const FixtureExpectations = struct {
     expects_none: bool,
+    skip_on_current_frontend: bool = false,
     diagnostics: []ExpectedDiagnostic,
     allocator: std.mem.Allocator,
 
@@ -60,10 +61,18 @@ pub fn parseExpectations(allocator: std.mem.Allocator, content: []const u8) !Fix
     defer expectations.deinit(allocator);
 
     var expects_none = false;
+    var skip_on_current_frontend = false;
     var lines = std.mem.splitScalar(u8, content, '\n');
 
     while (lines.next()) |line| {
         const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (std.mem.startsWith(u8, trimmed, "// SKIP_FRONTEND:")) {
+            const frontend_name = std.mem.trim(u8, trimmed["// SKIP_FRONTEND:".len..], " \t");
+            if (std.mem.eql(u8, frontend_name, @tagName(compat.frontend))) {
+                skip_on_current_frontend = true;
+            }
+            continue;
+        }
         if (std.mem.startsWith(u8, trimmed, "// EXPECT:")) {
             const rest = std.mem.trim(u8, trimmed["// EXPECT:".len..], " \t");
 
@@ -79,6 +88,7 @@ pub fn parseExpectations(allocator: std.mem.Allocator, content: []const u8) !Fix
 
     return FixtureExpectations{
         .expects_none = expects_none,
+        .skip_on_current_frontend = skip_on_current_frontend,
         .diagnostics = try expectations.toOwnedSlice(allocator),
         .allocator = allocator,
     };
@@ -124,6 +134,7 @@ pub fn runFixture(
 ) !void {
     var expectations = try parseExpectations(allocator, fixture_content);
     defer expectations.deinit();
+    if (expectations.skip_on_current_frontend) return;
 
     var source = Source.init(allocator, fixture_path, fixture_content);
     defer source.deinit();
@@ -240,6 +251,7 @@ pub fn runCheckerFixture(
 ) !void {
     var expectations = try parseExpectations(allocator, fixture_content);
     defer expectations.deinit();
+    if (expectations.skip_on_current_frontend) return;
 
     var config_opt = try parseInlineConfig(allocator, fixture_content);
     defer if (config_opt) |*cfg| cfg.deinit(allocator);

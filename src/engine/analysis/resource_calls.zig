@@ -1,4 +1,5 @@
 const std = @import("std");
+const compat = @import("../../compat.zig");
 const call_utils = @import("../../analysis/call_utils.zig");
 const allocator_utils = @import("../../analysis/allocator_utils.zig");
 
@@ -251,7 +252,6 @@ pub fn mixin(comptime _Engine: type) type {
                 .slice_open,
                 .slice_sentinel,
                 .address_of,
-                .array_mult,
                 .array_cat,
                 .array_init,
                 .array_init_comma,
@@ -281,7 +281,7 @@ pub fn mixin(comptime _Engine: type) type {
                     const right = isDefinitelyNonAllocExpr(self, tree, @intFromEnum(pair[1]));
                     break :blk left and right;
                 },
-                else => false,
+                else => compat.isArrayMultTag(tags[expr_node]),
             };
         }
     };
