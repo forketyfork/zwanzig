@@ -81,3 +81,27 @@ pub fn Resolved(comptime S: type) type {
     };
     return Result;
 }
+
+pub fn CTypes() type {
+    const fd_t: type = u32;
+    return fd_t;
+}
+
+// Past a type-valued reflection field, member access is on that type.
+const HasChildDecl = struct {
+    pub const child = 1;
+};
+
+pub fn childDeclValue() comptime_int {
+    const child = @typeInfo(*const HasChildDecl).pointer.child.child;
+    return child;
+}
+
+// Nested returns that belong to inner functions do not affect the namespace check.
+pub fn namespaceWithMethods(comptime T: type) type {
+    return struct {
+        pub fn zero() T {
+            return 0;
+        }
+    };
+}

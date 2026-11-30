@@ -243,7 +243,7 @@ pub const IdentifierStyleRule = struct {
         // Fallback: heuristic-based analysis when ZIR type info is not available.
         // Local declarations land here: the ZIR bridge only lists container-level ones.
         if (isTypeKeywordExpr(tree, full.ast.type_node.unwrap())) {
-            if (!isPascalCase(name)) {
+            if (!isPascalCase(name) and !isCTypeAliasName(name)) {
                 try emitDiagnostic(src, allocator, diagnostics, token_starts[name_token], name, "type", .pascal_case);
             }
             return;
@@ -747,8 +747,11 @@ pub const IdentifierStyleRule = struct {
         return switch (tags[node_idx]) {
             .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => isTypeInfoBuiltinCall(tree, tags, token_tags, node_idx),
             .field_access => blk: {
-                const data = datas[node_idx].node_and_token;
-                break :blk isTypeInfoBaseExpr(tree, tags, datas, token_tags, @intFromEnum(data[0]));
+                const base_idx, const field_token = datas[node_idx].node_and_token;
+                // Past a type-valued field (`@typeInfo(T).pointer.child`), members
+                // are looked up on that type, not on reflection metadata.
+                if (token_tags[field_token] == .identifier and isTypeInfoTypeField(tree.tokenSlice(field_token))) break :blk false;
+                break :blk isTypeInfoBaseExpr(tree, tags, datas, token_tags, @intFromEnum(base_idx));
             },
             .array_access => blk: {
                 const data = datas[node_idx].node_and_node;
@@ -1183,17 +1186,21 @@ pub const IdentifierStyleRule = struct {
         try emitDiagnostic(src, allocator, diagnostics, token_starts[token], name, "parameter", .snake_case);
     }
 
-    /// True when the function body directly returns a struct with no fields.
+    /// True when every `return` of the function gives a struct with no fields.
+    /// Returns inside nested functions and containers belong to those and are ignored.
     fn returnsNamespace(tree: *const std.zig.Ast, body_node: std.zig.Ast.Node.Index) bool {
-        var buf: [2]std.zig.Ast.Node.Index = undefined;
-        const statements = tree.blockStatements(&buf, body_node) orelse return false;
         const tags = tree.nodes.items(.tag);
         const main_tokens = tree.nodes.items(.main_token);
         const token_tags = tree.tokens.items(.tag);
+        const body_first = tree.firstToken(body_node);
+        const body_last = tree.lastToken(body_node);
         var saw_namespace = false;
-        for (statements) |statement| {
-            if (tags[@intFromEnum(statement)] != .@"return") continue;
-            const operand = tree.nodes.items(.data)[@intFromEnum(statement)].opt_node.unwrap() orelse return false;
+        for (tags, 0..) |tag, i| {
+            if (tag != .@"return") continue;
+            const return_token = main_tokens[i];
+            if (return_token < body_first or return_token > body_last) continue;
+            if (isInNestedScope(tree, body_first, body_last, return_token)) continue;
+            const operand = tree.nodes.items(.data)[i].opt_node.unwrap() orelse return false;
             const operand_idx = @intFromEnum(operand);
             if (!isTypeDefinitionTag(tags[operand_idx])) return false;
             if (!isStructContainer(operand_idx, main_tokens, token_tags)) return false;
@@ -1201,6 +1208,19 @@ pub const IdentifierStyleRule = struct {
             saw_namespace = true;
         }
         return saw_namespace;
+    }
+
+    /// True when `token` lies in a function or container declared inside the body range.
+    fn isInNestedScope(tree: *const std.zig.Ast, body_first: std.zig.Ast.TokenIndex, body_last: std.zig.Ast.TokenIndex, token: std.zig.Ast.TokenIndex) bool {
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            if (tag != .fn_decl and !isTypeDefinitionTag(tag)) continue;
+            const node: std.zig.Ast.Node.Index = @enumFromInt(i);
+            const first = tree.firstToken(node);
+            const last = tree.lastToken(node);
+            if (first <= body_first or last > body_last) continue;
+            if (token >= first and token <= last) return true;
+        }
+        return false;
     }
 
     /// True when `node` is the primitive `type` itself (as in `T: type` or `fn F() type`).
