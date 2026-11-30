@@ -3,6 +3,7 @@
 //! `std.builtin.Type`), not on how user code names its declarations.
 
 const std = @import("std");
+const compat = @import("../compat.zig");
 const Ast = std.zig.Ast;
 
 /// Container, union and error-set declarations.
@@ -151,7 +152,7 @@ fn isTypeInfoTypeFieldToken(tree: *const Ast, token: Ast.TokenIndex) bool {
 }
 
 fn parseExpr(allocator: std.mem.Allocator, comptime decl: []const u8) !Ast {
-    return Ast.parse(allocator, "const x = " ++ decl ++ ";", .zig);
+    return compat.parseAst(allocator, "const x = " ++ decl ++ ";");
 }
 
 fn initNode(tree: *const Ast) usize {
