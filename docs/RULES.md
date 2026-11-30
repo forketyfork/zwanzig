@@ -748,7 +748,9 @@ Notes:
 - Joining must be guaranteed on all paths; a join in only some branches still reports an escape.
 - Capturing allocator-backed or static data does not trigger this rule.
 - Arrays are values: returning or capturing a local array itself (`return buf;`, `return grid[1];`, `return w.data;`, or a copy such as `const copy = buf;`) copies it and is not an escape. Only pointers and slices borrowed from local storage (`&buf`, `buf[0..]`, `&w.data`, `grid[1][0..]`) are reported, including when they pass through a local variable or an aggregate.
-- Struct initializers carry the origins of their field values, so `return .{ .view = buf[0..] };` is reported. Reading a bool, integer or float field, or taking an address through a local pointer or slice (`&item.field`, `&items[i]`), does not report the local itself.
+- Struct initializers carry the origins of their field values, so `return .{ .view = buf[0..] };` is reported. A struct holds one origin for all its fields, so a pointer-free field read from a struct that also holds a stack pointer is judged by its declared type: scalars and arrays of scalars (including `slice.len` and `slice[i]` of scalar elements) carry no origin. A pointer-typed field of such a struct still inherits the struct's origin.
+- Taking an address through a local pointer or slice (`&item.field`, `&items[i]`) or a heap-backed local does not report the local itself; the address of a slice's own `len` or `ptr` does.
+- Escapes are judged once the origins have converged, not while they are still being propagated.
 
 ### slice-bounds-engine
 

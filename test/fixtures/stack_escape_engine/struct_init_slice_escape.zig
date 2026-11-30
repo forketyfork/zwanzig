@@ -34,8 +34,25 @@ fn pointerFieldRead() []u8 {
     return held.view;
 }
 
+fn sliceHeaderFieldAddress(input: []u8) *usize {
+    var view: []u8 = input;
+    return &view.len;
+}
+
+fn readsSliceElement(input: []u8) u8 {
+    const buf: []u8 = input;
+    return buf[0];
+}
+
+fn arrayDeclaredLikeEarlierSlice(n: u8) *u8 {
+    var buf = [_]u8{ n, n };
+    return &buf[0];
+}
+
 // EXPECT: line=12 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=17 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=23 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=28 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=34 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=39 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=49 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
