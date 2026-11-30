@@ -469,6 +469,16 @@ The rule:
 3. Scans all identifier tokens to count usages of each declaration name
 4. Reports declarations that appear only once (their definition)
 
+### Project-wide unused-decl pass
+
+The project pass (`src/project_unused_decl.zig`) asks, for each public declaration and each other analyzed file, whether the file references it. To keep the pass about linear in the size of the analyzed code, its reference checks never re-scan a file per declaration or re-resolve an expression per question:
+
+- Each file is indexed once by name: identifier nodes, field-access nodes, and typed declarations by the method their initializer calls on the result location type. A declaration looks up only the nodes that carry its name.
+- `ImportTargets` (`src/analysis/import_resolver.zig`) resolves an expression to the whole set of files it may refer to, memoized per import string, alias, public member and field-access node. Testing the left side of `root.a.b` against every file at each level grew as `files^depth`.
+- `ProjectTypeCache` (`src/analysis/call_resolver.zig`) memoizes the type of each expression, type node, binding and named declaration that `ProjectTypeResolver` resolves. The nearest earlier binding of a name comes from a per-file list sorted by position, so a reference resolves only the bindings it needs instead of every earlier binding with the same name.
+
+Memoization does not change results: each memoized value depends only on its file and on the node or name it is keyed by. New lookups in the pass should follow the same rule: resolve once per key, and look nodes up by name instead of scanning files per declaration.
+
 The conservative approach avoids false positives by ignoring `pub` declarations (may be used externally), underscore-prefixed names (explicit opt-out), and special names like `main` and `panic` (entry points).
 
 ### Example: unreachable-code rule (CFG-based)

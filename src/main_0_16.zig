@@ -44,4 +44,5 @@ test {
     _ = @import("cli/config_merge.zig");
     _ = @import("cli/registry.zig");
     _ = @import("cli/run.zig");
+    _ = @import("project_unused_decl.zig");
 }

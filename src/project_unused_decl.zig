@@ -208,10 +208,10 @@ pub fn analyze(
         try collectPublicRootDecls(allocator, &file.tree, file.path, file_index, &decls);
     }
 
-    var import_targets = try import_resolver.ImportTargets.init(allocator, resolver_files);
-    defer import_targets.deinit();
+    var resolution = try Resolution.init(allocator, resolver_files);
+    defer resolution.deinit();
 
-    const used = try collectProjectUsedDecls(allocator, files.items, resolver_files, &import_targets, decls.items);
+    const used = try collectProjectUsedDecls(allocator, files.items, &resolution, decls.items);
     defer allocator.free(used);
 
     for (decls.items, 0..) |decl, decl_index| {
@@ -241,6 +241,133 @@ pub fn analyze(
         try diagnostics.append(allocator, diag);
     }
 }
+
+/// Memoized cross-file resolution and per-file name indexes, shared by every
+/// declaration of one pass. Each declaration looks up the nodes that carry its
+/// name instead of scanning every file again.
+const Resolution = struct {
+    arena: std.heap.ArenaAllocator,
+    files: []const import_resolver.File,
+    file_indexes: []FileIndex,
+    import_targets: import_resolver.ImportTargets,
+    type_cache: call_resolver.ProjectTypeCache,
+
+    const Error = std.mem.Allocator.Error;
+
+    const NodeList = std.ArrayList(u32);
+
+    const FileIndex = struct {
+        /// Identifier nodes by normalized name.
+        identifiers: std.StringHashMapUnmanaged(NodeList) = .empty,
+        /// Field-access nodes by normalized field name.
+        field_accesses: std.StringHashMapUnmanaged(NodeList) = .empty,
+        /// Typed variable declarations by the method their initializer calls on
+        /// the result location type (see `call_resolver.implicitResultMethodName`).
+        typed_var_decls_by_method: std.StringHashMapUnmanaged(NodeList) = .empty,
+        /// Whether any token reads `usingnamespace`; files without one never
+        /// reach other files' declarations through it.
+        has_usingnamespace: bool = false,
+        /// `fileUsingnamespaceImportsPath` results by target file index.
+        usingnamespace_imports: std.AutoHashMapUnmanaged(usize, bool) = .empty,
+    };
+
+    fn init(allocator: std.mem.Allocator, files: []const import_resolver.File) Error!Resolution {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const arena_allocator = arena.allocator();
+
+        const file_indexes = try arena_allocator.alloc(FileIndex, files.len);
+        for (files, file_indexes) |file, *file_index| {
+            file_index.* = try indexFile(arena_allocator, file.tree);
+        }
+
+        var import_targets = try import_resolver.ImportTargets.init(allocator, files);
+        errdefer import_targets.deinit();
+        var type_cache = try call_resolver.ProjectTypeCache.init(allocator, files.len);
+        errdefer type_cache.deinit();
+
+        return .{
+            .arena = arena,
+            .files = files,
+            .file_indexes = file_indexes,
+            .import_targets = import_targets,
+            .type_cache = type_cache,
+        };
+    }
+
+    fn deinit(self: *Resolution) void {
+        self.type_cache.deinit();
+        self.import_targets.deinit();
+        self.arena.deinit();
+    }
+
+    fn indexFile(allocator: std.mem.Allocator, tree: *const std.zig.Ast) Error!FileIndex {
+        var index: FileIndex = .{};
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        const main_tokens = tree.nodes.items(.main_token);
+
+        for (tags, 0..) |tag, node_index| {
+            switch (tag) {
+                .identifier => {
+                    const name = normalizeIdentifier(tree.tokenSlice(main_tokens[node_index]));
+                    try appendNode(allocator, &index.identifiers, name, node_index);
+                },
+                .field_access => {
+                    const name = normalizeIdentifier(tree.tokenSlice(datas[node_index].node_and_token[1]));
+                    try appendNode(allocator, &index.field_accesses, name, node_index);
+                },
+                .simple_var_decl,
+                .aligned_var_decl,
+                .global_var_decl,
+                .local_var_decl,
+                => {
+                    const full = tree.fullVarDecl(@enumFromInt(node_index)) orelse continue;
+                    if (full.ast.type_node == .none) continue;
+                    const init_node = full.ast.init_node.unwrap() orelse continue;
+                    const method_name = call_resolver.implicitResultMethodName(tree, @intFromEnum(init_node)) orelse continue;
+                    try appendNode(allocator, &index.typed_var_decls_by_method, method_name, node_index);
+                },
+                else => {},
+            }
+        }
+
+        for (0..tree.tokens.len) |token_index| {
+            if (std.mem.eql(u8, tree.tokenSlice(@intCast(token_index)), "usingnamespace")) {
+                index.has_usingnamespace = true;
+                break;
+            }
+        }
+        return index;
+    }
+
+    fn appendNode(
+        allocator: std.mem.Allocator,
+        map: *std.StringHashMapUnmanaged(NodeList),
+        name: []const u8,
+        node_index: usize,
+    ) Error!void {
+        const entry = try map.getOrPut(allocator, name);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(allocator, @intCast(node_index));
+    }
+
+    fn nodesNamed(map: *const std.StringHashMapUnmanaged(NodeList), name: []const u8) []const u32 {
+        const list = map.get(name) orelse return &.{};
+        return list.items;
+    }
+
+    fn usingnamespaceImportsFile(self: *Resolution, file_index: usize, target_index: usize) Error!bool {
+        const index = &self.file_indexes[file_index];
+        if (!index.has_usingnamespace) return false;
+        if (index.usingnamespace_imports.get(target_index)) |cached| return cached;
+
+        const file = self.files[file_index];
+        const result = import_resolver.fileUsingnamespaceImportsPath(self.files, file.tree, file.path, self.files[target_index].path);
+        try index.usingnamespace_imports.put(self.arena.allocator(), target_index, result);
+        return result;
+    }
+};
 
 fn containsPath(files: []const FileInfo, path: []const u8) bool {
     return findFileIndexByPath(files, path) != null;
@@ -479,8 +606,7 @@ fn classifyVarDecl(tree: *const std.zig.Ast, full: std.zig.Ast.full.VarDecl) Dec
 fn collectProjectUsedDecls(
     allocator: std.mem.Allocator,
     files: []const FileInfo,
-    resolver_files: []const import_resolver.File,
-    import_targets: *import_resolver.ImportTargets,
+    resolution: *Resolution,
     decls: []const DeclInfo,
 ) ![]bool {
     const used = try allocator.alloc(bool, decls.len);
@@ -488,7 +614,7 @@ fn collectProjectUsedDecls(
     @memset(used, false);
 
     for (decls, 0..) |decl, decl_index| {
-        if (isReferencedWithinDeclFile(files, resolver_files, decl) or try isReferencedFromAnotherFile(files, resolver_files, import_targets, decl)) {
+        if (try isReferencedWithinDeclFile(resolution, decl) or try isReferencedFromAnotherFile(files, resolution, decl)) {
             used[decl_index] = true;
         }
     }
@@ -505,36 +631,23 @@ fn collectProjectUsedDecls(
     return used;
 }
 
-fn isReferencedWithinDeclFile(files: []const FileInfo, resolver_files: []const import_resolver.File, decl: DeclInfo) bool {
-    const file = files[decl.file_index];
-    const tags = file.tree.nodes.items(.tag);
-    const main_tokens = file.tree.nodes.items(.main_token);
-
-    for (tags, 0..) |tag, node_index| {
-        if (node_index == decl.node_index) continue;
-        if (tag != .identifier) continue;
-        if (node_index >= main_tokens.len) continue;
-
-        const name = normalizeIdentifier(file.tree.tokenSlice(main_tokens[node_index]));
-        if (std.mem.eql(u8, name, decl.normalized_name)) return true;
+fn isReferencedWithinDeclFile(resolution: *Resolution, decl: DeclInfo) Resolution.Error!bool {
+    const identifiers = &resolution.file_indexes[decl.file_index].identifiers;
+    for (Resolution.nodesNamed(identifiers, decl.normalized_name)) |node_index| {
+        if (node_index != decl.node_index) return true;
     }
 
-    if (fileReferencesDeclByTypedReceiver(resolver_files, decl.file_index, decl.file_index, decl.normalized_name)) return true;
+    if (try fileReferencesDeclByTypedReceiver(resolution, decl.file_index, decl.file_index, decl.normalized_name)) return true;
 
     return false;
 }
 
-fn isReferencedFromAnotherFile(
-    files: []const FileInfo,
-    resolver_files: []const import_resolver.File,
-    import_targets: *import_resolver.ImportTargets,
-    decl: DeclInfo,
-) import_resolver.ImportTargets.Error!bool {
+fn isReferencedFromAnotherFile(files: []const FileInfo, resolution: *Resolution, decl: DeclInfo) Resolution.Error!bool {
     const decl_file = files[decl.file_index];
     for (files, 0..) |*file, file_index| {
         if (file_index == decl.file_index) continue;
         if (std.mem.eql(u8, file.path, decl_file.path)) continue;
-        if (try fileReferencesDecl(resolver_files, import_targets, file_index, decl.file_index, decl_file.path, decl.normalized_name)) return true;
+        if (try fileReferencesDecl(resolution, file_index, decl.file_index, decl.normalized_name)) return true;
     }
     return false;
 }
@@ -743,96 +856,66 @@ const PublicSurfaceScanner = struct {
 };
 
 fn fileReferencesDecl(
-    files: []const import_resolver.File,
-    import_targets: *import_resolver.ImportTargets,
+    resolution: *Resolution,
     file_index: usize,
     decl_file_index: usize,
-    decl_path: []const u8,
     normalized_name: []const u8,
-) import_resolver.ImportTargets.Error!bool {
-    const file = files[file_index];
-    if (try fileReferencesDeclByFieldAccess(import_targets, file.tree, file_index, decl_file_index, normalized_name)) return true;
-    if (fileReferencesDeclByTypedReceiver(files, file_index, decl_file_index, normalized_name)) return true;
-    if (import_resolver.fileUsingnamespaceImportsPath(files, file.tree, file.path, decl_path) and fileReferencesBareName(file.tree, normalized_name)) return true;
+) Resolution.Error!bool {
+    if (try fileReferencesDeclByFieldAccess(resolution, file_index, decl_file_index, normalized_name)) return true;
+    if (try fileReferencesDeclByTypedReceiver(resolution, file_index, decl_file_index, normalized_name)) return true;
+    if (try resolution.usingnamespaceImportsFile(file_index, decl_file_index) and fileReferencesBareName(resolution, file_index, normalized_name)) return true;
     return false;
 }
 
 fn fileReferencesDeclByFieldAccess(
-    import_targets: *import_resolver.ImportTargets,
-    tree: *const std.zig.Ast,
+    resolution: *Resolution,
     file_index: usize,
     decl_file_index: usize,
     normalized_name: []const u8,
-) import_resolver.ImportTargets.Error!bool {
-    const tags = tree.nodes.items(.tag);
-    const datas = tree.nodes.items(.data);
+) Resolution.Error!bool {
+    const datas = resolution.files[file_index].tree.nodes.items(.data);
+    const field_accesses = &resolution.file_indexes[file_index].field_accesses;
 
-    for (tags, 0..) |tag, node_index| {
-        if (tag != .field_access) continue;
-        const field_token = datas[node_index].node_and_token[1];
-        const slice = normalizeIdentifier(tree.tokenSlice(field_token));
-        if (!std.mem.eql(u8, slice, normalized_name)) continue;
-
+    for (Resolution.nodesNamed(field_accesses, normalized_name)) |node_index| {
         const lhs = @intFromEnum(datas[node_index].node_and_token[0]);
-        if (try import_targets.nodeRefersToFile(file_index, lhs, decl_file_index)) return true;
+        if (try resolution.import_targets.nodeRefersToFile(file_index, lhs, decl_file_index)) return true;
     }
     return false;
 }
 
 fn fileReferencesDeclByTypedReceiver(
-    files: []const import_resolver.File,
+    resolution: *Resolution,
     file_index: usize,
     decl_file_index: usize,
     normalized_name: []const u8,
-) bool {
-    const file = files[file_index];
-    const tree = file.tree;
-    const tags = tree.nodes.items(.tag);
+) Resolution.Error!bool {
+    const tree = resolution.files[file_index].tree;
     const datas = tree.nodes.items(.data);
+    const index = &resolution.file_indexes[file_index];
 
     const resolver = call_resolver.ProjectTypeResolver{
-        .files = files,
+        .files = resolution.files,
         .file_index = file_index,
+        .cache = &resolution.type_cache,
     };
 
-    for (tags, 0..) |tag, node_index| {
-        switch (tag) {
-            .field_access => {
-                const field_access = datas[node_index].node_and_token;
-                const field_name = normalizeIdentifier(tree.tokenSlice(field_access[1]));
-                if (!std.mem.eql(u8, field_name, normalized_name)) continue;
-
-                const receiver = @intFromEnum(field_access[0]);
-                if (resolver.resolveExprType(receiver)) |receiver_type| {
-                    if (receiver_type.file_index == decl_file_index) return true;
-                }
-            },
-            .simple_var_decl,
-            .aligned_var_decl,
-            .global_var_decl,
-            .local_var_decl,
-            => {
-                const full = tree.fullVarDecl(@enumFromInt(node_index)) orelse continue;
-                if (resolver.varDeclInitializerReferencesExpectedTypeMethod(full, decl_file_index, normalized_name)) return true;
-            },
-            else => {},
+    for (Resolution.nodesNamed(&index.field_accesses, normalized_name)) |node_index| {
+        const receiver = @intFromEnum(datas[node_index].node_and_token[0]);
+        if (try resolver.resolveExprType(receiver)) |receiver_type| {
+            if (receiver_type.file_index == decl_file_index) return true;
         }
+    }
+
+    for (Resolution.nodesNamed(&index.typed_var_decls_by_method, normalized_name)) |node_index| {
+        const full = tree.fullVarDecl(@enumFromInt(node_index)) orelse continue;
+        if (try resolver.varDeclInitializerReferencesExpectedTypeMethod(full, decl_file_index, normalized_name)) return true;
     }
 
     return false;
 }
 
-fn fileReferencesBareName(tree: *const std.zig.Ast, normalized_name: []const u8) bool {
-    const tags = tree.nodes.items(.tag);
-    const main_tokens = tree.nodes.items(.main_token);
-
-    for (tags, 0..) |tag, node_index| {
-        if (tag != .identifier) continue;
-        if (node_index >= main_tokens.len) continue;
-        const name = normalizeIdentifier(tree.tokenSlice(main_tokens[node_index]));
-        if (std.mem.eql(u8, name, normalized_name)) return true;
-    }
-    return false;
+fn fileReferencesBareName(resolution: *const Resolution, file_index: usize, normalized_name: []const u8) bool {
+    return resolution.file_indexes[file_index].identifiers.contains(normalized_name);
 }
 
 fn isReexportAlias(public_name: []const u8, referenced_name: []const u8) bool {
@@ -911,4 +994,118 @@ test "project unused declarations ignore Zig build entrypoint" {
     try std.testing.expect(isIgnoredPublicDecl("workspace/build.zig", "build"));
     try std.testing.expect(!isIgnoredPublicDecl("src/lib.zig", "build"));
     try std.testing.expect(!isIgnoredPublicDecl("build.zig", "helper"));
+}
+
+const GeneratedProject = struct {
+    allocator: std.mem.Allocator,
+    io_context: compat.Context,
+    dir: compat.TestDir,
+    paths: std.ArrayList([]const u8) = .empty,
+    diagnostics: std.ArrayList(Diagnostic) = .empty,
+
+    fn init(allocator: std.mem.Allocator) !GeneratedProject {
+        return .{
+            .allocator = allocator,
+            .io_context = try compat.Context.init(allocator, 1),
+            .dir = compat.TestDir.init(),
+        };
+    }
+
+    fn deinit(self: *GeneratedProject) void {
+        for (self.diagnostics.items) |*diag| diag.deinit(self.allocator);
+        self.diagnostics.deinit(self.allocator);
+        for (self.paths.items) |path| self.allocator.free(path);
+        self.paths.deinit(self.allocator);
+        self.dir.cleanup();
+        self.io_context.deinit();
+    }
+
+    fn addFile(self: *GeneratedProject, name: []const u8, content: []const u8) !void {
+        try self.dir.writeFile(name, content);
+        const path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.dir.path(), name });
+        errdefer self.allocator.free(path);
+        try self.paths.append(self.allocator, path);
+    }
+
+    fn analyzeProject(self: *GeneratedProject) !void {
+        try analyze(&self.io_context, self.allocator, self.paths.items, &self.diagnostics);
+    }
+
+    fn reports(self: *const GeneratedProject, decl_name: []const u8) bool {
+        var quoted_buffer: [64]u8 = undefined;
+        const quoted = std.fmt.bufPrint(&quoted_buffer, "'{s}'", .{decl_name}) catch unreachable;
+        for (self.diagnostics.items) |diag| {
+            if (std.mem.indexOf(u8, diag.message, quoted) != null) return true;
+        }
+        return false;
+    }
+};
+
+test "project unused declarations resolve deep field-access chains" {
+    // Each level of `root.a.a...` used to be tested against every file again,
+    // so this project took about 24^6 steps (#152).
+    const allocator = std.testing.allocator;
+    var project = try GeneratedProject.init(allocator);
+    defer project.deinit();
+
+    const file_count = 24;
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(allocator);
+    for (1..file_count + 1) |i| {
+        content.clearRetainingCapacity();
+        const previous = if (i == 1) file_count else i - 1;
+        try content.appendSlice(allocator, "const root = @import(\"f1.zig\");\n");
+        if (i == 1) try content.appendSlice(allocator, "pub const a = @import(\"f1.zig\");\n");
+        try content.print(allocator,
+            \\pub const value{d}: u32 = {d};
+            \\pub fn read{d}() u32 {{
+            \\    return root.a.a.a.a.a.a.value{d};
+            \\}}
+            \\
+        , .{ i, i, i, previous });
+
+        var name_buffer: [16]u8 = undefined;
+        try project.addFile(try std.fmt.bufPrint(&name_buffer, "f{d}.zig", .{i}), content.items);
+    }
+
+    try project.analyzeProject();
+
+    // The chain resolves to f1.zig, so only f2.zig's read of `value1` is a use.
+    try std.testing.expect(!project.reports("value1"));
+    try std.testing.expect(!project.reports("a"));
+    try std.testing.expect(project.reports("value2"));
+    try std.testing.expect(project.reports("value24"));
+    try std.testing.expect(project.reports("read1"));
+    try std.testing.expectEqual(@as(usize, 2 * file_count - 1), project.diagnostics.items.len);
+}
+
+test "project unused declarations resolve receivers with many same-named bindings" {
+    // Every `self.helper` reference used to resolve the type of every earlier
+    // `self` parameter, so this project took time cubic in `method_count` (#157).
+    const allocator = std.testing.allocator;
+    var project = try GeneratedProject.init(allocator);
+    defer project.deinit();
+
+    const method_count = 1500;
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(allocator);
+    try content.appendSlice(allocator,
+        \\const b = @import("b.zig");
+        \\const Self = @This();
+        \\x: u32,
+        \\
+    );
+    for (1..method_count + 1) |i| {
+        try content.print(allocator, "pub fn m{d}(self: *Self) void {{\n    self.helper();\n}}\n", .{i});
+    }
+    try content.appendSlice(allocator, "fn helper(self: *Self) void {\n    _ = self;\n}\n");
+    try project.addFile("a.zig", content.items);
+    try project.addFile("b.zig", "pub fn helper() void {}\n");
+
+    try project.analyzeProject();
+
+    // `self` is `*Self` of a.zig, so no `self.helper()` call reaches b.zig.
+    try std.testing.expect(project.reports("helper"));
+    try std.testing.expect(project.reports("m1"));
+    try std.testing.expectEqual(@as(usize, method_count + 1), project.diagnostics.items.len);
 }
