@@ -20,6 +20,10 @@ fn identity(n: i8) i8 {
 
 fn discard(_: i8) void {}
 
+fn makeBox(comptime T: type) type {
+    return struct { v: T };
+}
+
 fn Make(comptime T: type) type {
     return struct { v: T };
 }
@@ -90,5 +94,14 @@ fn typeFunctionCall() *const TypeBox {
 
 fn importedTypeFunctionCall() *const TypeBox {
     return &.{ .T = std.ArrayList(u8), .n = 1 };
+}
+
+fn lowercaseTypeFunctionCall() *const TypeBox {
+    return &.{ .T = makeBox(u8), .n = 1 };
+}
+
+fn aliasOfTypeFunction() *const TypeBox {
+    const Local = Make;
+    return &.{ .T = Local(u8), .n = 1 };
 }
 
