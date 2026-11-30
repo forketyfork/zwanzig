@@ -1389,7 +1389,7 @@ pub const StackEscapeEngineChecker = struct {
                 return .{ .kind = .stack, .token = treeMainToken(tree, address_node) };
             },
             .identifier => {
-                if (isTopLevelConst(ctx, child_node)) {
+                if (isTopLevelConst(ctx, child_node) or isLiteralConstLocal(ctx, child_node)) {
                     return .{ .kind = .static, .token = treeMainToken(tree, address_node) };
                 }
                 if (isLocalDecl(ctx, child_node)) {
@@ -1399,7 +1399,7 @@ pub const StackEscapeEngineChecker = struct {
             },
             .field_access => {
                 const base_node = @intFromEnum(datas[child_node].node_and_token[0]);
-                if (isTopLevelConst(ctx, base_node) or isTypeValued(ctx, base_node, max_type_depth)) {
+                if (isTopLevelConst(ctx, base_node) or isTypeValued(ctx, base_node, max_type_depth) or isLiteralConstLocalProjection(ctx, base_node)) {
                     return .{ .kind = .static, .token = treeMainToken(tree, address_node) };
                 }
                 if (isFrameStorage(ctx, state, base_node, .field)) {
@@ -1415,7 +1415,7 @@ pub const StackEscapeEngineChecker = struct {
             .array_access => {
                 const pair = datas[child_node].node_and_node;
                 const base_node = @intFromEnum(pair[0]);
-                if (isTopLevelConst(ctx, base_node)) {
+                if (isTopLevelConst(ctx, base_node) or isLiteralConstLocalProjection(ctx, base_node)) {
                     return .{ .kind = .static, .token = treeMainToken(tree, address_node) };
                 }
                 if (isFrameStorage(ctx, state, base_node, .element)) {
@@ -2355,6 +2355,10 @@ pub const StackEscapeEngineChecker = struct {
         const datas = tree.nodes.items(.data);
         if (expr_node >= tags.len) return Origin.unknown();
 
+        if (isLiteralConstLocalProjection(ctx, expr_node)) {
+            return .{ .kind = .static, .token = treeMainToken(tree, expr_node) };
+        }
+
         switch (tags[expr_node]) {
             .identifier => {
                 if (localArrayOriginToken(ctx, expr_node)) |origin_token| {
@@ -2785,6 +2789,105 @@ pub const StackEscapeEngineChecker = struct {
             => {
                 const main_token = tree.nodes.items(.main_token)[decl_node];
                 return main_token < token_tags.len and token_tags[main_token] == .keyword_const;
+            },
+            else => return false,
+        }
+    }
+
+    /// True when `expr_node` is a `const` local whose initializer is built only from literals,
+    /// or a field or element of one. The language reference stores a `const` whose value is known
+    /// at comptime in the global constant data section, so its address stays valid after the
+    /// function returns. Only syntax counts: a `const` that is comptime-known through comptime
+    /// parameters or evaluation is still judged as a local, because that cannot be proven here.
+    fn isLiteralConstLocalProjection(ctx: *AnalysisContext, expr_node: u32) bool {
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        var node = expr_node;
+        while (node < tags.len) {
+            switch (tags[node]) {
+                .identifier => return isLiteralConstLocal(ctx, node),
+                .grouped_expression, .field_access => node = @intFromEnum(datas[node].node_and_token[0]),
+                .array_access => node = @intFromEnum(datas[node].node_and_node[0]),
+                else => return false,
+            }
+        }
+        return false;
+    }
+
+    fn isLiteralConstLocal(ctx: *AnalysisContext, ident_node: u32) bool {
+        const tree = ctx.tree;
+        if (!isLocalDecl(ctx, ident_node)) return false;
+        const decl_node = ctx.resolver.resolveDeclNode(ident_node) orelse return false;
+        if (!isConstDeclNode(tree, decl_node)) return false;
+        const full = tree.fullVarDecl(@enumFromInt(decl_node)) orelse return false;
+        const init_node = full.ast.init_node.unwrap() orelse return false;
+        return isLiteralValue(ctx, @intFromEnum(init_node));
+    }
+
+    fn isLiteralValue(ctx: *AnalysisContext, expr_node: u32) bool {
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        if (expr_node >= tags.len) return false;
+
+        switch (tags[expr_node]) {
+            .number_literal,
+            .char_literal,
+            .string_literal,
+            .multiline_string_literal,
+            .enum_literal,
+            .error_value,
+            => return true,
+            .identifier => {
+                const name = tree.tokenSlice(treeMainToken(tree, expr_node));
+                return std.mem.eql(u8, name, "true") or std.mem.eql(u8, name, "false") or std.mem.eql(u8, name, "null");
+            },
+            .grouped_expression => return isLiteralValue(ctx, @intFromEnum(datas[expr_node].node_and_token[0])),
+            .negation => return isLiteralValue(ctx, @intFromEnum(datas[expr_node].node)),
+            .array_init,
+            .array_init_comma,
+            .array_init_one,
+            .array_init_one_comma,
+            .array_init_dot,
+            .array_init_dot_comma,
+            .array_init_dot_two,
+            .array_init_dot_two_comma,
+            => {
+                var buf: [2]std.zig.Ast.Node.Index = undefined;
+                const array_init = tree.fullArrayInit(&buf, @enumFromInt(expr_node)) orelse return false;
+                for (array_init.ast.elements) |elem| {
+                    if (!isLiteralValue(ctx, @intFromEnum(elem))) return false;
+                }
+                return true;
+            },
+            .struct_init,
+            .struct_init_comma,
+            .struct_init_one,
+            .struct_init_one_comma,
+            .struct_init_dot,
+            .struct_init_dot_comma,
+            .struct_init_dot_two,
+            .struct_init_dot_two_comma,
+            => {
+                var buf: [2]std.zig.Ast.Node.Index = undefined;
+                const struct_init = tree.fullStructInit(&buf, @enumFromInt(expr_node)) orelse return false;
+                for (struct_init.ast.fields) |field_value| {
+                    if (!isLiteralValue(ctx, @intFromEnum(field_value))) return false;
+                }
+                return true;
+            },
+            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                const name = type_exprs.builtinCallName(tree, expr_node) orelse return false;
+                var buf: [2]std.zig.Ast.Node.Index = undefined;
+                const params = tree.builtinCallParams(&buf, @enumFromInt(expr_node)) orelse return false;
+                if (std.mem.eql(u8, name, "@as")) {
+                    return params.len == 2 and isLiteralValue(ctx, @intFromEnum(params[1]));
+                }
+                if (std.mem.eql(u8, name, "@splat")) {
+                    return params.len == 1 and isLiteralValue(ctx, @intFromEnum(params[0]));
+                }
+                return false;
             },
             else => return false,
         }
