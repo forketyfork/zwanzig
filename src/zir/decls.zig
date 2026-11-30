@@ -15,8 +15,6 @@ pub const DeclInfo = struct {
     is_fn: bool = false,
     /// AST node index
     ast_node: ?u32 = null,
-    /// ZIR instruction index
-    zir_inst: ?u32 = null,
 };
 
 /// Information about a function parameter extracted from ZIR.
