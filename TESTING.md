@@ -88,11 +88,13 @@ Exit code: 0
 
 Run with `zig build test`.
 
+Zig compiles the `test` blocks of a file only when the test root reaches the file through an `@import`. Every file under `src/` that contains a `test` block must therefore be listed in `src/test_modules.zig`, which both test roots (`src/main.zig` and `src/main_0_16.zig`) import. `scripts/check-test-roots.sh`, run by `just lint`, fails when a file with tests is missing from the list.
+
 ## Adding a rule
 
 To verify your rule works:
 
-1. Create `src/rules/my_rule.zig` with embedded tests
+1. Create `src/rules/my_rule.zig` with embedded tests and list it in `src/test_modules.zig`
 2. Add example files in `examples/` (both passing and failing cases)
 3. Register the rule in `main.zig`
 4. Run `zig build test`
