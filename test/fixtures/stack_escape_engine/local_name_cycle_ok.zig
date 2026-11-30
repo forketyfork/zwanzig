@@ -1,6 +1,6 @@
-// Locals in different functions that are initialized from each other by name. Local types are
-// looked up by name in the whole file, so resolving `bytes` leads to `remaining` in `first` and
-// back to `bytes`. This must not recurse forever.
+// Locals in different functions that are initialized from each other by name. Each reference
+// resolves to the declaration in its own function, so resolving `bytes` in `second` does not go
+// to `remaining` in `first` and back.
 
 fn first(bytes: []const u8) usize {
     var remaining = bytes;
