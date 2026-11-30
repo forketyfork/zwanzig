@@ -36,6 +36,7 @@ lint:
     shellcheck scripts/*.sh
     ./scripts/check-doc-versions.sh
     ./scripts/check-test-roots.sh
+    ./scripts/check-compat-apis.sh
 
     zig_version="$(zig version)"
     case "$zig_version" in
