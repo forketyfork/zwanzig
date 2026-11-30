@@ -3000,8 +3000,10 @@ pub const StackEscapeEngineChecker = struct {
             const decl_info = ctx.resolver.resolveDeclInfo(ident_node) orelse {
                 // A capture of an `inline for` is comptime-known when its input is.
                 const var_id = ctx.resolver.resolve(ident_node) orelse return true;
-                const input = inlineForCaptureInput(ctx.tree, ids.varIndex(var_id)) orelse return true;
-                return mentionsRuntimeValue(ctx, input);
+                const capture = inlineForCapture(ctx.tree, ids.varIndex(var_id)) orelse return true;
+                if (mentionsRuntimeValue(ctx, capture.input)) return true;
+                // A value read from a mutable global array is a runtime value; a pointer to it is not.
+                return !capture.by_pointer and pointsToMutableGlobal(ctx, capture.input, max_type_depth);
             };
             if (decl_info.is_top_level) {
                 if (ident_node == self.address_operand) return false;
@@ -3105,10 +3107,16 @@ pub const StackEscapeEngineChecker = struct {
         return null;
     }
 
-    /// The input of the `inline for` that binds the capture at `capture_token`: the loop unrolls at
-    /// compile time, so a capture is comptime-known when its input is, which includes the index
-    /// of a range input such as `0..`. Null when the token is not a capture of an `inline for`.
-    fn inlineForCaptureInput(tree: *const std.zig.Ast, capture_token: u32) ?u32 {
+    const InlineForCapture = struct {
+        /// The expression the loop iterates, for this capture.
+        input: u32,
+        by_pointer: bool,
+    };
+
+    /// The capture at `capture_token`, when an `inline for` binds it. The loop unrolls at compile
+    /// time, so a capture is comptime-known when its input is, which includes the index of a range
+    /// input such as `0..`. Null when the token is not a capture of an `inline for`.
+    fn inlineForCapture(tree: *const std.zig.Ast, capture_token: u32) ?InlineForCapture {
         const tags = tree.nodes.items(.tag);
         for (tags, 0..) |tag, i| {
             if (tag != .for_simple and tag != .@"for") continue;
@@ -3123,7 +3131,10 @@ pub const StackEscapeEngineChecker = struct {
                 if (tree.tokenTag(token) != .identifier) continue;
                 if (token == capture_token) {
                     if (capture_index >= full_for.ast.inputs.len) return null;
-                    return @intFromEnum(full_for.ast.inputs[capture_index]);
+                    return .{
+                        .input = @intFromEnum(full_for.ast.inputs[capture_index]),
+                        .by_pointer = token > full_for.payload_token and tree.tokenTag(token - 1) == .asterisk,
+                    };
                 }
                 capture_index += 1;
             }
@@ -3160,6 +3171,12 @@ pub const StackEscapeEngineChecker = struct {
                 return namesGlobalVar(ctx, root);
             },
             .identifier => {
+                if (ctx.resolver.resolve(expr_node)) |var_id| {
+                    if (ctx.resolver.resolveDeclInfo(expr_node) == null) {
+                        const capture = inlineForCapture(tree, ids.varIndex(var_id)) orelse return false;
+                        return capture.by_pointer and pointsToMutableGlobal(ctx, capture.input, depth - 1);
+                    }
+                }
                 const full = globalDecl(ctx, expr_node) orelse return false;
                 if (tree.tokenTag(full.ast.mut_token) != .keyword_const) return false;
                 const init_node = full.ast.init_node.unwrap() orelse return false;

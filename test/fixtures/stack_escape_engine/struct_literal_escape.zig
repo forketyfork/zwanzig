@@ -135,6 +135,20 @@ fn runtimeLoopCapture(items: []const i8) *const Pair {
     unreachable;
 }
 
+fn valueOverMutableAddress() *const Pair {
+    inline for (&globals) |v| {
+        return &.{ .a = v, .b = 2 };
+    }
+    unreachable;
+}
+
+fn loadThroughPointerCapture() *const Pair {
+    inline for (&globals) |*v| {
+        return &.{ .a = v.*, .b = 2 };
+    }
+    unreachable;
+}
+
 
 // EXPECT: line=25 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=29 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
@@ -159,3 +173,5 @@ fn runtimeLoopCapture(items: []const i8) *const Pair {
 // EXPECT: line=117 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=126 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=133 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=140 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=147 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value

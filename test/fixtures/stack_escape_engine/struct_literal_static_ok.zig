@@ -160,3 +160,10 @@ fn pointerCaptureOfGlobal() *const Handle {
     unreachable;
 }
 
+fn valueOverConstantAddress() *const Pair {
+    inline for (&constants) |v| {
+        return &.{ .a = v, .b = 2 };
+    }
+    unreachable;
+}
+
