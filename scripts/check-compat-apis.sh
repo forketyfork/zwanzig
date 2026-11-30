@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Rejects direct use of std APIs that differ between the supported Zig frontends
-# (0.15.2, 0.16.0, 0.17.0). Such code compiles with the local toolchain and only
+# (0.15.2, 0.16.0, 0.17.1). Such code compiles with the local toolchain and only
 # fails in CI on another version; src/compat.zig wraps each of these APIs.
 set -euo pipefail
 

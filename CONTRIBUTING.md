@@ -2,7 +2,7 @@
 
 ## Getting started
 
-You'll need Git and either Nix (recommended) or Zig 0.15.2, 0.16.0, or 0.17.0. The default `nix develop` shell provides Zig 0.16.0; `nix develop .#zig015` provides Zig 0.15.2, the canonical formatter.
+You'll need Git and either Nix (recommended) or Zig 0.15.2, 0.16.0, or 0.17.1. The default `nix develop` shell provides Zig 0.16.0; `nix develop .#zig015` provides Zig 0.15.2, the canonical formatter.
 
 ```bash
 git clone https://github.com/forketyfork/zwanzig.git

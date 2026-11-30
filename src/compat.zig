@@ -11,7 +11,7 @@ const builtin = @import("builtin");
 pub const supported_zig_versions = [_]std.SemanticVersion{
     .{ .major = 0, .minor = 15, .patch = 2 },
     .{ .major = 0, .minor = 16, .patch = 0 },
-    .{ .major = 0, .minor = 17, .patch = 0 },
+    .{ .major = 0, .minor = 17, .patch = 1 },
 };
 
 comptime {
@@ -21,7 +21,7 @@ comptime {
     }
     if (!supported) {
         @compileError("zwanzig does not support Zig " ++ builtin.zig_version_string ++
-            "; supported versions: 0.15.2, 0.16.0, 0.17.0 (see docs/ZIG_0_16_MIGRATION_PLAN.md)");
+            "; supported versions: 0.15.2, 0.16.0, 0.17.1 (see docs/ZIG_0_16_MIGRATION_PLAN.md)");
     }
 }
 

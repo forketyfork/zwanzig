@@ -7,9 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
+## [0.17.0] - 2026-12-01
 
-- Source builds and release artifacts now support the Zig 0.17.0 frontend alongside Zig 0.15.2 and Zig 0.16.0. (#131)
+### Changed
+
+- The Zig 0.17 frontend now targets Zig 0.17.1 instead of Zig 0.17.0. Source builds require Zig 0.17.1, and release archives are named `zig-0.17.1`. (PR #136)
 
 ### Fixed
 
@@ -27,9 +29,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `zwanzig --version` now reports zwanzig's own version when zwanzig is built as a dependency of another project, instead of the root project's version. (#137, PR #147)
 - `stack-escape-engine` no longer reports the address of a declaration reached through a local that holds a type, such as `&Interface.guid` after `const Interface = @typeInfo(P).pointer.child;` or a `switch` over `@typeInfo`. (#142, PR #153)
 - `stack-escape-engine` now tracks origins per struct field. Reading a field that holds caller memory from a struct that also holds a stack slice is no longer reported, and assigning a field (`h.local = input;`) replaces the field's old origin. Assigning a stack slice or pointer to a field (`h.safe = buf[0..];`) of a local struct, of an array element or through a pointer is now reported when the field or the struct is returned or captured, and so is the address of a field or array element in a nested local struct (`&h.inner.count`). (#140, PR #141)
-- zwanzig built with Zig 0.16.0 or 0.17.0 no longer crashes on files that use a struct, union or enum with field types, alignments or defaults in certain places, such as a struct as a parameter type. The crash stopped the whole run, for example on the standard library's `zig/AstGen.zig`, `Io/Dispatch.zig` and `Io/Uring.zig`. (#143, PR #150)
+- zwanzig built with Zig 0.16.0 or 0.17.1 no longer crashes on files that use a struct, union or enum with field types, alignments or defaults in certain places, such as a struct as a parameter type. The crash stopped the whole run, for example on the standard library's `zig/AstGen.zig`, `Io/Dispatch.zig` and `Io/Uring.zig`. (#143, PR #150)
 - `stack-escape-engine` now reports slices and pointers to local arrays stored in a struct initializer that is returned or captured (for example `return .{ .view = buf[0..] };`). It no longer treats the address of an element or field reached through a local pointer, slice or heap allocation, or a scalar or scalar-array value read from a struct or slice, as stack-backed. It now also reports the address of a local slice's own `len` or `ptr`. (#138)
 - `stack-escape-engine` no longer reports functions that return a local array by value; returning a pointer or slice to a local array is still reported. (#134)
+
+## [0.16.0] - 2026-11-30
+
+### Added
+
+- Source builds and release artifacts now support the Zig 0.17.0 frontend alongside Zig 0.15.2 and Zig 0.16.0. (#131)
+
+### Fixed
+
 - The default macOS development shell now uses Zig 0.16.0, avoiding the Zig 0.15.2 toolchain failure with current SDKs while retaining an explicit compatibility shell for the older frontend. (#81)
 
 ## [0.15.1]
