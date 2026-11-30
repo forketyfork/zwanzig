@@ -93,12 +93,37 @@ pub const ReturnLocalPointerRule = struct {
 
         try collectNodesByTagSkippingNestedFns(allocator, tree, body_node, .@"return", &return_nodes);
 
+        var comptime_scopes: std.ArrayList(u32) = .empty;
+        defer comptime_scopes.deinit(allocator);
+
+        try collectNodesByTagSkippingNestedFns(allocator, tree, body_node, .@"comptime", &comptime_scopes);
+
+        var blocks: std.ArrayList(u32) = .empty;
+        defer blocks.deinit(allocator);
+
+        inline for (.{ .block, .block_semicolon, .block_two, .block_two_semicolon }) |block_tag| {
+            try collectNodesByTagSkippingNestedFns(allocator, tree, body_node, block_tag, &blocks);
+        }
+        for (local_arrays.items) |*local_info| {
+            local_info.scope_last_token = innermostBlockLastToken(tree, blocks.items, local_info.decl_token);
+        }
+
         // For each return statement, check if it returns something derived from a local array
         for (return_nodes.items) |ret_node| {
             const ret_expr = datas[ret_node].opt_node.unwrap() orelse continue;
             const ret_expr_idx = @intFromEnum(ret_expr);
 
+            const ret_token = main_tokens[ret_node];
+
             for (local_arrays.items) |local_info| {
+                // Names are matched textually, and Zig forbids shadowing, so at most one
+                // declaration of a name is visible at the return.
+                if (local_info.decl_token > ret_token or ret_token > local_info.scope_last_token) continue;
+
+                // Memory declared in a comptime block lives in comptime-managed storage, not in
+                // the function's stack frame, so a pointer to it stays valid after the return.
+                if (declaredInEnclosingComptimeScope(tree, comptime_scopes.items, local_info.decl_token, ret_token)) continue;
+
                 if (try checkReturnDerivedFromLocal(
                     tree,
                     tags,
@@ -136,6 +161,9 @@ pub const ReturnLocalPointerRule = struct {
     const LocalArrayInfo = struct {
         node: u32,
         name: []const u8,
+        decl_token: Ast.TokenIndex,
+        /// Last token of the innermost block declaring the local; set once all blocks are known.
+        scope_last_token: Ast.TokenIndex = 0,
     };
 
     const LocalValueInfo = struct {
@@ -255,6 +283,9 @@ pub const ReturnLocalPointerRule = struct {
             if (mut_token >= token_tags.len) continue;
             if (token_tags[mut_token] != .keyword_var) continue;
 
+            // `comptime var` storage is comptime-managed too: it never lives in the stack frame.
+            if (full.comptime_token != null) continue;
+
             // Get the variable name
             const name_token = mut_token + 1;
             if (name_token >= token_tags.len or token_tags[name_token] != .identifier) continue;
@@ -274,9 +305,45 @@ pub const ReturnLocalPointerRule = struct {
             }
 
             if (is_array) {
-                try out.append(allocator, .{ .node = var_node, .name = name });
+                try out.append(allocator, .{ .node = var_node, .name = name, .decl_token = mut_token });
             }
         }
+    }
+
+    fn innermostBlockLastToken(tree: *const Ast, blocks: []const u32, token: Ast.TokenIndex) Ast.TokenIndex {
+        var best_first: Ast.TokenIndex = 0;
+        var best_last: Ast.TokenIndex = 0;
+        var found = false;
+        for (blocks) |block_node| {
+            const block: Ast.Node.Index = @enumFromInt(block_node);
+            const first = tree.firstToken(block);
+            const last = tree.lastToken(block);
+            if (token < first or token > last) continue;
+            if (!found or first >= best_first) {
+                best_first = first;
+                best_last = last;
+                found = true;
+            }
+        }
+        return best_last;
+    }
+
+    /// True when `decl_token` and `use_token` both sit inside one `comptime` node of the function.
+    /// Requiring the use to be inside the same scope keeps a runtime local that merely shares
+    /// the name with a comptime-block local reportable.
+    fn declaredInEnclosingComptimeScope(
+        tree: *const Ast,
+        comptime_scopes: []const u32,
+        decl_token: Ast.TokenIndex,
+        use_token: Ast.TokenIndex,
+    ) bool {
+        for (comptime_scopes) |scope_node| {
+            const scope: Ast.Node.Index = @enumFromInt(scope_node);
+            const first = tree.firstToken(scope);
+            const last = tree.lastToken(scope);
+            if (decl_token >= first and decl_token <= last and use_token >= first and use_token <= last) return true;
+        }
+        return false;
     }
 
     fn collectLocalInits(
