@@ -2,6 +2,7 @@
 //! `scripts/check-test-roots.sh` fails when a file with tests is missing here.
 
 test {
+    _ = @import("analysis/call_resolver.zig");
     _ = @import("analysis/type_exprs.zig");
     _ = @import("analyzer.zig");
     _ = @import("ast_walk.zig");
