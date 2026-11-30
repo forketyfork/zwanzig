@@ -1303,7 +1303,7 @@ pub const StackEscapeEngineChecker = struct {
                 return mergeOrigin(left, right);
             },
             .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
-                if (builtinCallName(tree, tags, expr_node)) |name| {
+                if (type_exprs.builtinCallName(tree, expr_node)) |name| {
                     if (std.mem.eql(u8, name, "@as")) {
                         var buf: [2]std.zig.Ast.Node.Index = undefined;
                         const params = tree.builtinCallParams(&buf, @enumFromInt(expr_node)) orelse return Origin.unknown();
@@ -2501,7 +2501,7 @@ pub const StackEscapeEngineChecker = struct {
             },
             .@"try" => return resolveParamNameFromExpr(tree, @intFromEnum(datas[expr_node].node)),
             .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
-                const name = builtinCallName(tree, tags, expr_node) orelse return null;
+                const name = type_exprs.builtinCallName(tree, expr_node) orelse return null;
                 if (!std.mem.eql(u8, name, "@as") and !std.mem.eql(u8, name, "@ptrCast")) return null;
                 var buf: [2]std.zig.Ast.Node.Index = undefined;
                 const params = tree.builtinCallParams(&buf, @enumFromInt(expr_node)) orelse return null;
@@ -2840,7 +2840,7 @@ pub const StackEscapeEngineChecker = struct {
             },
             .@"comptime" => return isComptimeExpr(ctx, @intFromEnum(datas[expr_node].node)),
             .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
-                const name = builtinCallName(tree, tags, expr_node) orelse return false;
+                const name = type_exprs.builtinCallName(tree, expr_node) orelse return false;
                 if (std.mem.eql(u8, name, "@as")) {
                     var buf: [2]std.zig.Ast.Node.Index = undefined;
                     const params = tree.builtinCallParams(&buf, @enumFromInt(expr_node)) orelse return false;
@@ -2851,23 +2851,6 @@ pub const StackEscapeEngineChecker = struct {
             },
             else => return false,
         }
-    }
-
-    fn builtinCallName(
-        tree: *const std.zig.Ast,
-        tags: []const std.zig.Ast.Node.Tag,
-        node_idx: u32,
-    ) ?[]const u8 {
-        const token_tags = tree.tokens.items(.tag);
-        switch (tags[node_idx]) {
-            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {},
-            else => return null,
-        }
-
-        const builtin_token = tree.nodes.items(.main_token)[node_idx];
-        if (builtin_token >= token_tags.len) return null;
-        if (token_tags[builtin_token] != .builtin) return null;
-        return tree.tokenSlice(builtin_token);
     }
 
     fn treeMainToken(tree: *const std.zig.Ast, node: u32) u32 {
@@ -3151,7 +3134,7 @@ pub const StackEscapeEngineChecker = struct {
                 return isStdImport(ctx, init_node, depth - 1);
             },
             .builtin_call_two, .builtin_call_two_comma => {
-                const name = builtinCallName(tree, tree.nodes.items(.tag), node) orelse return false;
+                const name = type_exprs.builtinCallName(tree, node) orelse return false;
                 if (!std.mem.eql(u8, name, "@import")) return false;
                 var buf: [2]std.zig.Ast.Node.Index = undefined;
                 const params = tree.builtinCallParams(&buf, @enumFromInt(node)) orelse return false;
