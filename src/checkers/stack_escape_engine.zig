@@ -14,6 +14,7 @@ const Cfg = @import("../cfg.zig").Cfg;
 const EdgeKind = @import("../cfg.zig").EdgeKind;
 const call_utils = @import("../analysis/call_utils.zig");
 const allocator_utils = @import("../analysis/allocator_utils.zig");
+const type_exprs = @import("../analysis/type_exprs.zig");
 
 const default_helper_depth: u32 = 3;
 
@@ -1398,7 +1399,7 @@ pub const StackEscapeEngineChecker = struct {
             },
             .field_access => {
                 const base_node = @intFromEnum(datas[child_node].node_and_token[0]);
-                if (isTopLevelConst(ctx, base_node)) {
+                if (isTopLevelConst(ctx, base_node) or isTypeValued(ctx, base_node, max_type_depth)) {
                     return .{ .kind = .static, .token = treeMainToken(tree, address_node) };
                 }
                 if (isFrameStorage(ctx, state, base_node, .field)) {
@@ -2160,6 +2161,96 @@ pub const StackEscapeEngineChecker = struct {
             },
             else => return false,
         }
+    }
+
+    /// True when `expr_node` is known to evaluate to a type, so that `expr_node.name` names a
+    /// container-level declaration with static storage rather than a field. Only the language's
+    /// own type syntax counts, never naming conventions: a value taken for a type would hide a
+    /// real escape.
+    fn isTypeValued(ctx: *AnalysisContext, expr_node: u32, depth: u32) bool {
+        if (depth == 0) return false;
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        if (expr_node >= tags.len) return false;
+
+        const tag = tags[expr_node];
+        if (type_exprs.isTypeDefinitionTag(tag) or type_exprs.isFunctionTypeTag(tag) or type_exprs.isTypeConstructorTag(tag)) return true;
+        switch (tag) {
+            .identifier => return isTypeIdentifier(ctx, expr_node, depth),
+            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                const name = type_exprs.builtinCallName(tree, expr_node) orelse return false;
+                return type_exprs.isTypeFactoryBuiltin(name);
+            },
+            .field_access, .unwrap_optional => return type_exprs.isTypeInfoDerivedExpr(tree, expr_node),
+            .grouped_expression => return isTypeValued(ctx, @intFromEnum(datas[expr_node].node_and_token[0]), depth - 1),
+            .@"comptime" => return isTypeValued(ctx, @intFromEnum(datas[expr_node].node), depth - 1),
+            .@"if", .if_simple => {
+                const full_if = tree.fullIf(@enumFromInt(expr_node)) orelse return false;
+                const else_expr = full_if.ast.else_expr.unwrap() orelse return false;
+                return isTypeBranch(ctx, @intFromEnum(full_if.ast.then_expr), depth) and
+                    isTypeBranch(ctx, @intFromEnum(else_expr), depth);
+            },
+            .@"switch", .switch_comma => {
+                const full_switch = tree.switchFull(@enumFromInt(expr_node));
+                const on_type_info = type_exprs.isTypeInfoBaseExpr(tree, @intFromEnum(full_switch.ast.condition));
+                var saw_type = false;
+                for (full_switch.ast.cases) |case_node| {
+                    const full_case = tree.fullSwitchCase(case_node) orelse return false;
+                    const target = @intFromEnum(full_case.ast.target_expr);
+                    if (type_exprs.isCompileErrorExpr(tree, target)) continue;
+                    const is_type = (on_type_info and type_exprs.isTypeInfoPayloadField(tree, full_case.payload_token, target)) or
+                        isTypeValued(ctx, target, depth - 1);
+                    if (!is_type) return false;
+                    saw_type = true;
+                }
+                return saw_type;
+            },
+            else => return false,
+        }
+    }
+
+    fn isTypeBranch(ctx: *AnalysisContext, branch_node: u32, depth: u32) bool {
+        return type_exprs.isCompileErrorExpr(ctx.tree, branch_node) or isTypeValued(ctx, branch_node, depth - 1);
+    }
+
+    /// A primitive type name, a `type` parameter, or a constant declared as `type` or
+    /// initialized with a type. A name used outside the function, such as in the initializer of
+    /// a file-scope alias, resolves only when the file declares that name once.
+    fn isTypeIdentifier(ctx: *AnalysisContext, ident_node: u32, depth: u32) bool {
+        const tree = ctx.tree;
+        const name = tree.tokenSlice(tree.nodes.items(.main_token)[ident_node]);
+        if (ctx.resolver.resolveDeclNode(ident_node)) |decl_node| return isTypeDecl(ctx, decl_node, depth);
+        if (ctx.resolver.resolve(ident_node)) |var_id| {
+            const type_node = ctx.param_types.get(var_id) orelse return false;
+            return isTypeKeyword(tree, type_node);
+        }
+        if (std.zig.primitives.isPrimitive(name)) return !isPrimitiveValue(name);
+        const decl_node = ctx.unique_root_decls.get(name) orelse return false;
+        return isTypeDecl(ctx, decl_node, depth);
+    }
+
+    fn isTypeDecl(ctx: *AnalysisContext, decl_node: u32, depth: u32) bool {
+        const tree = ctx.tree;
+        const full = tree.fullVarDecl(@enumFromInt(decl_node)) orelse return false;
+        if (full.ast.type_node.unwrap()) |type_node| return isTypeKeyword(tree, @intFromEnum(type_node));
+        const is_comptime_known = tree.tokens.items(.tag)[full.ast.mut_token] == .keyword_const or full.comptime_token != null;
+        if (!is_comptime_known) return false;
+        const init_node = full.ast.init_node.unwrap() orelse return false;
+        return isTypeValued(ctx, @intFromEnum(init_node), depth - 1);
+    }
+
+    fn isTypeKeyword(tree: *const std.zig.Ast, node: u32) bool {
+        if (tree.nodes.items(.tag)[node] != .identifier) return false;
+        return std.mem.eql(u8, tree.tokenSlice(tree.nodes.items(.main_token)[node]), "type");
+    }
+
+    fn isPrimitiveValue(name: []const u8) bool {
+        const values = [_][]const u8{ "true", "false", "null", "undefined" };
+        for (values) |value| {
+            if (std.mem.eql(u8, name, value)) return true;
+        }
+        return false;
     }
 
     /// True when the field `expr_node` holds its own fields (`.field`) or elements (`.element`)

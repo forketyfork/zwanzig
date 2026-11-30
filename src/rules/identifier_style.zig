@@ -5,6 +5,7 @@ const Source = @import("../source.zig").Source;
 const Diagnostic = @import("../diagnostic.zig").Diagnostic;
 const RuleError = @import("../rule.zig").RuleError;
 const zir_bridge_mod = @import("../zir_bridge.zig");
+const type_exprs = @import("../analysis/type_exprs.zig");
 
 /// Rule that enforces Zig naming conventions:
 /// - Type names (struct, enum, union, opaque, error set): PascalCase
@@ -263,7 +264,7 @@ pub const IdentifierStyleRule = struct {
             if (init_idx_opt) |init_idx| {
                 if (init_idx < tags.len) {
                     const init_tag = tags[init_idx];
-                    if (isTypeDefinitionTag(init_tag)) {
+                    if (type_exprs.isTypeDefinitionTag(init_tag)) {
                         const is_struct = isStructContainer(init_idx, main_tokens, token_tags);
                         if (!is_struct or init_tag == .error_set_decl) {
                             if (!isPascalCase(name) and !isCTypeAliasName(name)) {
@@ -287,7 +288,7 @@ pub const IdentifierStyleRule = struct {
                     }
 
                     // Check for function type (const foo = fn() void)
-                    if (isFunctionTypeTag(init_tag)) {
+                    if (type_exprs.isFunctionTypeTag(init_tag)) {
                         // Function type alias - check for PascalCase
                         if (!isPascalCase(name) and !isCTypeAliasName(name)) {
                             try emitDiagnostic(src, allocator, diagnostics, token_starts[name_token], name, "function type", .pascal_case);
@@ -344,7 +345,7 @@ pub const IdentifierStyleRule = struct {
         init_idx: usize,
     ) bool {
         const init_tag = tags[init_idx];
-        if (isTypeDefinitionTag(init_tag)) return true;
+        if (type_exprs.isTypeDefinitionTag(init_tag) or type_exprs.isTypeConstructorTag(init_tag)) return true;
 
         return switch (init_tag) {
             // Direct identifier reference - check if PascalCase (likely type)
@@ -353,20 +354,9 @@ pub const IdentifierStyleRule = struct {
             .field_access => isTypeAliasCallee(tree, tags, datas, token_tags, init_idx),
             .call, .call_comma, .call_one, .call_one_comma => isTypeFactoryCall(tree, tags, datas, main_tokens, token_tags, init_idx),
             .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => blk: {
-                const builtin_name = builtinCallName(tree, tags, token_tags, init_idx) orelse break :blk false;
-                break :blk isTypeFactoryBuiltin(builtin_name);
+                const builtin_name = type_exprs.builtinCallName(tree, init_idx) orelse break :blk false;
+                break :blk type_exprs.isTypeFactoryBuiltin(builtin_name);
             },
-            .merge_error_sets,
-            .error_union,
-            .optional_type,
-            .anyframe_type,
-            .ptr_type,
-            .ptr_type_sentinel,
-            .ptr_type_bit_range,
-            .ptr_type_aligned,
-            .array_type,
-            .array_type_sentinel,
-            => true,
             .@"switch", .switch_comma => isTypeSwitchAlias(tree, tags, datas, main_tokens, token_tags, init_idx),
             .@"if", .if_simple => isTypeIfAlias(tree, tags, datas, main_tokens, token_tags, init_idx),
             .unwrap_optional,
@@ -456,7 +446,7 @@ pub const IdentifierStyleRule = struct {
                 const field_token = datas[node_idx].node_and_token[1];
                 if (token_tags[field_token] != .identifier) break :blk false;
                 const field_name = tree.tokenSlice(field_token);
-                break :blk isValueName(field_name) and !isTypeInfoTypeField(field_name);
+                break :blk isValueName(field_name) and !type_exprs.isTypeInfoTypeField(field_name);
             },
             .call, .call_comma, .call_one, .call_one_comma => blk: {
                 var buf: [1]std.zig.Ast.Node.Index = undefined;
@@ -471,13 +461,13 @@ pub const IdentifierStyleRule = struct {
                 break :blk isValueName(tree.tokenSlice(callee_token));
             },
             .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => blk: {
-                const builtin_name = builtinCallName(tree, tags, token_tags, node_idx) orelse break :blk false;
+                const builtin_name = type_exprs.builtinCallName(tree, node_idx) orelse break :blk false;
                 if (std.mem.eql(u8, builtin_name, "@as")) {
                     var buf: [2]std.zig.Ast.Node.Index = undefined;
                     const params = tree.builtinCallParams(&buf, @enumFromInt(node_idx)) orelse break :blk false;
                     break :blk params.len == 2 and !isTypeKeywordExpr(tree, params[0]);
                 }
-                break :blk !isTypeFactoryBuiltin(builtin_name) and !mayReturnTypeBuiltin(builtin_name);
+                break :blk !type_exprs.isTypeFactoryBuiltin(builtin_name) and !mayReturnTypeBuiltin(builtin_name);
             },
             .@"try", .@"comptime" => isDefinitelyValue(tree, tags, datas, token_tags, @intFromEnum(datas[node_idx].node)),
             .unwrap_optional, .grouped_expression => isDefinitelyValue(tree, tags, datas, token_tags, @intFromEnum(datas[node_idx].node_and_token[0])),
@@ -499,7 +489,7 @@ pub const IdentifierStyleRule = struct {
                     const target_idx = @intFromEnum(full_case.ast.target_expr);
                     if (isDefinitelyValue(tree, tags, datas, token_tags, target_idx)) {
                         saw_value = true;
-                    } else if (!isCompileErrorExpr(tree, tags, datas, token_tags, target_idx)) {
+                    } else if (!type_exprs.isCompileErrorExpr(tree, target_idx)) {
                         break :blk false;
                     }
                 }
@@ -522,7 +512,7 @@ pub const IdentifierStyleRule = struct {
             const idx = @intFromEnum(branch);
             if (isDefinitelyValue(tree, tags, datas, token_tags, idx)) {
                 saw_value = true;
-            } else if (!isCompileErrorExpr(tree, tags, datas, token_tags, idx)) {
+            } else if (!type_exprs.isCompileErrorExpr(tree, idx)) {
                 return false;
             }
         }
@@ -548,44 +538,15 @@ pub const IdentifierStyleRule = struct {
         init_idx: usize,
     ) bool {
         const full_switch = tree.switchFull(@enumFromInt(init_idx));
-        const switches_on_type_info = isTypeInfoBaseExpr(tree, tags, datas, token_tags, @intFromEnum(full_switch.ast.condition));
+        const switches_on_type_info = type_exprs.isTypeInfoBaseExpr(tree, @intFromEnum(full_switch.ast.condition));
         for (full_switch.ast.cases) |case_node| {
             const full_case = tree.fullSwitchCase(case_node) orelse return false;
             const target_idx = @intFromEnum(full_case.ast.target_expr);
-            if (isCompileErrorExpr(tree, tags, datas, token_tags, target_idx)) continue;
-            if (switches_on_type_info and isTypeInfoPayloadField(tree, tags, datas, token_tags, full_case.payload_token, target_idx)) continue;
+            if (type_exprs.isCompileErrorExpr(tree, target_idx)) continue;
+            if (switches_on_type_info and type_exprs.isTypeInfoPayloadField(tree, full_case.payload_token, target_idx)) continue;
             if (!isLikelyTypeAlias(tree, tags, datas, main_tokens, token_tags, target_idx)) return false;
         }
         return true;
-    }
-
-    /// Matches `info.child` in `switch (@typeInfo(T)) { .pointer => |info| info.child, ... }`.
-    fn isTypeInfoPayloadField(
-        tree: *const std.zig.Ast,
-        tags: []const std.zig.Ast.Node.Tag,
-        datas: []const std.zig.Ast.Node.Data,
-        token_tags: []const std.zig.Token.Tag,
-        payload_token: ?std.zig.Ast.TokenIndex,
-        node_idx: usize,
-    ) bool {
-        var payload = payload_token orelse return false;
-        if (token_tags[payload] == .asterisk) payload += 1;
-        if (token_tags[payload] != .identifier) return false;
-
-        switch (tags[node_idx]) {
-            .unwrap_optional, .grouped_expression => {
-                const data = datas[node_idx].node_and_token;
-                return isTypeInfoPayloadField(tree, tags, datas, token_tags, payload, @intFromEnum(data[0]));
-            },
-            .field_access => {},
-            else => return false,
-        }
-        const base_idx, const field_token = datas[node_idx].node_and_token;
-        if (token_tags[field_token] != .identifier) return false;
-        if (!isTypeInfoTypeField(tree.tokenSlice(field_token))) return false;
-        if (tags[@intFromEnum(base_idx)] != .identifier) return false;
-        const base_token = tree.nodes.items(.main_token)[@intFromEnum(base_idx)];
-        return std.mem.eql(u8, tree.tokenSlice(base_token), tree.tokenSlice(payload));
     }
 
     fn isTypeIfAlias(
@@ -601,9 +562,9 @@ pub const IdentifierStyleRule = struct {
         const else_expr = full_if.ast.else_expr.unwrap() orelse return false;
         const else_idx = @intFromEnum(else_expr);
 
-        const then_is_type = isCompileErrorExpr(tree, tags, datas, token_tags, then_idx) or
+        const then_is_type = type_exprs.isCompileErrorExpr(tree, then_idx) or
             isLikelyTypeAlias(tree, tags, datas, main_tokens, token_tags, then_idx);
-        const else_is_type = isCompileErrorExpr(tree, tags, datas, token_tags, else_idx) or
+        const else_is_type = type_exprs.isCompileErrorExpr(tree, else_idx) or
             isLikelyTypeAlias(tree, tags, datas, main_tokens, token_tags, else_idx);
         return then_is_type and else_is_type;
     }
@@ -643,51 +604,6 @@ pub const IdentifierStyleRule = struct {
         return isScreamingSnakeCase(tree.tokenSlice(ident_token));
     }
 
-    fn isCompileErrorExpr(
-        tree: *const std.zig.Ast,
-        tags: []const std.zig.Ast.Node.Tag,
-        datas: []const std.zig.Ast.Node.Data,
-        token_tags: []const std.zig.Token.Tag,
-        node_idx: usize,
-    ) bool {
-        return switch (tags[node_idx]) {
-            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => blk: {
-                const builtin_name = builtinCallName(tree, tags, token_tags, node_idx) orelse break :blk false;
-                break :blk std.mem.eql(u8, builtin_name, "@compileError");
-            },
-            .unwrap_optional,
-            .grouped_expression,
-            => blk: {
-                const data = datas[node_idx].node_and_token;
-                break :blk isCompileErrorExpr(tree, tags, datas, token_tags, @intFromEnum(data[0]));
-            },
-            else => false,
-        };
-    }
-
-    fn builtinCallName(
-        tree: *const std.zig.Ast,
-        tags: []const std.zig.Ast.Node.Tag,
-        token_tags: []const std.zig.Token.Tag,
-        node_idx: usize,
-    ) ?[]const u8 {
-        switch (tags[node_idx]) {
-            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {},
-            else => return null,
-        }
-
-        const builtin_token = tree.nodes.items(.main_token)[node_idx];
-        if (builtin_token >= token_tags.len) return null;
-        if (token_tags[builtin_token] != .builtin) return null;
-        return tree.tokenSlice(builtin_token);
-    }
-
-    /// Zig names its type-returning builtins in TitleCase (`@TypeOf`, `@FieldType`,
-    /// `@Int`, `@Struct`, ...), and only those.
-    fn isTypeFactoryBuiltin(name: []const u8) bool {
-        return name.len > 1 and name[0] == '@' and std.ascii.isUpper(name[1]);
-    }
-
     /// Lowercase builtins whose result may be a type, depending on their arguments.
     fn mayReturnTypeBuiltin(name: []const u8) bool {
         const names = [_][]const u8{ "@import", "@cImport", "@field", "@call", "@compileError" };
@@ -695,86 +611,6 @@ pub const IdentifierStyleRule = struct {
             if (std.mem.eql(u8, name, candidate)) return true;
         }
         return false;
-    }
-
-    fn isTypeInfoBuiltin(name: []const u8) bool {
-        return std.mem.eql(u8, name, "@typeInfo");
-    }
-
-    fn isTypeInfoDerivedExpr(
-        tree: *const std.zig.Ast,
-        tags: []const std.zig.Ast.Node.Tag,
-        datas: []const std.zig.Ast.Node.Data,
-        token_tags: []const std.zig.Token.Tag,
-        node_idx: usize,
-    ) bool {
-        return switch (tags[node_idx]) {
-            .field_access => blk: {
-                const data = datas[node_idx].node_and_token;
-                const base_idx = @intFromEnum(data[0]);
-                const field_token = data[1];
-                if (field_token >= token_tags.len or token_tags[field_token] != .identifier) break :blk false;
-                const field_name = tree.tokenSlice(field_token);
-                if (!isTypeInfoTypeField(field_name)) break :blk false;
-                break :blk isTypeInfoBaseExpr(tree, tags, datas, token_tags, base_idx);
-            },
-            .unwrap_optional,
-            .grouped_expression,
-            => blk: {
-                const data = datas[node_idx].node_and_token;
-                break :blk isTypeInfoDerivedExpr(tree, tags, datas, token_tags, @intFromEnum(data[0]));
-            },
-            else => false,
-        };
-    }
-
-    /// Fields of `std.builtin.Type` and its nested structs whose value is a type.
-    fn isTypeInfoTypeField(name: []const u8) bool {
-        const names = [_][]const u8{ "child", "type", "return_type", "payload", "error_set", "tag_type", "backing_integer" };
-        for (names) |candidate| {
-            if (std.mem.eql(u8, name, candidate)) return true;
-        }
-        return false;
-    }
-
-    fn isTypeInfoBaseExpr(
-        tree: *const std.zig.Ast,
-        tags: []const std.zig.Ast.Node.Tag,
-        datas: []const std.zig.Ast.Node.Data,
-        token_tags: []const std.zig.Token.Tag,
-        node_idx: usize,
-    ) bool {
-        return switch (tags[node_idx]) {
-            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => isTypeInfoBuiltinCall(tree, tags, token_tags, node_idx),
-            .field_access => blk: {
-                const base_idx, const field_token = datas[node_idx].node_and_token;
-                // Past a type-valued field (`@typeInfo(T).pointer.child`), members
-                // are looked up on that type, not on reflection metadata.
-                if (token_tags[field_token] == .identifier and isTypeInfoTypeField(tree.tokenSlice(field_token))) break :blk false;
-                break :blk isTypeInfoBaseExpr(tree, tags, datas, token_tags, @intFromEnum(base_idx));
-            },
-            .array_access => blk: {
-                const data = datas[node_idx].node_and_node;
-                break :blk isTypeInfoBaseExpr(tree, tags, datas, token_tags, @intFromEnum(data[0]));
-            },
-            .unwrap_optional,
-            .grouped_expression,
-            => blk: {
-                const data = datas[node_idx].node_and_token;
-                break :blk isTypeInfoBaseExpr(tree, tags, datas, token_tags, @intFromEnum(data[0]));
-            },
-            else => false,
-        };
-    }
-
-    fn isTypeInfoBuiltinCall(
-        tree: *const std.zig.Ast,
-        tags: []const std.zig.Ast.Node.Tag,
-        token_tags: []const std.zig.Token.Tag,
-        node_idx: usize,
-    ) bool {
-        const builtin_name = builtinCallName(tree, tags, token_tags, node_idx) orelse return false;
-        return isTypeInfoBuiltin(builtin_name);
     }
 
     fn isTypeAliasCallee(
@@ -793,7 +629,7 @@ pub const IdentifierStyleRule = struct {
                 return isPascalCase(ident_name) or isBuiltinTypeName(ident_name) or isCTypeAliasName(ident_name);
             },
             .field_access => {
-                if (isTypeInfoDerivedExpr(tree, tags, datas, token_tags, node_idx)) return true;
+                if (type_exprs.isTypeInfoDerivedExpr(tree, node_idx)) return true;
                 const data = datas[node_idx];
                 const field_token = data.node_and_token[1];
                 if (field_token < token_tags.len and token_tags[field_token] == .identifier) {
@@ -956,26 +792,6 @@ pub const IdentifierStyleRule = struct {
         try diagnostics.append(allocator, diag);
     }
 
-    fn isTypeDefinitionTag(tag: std.zig.Ast.Node.Tag) bool {
-        return switch (tag) {
-            .container_decl,
-            .container_decl_trailing,
-            .container_decl_two,
-            .container_decl_two_trailing,
-            .container_decl_arg,
-            .container_decl_arg_trailing,
-            .tagged_union,
-            .tagged_union_trailing,
-            .tagged_union_enum_tag,
-            .tagged_union_enum_tag_trailing,
-            .tagged_union_two,
-            .tagged_union_two_trailing,
-            .error_set_decl,
-            => true,
-            else => false,
-        };
-    }
-
     fn isStructContainer(
         node_idx: usize,
         main_tokens: []const std.zig.Ast.TokenIndex,
@@ -1032,7 +848,7 @@ pub const IdentifierStyleRule = struct {
         const init_node = full.ast.init_node.unwrap() orelse return false;
         const init_idx = @intFromEnum(init_node);
         if (init_idx >= tags.len) return false;
-        if (!isTypeDefinitionTag(tags[init_idx])) return false;
+        if (!type_exprs.isTypeDefinitionTag(tags[init_idx])) return false;
         if (!isStructContainer(init_idx, main_tokens, token_tags)) return false;
 
         return !containerHasFields(tree, tags, init_idx);
@@ -1048,17 +864,6 @@ pub const IdentifierStyleRule = struct {
             }
         }
         return null;
-    }
-
-    fn isFunctionTypeTag(tag: std.zig.Ast.Node.Tag) bool {
-        return switch (tag) {
-            .fn_proto,
-            .fn_proto_simple,
-            .fn_proto_one,
-            .fn_proto_multi,
-            => true,
-            else => false,
-        };
     }
 
     fn shouldSkipName(name: []const u8) bool {
@@ -1202,7 +1007,7 @@ pub const IdentifierStyleRule = struct {
             if (isInNestedScope(tree, body_first, body_last, return_token)) continue;
             const operand = tree.nodes.items(.data)[i].opt_node.unwrap() orelse return false;
             const operand_idx = @intFromEnum(operand);
-            if (!isTypeDefinitionTag(tags[operand_idx])) return false;
+            if (!type_exprs.isTypeDefinitionTag(tags[operand_idx])) return false;
             if (!isStructContainer(operand_idx, main_tokens, token_tags)) return false;
             if (containerHasFields(tree, tags, operand_idx)) return false;
             saw_namespace = true;
@@ -1213,7 +1018,7 @@ pub const IdentifierStyleRule = struct {
     /// True when `token` lies in a function or container declared inside the body range.
     fn isInNestedScope(tree: *const std.zig.Ast, body_first: std.zig.Ast.TokenIndex, body_last: std.zig.Ast.TokenIndex, token: std.zig.Ast.TokenIndex) bool {
         for (tree.nodes.items(.tag), 0..) |tag, i| {
-            if (tag != .fn_decl and !isTypeDefinitionTag(tag)) continue;
+            if (tag != .fn_decl and !type_exprs.isTypeDefinitionTag(tag)) continue;
             const node: std.zig.Ast.Node.Index = @enumFromInt(i);
             const first = tree.firstToken(node);
             const last = tree.lastToken(node);
