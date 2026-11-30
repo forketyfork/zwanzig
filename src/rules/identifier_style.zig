@@ -389,6 +389,7 @@ pub const IdentifierStyleRule = struct {
         token_tags: []const std.zig.Token.Tag,
         node_idx: usize,
     ) bool {
+        if (compat.isArrayMultTag(tags[node_idx])) return true;
         return switch (tags[node_idx]) {
             .number_literal,
             .char_literal,
@@ -429,7 +430,6 @@ pub const IdentifierStyleRule = struct {
             .bit_or,
             .bit_xor,
             .array_cat,
-            .array_mult,
             .equal_equal,
             .bang_equal,
             .less_than,
