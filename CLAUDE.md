@@ -134,7 +134,7 @@ Set log level at build time or use `-Dlog-level=debug` for verbose output showin
 
 ## Testing
 
-Tests are embedded in source files using Zig's `test` blocks. Run individual file tests:
+Tests are embedded in source files using Zig's `test` blocks. A file's tests only run under `zig build test` if the file is listed in `src/test_modules.zig` (checked by `scripts/check-test-roots.sh` in `just lint`). Run individual file tests:
 ```bash
 zig test src/source.zig
 ```
