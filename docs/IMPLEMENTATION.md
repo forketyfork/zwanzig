@@ -1040,6 +1040,8 @@ Expression type queries handle:
 - **Error values**: Returns error union type
 - **Identifiers**: Looks up declared type (including local error variables)
 
+An identifier resolves to the variable declaration that is visible at the reference: a container member anywhere in its container, a local from its name to the end of its block. Zig forbids shadowing, so there is at most one. A name bound by a parameter or a capture has no local type, and a same-named local of another function is never used. If initializers in one scope lead back to the declaration being resolved, such as the container-level `const a = b; const b = a;`, that declaration has no known type.
+
 ### Source type API
 
 The `Source` struct (`src/source.zig`) provides access to type information via lazy-loaded ZirBridge:

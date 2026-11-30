@@ -1,6 +1,7 @@
 const std = @import("std");
 const Source = @import("source.zig").Source;
 const zir_bridge_mod = @import("zir_bridge.zig");
+const ast_walk = @import("ast_walk.zig");
 
 pub const TypeInfo = zir_bridge_mod.TypeInfo;
 pub const DeclInfo = zir_bridge_mod.DeclInfo;
@@ -23,6 +24,26 @@ pub const TypeContext = struct {
     /// This avoids repeated ZIR lookups for the same nodes.
     node_type_cache: std.AutoHashMap(u32, TypeInfo),
 
+    /// Variable declarations by name with the token range where each is visible.
+    /// Built on the first local lookup.
+    var_decl_scopes: ?std.StringHashMapUnmanaged(std.ArrayList(VarDeclScope)) = null,
+
+    /// Innermost `getLocalVarType` call in progress; its frames live on the call stack.
+    local_resolution: ?*const LocalResolution = null,
+
+    const VarDeclScope = struct {
+        node: u32,
+        /// First token where the declaration is visible.
+        start: u32,
+        /// Last token where the declaration is visible.
+        end: u32,
+    };
+
+    const LocalResolution = struct {
+        decl_node: u32,
+        parent: ?*const LocalResolution,
+    };
+
     pub fn init(allocator: std.mem.Allocator, source: *Source) TypeContext {
         return .{
             .allocator = allocator,
@@ -33,6 +54,11 @@ pub const TypeContext = struct {
 
     pub fn deinit(self: *TypeContext) void {
         self.node_type_cache.deinit();
+        if (self.var_decl_scopes) |*scopes| {
+            var it = scopes.valueIterator();
+            while (it.next()) |list| list.deinit(self.allocator);
+            scopes.deinit(self.allocator);
+        }
     }
 
     // =========================================================================
@@ -504,7 +530,7 @@ pub const TypeContext = struct {
 
         const name = tree.tokenSlice(ident_token);
 
-        if (self.getLocalVarType(tree, name)) |ti| {
+        if (self.getLocalVarType(tree, name, ident_token)) |ti| {
             return ti;
         }
 
@@ -515,64 +541,149 @@ pub const TypeContext = struct {
         return null;
     }
 
-    /// Resolve a local variable type from its declaration or initializer.
+    /// Resolve the type of the variable declaration named `name` that is visible at
+    /// `reference_token`, from its type annotation or initializer.
     /// This handles cases like `var pool = MyPool{}` and `const err: anyerror = error.SomeError;`.
-    fn getLocalVarType(self: *TypeContext, tree: *const std.zig.Ast, name: []const u8) ?TypeInfo {
+    fn getLocalVarType(self: *TypeContext, tree: *const std.zig.Ast, name: []const u8, reference_token: u32) ?TypeInfo {
+        const decl_node = self.visibleVarDecl(tree, name, reference_token) orelse return null;
+
+        // Initializers in one scope can still lead back to the declaration being resolved, as in
+        // the container-level `const a = b; const b = a;`. Such a declaration has no known type.
+        var frame = self.local_resolution;
+        while (frame) |active| : (frame = active.parent) {
+            if (active.decl_node == decl_node) return null;
+        }
+        const resolution: LocalResolution = .{ .decl_node = decl_node, .parent = self.local_resolution };
+        self.local_resolution = &resolution;
+        defer self.local_resolution = resolution.parent;
+
         const tags = tree.nodes.items(.tag);
         const token_tags = tree.tokens.items(.tag);
         const main_tokens = tree.nodes.items(.main_token);
+        const full_decl = tree.fullVarDecl(@enumFromInt(decl_node)) orelse return null;
 
-        // Search through the AST for variable declarations with this name
-        for (0..tags.len) |i| {
-            const node_idx: u32 = @intCast(i);
-            if (tags[node_idx] == .simple_var_decl or
-                tags[node_idx] == .aligned_var_decl or
-                tags[node_idx] == .local_var_decl)
-            {
-                const full_decl = tree.fullVarDecl(@enumFromInt(node_idx)) orelse continue;
-
-                // Get the variable name
-                const name_token = full_decl.ast.mut_token + 1;
-                if (name_token >= token_tags.len or token_tags[name_token] != .identifier) continue;
-                const decl_name = tree.tokenSlice(name_token);
-
-                if (!std.mem.eql(u8, decl_name, name)) continue;
-
-                // Check if there's a type annotation
-                if (full_decl.ast.type_node.unwrap()) |type_node_idx| {
-                    const type_node: u32 = @intFromEnum(type_node_idx);
-                    if (type_node < tags.len and tags[type_node] == .identifier) {
-                        const type_token = main_tokens[type_node];
-                        if (type_token < token_tags.len and token_tags[type_token] == .identifier) {
-                            const type_name = tree.tokenSlice(type_token);
-                            if (isErrorTypeName(type_name)) {
-                                return TypeInfo.initErrorUnion();
-                            }
-                        }
-                    }
-
-                    if (self.getTypeFromAstNode(type_node)) |ti| {
-                        if (ti.kind != .unknown or ti.type_str != null) {
-                            return ti;
-                        }
-                    }
-                }
-
-                // Check if the initializer is an error value
-                if (full_decl.ast.init_node.unwrap()) |init_node_idx| {
-                    const init_node: u32 = @intFromEnum(init_node_idx);
-                    if (init_node < tags.len and tags[init_node] == .error_value) {
+        // Check if there's a type annotation
+        if (full_decl.ast.type_node.unwrap()) |type_node_idx| {
+            const type_node: u32 = @intFromEnum(type_node_idx);
+            if (type_node < tags.len and tags[type_node] == .identifier) {
+                const type_token = main_tokens[type_node];
+                if (type_token < token_tags.len and token_tags[type_token] == .identifier) {
+                    const type_name = tree.tokenSlice(type_token);
+                    if (isErrorTypeName(type_name)) {
                         return TypeInfo.initErrorUnion();
                     }
+                }
+            }
 
-                    if (self.getTypeFromInit(tree, init_node, name)) |ti| {
-                        return ti;
-                    }
+            if (self.getTypeFromAstNode(type_node)) |ti| {
+                if (ti.kind != .unknown or ti.type_str != null) {
+                    return ti;
                 }
             }
         }
 
+        // Check if the initializer is an error value
+        if (full_decl.ast.init_node.unwrap()) |init_node_idx| {
+            const init_node: u32 = @intFromEnum(init_node_idx);
+            if (init_node < tags.len and tags[init_node] == .error_value) {
+                return TypeInfo.initErrorUnion();
+            }
+
+            if (self.getTypeFromInit(tree, init_node, name)) |ti| {
+                return ti;
+            }
+        }
+
         return null;
+    }
+
+    /// The variable declaration named `name` whose scope contains `reference_token`.
+    /// Zig forbids shadowing, so valid code has at most one; for invalid code the innermost wins.
+    /// A name bound by a parameter or a capture has no visible variable declaration.
+    fn visibleVarDecl(self: *TypeContext, tree: *const std.zig.Ast, name: []const u8, reference_token: u32) ?u32 {
+        const scopes = self.varDeclScopes(tree).get(name) orelse return null;
+        var best: ?VarDeclScope = null;
+        for (scopes.items) |scope| {
+            if (scope.start > reference_token or reference_token > scope.end) continue;
+            if (best == null or scope.start > best.?.start) best = scope;
+        }
+        return if (best) |scope| scope.node else null;
+    }
+
+    fn varDeclScopes(self: *TypeContext, tree: *const std.zig.Ast) *const std.StringHashMapUnmanaged(std.ArrayList(VarDeclScope)) {
+        if (self.var_decl_scopes == null) {
+            self.var_decl_scopes = buildVarDeclScopes(self.allocator, tree) catch |err|
+                std.debug.panic("failed to index variable declarations: {s}", .{@errorName(err)});
+        }
+        return &self.var_decl_scopes.?;
+    }
+
+    /// A container member is visible in the whole container. A local is visible from its
+    /// name to the end of its block.
+    fn buildVarDeclScopes(allocator: std.mem.Allocator, tree: *const std.zig.Ast) !std.StringHashMapUnmanaged(std.ArrayList(VarDeclScope)) {
+        const tags = tree.nodes.items(.tag);
+        const token_tags = tree.tokens.items(.tag);
+
+        const parent_map = try allocator.alloc(u32, tags.len);
+        defer allocator.free(parent_map);
+        @memset(parent_map, 0);
+        for (tree.rootDecls()) |decl| ast_walk.fillParentMap(tree, @intFromEnum(decl), parent_map);
+
+        var scopes: std.StringHashMapUnmanaged(std.ArrayList(VarDeclScope)) = .empty;
+        errdefer {
+            var it = scopes.valueIterator();
+            while (it.next()) |list| list.deinit(allocator);
+            scopes.deinit(allocator);
+        }
+
+        for (tags, 0..) |tag, i| {
+            switch (tag) {
+                .simple_var_decl, .aligned_var_decl, .local_var_decl => {},
+                else => continue,
+            }
+            const node: u32 = @intCast(i);
+            const full_decl = tree.fullVarDecl(@enumFromInt(node)) orelse continue;
+            const name_token = full_decl.ast.mut_token + 1;
+            if (name_token >= token_tags.len or token_tags[name_token] != .identifier) continue;
+
+            const scope: VarDeclScope = switch (enclosingScope(tree, parent_map, node)) {
+                .container => |container| .{
+                    .node = node,
+                    .start = if (container == 0) 0 else tree.firstToken(@enumFromInt(container)),
+                    .end = if (container == 0) @intCast(token_tags.len - 1) else tree.lastToken(@enumFromInt(container)),
+                },
+                .block => |block| .{
+                    .node = node,
+                    .start = name_token,
+                    .end = tree.lastToken(@enumFromInt(block)),
+                },
+            };
+
+            const entry = try scopes.getOrPut(allocator, tree.tokenSlice(name_token));
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            try entry.value_ptr.append(allocator, scope);
+        }
+        return scopes;
+    }
+
+    const EnclosingScope = union(enum) {
+        /// Container node, or 0 for the file.
+        container: u32,
+        block: u32,
+    };
+
+    fn enclosingScope(tree: *const std.zig.Ast, parent_map: []const u32, node: u32) EnclosingScope {
+        const tags = tree.nodes.items(.tag);
+        var current = parent_map[node];
+        while (current != 0) : (current = parent_map[current]) {
+            switch (tags[current]) {
+                .block, .block_semicolon, .block_two, .block_two_semicolon => return .{ .block = current },
+                else => {},
+            }
+            var buffer: [2]std.zig.Ast.Node.Index = undefined;
+            if (tree.fullContainerDecl(&buffer, @enumFromInt(current)) != null) return .{ .container = current };
+        }
+        return .{ .container = 0 };
     }
 
     /// Check if an expression type is an error union.
@@ -977,4 +1088,151 @@ test "TypeContext getContainingFunctionReturnType" {
             try std.testing.expectEqual(TypeInfo.TypeKind.error_union, t.kind);
         }
     }
+}
+
+/// A label that outlives the source: `type_str` points into the source text.
+fn typeLabel(type_info: ?TypeInfo) ?[]const u8 {
+    const ti = type_info orelse return null;
+    const str = ti.type_str orelse return "untyped";
+    for ([_][]const u8{ "Foo", "Bar" }) |known| {
+        if (std.mem.eql(u8, str, known)) return known;
+    }
+    return "other";
+}
+
+/// Resolves every identifier named `name` in `code`, in source order, and returns the
+/// label of each result (null when nothing resolves).
+fn resolveIdentifierTypes(code: [:0]const u8, name: []const u8, out: []?[]const u8) !usize {
+    const allocator = std.testing.allocator;
+    var source = Source.init(allocator, "test.zig", code);
+    defer source.deinit();
+
+    var ctx = TypeContext.init(allocator, &source);
+    defer ctx.deinit();
+
+    const tree = try source.ast();
+    const tags = tree.nodes.items(.tag);
+    const main_tokens = tree.nodes.items(.main_token);
+
+    var references: std.ArrayList(u32) = .empty;
+    defer references.deinit(allocator);
+    for (tags, 0..) |tag, i| {
+        if (tag != .identifier) continue;
+        if (!std.mem.eql(u8, tree.tokenSlice(main_tokens[i]), name)) continue;
+        try references.append(allocator, @intCast(i));
+    }
+    std.mem.sort(u32, references.items, main_tokens, struct {
+        fn lessThan(tokens: []const std.zig.Ast.TokenIndex, a: u32, b: u32) bool {
+            return tokens[a] < tokens[b];
+        }
+    }.lessThan);
+
+    try std.testing.expect(references.items.len <= out.len);
+    for (references.items, 0..) |node, k| {
+        const ti = ctx.getExpressionType(node);
+        out[k] = typeLabel(ti);
+    }
+    return references.items.len;
+}
+
+fn expectIdentifierTypes(code: [:0]const u8, name: []const u8, expected: []const ?[]const u8) !void {
+    var actual: [8]?[]const u8 = undefined;
+    const count = try resolveIdentifierTypes(code, name, &actual);
+    try std.testing.expectEqual(expected.len, count);
+    for (expected, actual[0..count]) |want, got| {
+        if (want) |w| {
+            try std.testing.expect(got != null);
+            try std.testing.expectEqualStrings(w, got.?);
+        } else {
+            try std.testing.expectEqual(@as(?[]const u8, null), got);
+        }
+    }
+}
+
+test "TypeContext resolves a local to the declaration visible at the reference" {
+    // The same local name in two functions.
+    try expectIdentifierTypes(
+        \\const Foo = struct { a: u8 = 0 };
+        \\const Bar = struct { b: u8 = 0 };
+        \\fn first() u8 {
+        \\    const item = Foo{};
+        \\    return item.a;
+        \\}
+        \\fn second() u8 {
+        \\    const item = Bar{};
+        \\    return item.b;
+        \\}
+    , "item", &.{ "Foo", "Bar" });
+
+    // A parameter is not the same-named local of another function.
+    try expectIdentifierTypes(
+        \\const Foo = struct { a: u8 = 0 };
+        \\fn first() u8 {
+        \\    const item = Foo{};
+        \\    return item.a;
+        \\}
+        \\fn second(item: anytype) u8 {
+        \\    return item.b;
+        \\}
+    , "item", &.{ "Foo", null });
+
+    // A local of a closed block is not visible after the block, but a container member is
+    // visible everywhere in its container.
+    try expectIdentifierTypes(
+        \\const Foo = struct { a: u8 = 0 };
+        \\const Bar = struct { b: u8 = 0 };
+        \\const shared = Bar{};
+        \\fn first() u8 {
+        \\    {
+        \\        const scoped = Foo{};
+        \\        _ = scoped.a;
+        \\    }
+        \\    return shared.b;
+        \\}
+    , "shared", &.{"Bar"});
+    try expectIdentifierTypes(
+        \\const Foo = struct { a: u8 = 0 };
+        \\fn first(scoped: anytype) u8 {
+        \\    {
+        \\        const inner = Foo{};
+        \\        _ = inner.a;
+        \\    }
+        \\    return scoped.a;
+        \\}
+        \\fn second() u8 {
+        \\    {
+        \\        const scoped = Foo{};
+        \\        _ = scoped.a;
+        \\    }
+        \\    return 0;
+        \\}
+    , "scoped", &.{ null, "Foo" });
+}
+
+test "TypeContext resolves locals of different functions that are initialized from each other" {
+    // `bytes` in `second` is its own local, and `remaining` in `second` comes from a parameter.
+    try expectIdentifierTypes(
+        \\fn first(bytes: []const u8) usize {
+        \\    var remaining = bytes;
+        \\    remaining = remaining[1..];
+        \\    return remaining.len;
+        \\}
+        \\fn second(buffer: []u8) *u8 {
+        \\    const remaining = buffer;
+        \\    const bytes = remaining;
+        \\    return &bytes[0];
+        \\}
+    , "bytes", &.{ null, null });
+}
+
+test "TypeContext stops at initializers that lead back to the same declaration" {
+    // The local lookup gives up on the cycle, and the declaration type from ZIR remains.
+    try expectIdentifierTypes(
+        \\const a = b;
+        \\const b = c;
+        \\const c = a;
+        \\fn read() void {
+        \\    _ = a;
+        \\}
+    , "a", &.{ "untyped", "untyped" });
 }
