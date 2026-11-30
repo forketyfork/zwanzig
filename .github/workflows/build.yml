@@ -53,9 +53,9 @@ jobs:
     name: build (${{ matrix.zig_version }})
     runs-on: ubuntu-latest
     # Zig 0.15.2 is the sole canonical formatter and SARIF producer. `just
-    # lint` checks formatting in that leg; the 0.16.0 and 0.17.0 legs run the
+    # lint` checks formatting in that leg; the 0.16.0 and 0.17.1 legs run the
     # remaining lint checks against their embedded frontends. The nix flake
-    # provides 0.15.2 and 0.16.0; 0.17.0 is installed with setup-zig, as in the
+    # provides 0.15.2 and 0.16.0; 0.17.1 is installed with setup-zig, as in the
     # release workflow, and only borrows `just` from nix.
     strategy:
       fail-fast: false
@@ -65,7 +65,7 @@ jobs:
             nix_flake: '.#zig015'
           - zig_version: '0.16.0'
             nix_flake: '.'
-          - zig_version: '0.17.0'
+          - zig_version: '0.17.1'
             nix_flake: ''
     env:
       ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/zwanzig/.zig-cache

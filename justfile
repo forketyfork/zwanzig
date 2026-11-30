@@ -43,7 +43,7 @@ lint:
         0.15.2)
             zig fmt --check src/
             ;;
-        0.16.0 | 0.17.0)
+        0.16.0 | 0.17.1)
             ;;
         *)
             echo "unsupported Zig formatter version: $zig_version" >&2

@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Source builds and release artifacts now support the Zig 0.17.0 frontend alongside Zig 0.15.2 and Zig 0.16.0. (#131)
 
+### Changed
+
+- The Zig 0.17 frontend now targets Zig 0.17.1 instead of Zig 0.17.0. Source builds require Zig 0.17.1, and release archives are named `zig-0.17.1`. (PR #PRNUM)
+
 ### Fixed
 
 - `stack-escape-engine` no longer reports the address of a struct or array literal that holds a capture of an `inline for` over comptime-known values, such as `inline for (.{ 1, 2 }) |v| { return &.{ .a = v, .b = 2 }; }`: the loop unrolls at compile time. A capture over a runtime array, such as a parameter or a `var`, is still reported. (#176, PR #179)
