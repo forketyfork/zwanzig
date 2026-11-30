@@ -921,7 +921,6 @@ pub const DeclInfo = struct {
     is_const: bool,          // Whether constant
     is_fn: bool,             // Whether function
     ast_node: ?u32,          // AST node index
-    zir_inst: ?u32,          // ZIR instruction index
 };
 ```
 
@@ -963,22 +962,11 @@ if (bridge.hasZir()) {
 3. **Declaration extraction**: Root declarations are extracted from both AST and ZIR
 4. **Type mapping**: ZIR instruction types are mapped to `TypeInfo`
 
-### AST to ZIR mapping
-
-The `findZirInstForNode` function provides best-effort mapping from AST node indices to ZIR instruction indices by iterating ZIR instructions and checking their source node references:
-
-- `pl_node` format: Most operations store their source node in `data.pl_node.src_node`
-- `node` format: Parameters and declaration references store the node directly in `data.node`
-- `un_node` format: Unary operations store their source node in `data.un_node.src_node`
-
-A `src_node` is an offset from the baseline node of the body that holds the instruction, so the lookup re-expresses the target node against each body's baseline before it compares. The type, alignment and default/value bodies of a `struct`, `union` or `enum` declaration have their own baseline: the container node on Zig 0.15 and 0.16; on Zig 0.17 the first field's node for field bodies, and the container node for the backing or tag type body. Each frontend's `compat.zir.appendTypeDeclBodies` lists these bodies with their baselines. On 0.16 and 0.17 it uses the unwrapping helpers of `std.zig.Zir` (`getStructDecl`, `getUnionDecl`, `getEnumDecl`); 0.15 has none, so its adapter decodes the trailing data that `Zir.zig` documents for that release. The trailing layout changed in each of these releases, so do not decode it in shared code.
-
 ### Limitations
 
 - ZIR generation requires valid, parseable Zig code (no syntax errors)
 - Full type resolution requires the complete compilation context; standalone analysis provides limited type inference
 - Currently supports module-level declarations; nested scopes require future work
-- AST-to-ZIR mapping is best-effort; some AST nodes may not have corresponding ZIR instructions or may map to multiple instructions
 
 ### Integration with analysis
 
