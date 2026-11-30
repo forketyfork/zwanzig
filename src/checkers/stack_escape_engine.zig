@@ -1324,6 +1324,16 @@ pub const StackEscapeEngineChecker = struct {
         }
     }
 
+    /// Origin of the memory that `expr_node` refers to when it is not storage in this frame:
+    /// for a tracked pointer, slice or field, the origin held at its own path, not that of what
+    /// was stored through it.
+    fn originOfReferent(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) Origin {
+        if (readPath(ctx, expr_node)) |path| {
+            if (state.tracksVar(path.var_id)) return state.effective(path);
+        }
+        return originOfExpr(ctx, state, expr_node, depth);
+    }
+
     fn originFromIdentifier(ctx: *AnalysisContext, state: *const OriginState, ident_node: u32) Origin {
         if (ctx.resolver.resolve(ident_node)) |var_id| {
             if (state.tracksVar(var_id)) return state.valueAt(Path.root(var_id));
@@ -1394,7 +1404,7 @@ pub const StackEscapeEngineChecker = struct {
                 if (isFrameStorage(ctx, state, base_node, .field)) {
                     return .{ .kind = .stack, .token = treeMainToken(tree, address_node) };
                 }
-                const base_origin = originOfExpr(ctx, state, base_node, depth);
+                const base_origin = originOfReferent(ctx, state, base_node, depth);
                 return switch (base_origin.kind) {
                     .stack => .{ .kind = .stack, .token = treeMainToken(tree, address_node) },
                     .static => .{ .kind = .static, .token = treeMainToken(tree, address_node) },
@@ -1410,7 +1420,7 @@ pub const StackEscapeEngineChecker = struct {
                 if (isFrameStorage(ctx, state, base_node, .element)) {
                     return .{ .kind = .stack, .token = treeMainToken(tree, address_node) };
                 }
-                const base_origin = originOfExpr(ctx, state, base_node, depth);
+                const base_origin = originOfReferent(ctx, state, base_node, depth);
                 return switch (base_origin.kind) {
                     .stack => .{ .kind = .stack, .token = treeMainToken(tree, address_node) },
                     .static => .{ .kind = .static, .token = treeMainToken(tree, address_node) },
@@ -1967,9 +1977,24 @@ pub const StackEscapeEngineChecker = struct {
                 if (tree.fullArrayInit(&buf, init_node)) |array_init| {
                     return if (array_init.ast.type_expr.unwrap()) |t| @intFromEnum(t) else null;
                 }
-                return null;
+                return declaredTypeOf(ctx, @intFromEnum(init_node), depth - 1);
             },
             .grouped_expression => return declaredTypeOf(ctx, @intFromEnum(datas[expr_node].node_and_token[0]), depth - 1),
+            .call, .call_comma, .call_one, .call_one_comma => return methodReturnType(ctx, expr_node, depth),
+            .@"orelse" => {
+                const lhs_type = declaredTypeOf(ctx, @intFromEnum(datas[expr_node].node_and_node[0]), depth - 1) orelse return null;
+                return optionalChild(tree, lhs_type);
+            },
+            .unwrap_optional => {
+                const base_type = declaredTypeOf(ctx, @intFromEnum(datas[expr_node].node_and_token[0]), depth - 1) orelse return null;
+                return optionalChild(tree, base_type);
+            },
+            .@"try" => {
+                const operand_type = declaredTypeOf(ctx, @intFromEnum(datas[expr_node].node), depth - 1) orelse return null;
+                // `fn f() !T` declares `T` as its return type; only `E!T` has an error union node.
+                if (tags[operand_type] == .error_union) return @intFromEnum(datas[operand_type].node_and_node[1]);
+                return operand_type;
+            },
             .field_access => {
                 const base_type = declaredTypeOf(ctx, @intFromEnum(datas[expr_node].node_and_token[0]), depth - 1) orelse return null;
                 const container = containerOfType(ctx, pointeeOrSelf(ctx, base_type), max_type_depth) orelse return null;
@@ -1982,6 +2007,39 @@ pub const StackEscapeEngineChecker = struct {
             },
             else => return null,
         }
+    }
+
+    /// The declared return type of a call to a method of a container declared in this file,
+    /// such as `self.freeSlot()` with `self: *Opener`.
+    fn methodReturnType(ctx: *AnalysisContext, call_node: u32, depth: u32) ?u32 {
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        var call_buf: [1]std.zig.Ast.Node.Index = undefined;
+        const call = tree.fullCall(&call_buf, @enumFromInt(call_node)) orelse return null;
+        const callee: u32 = @intFromEnum(call.ast.fn_expr);
+        if (tags[callee] != .field_access) return null;
+        const base_type = declaredTypeOf(ctx, @intFromEnum(datas[callee].node_and_token[0]), depth - 1) orelse return null;
+        const container = containerOfType(ctx, pointeeOrSelf(ctx, base_type), max_type_depth) orelse return null;
+        const method_name = identifierName(tree, datas[callee].node_and_token[1]) orelse return null;
+
+        var container_buf: [2]std.zig.Ast.Node.Index = undefined;
+        const full = tree.fullContainerDecl(&container_buf, @enumFromInt(container)) orelse return null;
+        for (full.ast.members) |member| {
+            if (tags[@intFromEnum(member)] != .fn_decl) continue;
+            var proto_buf: [1]std.zig.Ast.Node.Index = undefined;
+            const proto = tree.fullFnProto(&proto_buf, member) orelse continue;
+            const name_token = proto.name_token orelse continue;
+            const name = identifierName(tree, name_token) orelse continue;
+            if (!std.mem.eql(u8, name, method_name)) continue;
+            return @intFromEnum(proto.ast.return_type.unwrap() orelse return null);
+        }
+        return null;
+    }
+
+    fn optionalChild(tree: *const std.zig.Ast, type_node: u32) ?u32 {
+        if (tree.nodes.items(.tag)[type_node] != .optional_type) return null;
+        return @intFromEnum(tree.nodes.items(.data)[type_node].node);
     }
 
     /// For a single-item pointer type, its child type; otherwise the type itself.
@@ -2053,10 +2111,16 @@ pub const StackEscapeEngineChecker = struct {
             }
         }
         const init_node = full.ast.init_node.unwrap() orelse return .none;
-        return switch (tags[@intFromEnum(init_node)]) {
-            .address_of => .pointer,
-            .slice, .slice_open, .slice_sentinel => .slice,
-            else => .none,
+        switch (tags[@intFromEnum(init_node)]) {
+            .address_of => return .pointer,
+            .slice, .slice_open, .slice_sentinel => return .slice,
+            else => {},
+        }
+        const init_type = declaredTypeOf(ctx, @intFromEnum(init_node), max_type_depth) orelse return .none;
+        return switch (typeShape(ctx, init_type, max_type_depth)) {
+            .pointer => .pointer,
+            .slice => .slice,
+            .pointer_free, .other => .none,
         };
     }
 

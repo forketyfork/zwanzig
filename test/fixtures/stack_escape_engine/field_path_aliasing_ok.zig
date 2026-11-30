@@ -39,4 +39,34 @@ fn pointerElementField(ptrs: [2]*Counter) *u32 {
     return &local[0].count;
 }
 
+const Slot = struct { done: bool = false };
+
+const Pool = struct {
+    slots: [2]Slot = .{ .{}, .{} },
+
+    fn freeSlot(self: *Pool) ?*Slot {
+        return &self.slots[0];
+    }
+
+    // `slot` points into `self`, as `freeSlot`'s return type says, so `&slot.done` does too.
+    fn claim(self: *Pool, allocator: std.mem.Allocator) !*Job {
+        const slot = self.freeSlot() orelse return error.Busy;
+        const job = try allocator.create(Job);
+        job.* = .{ .done = &slot.done };
+        return job;
+    }
+};
+
+const Job = struct { done: *bool };
+
+const Record = struct { done: *bool, flag: bool };
+
+// What is stored through a pointer does not change where the pointer points.
+fn fieldAddressThroughWrittenPointer(record: *Record) *bool {
+    var local = false;
+    record.* = .{ .done = &local, .flag = false };
+    record.done = &record.flag;
+    return &record.flag;
+}
+
 // EXPECT: none
