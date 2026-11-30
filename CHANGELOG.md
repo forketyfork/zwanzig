@@ -13,8 +13,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-### Fixed
-
 - `zwanzig --version` now reports zwanzig's own version when zwanzig is built as a dependency of another project, instead of the root project's version. (#137, PR #147)
 - `stack-escape-engine` now reports slices and pointers to local arrays stored in a struct initializer that is returned or captured (for example `return .{ .view = buf[0..] };`). It no longer treats the address of an element or field reached through a local pointer, slice or heap allocation, or a scalar or scalar-array value read from a struct or slice, as stack-backed. It now also reports the address of a local slice's own `len` or `ptr`. (#138)
 - `stack-escape-engine` no longer reports functions that return a local array by value; returning a pointer or slice to a local array is still reported. (#134)
