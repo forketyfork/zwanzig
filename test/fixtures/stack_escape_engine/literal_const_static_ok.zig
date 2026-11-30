@@ -32,7 +32,7 @@ fn fieldAddress() *const u8 {
     return &p.b;
 }
 
-fn nestedLiterals() []const u8 {
+fn nestedLiterals() []const i16 {
     const a = [_]i16{ @as(i16, 1), -1, 'c' };
     return a[0..];
 }

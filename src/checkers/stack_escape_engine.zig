@@ -1399,7 +1399,7 @@ pub const StackEscapeEngineChecker = struct {
             },
             .field_access => {
                 const base_node = @intFromEnum(datas[child_node].node_and_token[0]);
-                if (isTopLevelConst(ctx, base_node) or isTypeValued(ctx, base_node, max_type_depth) or isLiteralConstLocalProjection(ctx, base_node)) {
+                if (isTopLevelConst(ctx, base_node) or isTypeValued(ctx, base_node, max_type_depth) or isLiteralConstLocalProjection(ctx, base_node, true)) {
                     return .{ .kind = .static, .token = treeMainToken(tree, address_node) };
                 }
                 if (isFrameStorage(ctx, state, base_node, .field)) {
@@ -1415,7 +1415,7 @@ pub const StackEscapeEngineChecker = struct {
             .array_access => {
                 const pair = datas[child_node].node_and_node;
                 const base_node = @intFromEnum(pair[0]);
-                if (isTopLevelConst(ctx, base_node) or isLiteralConstLocalProjection(ctx, base_node)) {
+                if (isTopLevelConst(ctx, base_node) or isLiteralConstLocalProjection(ctx, base_node, true)) {
                     return .{ .kind = .static, .token = treeMainToken(tree, address_node) };
                 }
                 if (isFrameStorage(ctx, state, base_node, .element)) {
@@ -2355,7 +2355,7 @@ pub const StackEscapeEngineChecker = struct {
         const datas = tree.nodes.items(.data);
         if (expr_node >= tags.len) return Origin.unknown();
 
-        if (isLiteralConstLocalProjection(ctx, expr_node)) {
+        if (isLiteralConstLocalProjection(ctx, expr_node, false)) {
             return .{ .kind = .static, .token = treeMainToken(tree, expr_node) };
         }
 
@@ -2799,7 +2799,13 @@ pub const StackEscapeEngineChecker = struct {
     /// at comptime in the global constant data section, so its address stays valid after the
     /// function returns. Only syntax counts: a `const` that is comptime-known through comptime
     /// parameters or evaluation is still judged as a local, because that cannot be proven here.
-    fn isLiteralConstLocalProjection(ctx: *AnalysisContext, expr_node: u32) bool {
+    ///
+    /// `through_fields` allows field accesses on the way. That is right for taking an address,
+    /// which stays inside the constant or in comptime-known memory reached through a default
+    /// field value. It is wrong for slicing a field: `r.target.view[0..]` borrows from whatever
+    /// the field points to, and a default `target` pointer may point to memory that holds a
+    /// stack slice.
+    fn isLiteralConstLocalProjection(ctx: *AnalysisContext, expr_node: u32, through_fields: bool) bool {
         const tree = ctx.tree;
         const tags = tree.nodes.items(.tag);
         const datas = tree.nodes.items(.data);
@@ -2807,7 +2813,11 @@ pub const StackEscapeEngineChecker = struct {
         while (node < tags.len) {
             switch (tags[node]) {
                 .identifier => return isLiteralConstLocal(ctx, node),
-                .grouped_expression, .field_access => node = @intFromEnum(datas[node].node_and_token[0]),
+                .grouped_expression => node = @intFromEnum(datas[node].node_and_token[0]),
+                .field_access => {
+                    if (!through_fields) return false;
+                    node = @intFromEnum(datas[node].node_and_token[0]);
+                },
                 .array_access => node = @intFromEnum(datas[node].node_and_node[0]),
                 else => return false,
             }
