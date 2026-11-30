@@ -110,7 +110,11 @@ Taking the address of a field (`&h.inner.n`) or element (`&h.items[0].n`)
 points into the frame when every step holds its data by value. The declared
 type of each step decides; for a field whose type does not resolve, the
 variable's initializer does (a struct or array literal holds data by value, a
-pointer or slice does not).
+pointer or slice does not). A declared type comes from a type annotation, a
+parameter, or the initializer: a method call on a container declared in the
+same file gives its return type, and `orelse`, `.?` and `try` unwrap it. When a
+step goes through a pointer, the address takes the origin of the pointer
+itself, not of what was stored through it.
 
 Propagation should be depth-limited through helper calls (see below).
 
