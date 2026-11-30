@@ -23,6 +23,7 @@ test {
     _ = @import("checkers/unreachable_code_checker.zig");
     _ = @import("checkers/store_violations_engine.zig");
     _ = @import("checkers/optional_unwrap_engine.zig");
+    _ = @import("checkers/stack_escape_engine.zig");
     _ = @import("build_metadata.zig");
     _ = @import("config.zig");
     _ = @import("cache.zig");
