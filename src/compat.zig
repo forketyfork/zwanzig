@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 pub const supported_zig_versions = [_]std.SemanticVersion{
     .{ .major = 0, .minor = 15, .patch = 2 },
     .{ .major = 0, .minor = 16, .patch = 0 },
+    .{ .major = 0, .minor = 17, .patch = 0 },
 };
 
 comptime {
@@ -20,30 +21,64 @@ comptime {
     }
     if (!supported) {
         @compileError("zwanzig does not support Zig " ++ builtin.zig_version_string ++
-            "; supported versions: 0.15.2, 0.16.0 (see docs/ZIG_0_16_MIGRATION_PLAN.md)");
+            "; supported versions: 0.15.2, 0.16.0, 0.17.0 (see docs/ZIG_0_16_MIGRATION_PLAN.md)");
     }
 }
 
 pub const Frontend = enum {
     zig_0_15,
     zig_0_16,
+    zig_0_17,
 };
 
 pub const frontend: Frontend = switch (builtin.zig_version.minor) {
     15 => .zig_0_15,
     16 => .zig_0_16,
+    17 => .zig_0_17,
     else => unreachable,
 };
 
-pub const io = if (builtin.zig_version.minor == 16)
+pub const io = if (builtin.zig_version.minor >= 16)
     @import("compat/zig_0_16/io.zig")
 else
     @import("compat/zig_0_15/io.zig");
 
-pub const zir = if (builtin.zig_version.minor == 16)
-    @import("compat/zig_0_16/zir.zig")
-else
-    @import("compat/zig_0_15/zir.zig");
+pub const zir = switch (builtin.zig_version.minor) {
+    15 => @import("compat/zig_0_15/zir.zig"),
+    16 => @import("compat/zig_0_16/zir.zig"),
+    17 => @import("compat/zig_0_17/zir.zig"),
+    else => unreachable,
+};
+
+pub fn parseAst(allocator: std.mem.Allocator, source: [:0]const u8) std.mem.Allocator.Error!std.zig.Ast {
+    if (builtin.zig_version.minor >= 17) {
+        return std.zig.Ast.parse(allocator, source, .{ .mode = .zig });
+    }
+    return std.zig.Ast.parse(allocator, source, .zig);
+}
+
+pub inline fn isArrayMultTag(tag: std.zig.Ast.Node.Tag) bool {
+    return if (@hasField(std.zig.Ast.Node.Tag, "array_mult")) tag == .array_mult else false;
+}
+
+pub const ErrdeferData = struct {
+    payload_token: ?u32,
+    body_node: std.zig.Ast.Node.Index,
+};
+
+pub fn errdeferData(node_data: std.zig.Ast.Node.Data) ErrdeferData {
+    if (builtin.zig_version.minor >= 17) {
+        return .{
+            .payload_token = null,
+            .body_node = node_data.node,
+        };
+    }
+    const pair = node_data.opt_token_and_node;
+    return .{
+        .payload_token = pair[0].unwrap(),
+        .body_node = pair[1],
+    };
+}
 
 pub const Context = io.Context;
 pub const Executor = io.Executor;

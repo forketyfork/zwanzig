@@ -16,10 +16,13 @@ Download the archive for your platform from the [latest release](https://github.
 | --- | --- | --- |
 | Linux x86_64 | Zig 0.15.2 | `zwanzig-vX.Y.Z-zig-0.15.2-linux-x86_64.tar.gz` |
 | Linux x86_64 | Zig 0.16.0 | `zwanzig-vX.Y.Z-zig-0.16.0-linux-x86_64.tar.gz` |
+| Linux x86_64 | Zig 0.17.0 | `zwanzig-vX.Y.Z-zig-0.17.0-linux-x86_64.tar.gz` |
 | macOS ARM64 | Zig 0.15.2 | `zwanzig-vX.Y.Z-zig-0.15.2-macos-aarch64.tar.gz` |
 | macOS ARM64 | Zig 0.16.0 | `zwanzig-vX.Y.Z-zig-0.16.0-macos-aarch64.tar.gz` |
+| macOS ARM64 | Zig 0.17.0 | `zwanzig-vX.Y.Z-zig-0.17.0-macos-aarch64.tar.gz` |
 | Windows x86_64 | Zig 0.15.2 | `zwanzig-vX.Y.Z-zig-0.15.2-windows-x86_64.zip` |
 | Windows x86_64 | Zig 0.16.0 | `zwanzig-vX.Y.Z-zig-0.16.0-windows-x86_64.zip` |
+| Windows x86_64 | Zig 0.17.0 | `zwanzig-vX.Y.Z-zig-0.17.0-windows-x86_64.zip` |
 
 Extract the archive and either add its directory to `PATH` or invoke the executable directly:
 
@@ -31,9 +34,9 @@ On Windows, run `.\zwanzig.exe src\` instead.
 
 ### Zig frontend compatibility
 
-Zwanzig embeds the Zig frontend used to build it. Source builds support Zig 0.15.2 and Zig 0.16.0, and select the matching compatibility layer automatically. Release archive names include the embedded frontend version, so choose the `zig-0.15.2` archive for a Zig 0.15.2 project and the `zig-0.16.0` archive for a Zig 0.16.0 project. Run `zwanzig --version` to verify which frontend a binary contains.
+Zwanzig embeds the Zig frontend used to build it. Source builds support Zig 0.15.2, Zig 0.16.0, and Zig 0.17.0, and select the matching compatibility layer automatically. Release archive names include the embedded frontend version, so choose the `zig-0.15.2` archive for a Zig 0.15.2 project, the `zig-0.16.0` archive for a Zig 0.16.0 project, and the `zig-0.17.0` archive for a Zig 0.17.0 project. Run `zwanzig --version` to verify which frontend a binary contains.
 
-The two frontend artifacts are maintained through the v0.17.x release line.
+The Zig 0.15.2 artifact is maintained through the v0.17.x release line.
 v0.18.0 is the first planned release without a Zig 0.15.2 artifact; users on
 Zig 0.15.2 should stay on the latest v0.17.x release.
 
@@ -81,7 +84,7 @@ zig build lint
 
 ### GitHub Actions (SARIF)
 
-Download a pinned release binary before running Zwanzig. The example selects the Zig 0.15.2 frontend; set `ZWANZIG_ZIG_FRONTEND` to `0.16.0` for a Zig 0.16.0 project. The Linux runner is x86_64, so it uses the Linux x86_64 archive:
+Download a pinned release binary before running Zwanzig. The example selects the Zig 0.15.2 frontend; set `ZWANZIG_ZIG_FRONTEND` to `0.16.0` or `0.17.0` for newer Zig projects. The Linux runner is x86_64, so it uses the Linux x86_64 archive:
 
 ```yaml
 name: Zwanzig

@@ -14,6 +14,8 @@ The compatibility shell uses Zig 0.15.2:
 nix develop .#zig015
 ```
 
+Source builds also support Zig 0.17.0 (for example via `zig build` and `zig build test` with a Zig 0.17.0 toolchain).
+
 Run `just test` and `just lint` in both shells when changing code that touches the embedded frontend or its compatibility adapters.
 
 ## Formatting

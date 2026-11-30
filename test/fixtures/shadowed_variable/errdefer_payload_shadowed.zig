@@ -6,3 +6,4 @@ fn foo() !void {
         _ = err;
     }
 }
+// SKIP_FRONTEND: zig_0_17
