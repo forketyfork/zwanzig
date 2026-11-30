@@ -2997,7 +2997,12 @@ pub const StackEscapeEngineChecker = struct {
             if (isComptimeIdentifier(ctx, ident_node) or isLiteralConstLocal(ctx, ident_node)) return false;
             if (isTypeValued(ctx, ident_node, max_type_depth)) return false;
 
-            const decl_info = ctx.resolver.resolveDeclInfo(ident_node) orelse return true;
+            const decl_info = ctx.resolver.resolveDeclInfo(ident_node) orelse {
+                // A capture of an `inline for` is comptime-known when its input is.
+                const var_id = ctx.resolver.resolve(ident_node) orelse return true;
+                const input = inlineForCaptureInput(ctx.tree, ids.varIndex(var_id)) orelse return true;
+                return mentionsRuntimeValue(ctx, input);
+            };
             if (decl_info.is_top_level) {
                 if (ident_node == self.address_operand) return false;
                 const full = ctx.tree.fullVarDecl(@enumFromInt(decl_info.decl_node)) orelse return false;
@@ -3096,6 +3101,32 @@ pub const StackEscapeEngineChecker = struct {
             if (tree.tokenTag(full.ast.mut_token) != .keyword_const) return false;
             const init_node = full.ast.init_node.unwrap() orelse return null;
             return calleeReturnsType(ctx, @intFromEnum(init_node), depth - 1);
+        }
+        return null;
+    }
+
+    /// The input of the `inline for` that binds the capture at `capture_token`: the loop unrolls at
+    /// compile time, so a capture is comptime-known when its input is, which includes the index
+    /// of a range input such as `0..`. Null when the token is not a capture of an `inline for`.
+    fn inlineForCaptureInput(tree: *const std.zig.Ast, capture_token: u32) ?u32 {
+        const tags = tree.nodes.items(.tag);
+        for (tags, 0..) |tag, i| {
+            if (tag != .for_simple and tag != .@"for") continue;
+            const full_for = tree.fullFor(@enumFromInt(i)) orelse continue;
+            if (full_for.inline_token == null) continue;
+            const body_first = tree.firstToken(full_for.ast.then_expr);
+            if (capture_token < full_for.payload_token or capture_token >= body_first) continue;
+
+            var capture_index: usize = 0;
+            var token = full_for.payload_token;
+            while (tree.tokenTag(token) != .pipe) : (token += 1) {
+                if (tree.tokenTag(token) != .identifier) continue;
+                if (token == capture_token) {
+                    if (capture_index >= full_for.ast.inputs.len) return null;
+                    return @intFromEnum(full_for.ast.inputs[capture_index]);
+                }
+                capture_index += 1;
+            }
         }
         return null;
     }
