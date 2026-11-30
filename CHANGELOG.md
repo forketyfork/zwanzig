@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `stack-escape-engine` no longer reports functions that return a local array by value; returning a pointer or slice to a local array is still reported. (#134)
 - The default macOS development shell now uses Zig 0.16.0, avoiding the Zig 0.15.2 toolchain failure with current SDKs while retaining an explicit compatibility shell for the older frontend. (#81)
 
 ## [0.15.1]

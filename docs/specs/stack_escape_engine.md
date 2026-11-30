@@ -57,6 +57,9 @@ Mark an expression as stack-backed if it is:
 - `&local_array`, `&local_struct`, or slice derived from a local array
 - Slice derived from the above (e.g., `buf[0..]`)
 
+A local array used by value (`return buf;`, `.{ buf }`, `const copy = buf;`) is a copy and
+is not stack-backed. Only a pointer or slice that borrows the array's storage is.
+
 ### Static (safe)
 Mark as static if:
 - Address-of array literal where all elements are compile-time constants
