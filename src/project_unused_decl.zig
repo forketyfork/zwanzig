@@ -208,7 +208,10 @@ pub fn analyze(
         try collectPublicRootDecls(allocator, &file.tree, file.path, file_index, &decls);
     }
 
-    const used = try collectProjectUsedDecls(allocator, files.items, resolver_files, decls.items);
+    var import_targets = try import_resolver.ImportTargets.init(allocator, resolver_files);
+    defer import_targets.deinit();
+
+    const used = try collectProjectUsedDecls(allocator, files.items, resolver_files, &import_targets, decls.items);
     defer allocator.free(used);
 
     for (decls.items, 0..) |decl, decl_index| {
@@ -477,13 +480,15 @@ fn collectProjectUsedDecls(
     allocator: std.mem.Allocator,
     files: []const FileInfo,
     resolver_files: []const import_resolver.File,
+    import_targets: *import_resolver.ImportTargets,
     decls: []const DeclInfo,
 ) ![]bool {
     const used = try allocator.alloc(bool, decls.len);
+    errdefer allocator.free(used);
     @memset(used, false);
 
     for (decls, 0..) |decl, decl_index| {
-        if (isReferencedWithinDeclFile(files, resolver_files, decl) or isReferencedFromAnotherFile(files, resolver_files, decl)) {
+        if (isReferencedWithinDeclFile(files, resolver_files, decl) or try isReferencedFromAnotherFile(files, resolver_files, import_targets, decl)) {
             used[decl_index] = true;
         }
     }
@@ -519,12 +524,17 @@ fn isReferencedWithinDeclFile(files: []const FileInfo, resolver_files: []const i
     return false;
 }
 
-fn isReferencedFromAnotherFile(files: []const FileInfo, resolver_files: []const import_resolver.File, decl: DeclInfo) bool {
+fn isReferencedFromAnotherFile(
+    files: []const FileInfo,
+    resolver_files: []const import_resolver.File,
+    import_targets: *import_resolver.ImportTargets,
+    decl: DeclInfo,
+) import_resolver.ImportTargets.Error!bool {
     const decl_file = files[decl.file_index];
     for (files, 0..) |*file, file_index| {
         if (file_index == decl.file_index) continue;
         if (std.mem.eql(u8, file.path, decl_file.path)) continue;
-        if (fileReferencesDecl(resolver_files, file_index, decl.file_index, decl_file.path, decl.normalized_name)) return true;
+        if (try fileReferencesDecl(resolver_files, import_targets, file_index, decl.file_index, decl_file.path, decl.normalized_name)) return true;
     }
     return false;
 }
@@ -734,25 +744,26 @@ const PublicSurfaceScanner = struct {
 
 fn fileReferencesDecl(
     files: []const import_resolver.File,
+    import_targets: *import_resolver.ImportTargets,
     file_index: usize,
     decl_file_index: usize,
     decl_path: []const u8,
     normalized_name: []const u8,
-) bool {
+) import_resolver.ImportTargets.Error!bool {
     const file = files[file_index];
-    if (fileReferencesDeclByFieldAccess(files, file.tree, file.path, decl_path, normalized_name)) return true;
+    if (try fileReferencesDeclByFieldAccess(import_targets, file.tree, file_index, decl_file_index, normalized_name)) return true;
     if (fileReferencesDeclByTypedReceiver(files, file_index, decl_file_index, normalized_name)) return true;
     if (import_resolver.fileUsingnamespaceImportsPath(files, file.tree, file.path, decl_path) and fileReferencesBareName(file.tree, normalized_name)) return true;
     return false;
 }
 
 fn fileReferencesDeclByFieldAccess(
-    files: []const import_resolver.File,
+    import_targets: *import_resolver.ImportTargets,
     tree: *const std.zig.Ast,
-    importer_path: []const u8,
-    decl_path: []const u8,
+    file_index: usize,
+    decl_file_index: usize,
     normalized_name: []const u8,
-) bool {
+) import_resolver.ImportTargets.Error!bool {
     const tags = tree.nodes.items(.tag);
     const datas = tree.nodes.items(.data);
 
@@ -763,7 +774,7 @@ fn fileReferencesDeclByFieldAccess(
         if (!std.mem.eql(u8, slice, normalized_name)) continue;
 
         const lhs = @intFromEnum(datas[node_index].node_and_token[0]);
-        if (import_resolver.nodeImportsPath(files, tree, lhs, importer_path, decl_path)) return true;
+        if (try import_targets.nodeRefersToFile(file_index, lhs, decl_file_index)) return true;
     }
     return false;
 }

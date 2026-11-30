@@ -28,43 +28,211 @@ pub fn filePubliclyImportsPath(files: []const File, file_index: usize, target_pa
     return publicUsingnamespaceImportsPath(files, file.tree, file.path, target_path);
 }
 
-pub fn nodeImportsPath(
+/// Set of indices into the `files` slice of an `ImportTargets`.
+pub const FileSet = std.DynamicBitSetUnmanaged;
+
+/// Answers which analyzed files an expression may refer to, such as `std.fs.path`
+/// resolving through `pub const fs = @import("fs.zig")` in `std.zig`.
+///
+/// Every answer is the whole set of files, computed once and memoized: per import
+/// string, per alias name, per public member name and per field-access node. A
+/// field-access chain therefore costs one evaluation per node, not one per file
+/// at each level, which would grow as `files^depth`.
+pub const ImportTargets = struct {
+    arena: std.heap.ArenaAllocator,
     files: []const File,
-    tree: *const std.zig.Ast,
-    node: usize,
-    importer_path: []const u8,
-    target_path: []const u8,
-) bool {
-    const tags = tree.nodes.items(.tag);
-    if (node >= tags.len) return false;
+    per_file: []PerFile,
+    empty: FileSet,
 
-    switch (tags[node]) {
-        .identifier => {
-            const name = identifierName(tree, node) orelse return false;
-            return importAliasResolvesToPath(tree, importer_path, name, target_path);
-        },
-        .builtin_call,
-        .builtin_call_comma,
-        .builtin_call_two,
-        .builtin_call_two_comma,
-        => {
-            const import_path = importPathFromBuiltinCall(tree, node) orelse return false;
-            return importMayResolveToPath(importer_path, import_path, target_path);
-        },
-        .field_access => {
-            const datas = tree.nodes.items(.data);
-            const lhs = @intFromEnum(datas[node].node_and_token[0]);
-            const field_name = normalizeIdentifier(tree.tokenSlice(datas[node].node_and_token[1]));
+    pub const Error = std.mem.Allocator.Error;
 
-            for (files, 0..) |candidate, candidate_index| {
-                if (!nodeImportsPath(files, tree, lhs, importer_path, candidate.path)) continue;
-                if (filePublicMemberImportsPath(files, candidate_index, field_name, target_path)) return true;
-            }
-            return false;
-        },
-        else => return false,
+    const PerFile = struct {
+        imports: std.StringHashMapUnmanaged(FileSet) = .empty,
+        aliases: std.StringHashMapUnmanaged(FileSet) = .empty,
+        public_members: std.StringHashMapUnmanaged(FileSet) = .empty,
+        field_accesses: std.AutoHashMapUnmanaged(u32, FileSet) = .empty,
+    };
+
+    /// `files` and the trees and paths it points to must outlive the result.
+    pub fn init(allocator: std.mem.Allocator, files: []const File) Error!ImportTargets {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const arena_allocator = arena.allocator();
+
+        const per_file = try arena_allocator.alloc(PerFile, files.len);
+        @memset(per_file, .{});
+        const empty = try FileSet.initEmpty(arena_allocator, files.len);
+
+        return .{
+            .arena = arena,
+            .files = files,
+            .per_file = per_file,
+            .empty = empty,
+        };
     }
-}
+
+    pub fn deinit(self: *ImportTargets) void {
+        self.arena.deinit();
+    }
+
+    /// Whether `node` in file `file_index` may evaluate to the file `target_index`.
+    pub fn nodeRefersToFile(self: *ImportTargets, file_index: usize, node: usize, target_index: usize) Error!bool {
+        const targets = try self.nodeTargets(file_index, node);
+        return targets.isSet(target_index);
+    }
+
+    fn nodeTargets(self: *ImportTargets, file_index: usize, node: usize) Error!FileSet {
+        const tree = self.files[file_index].tree;
+        const tags = tree.nodes.items(.tag);
+        if (node >= tags.len) return self.empty;
+
+        switch (tags[node]) {
+            .identifier => {
+                const name = identifierName(tree, node) orelse return self.empty;
+                return self.aliasTargets(file_index, name);
+            },
+            .builtin_call,
+            .builtin_call_comma,
+            .builtin_call_two,
+            .builtin_call_two_comma,
+            => {
+                const import_path = importPathFromBuiltinCall(tree, node) orelse return self.empty;
+                return self.importTargets(file_index, import_path);
+            },
+            .field_access => {
+                const node_key: u32 = @intCast(node);
+                if (self.per_file[file_index].field_accesses.get(node_key)) |cached| return cached;
+
+                const datas = tree.nodes.items(.data);
+                const lhs = @intFromEnum(datas[node].node_and_token[0]);
+                const field_name = normalizeIdentifier(tree.tokenSlice(datas[node].node_and_token[1]));
+
+                const lhs_targets = try self.nodeTargets(file_index, lhs);
+                var result = try FileSet.initEmpty(self.arena.allocator(), self.files.len);
+                var candidates = lhs_targets.iterator(.{});
+                while (candidates.next()) |candidate_index| {
+                    result.setUnion(try self.publicMemberTargets(candidate_index, field_name));
+                }
+                // The recursive call above may have grown the map, so insert only now.
+                try self.per_file[file_index].field_accesses.put(self.arena.allocator(), node_key, result);
+                return result;
+            },
+            else => return self.empty,
+        }
+    }
+
+    /// Files that `@import(import_path)` written in file `importer_index` may resolve to.
+    fn importTargets(self: *ImportTargets, importer_index: usize, import_path: []const u8) Error!FileSet {
+        const cache = &self.per_file[importer_index].imports;
+        if (cache.get(import_path)) |cached| return cached;
+
+        const importer_path = self.files[importer_index].path;
+        var result = try FileSet.initEmpty(self.arena.allocator(), self.files.len);
+        for (self.files, 0..) |target, target_index| {
+            if (importMayResolveToPath(importer_path, import_path, target.path)) result.set(target_index);
+        }
+        try cache.put(self.arena.allocator(), import_path, result);
+        return result;
+    }
+
+    /// Files that a variable named `alias_name`, declared in any scope of file
+    /// `file_index`, may refer to through an `@import` in its initializer.
+    fn aliasTargets(self: *ImportTargets, file_index: usize, alias_name: []const u8) Error!FileSet {
+        if (self.per_file[file_index].aliases.get(alias_name)) |cached| return cached;
+
+        const tree = self.files[file_index].tree;
+        const tags = tree.nodes.items(.tag);
+        var result = try FileSet.initEmpty(self.arena.allocator(), self.files.len);
+
+        for (tags, 0..) |tag, node_index| {
+            if (!isVarDeclTag(tag)) continue;
+            const full = tree.fullVarDecl(@enumFromInt(node_index)) orelse continue;
+            const name_token = full.ast.mut_token + 1;
+            if (name_token >= tree.tokens.len) continue;
+            if (tree.tokenTag(name_token) != .identifier) continue;
+
+            const name = normalizeIdentifier(tree.tokenSlice(name_token));
+            if (!std.mem.eql(u8, name, alias_name)) continue;
+
+            const init_node = full.ast.init_node.unwrap() orelse continue;
+            try self.addInitializerImportTargets(file_index, @intFromEnum(init_node), &result);
+        }
+
+        try self.per_file[file_index].aliases.put(self.arena.allocator(), alias_name, result);
+        return result;
+    }
+
+    /// An `@import` initializer counts directly; any other initializer counts
+    /// every `@import` nested in it, such as `if (c) @import("a.zig") else @import("b.zig")`.
+    fn addInitializerImportTargets(self: *ImportTargets, file_index: usize, init_node: usize, result: *FileSet) Error!void {
+        const tree = self.files[file_index].tree;
+        const tags = tree.nodes.items(.tag);
+        if (init_node >= tags.len) return;
+
+        if (isBuiltinCallTag(tags[init_node])) {
+            const import_path = importPathFromBuiltinCall(tree, init_node) orelse return;
+            result.setUnion(try self.importTargets(file_index, import_path));
+            return;
+        }
+
+        var collector = NestedImportCollector{
+            .import_targets = self,
+            .file_index = file_index,
+            .result = result,
+        };
+        try ast_walk.walk(NestedImportCollector, tree, @intCast(init_node), &collector);
+    }
+
+    /// Files that a `pub` root declaration named `member_name` of file `file_index`
+    /// re-exports through an `@import` initializer.
+    fn publicMemberTargets(self: *ImportTargets, file_index: usize, member_name: []const u8) Error!FileSet {
+        if (self.per_file[file_index].public_members.get(member_name)) |cached| return cached;
+
+        const tree = self.files[file_index].tree;
+        const tags = tree.nodes.items(.tag);
+        var result = try FileSet.initEmpty(self.arena.allocator(), self.files.len);
+
+        for (tree.rootDecls()) |decl_idx| {
+            const idx = @intFromEnum(decl_idx);
+            if (idx >= tags.len) continue;
+            if (!isVarDeclTag(tags[idx])) continue;
+
+            const full = tree.fullVarDecl(decl_idx) orelse continue;
+            if (!isPubToken(tree, full.visib_token)) continue;
+
+            const name_token = full.ast.mut_token + 1;
+            if (name_token >= tree.tokens.len) continue;
+            if (tree.tokenTag(name_token) != .identifier) continue;
+            const name = normalizeIdentifier(tree.tokenSlice(name_token));
+            if (!std.mem.eql(u8, name, member_name)) continue;
+
+            const init_node = full.ast.init_node.unwrap() orelse continue;
+            const import_path = importPathFromBuiltinCall(tree, @intFromEnum(init_node)) orelse continue;
+            result.setUnion(try self.importTargets(file_index, import_path));
+        }
+
+        try self.per_file[file_index].public_members.put(self.arena.allocator(), member_name, result);
+        return result;
+    }
+
+    const NestedImportCollector = struct {
+        import_targets: *ImportTargets,
+        file_index: usize,
+        result: *FileSet,
+        stop: bool = false,
+
+        pub fn visit(
+            self: *NestedImportCollector,
+            tree: *const std.zig.Ast,
+            node: u32,
+            tag: std.zig.Ast.Node.Tag,
+        ) Error!void {
+            if (!isBuiltinCallTag(tag)) return;
+            const import_path = importPathFromBuiltinCall(tree, node) orelse return;
+            self.result.setUnion(try self.import_targets.importTargets(self.file_index, import_path));
+        }
+    };
+};
 
 pub fn fileUsingnamespaceImportsPath(
     files: []const File,
@@ -115,35 +283,6 @@ pub fn publicUsingnamespaceImportsPath(
     }
 
     return false;
-}
-
-pub fn initNodeImportsPath(
-    tree: *const std.zig.Ast,
-    node: usize,
-    importer_path: []const u8,
-    target_path: []const u8,
-) bool {
-    const tags = tree.nodes.items(.tag);
-    if (node >= tags.len) return false;
-
-    switch (tags[node]) {
-        .builtin_call,
-        .builtin_call_comma,
-        .builtin_call_two,
-        .builtin_call_two_comma,
-        => {
-            const import_path = importPathFromBuiltinCall(tree, node) orelse return false;
-            return importMayResolveToPath(importer_path, import_path, target_path);
-        },
-        else => {
-            var scanner = ImportPathScanner{
-                .importer_path = importer_path,
-                .target_path = target_path,
-            };
-            ast_walk.walk(ImportPathScanner, tree, @intCast(node), &scanner) catch return false;
-            return scanner.found;
-        },
-    }
 }
 
 pub fn importPathFromBuiltinCall(tree: *const std.zig.Ast, node_idx: usize) ?[]const u8 {
@@ -376,96 +515,7 @@ fn publicVarDeclImportsPath(
     }
 }
 
-fn importAliasResolvesToPath(
-    tree: *const std.zig.Ast,
-    importer_path: []const u8,
-    alias_name: []const u8,
-    target_path: []const u8,
-) bool {
-    const tags = tree.nodes.items(.tag);
-
-    for (tags, 0..) |tag, node_index| {
-        if (!isVarDeclTag(tag)) continue;
-        const full = tree.fullVarDecl(@enumFromInt(node_index)) orelse continue;
-        const name_token = full.ast.mut_token + 1;
-        if (name_token >= tree.tokens.len) continue;
-        if (tree.tokenTag(name_token) != .identifier) continue;
-
-        const name = normalizeIdentifier(tree.tokenSlice(name_token));
-        if (!std.mem.eql(u8, name, alias_name)) continue;
-
-        const init_node = full.ast.init_node.unwrap() orelse continue;
-        if (initNodeImportsPath(tree, @intFromEnum(init_node), importer_path, target_path)) return true;
-    }
-
-    return false;
-}
-
-fn filePublicMemberImportsPath(files: []const File, file_index: usize, member_name: []const u8, target_path: []const u8) bool {
-    if (file_index >= files.len) return false;
-    const file = files[file_index];
-    const tags = file.tree.nodes.items(.tag);
-
-    for (file.tree.rootDecls()) |decl_idx| {
-        const idx = @intFromEnum(decl_idx);
-        if (idx >= tags.len) continue;
-        if (!isVarDeclTag(tags[idx])) continue;
-        if (publicVarDeclNamedImportsPath(file.tree, @intCast(idx), file.path, member_name, target_path)) return true;
-    }
-    return false;
-}
-
-fn publicVarDeclNamedImportsPath(
-    tree: *const std.zig.Ast,
-    node_idx: u32,
-    importer_path: []const u8,
-    expected_name: []const u8,
-    target_path: []const u8,
-) bool {
-    const full = tree.fullVarDecl(@enumFromInt(node_idx)) orelse return false;
-    if (!isPubToken(tree, full.visib_token)) return false;
-
-    const name_token = full.ast.mut_token + 1;
-    if (name_token >= tree.tokens.len) return false;
-    if (tree.tokenTag(name_token) != .identifier) return false;
-    const name = normalizeIdentifier(tree.tokenSlice(name_token));
-    if (!std.mem.eql(u8, name, expected_name)) return false;
-
-    const init_node = full.ast.init_node.unwrap() orelse return false;
-    const import_path = importPathFromBuiltinCall(tree, @intFromEnum(init_node)) orelse return false;
-    return importMayResolveToPath(importer_path, import_path, target_path);
-}
-
 fn isPubToken(tree: *const std.zig.Ast, token: ?std.zig.Ast.TokenIndex) bool {
     const tok = token orelse return false;
     return tree.tokenTag(tok) == .keyword_pub;
 }
-
-const ImportPathScanner = struct {
-    importer_path: []const u8,
-    target_path: []const u8,
-    found: bool = false,
-    stop: bool = false,
-
-    pub fn visit(
-        self: *ImportPathScanner,
-        tree: *const std.zig.Ast,
-        node: u32,
-        tag: std.zig.Ast.Node.Tag,
-    ) anyerror!void {
-        switch (tag) {
-            .builtin_call,
-            .builtin_call_comma,
-            .builtin_call_two,
-            .builtin_call_two_comma,
-            => {
-                const import_path = importPathFromBuiltinCall(tree, node) orelse return;
-                if (importMayResolveToPath(self.importer_path, import_path, self.target_path)) {
-                    self.found = true;
-                    self.stop = true;
-                }
-            },
-            else => {},
-        }
-    }
-};
