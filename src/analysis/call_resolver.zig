@@ -426,14 +426,23 @@ pub const ProjectTypeResolver = struct {
         const bindings_by_name = try self.bindingsByName();
         const bindings = bindings_by_name.get(name) orelse return null;
 
-        var end = bindings.len;
-        while (end > 0 and bindings[end - 1].start > reference_start) end -= 1;
-        var index = end;
+        var index = bindingsStartingAtOrBefore(bindings, reference_start);
         while (index > 0) {
             index -= 1;
             if (try self.resolveBindingType(bindings[index])) |resolved| return resolved;
         }
         return null;
+    }
+
+    /// Number of leading `bindings` whose `start` is at most `position`.
+    fn bindingsStartingAtOrBefore(bindings: []const Binding, position: usize) usize {
+        var low: usize = 0;
+        var high: usize = bindings.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (bindings[middle].start <= position) low = middle + 1 else high = middle;
+        }
+        return low;
     }
 
     fn resolveBindingType(self: ProjectTypeResolver, binding: Binding) Error!?ResolvedType {
@@ -1017,4 +1026,20 @@ test "project type resolver picks the nearest earlier binding whose type resolve
     // `early` precedes every binding; `second`'s `u32` does not resolve, so the
     // earlier `*a` parameter applies; bindings after a reference never apply.
     try std.testing.expectEqualSlices(?usize, &.{ null, 1, 1, 2 }, receiver_files.items);
+}
+
+test "nearest-binding search counts bindings that start at or before a position" {
+    const Binding = ProjectTypeCache.Binding;
+    const bindings = [_]Binding{
+        .{ .start = 10, .name_token = 1, .kind = .{ .param_type = 1 } },
+        .{ .start = 20, .name_token = 2, .kind = .{ .param_type = 2 } },
+        .{ .start = 30, .name_token = 3, .kind = .{ .param_type = 3 } },
+    };
+    const count = ProjectTypeResolver.bindingsStartingAtOrBefore;
+    try std.testing.expectEqual(@as(usize, 0), count(&.{}, 50));
+    try std.testing.expectEqual(@as(usize, 0), count(&bindings, 9));
+    try std.testing.expectEqual(@as(usize, 1), count(&bindings, 10));
+    try std.testing.expectEqual(@as(usize, 2), count(&bindings, 29));
+    try std.testing.expectEqual(@as(usize, 3), count(&bindings, 30));
+    try std.testing.expectEqual(@as(usize, 3), count(&bindings, 1000));
 }
