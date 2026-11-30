@@ -20,7 +20,7 @@ fmt:
 
     zig_version="$(zig version)"
     if [ "$zig_version" != "0.15.2" ]; then
-        echo "zig fmt is canonical under Zig 0.15.2; use 'nix develop -c just fmt'" >&2
+        echo "zig fmt is canonical under Zig 0.15.2; use 'nix develop .#zig015 -c just fmt'" >&2
         exit 1
     fi
     zig fmt src
