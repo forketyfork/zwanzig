@@ -150,7 +150,7 @@ zig build run -- test/fixtures/store_violations_engine/fixture_name.zig
 - Tests colocated with implementation in the same file
 - Rules in `src/rules/` directory, one file per rule
 - **ArrayList initialization**: In Zig 0.15.2, use `.empty` to initialize ArrayLists (e.g., `var list: std.ArrayList(T) = .empty;`). The allocator is passed to methods like `append(allocator, item)` and `deinit(allocator)`. Do NOT use the old `.init(allocator)` pattern.
-- **Version-specific std APIs**: std APIs that differ between Zig 0.15.2, 0.16.0 and 0.17.0 (for example `std.zig.Ast.parse`) go through wrappers in `src/compat.zig` (`compat.parseAst`). `just lint` runs `scripts/check-compat-apis.sh`, which rejects direct use of the ones it knows; add a pattern there when you add a wrapper.
+- **Version-specific std APIs**: std APIs that differ between Zig 0.15.2, 0.16.0 and 0.17.1 (for example `std.zig.Ast.parse`) go through wrappers in `src/compat.zig` (`compat.parseAst`). `just lint` runs `scripts/check-compat-apis.sh`, which rejects direct use of the ones it knows; add a pattern there when you add a wrapper.
 
 ## Temporary Files
 
