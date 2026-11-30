@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- zwanzig no longer crashes when locals in different functions are initialized from each other by name, such as `var remaining = bytes;` in one function and `const bytes = remaining;` in another. The crash stopped the whole run, for example on the Zig 0.17.0 standard library's `compress/flate/Compress.zig`. (#167, PR #PRNUM)
 - The project-wide `unused-decl` pass now finishes on large projects. Long field-access chains such as `root.a.b.c` and files with many same-named bindings such as `self` kept it from finishing, for example on the Zig standard library, which now takes a few seconds. The reports do not change. (#152, #157, PR #164)
 - `stack-escape-engine` recognizes an allocator by its declared type (`gpa: std.mem.Allocator`, `arena: Allocator` with `const Allocator = std.mem.Allocator;`), not only by its name. The address of a field of memory it creates, such as `const node = try gpa.create(Node); return &node.base;`, is no longer reported. (#151, PR #163)
 - `return-local-ptr` no longer reports a pointer or slice to a local declared in a `comptime { }` block or as `comptime var`, such as `return &array;` in the standard library's `meta.declList`. Runtime locals are still reported. (#155, PR #156)

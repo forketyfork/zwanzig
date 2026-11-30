@@ -1040,6 +1040,8 @@ Expression type queries handle:
 - **Error values**: Returns error union type
 - **Identifiers**: Looks up declared type (including local error variables)
 
+A local is found by its name in the whole file, not in the scope of the reference. If the initializers lead back to a name that is already being resolved, for example `var remaining = bytes;` in one function and `const bytes = remaining;` in another, that name has no known type.
+
 ### Source type API
 
 The `Source` struct (`src/source.zig`) provides access to type information via lazy-loaded ZirBridge:

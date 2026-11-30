@@ -23,6 +23,14 @@ pub const TypeContext = struct {
     /// This avoids repeated ZIR lookups for the same nodes.
     node_type_cache: std.AutoHashMap(u32, TypeInfo),
 
+    /// Innermost `getLocalVarType` call in progress; its frames live on the call stack.
+    local_resolution: ?*const LocalResolution = null,
+
+    const LocalResolution = struct {
+        name: []const u8,
+        parent: ?*const LocalResolution,
+    };
+
     pub fn init(allocator: std.mem.Allocator, source: *Source) TypeContext {
         return .{
             .allocator = allocator,
@@ -518,6 +526,17 @@ pub const TypeContext = struct {
     /// Resolve a local variable type from its declaration or initializer.
     /// This handles cases like `var pool = MyPool{}` and `const err: anyerror = error.SomeError;`.
     fn getLocalVarType(self: *TypeContext, tree: *const std.zig.Ast, name: []const u8) ?TypeInfo {
+        // Locals are found by name in the whole file, not in the scope of the reference, so
+        // initializers in different functions can lead back to `name` (`var remaining = bytes;`
+        // in one function, `const bytes = remaining;` in another). Such a name has no known type.
+        var frame = self.local_resolution;
+        while (frame) |active| : (frame = active.parent) {
+            if (std.mem.eql(u8, active.name, name)) return null;
+        }
+        const resolution: LocalResolution = .{ .name = name, .parent = self.local_resolution };
+        self.local_resolution = &resolution;
+        defer self.local_resolution = resolution.parent;
+
         const tags = tree.nodes.items(.tag);
         const token_tags = tree.tokens.items(.tag);
         const main_tokens = tree.nodes.items(.main_token);
@@ -977,4 +996,68 @@ test "TypeContext getContainingFunctionReturnType" {
             try std.testing.expectEqual(TypeInfo.TypeKind.error_union, t.kind);
         }
     }
+}
+
+fn expectCycleNamesUnresolved(code: [:0]const u8, names: []const []const u8) !void {
+    const allocator = std.testing.allocator;
+    var source = Source.init(allocator, "test.zig", code);
+    defer source.deinit();
+
+    var ctx = TypeContext.init(allocator, &source);
+    defer ctx.deinit();
+
+    const tree = try source.ast();
+    const tags = tree.nodes.items(.tag);
+    const main_tokens = tree.nodes.items(.main_token);
+
+    var checked: usize = 0;
+    for (tags, 0..) |tag, i| {
+        if (tag != .identifier) continue;
+        const name = tree.tokenSlice(main_tokens[i]);
+        for (names) |cycle_name| {
+            if (!std.mem.eql(u8, name, cycle_name)) continue;
+            try std.testing.expectEqual(@as(?TypeInfo, null), ctx.getExpressionType(@intCast(i)));
+            checked += 1;
+        }
+    }
+    try std.testing.expect(checked >= names.len);
+}
+
+test "TypeContext resolves locals whose initializers lead back to the same name" {
+    try expectCycleNamesUnresolved(
+        \\fn first(bytes: []const u8) usize {
+        \\    var remaining = bytes;
+        \\    remaining = remaining[1..];
+        \\    return remaining.len;
+        \\}
+        \\fn second(buffer: []u8) *u8 {
+        \\    const remaining = buffer;
+        \\    const bytes = remaining;
+        \\    return &bytes[0];
+        \\}
+    , &.{ "bytes", "remaining" });
+
+    try expectCycleNamesUnresolved(
+        \\fn third(c: []u8) *u8 {
+        \\    const a = c;
+        \\    return &a[0];
+        \\}
+        \\fn fourth(a: []u8) *u8 {
+        \\    const b = a;
+        \\    const c = b;
+        \\    return &c[0];
+        \\}
+    , &.{ "a", "b", "c" });
+
+    try expectCycleNamesUnresolved(
+        \\const Pair = struct { left: []u8, right: []u8 };
+        \\fn fifth(pair: Pair) *u8 {
+        \\    const x = pair.left;
+        \\    return &x[0];
+        \\}
+        \\fn sixth(x: Pair) *u8 {
+        \\    const pair = x.right;
+        \\    return &pair[0];
+        \\}
+    , &.{ "pair", "x" });
 }
