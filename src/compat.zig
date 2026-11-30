@@ -43,13 +43,6 @@ pub const io = if (builtin.zig_version.minor >= 16)
 else
     @import("compat/zig_0_15/io.zig");
 
-pub const zir = switch (builtin.zig_version.minor) {
-    15 => @import("compat/zig_0_15/zir.zig"),
-    16 => @import("compat/zig_0_16/zir.zig"),
-    17 => @import("compat/zig_0_17/zir.zig"),
-    else => unreachable,
-};
-
 pub fn parseAst(allocator: std.mem.Allocator, source: [:0]const u8) std.mem.Allocator.Error!std.zig.Ast {
     if (builtin.zig_version.minor >= 17) {
         return std.zig.Ast.parse(allocator, source, .{ .mode = .zig });
