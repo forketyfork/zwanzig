@@ -8,24 +8,57 @@ pub const DeferBody = struct {
     body: []const std.zig.Zir.Inst.Index,
 };
 
-pub fn structDeclHasBackingInt(small: std.zig.Zir.Inst.StructDecl.Small) bool {
-    return small.has_backing_int_type;
-}
+/// One body of a container type declaration, with the node its instructions'
+/// `src_node` offsets are relative to.
+pub const TypeDeclBody = struct {
+    baseline: std.zig.Ast.Node.Index,
+    body: []const std.zig.Zir.Inst.Index,
+};
 
-pub fn unionDeclHasTagType(small: std.zig.Zir.Inst.UnionDecl.Small) bool {
-    return small.kind.hasArgType();
-}
-
-pub fn unionDeclHasArgTypeBody(small: std.zig.Zir.Inst.UnionDecl.Small) bool {
-    return small.kind.hasArgType();
-}
-
-pub fn enumDeclHasTagType(small: std.zig.Zir.Inst.EnumDecl.Small) bool {
-    return small.has_tag_type;
-}
-
-pub fn enumDeclHasBodyLen(small: std.zig.Zir.Inst.EnumDecl.Small) bool {
-    return small.has_tag_type;
+/// Appends the backing/tag type body and every field body of a `struct_decl`,
+/// `union_decl` or `enum_decl`. Other extended instructions have no bodies.
+/// AstGen emits the backing/tag type body while its baseline is still the
+/// container's own node, and moves the baseline to `fields_baseline_src_node`
+/// (the first field) only for the field bodies; `arg_baseline_src_node` is not
+/// the baseline of the backing/tag type body.
+pub fn appendTypeDeclBodies(
+    allocator: std.mem.Allocator,
+    zir: std.zig.Zir,
+    type_inst: std.zig.Zir.Inst.Index,
+    bodies: *std.ArrayList(TypeDeclBody),
+) !void {
+    const extended = zir.instructions.items(.data)[@intFromEnum(type_inst)].extended;
+    switch (extended.opcode) {
+        .struct_decl => {
+            const decl = zir.getStructDecl(type_inst);
+            if (decl.backing_int_type_body) |body| try bodies.append(allocator, .{ .baseline = decl.src_node, .body = body });
+            var fields = decl.iterateFields();
+            while (fields.next()) |field| {
+                for ([_]?[]const std.zig.Zir.Inst.Index{ field.type_body, field.align_body, field.default_body }) |maybe_body| {
+                    if (maybe_body) |body| try bodies.append(allocator, .{ .baseline = decl.fields_baseline_src_node, .body = body });
+                }
+            }
+        },
+        .union_decl => {
+            const decl = zir.getUnionDecl(type_inst);
+            if (decl.arg_type_body) |body| try bodies.append(allocator, .{ .baseline = decl.src_node, .body = body });
+            var fields = decl.iterateFields();
+            while (fields.next()) |field| {
+                for ([_]?[]const std.zig.Zir.Inst.Index{ field.type_body, field.align_body, field.value_body }) |maybe_body| {
+                    if (maybe_body) |body| try bodies.append(allocator, .{ .baseline = decl.fields_baseline_src_node, .body = body });
+                }
+            }
+        },
+        .enum_decl => {
+            const decl = zir.getEnumDecl(type_inst);
+            if (decl.tag_type_body) |body| try bodies.append(allocator, .{ .baseline = decl.src_node, .body = body });
+            var fields = decl.iterateFields();
+            while (fields.next()) |field| {
+                if (field.value_body) |body| try bodies.append(allocator, .{ .baseline = decl.fields_baseline_src_node, .body = body });
+            }
+        },
+        else => {},
+    }
 }
 
 pub fn isCImportTag(_: std.zig.Zir.Inst.Tag) bool {
@@ -34,19 +67,6 @@ pub fn isCImportTag(_: std.zig.Zir.Inst.Tag) bool {
 
 pub fn deferErrCodeBody(_: std.zig.Zir, _: std.zig.Zir.Inst.Tag, _: std.zig.Zir.Inst.Data) ?DeferBody {
     return null;
-}
-
-test "enum body length follows tag type" {
-    const small: std.zig.Zir.Inst.EnumDecl.Small = .{
-        .has_captures_len = false,
-        .has_decls_len = false,
-        .has_fields_len = false,
-        .name_strategy = .parent,
-        .has_tag_type = true,
-        .nonexhaustive = false,
-        .any_field_values = false,
-    };
-    try std.testing.expect(enumDeclHasBodyLen(small));
 }
 
 pub fn appendDecls(
