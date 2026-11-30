@@ -781,6 +781,7 @@ Notes:
 - Approximations: all elements of an array share one origin per field, so a write to `hs[0].ptr` is seen when `hs[1].ptr` is read, and does not replace what other writes stored. Field chains deeper than four fields share the origin of their four-field prefix. Writes through a second pointer to the same struct, such as `const p = &h; p.view = ...;`, are not seen through `h`. A union whose type is not declared in the same file is tracked like a struct, with one origin per field.
 - Taking an address through a local pointer or slice (`&item.field`, `&items[i]`) or a heap-backed local does not report the local itself; the address of a slice's own `len` or `ptr` does.
 - Escapes are judged once the origins have converged, not while they are still being propagated.
+- `&T.decl`, where `T` holds a type, is the address of a container-level declaration and is not an escape. `T` counts as a type when the language says so: a `type` parameter, a constant declared `: type`, or a constant initialized with a type literal, a TitleCase builtin (`@TypeOf`, `@FieldType`, ...), a type-valued field of `@typeInfo(...)` (also unwrapped, as in `return_type.?`), another such constant (a file-scope one resolves when the file declares its name once), or an `if`/`switch` whose branches are all types or `@compileError`. Names are not used: `const Interface = Holder{ ... };` holds a value, so `&Interface.guid` is still reported. A constant whose initializer is none of these, such as a call to a function returning `type`, is treated as a value.
 
 ### slice-bounds-engine
 
