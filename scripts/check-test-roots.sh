@@ -13,7 +13,7 @@ list="src/test_modules.zig"
 roots=(src/main.zig src/main_0_16.zig)
 
 for root in "${roots[@]}"; do
-    if ! grep -qF '@import("test_modules.zig")' "$root"; then
+    if ! grep -qE '^[[:space:]]*_ = @import\("test_modules\.zig"\);' "$root"; then
         echo "$root does not import test_modules.zig" >&2
         exit 1
     fi
@@ -28,7 +28,8 @@ while IFS= read -r file; do
         continue
     fi
     relative="${file#src/}"
-    if ! grep -qF "@import(\"$relative\")" "$list"; then
+    pattern="^[[:space:]]*_ = @import\\(\"${relative//./\\.}\"\\);"
+    if ! grep -qE "$pattern" "$list"; then
         echo "$file has test blocks but is not imported by $list" >&2
         status=1
     fi
