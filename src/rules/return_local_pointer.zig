@@ -93,12 +93,21 @@ pub const ReturnLocalPointerRule = struct {
 
         try collectNodesByTagSkippingNestedFns(allocator, tree, body_node, .@"return", &return_nodes);
 
+        var comptime_scopes: std.ArrayList(u32) = .empty;
+        defer comptime_scopes.deinit(allocator);
+
+        try collectNodesByTagSkippingNestedFns(allocator, tree, body_node, .@"comptime", &comptime_scopes);
+
         // For each return statement, check if it returns something derived from a local array
         for (return_nodes.items) |ret_node| {
             const ret_expr = datas[ret_node].opt_node.unwrap() orelse continue;
             const ret_expr_idx = @intFromEnum(ret_expr);
 
             for (local_arrays.items) |local_info| {
+                // Memory declared in a comptime block lives in comptime-managed storage, not in
+                // the function's stack frame, so a pointer to it stays valid after the return.
+                if (declaredInEnclosingComptimeScope(tree, comptime_scopes.items, local_info.decl_token, main_tokens[ret_node])) continue;
+
                 if (try checkReturnDerivedFromLocal(
                     tree,
                     tags,
@@ -136,6 +145,7 @@ pub const ReturnLocalPointerRule = struct {
     const LocalArrayInfo = struct {
         node: u32,
         name: []const u8,
+        decl_token: Ast.TokenIndex,
     };
 
     const LocalValueInfo = struct {
@@ -255,6 +265,9 @@ pub const ReturnLocalPointerRule = struct {
             if (mut_token >= token_tags.len) continue;
             if (token_tags[mut_token] != .keyword_var) continue;
 
+            // `comptime var` storage is comptime-managed too: it never lives in the stack frame.
+            if (full.comptime_token != null) continue;
+
             // Get the variable name
             const name_token = mut_token + 1;
             if (name_token >= token_tags.len or token_tags[name_token] != .identifier) continue;
@@ -274,9 +287,27 @@ pub const ReturnLocalPointerRule = struct {
             }
 
             if (is_array) {
-                try out.append(allocator, .{ .node = var_node, .name = name });
+                try out.append(allocator, .{ .node = var_node, .name = name, .decl_token = mut_token });
             }
         }
+    }
+
+    /// True when `decl_token` and `use_token` both sit inside one `comptime` node of the function.
+    /// Requiring the use to be inside the same scope keeps a runtime local that merely shares
+    /// the name with a comptime-block local reportable.
+    fn declaredInEnclosingComptimeScope(
+        tree: *const Ast,
+        comptime_scopes: []const u32,
+        decl_token: Ast.TokenIndex,
+        use_token: Ast.TokenIndex,
+    ) bool {
+        for (comptime_scopes) |scope_node| {
+            const scope: Ast.Node.Index = @enumFromInt(scope_node);
+            const first = tree.firstToken(scope);
+            const last = tree.lastToken(scope);
+            if (decl_token >= first and decl_token <= last and use_token >= first and use_token <= last) return true;
+        }
+        return false;
     }
 
     fn collectLocalInits(
@@ -707,4 +738,51 @@ test "ignores non-pointer return type" {
     try ReturnLocalPointerRule.rule.check(&src, allocator, &diagnostics);
 
     try std.testing.expectEqual(0, diagnostics.items.len);
+}
+
+test "allows address of local declared in a comptime block" {
+    const allocator = std.testing.allocator;
+
+    const source_text =
+        \\fn sequence(comptime n: usize) *const [n]u8 {
+        \\    comptime {
+        \\        var array: [n]u8 = undefined;
+        \\        return &array;
+        \\    }
+        \\}
+    ;
+
+    var src = Source.initForTest("test.zig", source_text);
+    var diagnostics: std.ArrayList(Diagnostic) = .empty;
+    defer diagnostics.deinit(allocator);
+    defer for (diagnostics.items) |d| d.deinit(allocator);
+
+    try ReturnLocalPointerRule.rule.check(&src, allocator, &diagnostics);
+
+    try std.testing.expectEqual(0, diagnostics.items.len);
+}
+
+test "reports runtime local that shares a name with a comptime block local" {
+    const allocator = std.testing.allocator;
+
+    const source_text =
+        \\fn mixed(comptime n: usize) *const [n]u8 {
+        \\    comptime {
+        \\        var buf: [n]u8 = undefined;
+        \\        if (n == 0) return &buf;
+        \\    }
+        \\    var buf: [n]u8 = undefined;
+        \\    return &buf;
+        \\}
+    ;
+
+    var src = Source.initForTest("test.zig", source_text);
+    var diagnostics: std.ArrayList(Diagnostic) = .empty;
+    defer diagnostics.deinit(allocator);
+    defer for (diagnostics.items) |d| d.deinit(allocator);
+
+    try ReturnLocalPointerRule.rule.check(&src, allocator, &diagnostics);
+
+    try std.testing.expectEqual(1, diagnostics.items.len);
+    try std.testing.expectEqual(7, diagnostics.items[0].line);
 }

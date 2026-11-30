@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `return-local-ptr` no longer reports a pointer or slice to a local declared in a `comptime { }` block or as `comptime var`, such as `return &array;` in the standard library's `meta.declList`. Runtime locals are still reported. (#155)
 - `identifier-style` follows the Zig style guide for type-valued names: functions returning `type`, parameters of type `type` (with or without `comptime`), and constants holding a type (`@FieldType`, `@typeInfo(T).pointer.child`, a `switch` over `@typeInfo`, a `: type` annotation) must be PascalCase. A function that returns a namespace may stay camelCase. A PascalCase constant whose initializer may hold a type (for example `@import(...)` or a labeled block) is no longer reported. (#146, PR #149)
 - `zwanzig --version` now reports zwanzig's own version when zwanzig is built as a dependency of another project, instead of the root project's version. (#137, PR #147)
 - `stack-escape-engine` now tracks origins per struct field. Reading a field that holds caller memory from a struct that also holds a stack slice is no longer reported, and assigning a field (`h.local = input;`) replaces the field's old origin. Assigning a stack slice or pointer to a field (`h.safe = buf[0..];`) of a local struct, of an array element or through a pointer is now reported when the field or the struct is returned or captured, and so is the address of a field or array element in a nested local struct (`&h.inner.count`). (#140, PR #141)
