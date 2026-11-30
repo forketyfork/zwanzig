@@ -1,6 +1,8 @@
 const Pair = struct { a: i8, b: i8 };
 const Wrap = struct { p: *const Pair };
 
+var counter: i8 = 0;
+
 fn runtimeField(n: i8) *const Pair {
     return &Pair{ .a = n, .b = 2 };
 }
@@ -23,8 +25,13 @@ fn fieldFromRuntimeConst(n: i8) *const Pair {
     return &.{ .a = k, .b = 2 };
 }
 
-// EXPECT: line=5 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=9 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=13 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=18 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=23 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+fn globalVarRead() *const Pair {
+    return &.{ .a = counter, .b = 2 };
+}
+
+// EXPECT: line=7 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=11 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=15 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=20 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=25 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=29 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value

@@ -2914,8 +2914,9 @@ pub const StackEscapeEngineChecker = struct {
         return true;
     }
 
-    /// True unless a field value of the struct literal names a runtime local: a parameter or capture that
-    /// is not comptime, a `var`, or a `const` whose value is not known from its literal syntax.
+    /// True unless a field value of the struct literal names a runtime value: a parameter or capture
+    /// that is not comptime, a `var` (global or local) that is read, or a `const` whose value is not
+    /// known from its literal syntax. Operands of `@TypeOf` are not evaluated and do not count.
     /// The values of a literal like `&.{ .alloc = alloc, .free = free }` are usually functions
     /// and constants that this analysis cannot classify, so a field value that is not provably
     /// runtime does not make the literal stack-backed.
@@ -2929,27 +2930,64 @@ pub const StackEscapeEngineChecker = struct {
         return true;
     }
 
-    fn mentionsRuntimeLocal(ctx: *AnalysisContext, expr_node: u32) bool {
-        const Finder = struct {
-            ctx: *AnalysisContext,
-            found: bool = false,
-            stop: bool = false,
+    const RuntimeLocalFinder = struct {
+        ctx: *AnalysisContext,
+        /// Operand of the `&` being walked: the address of a global names static memory, whereas
+        /// reading a mutable global yields a runtime value.
+        address_operand: u32 = 0,
+        found: bool = false,
+        stop: bool = false,
 
-            pub fn visit(self: *@This(), _: *const std.zig.Ast, node: u32, tag: std.zig.Ast.Node.Tag) error{}!void {
-                if (tag != .identifier) return;
-                if (self.ctx.resolver.resolve(node) == null) return;
-                if (self.ctx.resolver.resolveDeclInfo(node)) |decl_info| {
-                    if (decl_info.is_top_level) return;
-                }
-                if (isComptimeIdentifier(self.ctx, node) or isLiteralConstLocal(self.ctx, node)) return;
-                if (isTypeValued(self.ctx, node, max_type_depth)) return;
-                self.found = true;
-                self.stop = true;
+        fn scan(self: *@This(), node: u32) void {
+            if (self.found or node == 0) return;
+            const tree = self.ctx.tree;
+            const tags = tree.nodes.items(.tag);
+            if (node >= tags.len) return;
+
+            switch (tags[node]) {
+                .identifier => {
+                    if (self.namesRuntimeValue(node)) self.found = true;
+                    return;
+                },
+                .address_of => self.address_operand = @intFromEnum(tree.nodes.items(.data)[node].node),
+                .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                    // `@TypeOf` does not evaluate its operands.
+                    const name = type_exprs.builtinCallName(tree, node) orelse "";
+                    if (std.mem.eql(u8, name, "@TypeOf")) return;
+                },
+                else => {},
             }
-        };
 
-        var finder = Finder{ .ctx = ctx };
-        ast_walk.walk(Finder, ctx.tree, expr_node, &finder) catch unreachable;
+            const child = struct {
+                fn visitChild(_: *const std.zig.Ast, child_node: u32, finder: *RuntimeLocalFinder) error{}!void {
+                    finder.scan(child_node);
+                }
+            };
+            ast_walk.walkChildren(RuntimeLocalFinder, tree, node, self, child.visitChild) catch unreachable;
+        }
+
+        fn namesRuntimeValue(self: *@This(), ident_node: u32) bool {
+            const ctx = self.ctx;
+            if (ctx.resolver.resolve(ident_node) == null) return false;
+            if (isComptimeIdentifier(ctx, ident_node) or isLiteralConstLocal(ctx, ident_node)) return false;
+            if (isTypeValued(ctx, ident_node, max_type_depth)) return false;
+
+            const decl_info = ctx.resolver.resolveDeclInfo(ident_node) orelse return true;
+            if (decl_info.is_top_level) {
+                if (ident_node == self.address_operand) return false;
+                const full = ctx.tree.fullVarDecl(@enumFromInt(decl_info.decl_node)) orelse return false;
+                return ctx.tree.tokenTag(full.ast.mut_token) == .keyword_var;
+            }
+            if (ctx.tree.fullVarDecl(@enumFromInt(decl_info.decl_node))) |full| {
+                if (full.comptime_token != null) return false;
+            }
+            return true;
+        }
+    };
+
+    fn mentionsRuntimeLocal(ctx: *AnalysisContext, expr_node: u32) bool {
+        var finder = RuntimeLocalFinder{ .ctx = ctx };
+        finder.scan(expr_node);
         return finder.found;
     }
 
