@@ -1,5 +1,6 @@
 const std = @import("std");
 const AbstractValue = @import("../value.zig").AbstractValue;
+const type_exprs = @import("../../analysis/type_exprs.zig");
 
 pub fn mixin(comptime _Engine: type) type {
     return struct {
@@ -45,7 +46,7 @@ pub fn mixin(comptime _Engine: type) type {
                     };
                 },
                 .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
-                    const builtin_name = builtinCallName(tree, tags, token_tags, node) orelse return null;
+                    const builtin_name = type_exprs.builtinCallName(tree, node) orelse return null;
                     if (!std.mem.eql(u8, builtin_name, "@as")) return null;
                     var params_buf: [2]std.zig.Ast.Node.Index = undefined;
                     const params = tree.builtinCallParams(&params_buf, @enumFromInt(node)) orelse return null;
@@ -122,7 +123,6 @@ pub fn mixin(comptime _Engine: type) type {
             const tree = src.ast() catch return false;
             const tags = tree.nodes.items(.tag);
             const datas = tree.nodes.items(.data);
-            const token_tags = tree.tokens.items(.tag);
 
             if (node >= tags.len) return false;
 
@@ -141,7 +141,7 @@ pub fn mixin(comptime _Engine: type) type {
                     break :blk isNonNullLiteral(self, @intFromEnum(data[0]));
                 },
                 .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => blk: {
-                    const builtin_name = builtinCallName(tree, tags, token_tags, node) orelse break :blk false;
+                    const builtin_name = type_exprs.builtinCallName(tree, node) orelse break :blk false;
                     if (!std.mem.eql(u8, builtin_name, "@as")) break :blk false;
                     var buf: [2]std.zig.Ast.Node.Index = undefined;
                     const params = tree.builtinCallParams(&buf, @enumFromInt(node)) orelse break :blk false;
@@ -150,23 +150,6 @@ pub fn mixin(comptime _Engine: type) type {
                 },
                 else => false,
             };
-        }
-
-        pub fn builtinCallName(
-            tree: *const std.zig.Ast,
-            tags: []const std.zig.Ast.Node.Tag,
-            token_tags: []const std.zig.Token.Tag,
-            node_idx: u32,
-        ) ?[]const u8 {
-            switch (tags[node_idx]) {
-                .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {},
-                else => return null,
-            }
-
-            const builtin_token = tree.nodes.items(.main_token)[node_idx];
-            if (builtin_token >= token_tags.len) return null;
-            if (token_tags[builtin_token] != .builtin) return null;
-            return tree.tokenSlice(builtin_token);
         }
     };
 }
