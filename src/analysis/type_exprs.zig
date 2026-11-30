@@ -104,7 +104,7 @@ pub fn isTypeInfoBaseExpr(tree: *const Ast, node: usize) bool {
             const base, const field_token = datas[node].node_and_token;
             // Past a type-valued field (`@typeInfo(T).pointer.child`), members are looked up on
             // that type, not on reflection metadata.
-            if (isTypeInfoTypeFieldToken(tree, field_token)) return false;
+            if (isTypeValuedField(tree, @intFromEnum(base), field_token)) return false;
             return isTypeInfoBaseExpr(tree, @intFromEnum(base));
         },
         .array_access => return isTypeInfoBaseExpr(tree, @intFromEnum(datas[node].node_and_node[0])),
@@ -119,7 +119,7 @@ pub fn isTypeInfoDerivedExpr(tree: *const Ast, node: usize) bool {
     switch (tree.nodes.items(.tag)[node]) {
         .field_access => {
             const base, const field_token = datas[node].node_and_token;
-            return isTypeInfoTypeFieldToken(tree, field_token) and isTypeInfoBaseExpr(tree, @intFromEnum(base));
+            return isTypeValuedField(tree, @intFromEnum(base), field_token) and isTypeInfoBaseExpr(tree, @intFromEnum(base));
         },
         .unwrap_optional, .grouped_expression => return isTypeInfoDerivedExpr(tree, @intFromEnum(datas[node].node_and_token[0])),
         else => return false,
@@ -147,6 +147,21 @@ pub fn isTypeInfoPayloadField(tree: *const Ast, payload_token: ?Ast.TokenIndex, 
     return std.mem.eql(u8, tree.tokenSlice(base_token), tree.tokenSlice(payload));
 }
 
+/// `field_token` names a type-valued field of the metadata `base`. Directly on `@typeInfo(T)`, a
+/// name is a tag of `std.builtin.Type` instead: `@typeInfo(E).error_set` is the list of errors,
+/// and `@typeInfo(T).type` is void.
+fn isTypeValuedField(tree: *const Ast, base: usize, field_token: Ast.TokenIndex) bool {
+    return isTypeInfoTypeFieldToken(tree, field_token) and !isTypeInfoCall(tree, base);
+}
+
+fn isTypeInfoCall(tree: *const Ast, node: usize) bool {
+    if (tree.nodes.items(.tag)[node] == .grouped_expression) {
+        return isTypeInfoCall(tree, @intFromEnum(tree.nodes.items(.data)[node].node_and_token[0]));
+    }
+    const name = builtinCallName(tree, node) orelse return false;
+    return std.mem.eql(u8, name, "@typeInfo");
+}
+
 fn isTypeInfoTypeFieldToken(tree: *const Ast, token: Ast.TokenIndex) bool {
     return tree.tokens.items(.tag)[token] == .identifier and isTypeInfoTypeField(tree.tokenSlice(token));
 }
@@ -160,7 +175,7 @@ fn initNode(tree: *const Ast) usize {
     return @intFromEnum(tree.fullVarDecl(decl).?.ast.init_node.unwrap().?);
 }
 
-test "a type-valued field of reflection metadata is derived from @typeInfo" {
+test "a type-valued field of reflection metadata is derived from @typeInfo, a tag of it is not" {
     const cases = [_]struct { source: []const u8, derived: bool }{
         .{ .source = "@typeInfo(T).pointer.child", .derived = true },
         .{ .source = "@typeInfo(T).@\"struct\".fields[0].type", .derived = true },
@@ -168,6 +183,11 @@ test "a type-valued field of reflection metadata is derived from @typeInfo" {
         .{ .source = "@typeInfo(T).pointer.child.child", .derived = false },
         .{ .source = "@typeInfo(T).pointer.size", .derived = false },
         .{ .source = "value.child", .derived = false },
+        .{ .source = "@typeInfo(F).@\"fn\".return_type.?", .derived = true },
+        .{ .source = "@typeInfo(T).error_union.error_set", .derived = true },
+        .{ .source = "@typeInfo(E).error_set", .derived = false },
+        .{ .source = "@typeInfo(E).error_set.?", .derived = false },
+        .{ .source = "(@typeInfo(T)).type", .derived = false },
     };
     inline for (cases) |case| {
         var tree = try parseExpr(std.testing.allocator, case.source);

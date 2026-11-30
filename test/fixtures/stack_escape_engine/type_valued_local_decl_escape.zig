@@ -29,7 +29,17 @@ fn varInitializedWithType(comptime P: type) *const Guid {
     return &h.guid;
 }
 
+const default_holder = Holder{ .guid = .{ .a = 3 } };
+
+const DefaultHolder = default_holder;
+
+fn copyOfFileScopeValue() *const Guid {
+    const h = DefaultHolder;
+    return &h.guid;
+}
+
 // EXPECT: line=10 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=15 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=23 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=29 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=38 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value

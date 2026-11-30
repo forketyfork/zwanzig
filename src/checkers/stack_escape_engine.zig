@@ -2182,7 +2182,7 @@ pub const StackEscapeEngineChecker = struct {
                 const name = type_exprs.builtinCallName(tree, expr_node) orelse return false;
                 return type_exprs.isTypeFactoryBuiltin(name);
             },
-            .field_access => return type_exprs.isTypeInfoDerivedExpr(tree, expr_node),
+            .field_access, .unwrap_optional => return type_exprs.isTypeInfoDerivedExpr(tree, expr_node),
             .grouped_expression => return isTypeValued(ctx, @intFromEnum(datas[expr_node].node_and_token[0]), depth - 1),
             .@"comptime" => return isTypeValued(ctx, @intFromEnum(datas[expr_node].node), depth - 1),
             .@"if", .if_simple => {
@@ -2215,24 +2215,29 @@ pub const StackEscapeEngineChecker = struct {
     }
 
     /// A primitive type name, a `type` parameter, or a constant declared as `type` or
-    /// initialized with a type.
+    /// initialized with a type. A name used outside the function, such as in the initializer of
+    /// a file-scope alias, resolves only when the file declares that name once.
     fn isTypeIdentifier(ctx: *AnalysisContext, ident_node: u32, depth: u32) bool {
         const tree = ctx.tree;
-        const token = tree.nodes.items(.main_token)[ident_node];
-        const name = tree.tokenSlice(token);
-        if (ctx.resolver.resolveDeclNode(ident_node)) |decl_node| {
-            const full = tree.fullVarDecl(@enumFromInt(decl_node)) orelse return false;
-            if (full.ast.type_node.unwrap()) |type_node| return isTypeKeyword(tree, @intFromEnum(type_node));
-            const is_comptime_known = tree.tokens.items(.tag)[full.ast.mut_token] == .keyword_const or full.comptime_token != null;
-            if (!is_comptime_known) return false;
-            const init_node = full.ast.init_node.unwrap() orelse return false;
-            return isTypeValued(ctx, @intFromEnum(init_node), depth - 1);
-        }
+        const name = tree.tokenSlice(tree.nodes.items(.main_token)[ident_node]);
+        if (ctx.resolver.resolveDeclNode(ident_node)) |decl_node| return isTypeDecl(ctx, decl_node, depth);
         if (ctx.resolver.resolve(ident_node)) |var_id| {
             const type_node = ctx.param_types.get(var_id) orelse return false;
             return isTypeKeyword(tree, type_node);
         }
-        return std.zig.primitives.isPrimitive(name) and !isPrimitiveValue(name);
+        if (std.zig.primitives.isPrimitive(name)) return !isPrimitiveValue(name);
+        const decl_node = ctx.unique_root_decls.get(name) orelse return false;
+        return isTypeDecl(ctx, decl_node, depth);
+    }
+
+    fn isTypeDecl(ctx: *AnalysisContext, decl_node: u32, depth: u32) bool {
+        const tree = ctx.tree;
+        const full = tree.fullVarDecl(@enumFromInt(decl_node)) orelse return false;
+        if (full.ast.type_node.unwrap()) |type_node| return isTypeKeyword(tree, @intFromEnum(type_node));
+        const is_comptime_known = tree.tokens.items(.tag)[full.ast.mut_token] == .keyword_const or full.comptime_token != null;
+        if (!is_comptime_known) return false;
+        const init_node = full.ast.init_node.unwrap() orelse return false;
+        return isTypeValued(ctx, @intFromEnum(init_node), depth - 1);
     }
 
     fn isTypeKeyword(tree: *const std.zig.Ast, node: u32) bool {

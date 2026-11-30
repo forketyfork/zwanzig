@@ -54,4 +54,20 @@ fn typeBuiltin(value: Protocol) *const Guid {
     return &Interface.guid;
 }
 
+const Root = struct {
+    pub const guid: Guid = .{ .a = 2 };
+};
+
+const RootAlias = Root;
+
+fn fileScopeAlias() *const Guid {
+    const Interface = RootAlias;
+    return &Interface.guid;
+}
+
+fn unwrappedReturnType() *const Guid {
+    const Interface = @typeInfo(fn () Protocol).@"fn".return_type.?;
+    return &Interface.guid;
+}
+
 // EXPECT: none
