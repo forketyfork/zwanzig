@@ -1,5 +1,6 @@
 const std = @import("std");
 const import_resolver = @import("import_resolver.zig");
+const type_exprs = @import("type_exprs.zig");
 const TypeContext = @import("../type_context.zig").TypeContext;
 const TypeInfo = @import("../zir_bridge.zig").TypeInfo;
 
@@ -154,7 +155,6 @@ pub fn resolveResultLocationType(
 ) ?TypeInfo {
     const tags = tree.nodes.items(.tag);
     const datas = tree.nodes.items(.data);
-    const token_tags = tree.tokens.items(.tag);
 
     var node = expr_node;
     var depth: u32 = 0;
@@ -168,7 +168,7 @@ pub fn resolveResultLocationType(
                 continue;
             },
             .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
-                if (builtinCallName(tree, tags, token_tags, parent)) |name| {
+                if (type_exprs.builtinCallName(tree, parent)) |name| {
                     if (std.mem.eql(u8, name, "@as")) {
                         var buf: [2]std.zig.Ast.Node.Index = undefined;
                         const params = tree.builtinCallParams(&buf, @enumFromInt(parent)) orelse return null;
@@ -871,20 +871,6 @@ fn appendFqnSeparator(buffer: *[256]u8, pos: *usize) bool {
     buffer[pos.*] = '.';
     pos.* += 1;
     return true;
-}
-
-fn builtinCallName(
-    tree: *const std.zig.Ast,
-    tags: []const std.zig.Ast.Node.Tag,
-    token_tags: []const std.zig.Token.Tag,
-    node_idx: u32,
-) ?[]const u8 {
-    if (!import_resolver.isBuiltinCallTag(tags[node_idx])) return null;
-
-    const builtin_token = tree.nodes.items(.main_token)[node_idx];
-    if (builtin_token >= token_tags.len) return null;
-    if (token_tags[builtin_token] != .builtin) return null;
-    return tree.tokenSlice(builtin_token);
 }
 
 fn isUnknownTypeInfo(info: TypeInfo) bool {
