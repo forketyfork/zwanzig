@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The project-wide `unused-decl` pass now finishes on large projects. Long field-access chains such as `root.a.b.c` and files with many same-named bindings such as `self` made it run for hours; the whole Zig standard library now takes a few seconds, with the same reports. (#152, #157, PR #164)
 - `return-local-ptr` no longer reports a pointer or slice to a local declared in a `comptime { }` block or as `comptime var`, such as `return &array;` in the standard library's `meta.declList`. Runtime locals are still reported. (#155, PR #156)
 - zwanzig no longer crashes on a function that contains a sentinel-terminated array type, such as `[3:0]u8`. The crash stopped the whole run, for example on the standard library's `fmt.zig`, `meta.zig` and `zon/parse.zig`. (#148, PR #154)
 - `identifier-style` follows the Zig style guide for type-valued names: functions returning `type`, parameters of type `type` (with or without `comptime`), and constants holding a type (`@FieldType`, `@typeInfo(T).pointer.child`, a `switch` over `@typeInfo`, a `: type` annotation) must be PascalCase. A function that returns a namespace may stay camelCase. A PascalCase constant whose initializer may hold a type (for example `@import(...)` or a labeled block) is no longer reported. (#146, PR #149)
