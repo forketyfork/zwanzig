@@ -969,7 +969,7 @@ pub const StackEscapeEngineChecker = struct {
             },
             .slice, .slice_open, .slice_sentinel => {
                 const slice = tree.fullSlice(@enumFromInt(expr_node)) orelse return Origin.unknown();
-                return originOfExpr(ctx, state, @intFromEnum(slice.ast.sliced), depth);
+                return originOfStorage(ctx, state, @intFromEnum(slice.ast.sliced), depth);
             },
             .array_access => {
                 const pair = datas[expr_node].node_and_node;
@@ -1007,11 +1007,6 @@ pub const StackEscapeEngineChecker = struct {
     }
 
     fn originFromIdentifier(ctx: *AnalysisContext, state: *const OriginState, ident_node: u32) Origin {
-        // Local array values live on the stack even when initialized from comptime literals.
-        if (localArrayOriginToken(ctx, ident_node)) |origin_token| {
-            return .{ .kind = .stack, .token = origin_token };
-        }
-
         if (ctx.resolver.resolve(ident_node)) |var_id| {
             if (state.get(var_id)) |origin| return origin;
         }
@@ -1242,14 +1237,49 @@ pub const StackEscapeEngineChecker = struct {
         return if (has_any) combined else Origin.unknown();
     }
 
+    /// Origin of the pointers a field read yields. Reading an array field copies the array,
+    /// so the field's own storage is not part of the result; see `originOfStorage`.
     fn originFromFieldAccess(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) Origin {
+        const base_node = @intFromEnum(ctx.tree.nodes.items(.data)[expr_node].node_and_token[0]);
+        return originOfExpr(ctx, state, base_node, depth);
+    }
+
+    /// Origin of a pointer or slice formed by borrowing from `expr_node`'s storage, as slicing does.
+    /// An array held directly in a local lives in the stack frame, whereas a pointer or slice
+    /// operand lends the memory it points to.
+    fn originOfStorage(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) Origin {
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        if (expr_node >= tags.len) return Origin.unknown();
+
+        switch (tags[expr_node]) {
+            .identifier => {
+                if (localArrayOriginToken(ctx, expr_node)) |origin_token| {
+                    return .{ .kind = .stack, .token = origin_token };
+                }
+            },
+            .field_access => {
+                if (localArrayFieldOrigin(ctx, expr_node)) |origin| return origin;
+            },
+            .array_access => {
+                return originOfStorage(ctx, state, @intFromEnum(datas[expr_node].node_and_node[0]), depth);
+            },
+            .grouped_expression => {
+                return originOfStorage(ctx, state, @intFromEnum(datas[expr_node].node_and_token[0]), depth);
+            },
+            else => {},
+        }
+        return originOfExpr(ctx, state, expr_node, depth);
+    }
+
+    fn localArrayFieldOrigin(ctx: *AnalysisContext, expr_node: u32) ?Origin {
         const tree = ctx.tree;
         const datas = tree.nodes.items(.data);
         const token_tags = tree.tokens.items(.tag);
         const base_node = @intFromEnum(datas[expr_node].node_and_token[0]);
         const field_token = datas[expr_node].node_and_token[1];
 
-        // Local struct fields storing arrays still live on the stack.
         if (isLocalDecl(ctx, base_node)) {
             if (ctx.type_ctx) |type_ctx| {
                 if (type_ctx.getExpressionType(expr_node)) |info| {
@@ -1266,13 +1296,9 @@ pub const StackEscapeEngineChecker = struct {
         }
 
         if (field_token < token_tags.len and token_tags[field_token] == .identifier) {
-            const field_name = tree.tokenSlice(field_token);
-            if (localStructFieldArrayOrigin(ctx, base_node, field_name)) |origin| {
-                return origin;
-            }
+            return localStructFieldArrayOrigin(ctx, base_node, tree.tokenSlice(field_token));
         }
-
-        return originOfExpr(ctx, state, base_node, depth);
+        return null;
     }
 
     fn resolveHelperReturnParamIndex(ctx: *AnalysisContext, call_info: CallInfo) ?u32 {
@@ -1601,28 +1627,14 @@ pub const StackEscapeEngineChecker = struct {
 
         var buf: [2]std.zig.Ast.Node.Index = undefined;
         const struct_init = tree.fullStructInit(&buf, @enumFromInt(init_idx)) orelse return null;
-        for (struct_init.ast.fields) |field_node| {
-            const field = tree.fullContainerField(field_node) orelse continue;
-            var name_token = field.ast.main_token;
-            if (name_token >= token_tags.len) continue;
-            if (token_tags[name_token] != .identifier) {
-                if (token_tags[name_token] == .period and name_token + 1 < token_tags.len and token_tags[name_token + 1] == .identifier) {
-                    name_token += 1;
-                } else {
-                    continue;
-                }
-            }
-            const name = tree.tokenSlice(name_token);
-            if (!std.mem.eql(u8, name, field_name)) continue;
-
-            if (field.ast.value_expr.unwrap()) |value_expr| {
-                return arrayValueOrigin(ctx, @intFromEnum(value_expr));
-            }
-            if (field.ast.tuple_like) {
-                if (field.ast.type_expr.unwrap()) |value_expr| {
-                    return arrayValueOrigin(ctx, @intFromEnum(value_expr));
-                }
-            }
+        for (struct_init.ast.fields) |value_node| {
+            // A field initializer reads `.name = value`: the name sits two tokens before the value.
+            const first_token = tree.firstToken(value_node);
+            if (first_token < 2) continue;
+            const name_token = first_token - 2;
+            if (token_tags[name_token] != .identifier) continue;
+            if (!std.mem.eql(u8, tree.tokenSlice(name_token), field_name)) continue;
+            return arrayValueOrigin(ctx, @intFromEnum(value_node));
         }
 
         return null;
