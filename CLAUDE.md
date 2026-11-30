@@ -134,7 +134,7 @@ Set log level at build time or use `-Dlog-level=debug` for verbose output showin
 
 ## Testing
 
-Tests are embedded in source files using Zig's `test` blocks. Run individual file tests:
+Tests are embedded in source files using Zig's `test` blocks. A file's tests only run under `zig build test` if the file is listed in `src/test_modules.zig` (checked by `scripts/check-test-roots.sh` in `just lint`). Run individual file tests:
 ```bash
 zig test src/source.zig
 ```
@@ -150,6 +150,7 @@ zig build run -- test/fixtures/store_violations_engine/fixture_name.zig
 - Tests colocated with implementation in the same file
 - Rules in `src/rules/` directory, one file per rule
 - **ArrayList initialization**: In Zig 0.15.2, use `.empty` to initialize ArrayLists (e.g., `var list: std.ArrayList(T) = .empty;`). The allocator is passed to methods like `append(allocator, item)` and `deinit(allocator)`. Do NOT use the old `.init(allocator)` pattern.
+- **Version-specific std APIs**: std APIs that differ between Zig 0.15.2, 0.16.0 and 0.17.0 (for example `std.zig.Ast.parse`) go through wrappers in `src/compat.zig` (`compat.parseAst`). `just lint` runs `scripts/check-compat-apis.sh`, which rejects direct use of the ones it knows; add a pattern there when you add a wrapper.
 
 ## Temporary Files
 

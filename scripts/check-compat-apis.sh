@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Rejects direct use of std APIs that differ between the supported Zig frontends
+# (0.15.2, 0.16.0, 0.17.0). Such code compiles with the local toolchain and only
+# fails in CI on another version; src/compat.zig wraps each of these APIs.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+# pattern|replacement in src/compat.zig
+checks=(
+    'Ast\.parse\(|compat.parseAst'
+    '\.array_mult\b|compat.isArrayMultTag'
+)
+
+status=0
+for check in "${checks[@]}"; do
+    pattern="${check%%|*}"
+    replacement="${check#*|}"
+    if matches=$(grep -rnE --include='*.zig' "$pattern" src --exclude=compat.zig --exclude-dir=compat); then
+        echo "Use $replacement instead of a version-specific std API:" >&2
+        echo "$matches" >&2
+        status=1
+    fi
+done
+exit "$status"

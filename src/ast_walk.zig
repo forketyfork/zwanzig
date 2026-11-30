@@ -555,15 +555,12 @@ fn fillParentMapInternal(tree: *const Ast, node: u32, parent: u32, parent_map: [
             return;
         },
         .array_type, .array_type_sentinel => {
-            const pair = datas[node].node_and_node;
-            const lhs = @intFromEnum(pair[0]);
-            const rhs = @intFromEnum(pair[1]);
-            if (lhs != 0) {
-                fillParentMapInternal(tree, lhs, node, parent_map);
+            const arr_type = tree.fullArrayType(@enumFromInt(node)) orelse return;
+            fillParentMapInternal(tree, @intFromEnum(arr_type.ast.elem_count), node, parent_map);
+            if (arr_type.ast.sentinel.unwrap()) |sentinel| {
+                fillParentMapInternal(tree, @intFromEnum(sentinel), node, parent_map);
             }
-            if (rhs != 0) {
-                fillParentMapInternal(tree, rhs, node, parent_map);
-            }
+            fillParentMapInternal(tree, @intFromEnum(arr_type.ast.elem_type), node, parent_map);
             return;
         },
         .slice, .slice_open, .slice_sentinel => {
@@ -715,4 +712,36 @@ pub fn isAncestor(ancestor_node: u32, descendant_node: u32, parent_map: []const 
         node = parent;
     }
     return false;
+}
+
+test "fillParentMap records the children of plain and sentinel-terminated array types" {
+    const allocator = std.testing.allocator;
+    const source: [:0]const u8 =
+        \\fn f() void {
+        \\    _ = [3]u16;
+        \\    _ = [4:0]u8;
+        \\}
+    ;
+    var tree = try compat.parseAst(allocator, source);
+    defer tree.deinit(allocator);
+
+    const parent_map = try allocator.alloc(u32, tree.nodes.len);
+    defer allocator.free(parent_map);
+    @memset(parent_map, 0);
+    fillParentMap(&tree, @intFromEnum(tree.rootDecls()[0]), parent_map);
+
+    var checked: usize = 0;
+    for (tree.nodes.items(.tag), 0..) |tag, index| {
+        if (tag != .array_type and tag != .array_type_sentinel) continue;
+        const node: u32 = @intCast(index);
+        const arr_type = tree.fullArrayType(@enumFromInt(node)) orelse return error.TestExpectedArrayType;
+        try std.testing.expectEqual(node, parent_map[@intFromEnum(arr_type.ast.elem_count)]);
+        try std.testing.expectEqual(node, parent_map[@intFromEnum(arr_type.ast.elem_type)]);
+        if (arr_type.ast.sentinel.unwrap()) |sentinel| {
+            try std.testing.expectEqual(node, parent_map[@intFromEnum(sentinel)]);
+            try std.testing.expectEqual(Ast.Node.Tag.array_type_sentinel, tag);
+        }
+        checked += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), checked);
 }
