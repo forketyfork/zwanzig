@@ -53,8 +53,10 @@ jobs:
     name: build (${{ matrix.zig_version }})
     runs-on: ubuntu-latest
     # Zig 0.15.2 is the sole canonical formatter and SARIF producer. `just
-    # lint` checks formatting in that leg; the 0.16.0 leg runs the remaining
-    # lint checks against its embedded frontend.
+    # lint` checks formatting in that leg; the 0.16.0 and 0.17.0 legs run the
+    # remaining lint checks against their embedded frontends. The nix flake
+    # provides 0.15.2 and 0.16.0; 0.17.0 is installed with setup-zig, as in the
+    # release workflow, and only borrows `just` from nix.
     strategy:
       fail-fast: false
       matrix:
@@ -63,6 +65,8 @@ jobs:
             nix_flake: '.#zig015'
           - zig_version: '0.16.0'
             nix_flake: '.'
+          - zig_version: '0.17.0'
+            nix_flake: ''
     env:
       ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/zwanzig/.zig-cache
       ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/zwanzig/.zig-cache/local
@@ -99,11 +103,28 @@ jobs:
           name: forketyfork
           authToken: '${{ secrets.CACHIX_AUTH_TOKEN }}'
 
+      - name: Install Zig
+        if: matrix.nix_flake == ''
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ matrix.zig_version }}
+
       - name: Build, test, lint
+        if: matrix.nix_flake != ''
         run: |
           for i in 1 2 3; do
             nix develop "${{ matrix.nix_flake }}" \
               --accept-flake-config --command just ci && break
+            if [ $i -eq 3 ]; then exit 1; fi
+            sleep 5
+          done
+        working-directory: zwanzig
+
+      - name: Build, test, lint (setup-zig toolchain)
+        if: matrix.nix_flake == ''
+        run: |
+          for i in 1 2 3; do
+            nix shell nixpkgs#just --command just ci && break
             if [ $i -eq 3 ]; then exit 1; fi
             sleep 5
           done
