@@ -11,6 +11,8 @@ const origin: Pair = .{ .a = 1, .b = 2 };
 var counter: i8 = 0;
 var other: i8 = 0;
 
+const limit_ptr = &limit;
+
 fn identity(n: i8) i8 {
     return n;
 }
@@ -116,4 +118,16 @@ fn constantArrayLength() *const [1]usize {
 
 fn emptyArray() *const [0]i8 {
     return &.{};
+}
+
+fn loadThroughConstAddress() *const [1]i8 {
+    return &.{(&limit).*};
+}
+
+fn loadThroughConstPointer() *const [1]i8 {
+    return &.{limit_ptr.*};
+}
+
+fn compileTimeCall() *const [1]i8 {
+    return &.{@call(.compile_time, identity, .{1})};
 }

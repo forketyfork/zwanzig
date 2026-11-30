@@ -2940,7 +2940,7 @@ pub const StackEscapeEngineChecker = struct {
         /// Operand of the `&` being walked: the address of a global names static memory, whereas
         /// reading a mutable global yields a runtime value.
         address_operand: u32 = 0,
-        /// Whether a call, and a builtin that reads memory, counts as a runtime value.
+        /// Whether a call, inline assembly and a builtin that reads machine state count as runtime values.
         calls_are_runtime: bool,
         found: bool = false,
 
@@ -2958,17 +2958,30 @@ pub const StackEscapeEngineChecker = struct {
                 .address_of => self.address_operand = @intFromEnum(tree.nodes.items(.data)[node].node),
                 // Everything under `comptime` is evaluated by the compiler.
                 .@"comptime" => return,
-                .call, .call_comma, .call_one, .call_one_comma => {
+                .call, .call_comma, .call_one, .call_one_comma, .asm_simple, .@"asm" => {
                     if (self.calls_are_runtime) {
                         self.found = true;
                         return;
                     }
                 },
+                // A load from a mutable global is a runtime value although the address is not.
+                .deref => if (pointsToMutableGlobal(self.ctx, @intFromEnum(tree.nodes.items(.data)[node].node), max_type_depth)) {
+                    self.found = true;
+                    return;
+                },
+                .field_access => if (pointsToMutableGlobal(self.ctx, @intFromEnum(tree.nodes.items(.data)[node].node_and_token[0]), max_type_depth)) {
+                    self.found = true;
+                    return;
+                },
+                .array_access => if (pointsToMutableGlobal(self.ctx, @intFromEnum(tree.nodes.items(.data)[node].node_and_node[0]), max_type_depth)) {
+                    self.found = true;
+                    return;
+                },
                 .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
                     // `@TypeOf` does not evaluate its operands.
                     const name = type_exprs.builtinCallName(tree, node) orelse "";
                     if (std.mem.eql(u8, name, "@TypeOf")) return;
-                    if (self.calls_are_runtime and isRuntimeBuiltin(name)) {
+                    if (self.calls_are_runtime and (isRuntimeBuiltin(name) or isRuntimeBuiltinCall(tree, node, name))) {
                         self.found = true;
                         return;
                     }
@@ -3023,6 +3036,63 @@ pub const StackEscapeEngineChecker = struct {
             if (std.mem.eql(u8, name, candidate)) return true;
         }
         return false;
+    }
+
+    /// `@call` runs at run time unless its modifier is `.compile_time`.
+    fn isRuntimeBuiltinCall(tree: *const std.zig.Ast, node: u32, name: []const u8) bool {
+        if (!std.mem.eql(u8, name, "@call")) return false;
+        var buf: [2]std.zig.Ast.Node.Index = undefined;
+        const params = tree.builtinCallParams(&buf, @enumFromInt(node)) orelse return true;
+        if (params.len == 0) return true;
+        const modifier = params[0];
+        if (tree.nodes.items(.tag)[@intFromEnum(modifier)] != .enum_literal) return true;
+        const period_token = tree.firstToken(modifier);
+        if (tree.tokenTag(period_token) != .period) return true;
+        return !std.mem.eql(u8, tree.tokenSlice(period_token + 1), "compile_time");
+    }
+
+    /// True when `expr_node` is a pointer to the storage of a global `var`: `&counter`, or a
+    /// global `const` initialized with one. Reading through such a pointer yields a runtime value.
+    fn pointsToMutableGlobal(ctx: *AnalysisContext, expr_node: u32, depth: u32) bool {
+        if (depth == 0) return false;
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        if (expr_node >= tags.len) return false;
+
+        switch (tags[expr_node]) {
+            .grouped_expression => return pointsToMutableGlobal(ctx, @intFromEnum(datas[expr_node].node_and_token[0]), depth - 1),
+            .address_of => {
+                const root = storageRoot(tree, @intFromEnum(datas[expr_node].node)) orelse return false;
+                return namesGlobalVar(ctx, root);
+            },
+            .identifier => {
+                const full = globalDecl(ctx, expr_node) orelse return false;
+                if (tree.tokenTag(full.ast.mut_token) != .keyword_const) return false;
+                const init_node = full.ast.init_node.unwrap() orelse return false;
+                return pointsToMutableGlobal(ctx, @intFromEnum(init_node), depth - 1);
+            },
+            else => return false,
+        }
+    }
+
+    fn namesGlobalVar(ctx: *AnalysisContext, ident_node: u32) bool {
+        const full = globalDecl(ctx, ident_node) orelse return false;
+        return ctx.tree.tokenTag(full.ast.mut_token) == .keyword_var;
+    }
+
+    /// The declaration of the file-scope variable that `ident_node` names. An identifier in the
+    /// initializer of another declaration is outside the analyzed function and does not resolve,
+    /// so it is looked up by name.
+    fn globalDecl(ctx: *AnalysisContext, ident_node: u32) ?std.zig.Ast.full.VarDecl {
+        const decl_node = if (ctx.resolver.resolve(ident_node) == null)
+            ctx.unique_root_decls.get(ctx.tree.tokenSlice(ctx.tree.nodes.items(.main_token)[ident_node])) orelse return null
+        else blk: {
+            const decl_info = ctx.resolver.resolveDeclInfo(ident_node) orelse return null;
+            if (!decl_info.is_top_level) return null;
+            break :blk decl_info.decl_node;
+        };
+        return ctx.tree.fullVarDecl(@enumFromInt(decl_node));
     }
 
     fn mentionsRuntimeValue(ctx: *AnalysisContext, expr_node: u32, calls_are_runtime: bool) bool {

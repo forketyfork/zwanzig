@@ -1,6 +1,12 @@
 const Pair = struct { a: i8, b: i8 };
 
 var counter: i8 = 0;
+var state: Pair = .{ .a = 1, .b = 2 };
+var items = [_]i8{ 1, 2, 3 };
+
+const counter_ptr = &counter;
+const state_ptr = &state;
+const items_ptr = &items;
 
 fn parse(n: i8) i8 {
     return n + 1;
@@ -88,22 +94,60 @@ fn atomicRead() *const [1]i8 {
 fn addressAsInteger() *const [1]usize {
     return &.{@intFromPtr(&counter)};
 }
-// EXPECT: line=14 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=18 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=22 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=26 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=30 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=34 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=38 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=43 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=47 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+
+fn loadThroughAddress() *const [1]i8 {
+    return &.{(&counter).*};
+}
+
+fn loadThroughGlobalPointer() *const [1]i8 {
+    return &.{counter_ptr.*};
+}
+
+fn fieldThroughGlobalPointer() *const [1]i8 {
+    return &.{state_ptr.a};
+}
+
+fn indexThroughGlobalPointer() *const [1]i8 {
+    return &.{items_ptr[0]};
+}
+
+fn assemblyOutput() *const [1]usize {
+    return &.{asm volatile (""
+        : [result] "=r" (-> usize),
+    )};
+}
+
+fn callByBuiltin() *const [1]i8 {
+    return &.{@call(.auto, parse, .{1})};
+}
+
+fn neverInlinedCall() *const [1]i8 {
+    return &.{@call(.never_inline, parse, .{1})};
+}
+
+// EXPECT: line=20 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=24 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=28 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=32 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=36 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=40 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=44 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=49 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=53 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=57 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=61 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=65 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=69 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=73 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=77 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=81 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=85 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=89 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=59 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=63 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=67 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=71 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=75 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=79 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=83 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=87 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=91 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=95 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=99 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=103 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=107 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=111 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=115 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=121 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=125 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
