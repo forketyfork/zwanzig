@@ -12,6 +12,7 @@ const ids = @import("../ids.zig");
 const VarResolver = @import("../engine/var_resolver.zig").VarResolver;
 const Cfg = @import("../cfg.zig").Cfg;
 const EdgeKind = @import("../cfg.zig").EdgeKind;
+const ast_walk = @import("../ast_walk.zig");
 const call_utils = @import("../analysis/call_utils.zig");
 const allocator_utils = @import("../analysis/allocator_utils.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
@@ -2913,23 +2914,43 @@ pub const StackEscapeEngineChecker = struct {
         return true;
     }
 
+    /// True unless a field value of the struct literal names a runtime local: a parameter or capture that
+    /// is not comptime, a `var`, or a `const` whose value is not known from its literal syntax.
+    /// The values of a literal like `&.{ .alloc = alloc, .free = free }` are usually functions
+    /// and constants that this analysis cannot classify, so a field value that is not provably
+    /// runtime does not make the literal stack-backed.
     fn isComptimeStructLiteral(ctx: *AnalysisContext, struct_node: u32) bool {
         const tree = ctx.tree;
         var buf: [2]std.zig.Ast.Node.Index = undefined;
         const struct_init = tree.fullStructInit(&buf, @enumFromInt(struct_node)) orelse return false;
-        for (struct_init.ast.fields) |field_node| {
-            const field = tree.fullContainerField(field_node) orelse continue;
-            if (field.ast.value_expr.unwrap()) |value_expr| {
-                if (!isComptimeExpr(ctx, @intFromEnum(value_expr))) return false;
-            } else if (field.ast.tuple_like) {
-                if (field.ast.type_expr.unwrap()) |value_expr| {
-                    if (!isComptimeExpr(ctx, @intFromEnum(value_expr))) return false;
-                }
-            } else {
-                return false;
-            }
+        for (struct_init.ast.fields) |field_value| {
+            if (mentionsRuntimeLocal(ctx, @intFromEnum(field_value))) return false;
         }
         return true;
+    }
+
+    fn mentionsRuntimeLocal(ctx: *AnalysisContext, expr_node: u32) bool {
+        const Finder = struct {
+            ctx: *AnalysisContext,
+            found: bool = false,
+            stop: bool = false,
+
+            pub fn visit(self: *@This(), _: *const std.zig.Ast, node: u32, tag: std.zig.Ast.Node.Tag) error{}!void {
+                if (tag != .identifier) return;
+                if (self.ctx.resolver.resolve(node) == null) return;
+                if (self.ctx.resolver.resolveDeclInfo(node)) |decl_info| {
+                    if (decl_info.is_top_level) return;
+                }
+                if (isComptimeIdentifier(self.ctx, node) or isLiteralConstLocal(self.ctx, node)) return;
+                if (isTypeValued(self.ctx, node, max_type_depth)) return;
+                self.found = true;
+                self.stop = true;
+            }
+        };
+
+        var finder = Finder{ .ctx = ctx };
+        ast_walk.walk(Finder, ctx.tree, expr_node, &finder) catch unreachable;
+        return finder.found;
     }
 
     fn isComptimeExpr(ctx: *AnalysisContext, expr_node: u32) bool {
