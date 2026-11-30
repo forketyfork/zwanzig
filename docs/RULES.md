@@ -371,8 +371,8 @@ Enforces the naming conventions of the [Zig style guide](https://ziglang.org/doc
 - Types and other type-valued names: PascalCase. This covers:
   - functions whose return type is `type` (`fn ArrayList(comptime T: type) type`);
   - parameters of type `type`, with or without `comptime` (`T: type`);
-  - constants holding a type, local or container-level (`const Child = @typeInfo(P).pointer.child;`, `const Field = @FieldType(S, "a");`, `const Chosen: type = ...`).
-- Functions: camelCase. A function that directly returns a struct with no fields (a namespace, as `std.log.scoped` does) may also use camelCase.
+  - constants holding a type, local or container-level (`const Child = @typeInfo(P).pointer.child;`, `const Field = @FieldType(S, "a");`, `const Chosen: type = ...`); a C-style `*_t` name is also accepted.
+- Functions: camelCase. A function whose every `return` gives a struct with no fields (a namespace, as `std.log.scoped` does) may also use camelCase.
 - Variables/constants/parameters/payloads: snake_case (lowercase); SCREAMING_SNAKE_CASE only when mirroring established external conventions (e.g., `std.posix.ENOENT`)
 - Namespaces/modules declared as `const` structs may use lowercase (e.g., `std.mem`)
 - Quoted identifiers (e.g., `@"weird-name"`) are exempt from these checks
