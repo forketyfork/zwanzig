@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Source builds and release artifacts now support the Zig 0.17.0 frontend alongside Zig 0.15.2 and Zig 0.16.0.
+- Source builds and release artifacts now support the Zig 0.17.0 frontend alongside Zig 0.15.2 and Zig 0.16.0. (#131)
 
 ### Fixed
 
