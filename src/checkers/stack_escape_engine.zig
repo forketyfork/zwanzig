@@ -2904,12 +2904,17 @@ pub const StackEscapeEngineChecker = struct {
         }
     }
 
+    /// True unless an element of the array literal names a runtime value, as for a struct literal,
+    /// or evaluates a call at run time. Unlike the field values of a struct literal, which are
+    /// usually functions and constants, the elements of an array literal are often calls such as
+    /// `&.{ try parse(), 0 }`, and a call outside `comptime` yields a value the literal must
+    /// hold on the stack.
     fn isComptimeArrayLiteral(ctx: *AnalysisContext, array_node: u32) bool {
         const tree = ctx.tree;
         var buf: [2]std.zig.Ast.Node.Index = undefined;
         const array_init = tree.fullArrayInit(&buf, @enumFromInt(array_node)) orelse return false;
         for (array_init.ast.elements) |elem| {
-            if (!isComptimeExpr(ctx, @intFromEnum(elem))) return false;
+            if (mentionsRuntimeValue(ctx, @intFromEnum(elem), true)) return false;
         }
         return true;
     }
@@ -2925,7 +2930,7 @@ pub const StackEscapeEngineChecker = struct {
         var buf: [2]std.zig.Ast.Node.Index = undefined;
         const struct_init = tree.fullStructInit(&buf, @enumFromInt(struct_node)) orelse return false;
         for (struct_init.ast.fields) |field_value| {
-            if (mentionsRuntimeLocal(ctx, @intFromEnum(field_value))) return false;
+            if (mentionsRuntimeValue(ctx, @intFromEnum(field_value), false)) return false;
         }
         return true;
     }
@@ -2935,8 +2940,9 @@ pub const StackEscapeEngineChecker = struct {
         /// Operand of the `&` being walked: the address of a global names static memory, whereas
         /// reading a mutable global yields a runtime value.
         address_operand: u32 = 0,
+        /// Whether a call, and a builtin that reads memory, counts as a runtime value.
+        calls_are_runtime: bool,
         found: bool = false,
-        stop: bool = false,
 
         fn scan(self: *@This(), node: u32) void {
             if (self.found or node == 0) return;
@@ -2950,10 +2956,22 @@ pub const StackEscapeEngineChecker = struct {
                     return;
                 },
                 .address_of => self.address_operand = @intFromEnum(tree.nodes.items(.data)[node].node),
+                // Everything under `comptime` is evaluated by the compiler.
+                .@"comptime" => return,
+                .call, .call_comma, .call_one, .call_one_comma => {
+                    if (self.calls_are_runtime) {
+                        self.found = true;
+                        return;
+                    }
+                },
                 .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
                     // `@TypeOf` does not evaluate its operands.
                     const name = type_exprs.builtinCallName(tree, node) orelse "";
                     if (std.mem.eql(u8, name, "@TypeOf")) return;
+                    if (self.calls_are_runtime and isRuntimeBuiltin(name)) {
+                        self.found = true;
+                        return;
+                    }
                 },
                 else => {},
             }
@@ -2985,44 +3003,32 @@ pub const StackEscapeEngineChecker = struct {
         }
     };
 
-    fn mentionsRuntimeLocal(ctx: *AnalysisContext, expr_node: u32) bool {
-        var finder = RuntimeLocalFinder{ .ctx = ctx };
-        finder.scan(expr_node);
-        return finder.found;
+    /// Builtins that yield a run-time value even when every operand is known at compile time:
+    /// `@intFromPtr(&global)` waits for the linker, and the others read the machine state.
+    fn isRuntimeBuiltin(name: []const u8) bool {
+        const names = [_][]const u8{
+            "@intFromPtr",
+            "@atomicLoad",
+            "@atomicRmw",
+            "@cmpxchgStrong",
+            "@cmpxchgWeak",
+            "@returnAddress",
+            "@frameAddress",
+            "@errorReturnTrace",
+            "@cVaArg",
+            "@wasmMemorySize",
+            "@wasmMemoryGrow",
+        };
+        for (names) |candidate| {
+            if (std.mem.eql(u8, name, candidate)) return true;
+        }
+        return false;
     }
 
-    fn isComptimeExpr(ctx: *AnalysisContext, expr_node: u32) bool {
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        const datas = tree.nodes.items(.data);
-        if (expr_node >= tags.len) return false;
-
-        switch (tags[expr_node]) {
-            .number_literal,
-            .char_literal,
-            .string_literal,
-            .multiline_string_literal,
-            .enum_literal,
-            .error_value,
-            => return true,
-            .identifier => return isComptimeIdentifier(ctx, expr_node),
-            .grouped_expression, .unwrap_optional => {
-                const child = @intFromEnum(datas[expr_node].node_and_token[0]);
-                return isComptimeExpr(ctx, child);
-            },
-            .@"comptime" => return isComptimeExpr(ctx, @intFromEnum(datas[expr_node].node)),
-            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
-                const name = type_exprs.builtinCallName(tree, expr_node) orelse return false;
-                if (std.mem.eql(u8, name, "@as")) {
-                    var buf: [2]std.zig.Ast.Node.Index = undefined;
-                    const params = tree.builtinCallParams(&buf, @enumFromInt(expr_node)) orelse return false;
-                    if (params.len < 2) return false;
-                    return isComptimeExpr(ctx, @intFromEnum(params[1]));
-                }
-                return false;
-            },
-            else => return false,
-        }
+    fn mentionsRuntimeValue(ctx: *AnalysisContext, expr_node: u32, calls_are_runtime: bool) bool {
+        var finder = RuntimeLocalFinder{ .ctx = ctx, .calls_are_runtime = calls_are_runtime };
+        finder.scan(expr_node);
+        return finder.found;
     }
 
     fn treeMainToken(tree: *const std.zig.Ast, node: u32) u32 {
