@@ -3079,7 +3079,7 @@ pub const StackEscapeEngineChecker = struct {
 
     fn isAllocatorMethodCall(ctx: *AnalysisContext, call_info: CallInfo) bool {
         const base_node = call_info.base_node orelse return false;
-        if (!allocator_utils.isAllocatorExpr(ctx.tree, ctx.type_ctx, base_node)) return false;
+        if (!isAllocator(ctx, base_node)) return false;
 
         return std.mem.eql(u8, call_info.method_name, "alloc") or
             std.mem.eql(u8, call_info.method_name, "allocWithOptions") or
@@ -3095,7 +3095,73 @@ pub const StackEscapeEngineChecker = struct {
     fn isAllocPrintCall(ctx: *AnalysisContext, call_info: CallInfo) bool {
         if (!std.mem.eql(u8, call_info.method_name, "allocPrint")) return false;
         const allocator_arg = call_utils.callParam(ctx.tree, call_info.call_node, 0) orelse return false;
-        return allocator_utils.isAllocatorExpr(ctx.tree, ctx.type_ctx, allocator_arg);
+        return isAllocator(ctx, allocator_arg);
+    }
+
+    /// An allocator by its name or by its declared type: a parameter, field or annotated local of
+    /// type `std.mem.Allocator`, also through a file-scope alias such as
+    /// `const Allocator = std.mem.Allocator;`.
+    fn isAllocator(ctx: *AnalysisContext, expr_node: u32) bool {
+        if (allocator_utils.isAllocatorExpr(ctx.tree, ctx.type_ctx, expr_node)) return true;
+        const type_node = declaredTypeOf(ctx, expr_node, max_type_depth) orelse return false;
+        return isStdAllocatorType(ctx, pointeeOrSelf(ctx, type_node), max_type_depth);
+    }
+
+    fn isStdAllocatorType(ctx: *AnalysisContext, type_node: u32, depth: u32) bool {
+        if (depth == 0) return false;
+        const tree = ctx.tree;
+        switch (tree.nodes.items(.tag)[type_node]) {
+            .identifier => {
+                const init_node = typeAliasInit(ctx, type_node) orelse return false;
+                return isStdAllocatorType(ctx, pointeeOrSelf(ctx, init_node), depth - 1);
+            },
+            .field_access => {
+                const base, const field_token = tree.nodes.items(.data)[type_node].node_and_token;
+                if (!std.mem.eql(u8, tree.tokenSlice(field_token), "Allocator")) return false;
+                return isStdNamespace(ctx, @intFromEnum(base), "mem", depth - 1);
+            },
+            else => return false,
+        }
+    }
+
+    /// `std.<name>`, `@import("std").<name>`, or a file-scope alias of either.
+    fn isStdNamespace(ctx: *AnalysisContext, node: u32, name: []const u8, depth: u32) bool {
+        if (depth == 0) return false;
+        const tree = ctx.tree;
+        switch (tree.nodes.items(.tag)[node]) {
+            .identifier => {
+                const init_node = typeAliasInit(ctx, node) orelse return false;
+                return isStdNamespace(ctx, init_node, name, depth - 1);
+            },
+            .field_access => {
+                const base, const field_token = tree.nodes.items(.data)[node].node_and_token;
+                if (!std.mem.eql(u8, tree.tokenSlice(field_token), name)) return false;
+                return isStdImport(ctx, @intFromEnum(base), depth - 1);
+            },
+            else => return false,
+        }
+    }
+
+    fn isStdImport(ctx: *AnalysisContext, node: u32, depth: u32) bool {
+        if (depth == 0) return false;
+        const tree = ctx.tree;
+        switch (tree.nodes.items(.tag)[node]) {
+            .identifier => {
+                const init_node = typeAliasInit(ctx, node) orelse return false;
+                return isStdImport(ctx, init_node, depth - 1);
+            },
+            .builtin_call_two, .builtin_call_two_comma => {
+                const name = builtinCallName(tree, tree.nodes.items(.tag), node) orelse return false;
+                if (!std.mem.eql(u8, name, "@import")) return false;
+                var buf: [2]std.zig.Ast.Node.Index = undefined;
+                const params = tree.builtinCallParams(&buf, @enumFromInt(node)) orelse return false;
+                if (params.len != 1) return false;
+                const arg = @intFromEnum(params[0]);
+                if (tree.nodes.items(.tag)[arg] != .string_literal) return false;
+                return std.mem.eql(u8, tree.tokenSlice(tree.nodes.items(.main_token)[arg]), "\"std\"");
+            },
+            else => return false,
+        }
     }
 };
 
