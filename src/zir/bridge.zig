@@ -335,25 +335,28 @@ pub const ZirBridge = struct {
         target_index: Ast.Node.Index,
     ) ?u32 {
         const decl = zir.getDeclaration(decl_inst);
-        const target_offset = nodeOffsetFromBase(decl.src_node, target_index) orelse return null;
+        const target: NodeTarget = .{
+            .node = target_index,
+            .offset = nodeOffsetFromBase(decl.src_node, target_index) orelse return null,
+        };
 
         var defers: std.AutoHashMapUnmanaged(u32, void) = .empty;
         defer defers.deinit(allocator);
 
         if (decl.type_body) |body| {
-            if (findZirInstForNodeInBody(allocator, zir, target_offset, body, &defers)) |found| return found;
+            if (findZirInstForNodeInBody(allocator, zir, target, body, &defers)) |found| return found;
         }
         if (decl.align_body) |body| {
-            if (findZirInstForNodeInBody(allocator, zir, target_offset, body, &defers)) |found| return found;
+            if (findZirInstForNodeInBody(allocator, zir, target, body, &defers)) |found| return found;
         }
         if (decl.linksection_body) |body| {
-            if (findZirInstForNodeInBody(allocator, zir, target_offset, body, &defers)) |found| return found;
+            if (findZirInstForNodeInBody(allocator, zir, target, body, &defers)) |found| return found;
         }
         if (decl.addrspace_body) |body| {
-            if (findZirInstForNodeInBody(allocator, zir, target_offset, body, &defers)) |found| return found;
+            if (findZirInstForNodeInBody(allocator, zir, target, body, &defers)) |found| return found;
         }
         if (decl.value_body) |body| {
-            if (findZirInstForNodeInBody(allocator, zir, target_offset, body, &defers)) |found| return found;
+            if (findZirInstForNodeInBody(allocator, zir, target, body, &defers)) |found| return found;
         }
 
         return null;
@@ -362,12 +365,12 @@ pub const ZirBridge = struct {
     fn findZirInstForNodeInBody(
         allocator: std.mem.Allocator,
         zir: Zir,
-        target_offset: Ast.Node.Offset,
+        target: NodeTarget,
         body: []const Zir.Inst.Index,
         defers: *std.AutoHashMapUnmanaged(u32, void),
     ) ?u32 {
         for (body) |inst| {
-            if (findZirInstForNodeInInst(allocator, zir, target_offset, inst, defers)) |found| {
+            if (findZirInstForNodeInInst(allocator, zir, target, inst, defers)) |found| {
                 return found;
             }
         }
@@ -377,7 +380,7 @@ pub const ZirBridge = struct {
     fn findZirInstForNodeInInst(
         allocator: std.mem.Allocator,
         zir: Zir,
-        target_offset: Ast.Node.Offset,
+        target: NodeTarget,
         inst: Zir.Inst.Index,
         defers: *std.AutoHashMapUnmanaged(u32, void),
     ) ?u32 {
@@ -386,7 +389,7 @@ pub const ZirBridge = struct {
         const tag = tags[@intFromEnum(inst)];
         const data = datas[@intFromEnum(inst)];
 
-        if (instMatchesOffset(zir, tag, data, target_offset)) {
+        if (instMatchesOffset(zir, tag, data, target.offset)) {
             return @intFromEnum(inst);
         }
 
@@ -406,12 +409,12 @@ pub const ZirBridge = struct {
                     .disable_intrinsics,
                     => {
                         const src_node: Ast.Node.Offset = @enumFromInt(@as(i32, @bitCast(extended.operand)));
-                        if (src_node == target_offset) return @intFromEnum(inst);
+                        if (src_node == target.offset) return @intFromEnum(inst);
                     },
                     else => {},
                 }
 
-                return findZirInstForNodeInExtended(allocator, zir, target_offset, extended, defers);
+                return findZirInstForNodeInExtended(allocator, zir, target, inst, extended, defers);
             },
 
             .func, .func_inferred => {
@@ -427,12 +430,12 @@ pub const ZirBridge = struct {
                     else => {
                         const ret_body = zir.bodySlice(extra_index, extra.data.ret_ty.body_len);
                         extra_index += ret_body.len;
-                        if (findZirInstForNodeInBody(allocator, zir, target_offset, ret_body, defers)) |found| return found;
+                        if (findZirInstForNodeInBody(allocator, zir, target, ret_body, defers)) |found| return found;
                     },
                 }
 
                 const body = zir.bodySlice(extra_index, extra.data.body_len);
-                return findZirInstForNodeInBody(allocator, zir, target_offset, body, defers);
+                return findZirInstForNodeInBody(allocator, zir, target, body, defers);
             },
             .func_fancy => {
                 const inst_data = data.pl_node;
@@ -446,7 +449,7 @@ pub const ZirBridge = struct {
                     const body_len = zir.extra[extra_index];
                     extra_index += 1;
                     const body = zir.bodySlice(extra_index, body_len);
-                    if (findZirInstForNodeInBody(allocator, zir, target_offset, body, defers)) |found| return found;
+                    if (findZirInstForNodeInBody(allocator, zir, target, body, defers)) |found| return found;
                     extra_index += body.len;
                 } else if (extra.data.bits.has_cc_ref) {
                     extra_index += 1;
@@ -456,7 +459,7 @@ pub const ZirBridge = struct {
                     const body_len = zir.extra[extra_index];
                     extra_index += 1;
                     const body = zir.bodySlice(extra_index, body_len);
-                    if (findZirInstForNodeInBody(allocator, zir, target_offset, body, defers)) |found| return found;
+                    if (findZirInstForNodeInBody(allocator, zir, target, body, defers)) |found| return found;
                     extra_index += body.len;
                 } else if (extra.data.bits.has_ret_ty_ref) {
                     extra_index += 1;
@@ -465,7 +468,7 @@ pub const ZirBridge = struct {
                 extra_index += @intFromBool(extra.data.bits.has_any_noalias);
 
                 const body = zir.bodySlice(extra_index, extra.data.body_len);
-                return findZirInstForNodeInBody(allocator, zir, target_offset, body, defers);
+                return findZirInstForNodeInBody(allocator, zir, target, body, defers);
             },
 
             .block,
@@ -476,39 +479,39 @@ pub const ZirBridge = struct {
                 const inst_data = data.pl_node;
                 const extra = zir.extraData(Zir.Inst.Block, inst_data.payload_index);
                 const body = zir.bodySlice(extra.end, extra.data.body_len);
-                return findZirInstForNodeInBody(allocator, zir, target_offset, body, defers);
+                return findZirInstForNodeInBody(allocator, zir, target, body, defers);
             },
             .block_comptime => {
                 const inst_data = data.pl_node;
                 const extra = zir.extraData(Zir.Inst.BlockComptime, inst_data.payload_index);
                 const body = zir.bodySlice(extra.end, extra.data.body_len);
-                return findZirInstForNodeInBody(allocator, zir, target_offset, body, defers);
+                return findZirInstForNodeInBody(allocator, zir, target, body, defers);
             },
             .condbr, .condbr_inline => {
                 const inst_data = data.pl_node;
                 const extra = zir.extraData(Zir.Inst.CondBr, inst_data.payload_index);
                 const then_body = zir.bodySlice(extra.end, extra.data.then_body_len);
                 const else_body = zir.bodySlice(extra.end + then_body.len, extra.data.else_body_len);
-                if (findZirInstForNodeInBody(allocator, zir, target_offset, then_body, defers)) |found| return found;
-                return findZirInstForNodeInBody(allocator, zir, target_offset, else_body, defers);
+                if (findZirInstForNodeInBody(allocator, zir, target, then_body, defers)) |found| return found;
+                return findZirInstForNodeInBody(allocator, zir, target, else_body, defers);
             },
             .@"try", .try_ptr => {
                 const inst_data = data.pl_node;
                 const extra = zir.extraData(Zir.Inst.Try, inst_data.payload_index);
                 const body = zir.bodySlice(extra.end, extra.data.body_len);
-                return findZirInstForNodeInBody(allocator, zir, target_offset, body, defers);
+                return findZirInstForNodeInBody(allocator, zir, target, body, defers);
             },
             .switch_block, .switch_block_ref => {
-                return findZirInstForNodeInSwitch(allocator, zir, target_offset, inst, defers, .normal);
+                return findZirInstForNodeInSwitch(allocator, zir, target, inst, defers, .normal);
             },
             .switch_block_err_union => {
-                return findZirInstForNodeInSwitch(allocator, zir, target_offset, inst, defers, .err_union);
+                return findZirInstForNodeInSwitch(allocator, zir, target, inst, defers, .err_union);
             },
             .param, .param_comptime => {
                 const inst_data = data.pl_tok;
                 const extra = zir.extraData(Zir.Inst.Param, inst_data.payload_index);
                 const body = zir.bodySlice(extra.end, extra.data.type.body_len);
-                return findZirInstForNodeInBody(allocator, zir, target_offset, body, defers);
+                return findZirInstForNodeInBody(allocator, zir, target, body, defers);
             },
             inline .call, .field_call => |call_tag| {
                 const inst_data = data.pl_node;
@@ -524,31 +527,31 @@ pub const ZirBridge = struct {
                 const first_arg_start_off = args_len;
                 const final_arg_end_off = zir.extra[extra.end + args_len - 1];
                 const args_body = zir.bodySlice(extra.end + first_arg_start_off, final_arg_end_off - first_arg_start_off);
-                return findZirInstForNodeInBody(allocator, zir, target_offset, args_body, defers);
+                return findZirInstForNodeInBody(allocator, zir, target, args_body, defers);
             },
             .@"defer" => {
                 const inst_data = data.@"defer";
                 const gop = defers.getOrPut(allocator, inst_data.index) catch {
                     const body = zir.bodySlice(inst_data.index, inst_data.len);
-                    return findZirInstForNodeInBody(allocator, zir, target_offset, body, defers);
+                    return findZirInstForNodeInBody(allocator, zir, target, body, defers);
                 };
                 if (gop.found_existing) return null;
                 const body = zir.bodySlice(inst_data.index, inst_data.len);
-                return findZirInstForNodeInBody(allocator, zir, target_offset, body, defers);
+                return findZirInstForNodeInBody(allocator, zir, target, body, defers);
             },
             else => {
                 if (compat.zir.isCImportTag(tag)) {
                     const inst_data = data.pl_node;
                     const extra = zir.extraData(Zir.Inst.Block, inst_data.payload_index);
                     const body = zir.bodySlice(extra.end, extra.data.body_len);
-                    return findZirInstForNodeInBody(allocator, zir, target_offset, body, defers);
+                    return findZirInstForNodeInBody(allocator, zir, target, body, defers);
                 }
                 if (compat.zir.deferErrCodeBody(zir, tag, data)) |defer_body| {
                     const gop = defers.getOrPut(allocator, defer_body.index) catch {
-                        return findZirInstForNodeInBody(allocator, zir, target_offset, defer_body.body, defers);
+                        return findZirInstForNodeInBody(allocator, zir, target, defer_body.body, defers);
                     };
                     if (gop.found_existing) return null;
-                    return findZirInstForNodeInBody(allocator, zir, target_offset, defer_body.body, defers);
+                    return findZirInstForNodeInBody(allocator, zir, target, defer_body.body, defers);
                 }
                 return null;
             },
@@ -558,7 +561,8 @@ pub const ZirBridge = struct {
     fn findZirInstForNodeInExtended(
         allocator: std.mem.Allocator,
         zir: Zir,
-        target_offset: Ast.Node.Offset,
+        target: NodeTarget,
+        inst: Zir.Inst.Index,
         extended: Zir.Inst.Extended.InstData,
         defers: *std.AutoHashMapUnmanaged(u32, void),
     ) ?u32 {
@@ -566,138 +570,17 @@ pub const ZirBridge = struct {
             .typeof_peer => {
                 const extra = zir.extraData(Zir.Inst.TypeOfPeer, extended.operand);
                 const body = zir.bodySlice(extra.data.body_index, extra.data.body_len);
-                return findZirInstForNodeInBody(allocator, zir, target_offset, body, defers);
+                return findZirInstForNodeInBody(allocator, zir, target, body, defers);
             },
-            .struct_decl => {
-                const small: Zir.Inst.StructDecl.Small = @bitCast(extended.small);
-                const extra = zir.extraData(Zir.Inst.StructDecl, extended.operand);
-                var extra_index = extra.end;
-                const captures_len = if (small.has_captures_len) blk: {
-                    const captures_len = zir.extra[extra_index];
-                    extra_index += 1;
-                    break :blk captures_len;
-                } else 0;
-                const fields_len = if (small.has_fields_len) blk: {
-                    const fields_len = zir.extra[extra_index];
-                    extra_index += 1;
-                    break :blk fields_len;
-                } else 0;
-                const decls_len = if (small.has_decls_len) blk: {
-                    const decls_len = zir.extra[extra_index];
-                    extra_index += 1;
-                    break :blk decls_len;
-                } else 0;
-                extra_index += captures_len * 2;
-                if (compat.zir.structDeclHasBackingInt(small)) {
-                    const backing_int_body_len = zir.extra[extra_index];
-                    extra_index += 1;
-                    if (backing_int_body_len == 0) {
-                        extra_index += 1;
-                    } else {
-                        const body = zir.bodySlice(extra_index, backing_int_body_len);
-                        extra_index += backing_int_body_len;
-                        if (findZirInstForNodeInBody(allocator, zir, target_offset, body, defers)) |found| return found;
-                    }
+            .struct_decl, .union_decl, .enum_decl => {
+                var bodies: std.ArrayList(compat.zir.TypeDeclBody) = .empty;
+                defer bodies.deinit(allocator);
+                compat.zir.appendTypeDeclBodies(allocator, zir, inst, &bodies) catch return null;
+                for (bodies.items) |type_body| {
+                    const body_target = target.rebased(type_body.baseline) orelse continue;
+                    if (findZirInstForNodeInBody(allocator, zir, body_target, type_body.body, defers)) |found| return found;
                 }
-                extra_index += decls_len;
-
-                const bits_per_field = 4;
-                const fields_per_u32 = 32 / bits_per_field;
-                // zwanzig-disable-next-line: swallowed-error
-                const bit_bags_count = std.math.divCeil(usize, fields_len, fields_per_u32) catch unreachable;
-                var cur_bit_bag: u32 = undefined;
-
-                var fields_extra_index = extra_index + bit_bags_count;
-                var total_bodies_len: u32 = 0;
-
-                for (0..fields_len) |field_i| {
-                    if (field_i % fields_per_u32 == 0) {
-                        cur_bit_bag = zir.extra[extra_index];
-                        extra_index += 1;
-                    }
-
-                    const has_align = @as(u1, @truncate(cur_bit_bag)) != 0;
-                    cur_bit_bag >>= 1;
-                    const has_init = @as(u1, @truncate(cur_bit_bag)) != 0;
-                    cur_bit_bag >>= 2;
-                    const has_type_body = @as(u1, @truncate(cur_bit_bag)) != 0;
-                    cur_bit_bag >>= 1;
-
-                    fields_extra_index += 1;
-
-                    if (has_type_body) {
-                        const field_type_body_len = zir.extra[fields_extra_index];
-                        total_bodies_len += field_type_body_len;
-                    }
-                    fields_extra_index += 1;
-
-                    if (has_align) {
-                        const align_body_len = zir.extra[fields_extra_index];
-                        fields_extra_index += 1;
-                        total_bodies_len += align_body_len;
-                    }
-
-                    if (has_init) {
-                        const init_body_len = zir.extra[fields_extra_index];
-                        fields_extra_index += 1;
-                        total_bodies_len += init_body_len;
-                    }
-                }
-
-                const merged_bodies = zir.bodySlice(fields_extra_index, total_bodies_len);
-                return findZirInstForNodeInBody(allocator, zir, target_offset, merged_bodies, defers);
-            },
-            .union_decl => {
-                const small: Zir.Inst.UnionDecl.Small = @bitCast(extended.small);
-                const extra = zir.extraData(Zir.Inst.UnionDecl, extended.operand);
-                var extra_index = extra.end;
-                extra_index += @intFromBool(compat.zir.unionDeclHasTagType(small));
-                const captures_len = if (small.has_captures_len) blk: {
-                    const captures_len = zir.extra[extra_index];
-                    extra_index += 1;
-                    break :blk captures_len;
-                } else 0;
-                const body_len = if (compat.zir.unionDeclHasArgTypeBody(small)) blk: {
-                    const body_len = zir.extra[extra_index];
-                    extra_index += 1;
-                    break :blk body_len;
-                } else 0;
-                extra_index += @intFromBool(small.has_fields_len);
-                const decls_len = if (small.has_decls_len) blk: {
-                    const decls_len = zir.extra[extra_index];
-                    extra_index += 1;
-                    break :blk decls_len;
-                } else 0;
-                extra_index += captures_len * 2;
-                extra_index += decls_len;
-                const body = zir.bodySlice(extra_index, body_len);
-                return findZirInstForNodeInBody(allocator, zir, target_offset, body, defers);
-            },
-            .enum_decl => {
-                const small: Zir.Inst.EnumDecl.Small = @bitCast(extended.small);
-                const extra = zir.extraData(Zir.Inst.EnumDecl, extended.operand);
-                var extra_index = extra.end;
-                extra_index += @intFromBool(compat.zir.enumDeclHasTagType(small));
-                const captures_len = if (small.has_captures_len) blk: {
-                    const captures_len = zir.extra[extra_index];
-                    extra_index += 1;
-                    break :blk captures_len;
-                } else 0;
-                const body_len = if (compat.zir.enumDeclHasBodyLen(small)) blk: {
-                    const body_len = zir.extra[extra_index];
-                    extra_index += 1;
-                    break :blk body_len;
-                } else 0;
-                extra_index += @intFromBool(small.has_fields_len);
-                const decls_len = if (small.has_decls_len) blk: {
-                    const decls_len = zir.extra[extra_index];
-                    extra_index += 1;
-                    break :blk decls_len;
-                } else 0;
-                extra_index += captures_len * 2;
-                extra_index += decls_len;
-                const body = zir.bodySlice(extra_index, body_len);
-                return findZirInstForNodeInBody(allocator, zir, target_offset, body, defers);
+                return null;
             },
             else => return null,
         }
@@ -706,7 +589,7 @@ pub const ZirBridge = struct {
     fn findZirInstForNodeInSwitch(
         allocator: std.mem.Allocator,
         zir: Zir,
-        target_offset: Ast.Node.Offset,
+        target: NodeTarget,
         inst: Zir.Inst.Index,
         defers: *std.AutoHashMapUnmanaged(u32, void),
         comptime _: enum { normal, err_union },
@@ -715,7 +598,7 @@ pub const ZirBridge = struct {
         defer bodies.deinit(allocator);
         compat.zir.appendSwitchBodies(allocator, zir, inst, &bodies) catch return null;
         for (bodies.items) |body| {
-            if (findZirInstForNodeInBody(allocator, zir, target_offset, body, defers)) |found| return found;
+            if (findZirInstForNodeInBody(allocator, zir, target, body, defers)) |found| return found;
         }
         return null;
     }
@@ -735,6 +618,23 @@ pub const ZirBridge = struct {
             else => false,
         };
     }
+
+    /// The AST node being looked up: its absolute index, and its offset from
+    /// the baseline node of the ZIR body being searched.
+    const NodeTarget = struct {
+        node: Ast.Node.Index,
+        offset: Ast.Node.Offset,
+
+        /// Re-expresses the target relative to another body's baseline. Unlike
+        /// `nodeOffsetFromBase`, negative offsets are kept: a container node
+        /// comes after its members in the AST, so every node of a field body
+        /// lies before the container's baseline.
+        fn rebased(target: NodeTarget, baseline: Ast.Node.Index) ?NodeTarget {
+            const diff = @as(i64, @intFromEnum(target.node)) - @as(i64, @intFromEnum(baseline));
+            const offset = std.math.cast(i32, diff) orelse return null;
+            return .{ .node = target.node, .offset = @enumFromInt(offset) };
+        }
+    };
 
     fn nodeOffsetFromBase(base: Ast.Node.Index, target: Ast.Node.Index) ?Ast.Node.Offset {
         const base_int: i64 = @intFromEnum(base);
@@ -1319,5 +1219,119 @@ test "TypeInfo hasSentinel returns true for error union sentinel slice" {
     if (decl) |d| {
         try std.testing.expectEqual(TypeInfo.TypeKind.error_union, d.type_info.kind);
         try std.testing.expect(d.type_info.hasSentinel());
+    }
+}
+
+fn findBuiltinCallNode(tree: *const Ast, builtin_name: []const u8) ?Ast.Node.Index {
+    for (tree.nodes.items(.tag), tree.nodes.items(.main_token), 0..) |tag, main_token, node_idx| {
+        switch (tag) {
+            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                if (std.mem.eql(u8, tree.tokenSlice(main_token), builtin_name)) return @enumFromInt(node_idx);
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// Looks up the only call of `builtin_name` through the bodies of the
+/// container type declarations in `code`, and checks that it resolves to an
+/// instruction tagged `expected_tag`. A body decoded at the wrong place, or
+/// searched against the wrong baseline node, finds nothing or the wrong
+/// instruction.
+fn expectLookupInTypeDeclBodies(code: [:0]const u8, builtin_name: []const u8, expected_tag: Zir.Inst.Tag) !void {
+    const allocator = std.testing.allocator;
+    var source = Source.init(allocator, "test.zig", code);
+    defer source.deinit();
+
+    var bridge = ZirBridge.init(allocator);
+    defer bridge.deinit();
+    try bridge.loadFromSource(&source);
+
+    const zir = bridge.zir orelse return error.TestExpectedZir;
+    const tree = bridge.ast orelse return error.TestExpectedAst;
+    const target_node = findBuiltinCallNode(tree, builtin_name) orelse return error.TestBuiltinNotFound;
+    const root_target: ZirBridge.NodeTarget = .{ .node = target_node, .offset = @enumFromInt(0) };
+    const target = root_target.rebased(.root) orelse return error.TestNodeOutOfRange;
+
+    var defers: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer defers.deinit(allocator);
+
+    const tags = zir.instructions.items(.tag);
+    const datas = zir.instructions.items(.data);
+    var found: ?u32 = null;
+    for (tags, datas, 0..) |tag, data, inst_idx| {
+        if (inst_idx == @intFromEnum(Zir.Inst.Index.main_struct_inst) or tag != .extended) continue;
+        switch (data.extended.opcode) {
+            .struct_decl, .union_decl, .enum_decl => {},
+            else => continue,
+        }
+        found = ZirBridge.findZirInstForNodeInInst(allocator, zir, target, @enumFromInt(inst_idx), &defers) orelse continue;
+        break;
+    }
+    const inst = found orelse return error.TestZirInstNotFound;
+    try std.testing.expectEqual(expected_tag, tags[inst]);
+}
+
+test "findZirInstForNode decodes struct field type, align and default bodies" {
+    try expectLookupInTypeDeclBodies("const S = struct { const n = 1; a: u8, b: [@sizeOf(u16)]u8 };", "@sizeOf", .size_of);
+    try expectLookupInTypeDeclBodies("const S = struct { a: u8, b: u8 align(@alignOf(u64)), c: u8 };", "@alignOf", .align_of);
+    try expectLookupInTypeDeclBodies("const S = struct { a: u8 align(4), b: u8 = @bitSizeOf(u8) };", "@bitSizeOf", .bit_size_of);
+    try expectLookupInTypeDeclBodies("const S = struct { a: u8 = 1, comptime b: u8 = 2, c: [@sizeOf(u32)]u8 };", "@sizeOf", .size_of);
+}
+
+test "findZirInstForNode decodes struct bodies past the first bit bag" {
+    // Zig 0.15 packs eight fields' flags per u32; the ninth field starts a new one.
+    try expectLookupInTypeDeclBodies(
+        \\const S = struct {
+        \\    a: u8 = 0, b: u8 = 0, c: u8 = 0, d: u8 = 0,
+        \\    e: u8 = 0, f: u8 = 0, g: u8 = 0, h: u8 = 0,
+        \\    i: u8 align(2) = @bitSizeOf(u8),
+        \\};
+    , "@bitSizeOf", .bit_size_of);
+}
+
+test "findZirInstForNode decodes a packed struct backing integer body" {
+    try expectLookupInTypeDeclBodies("const S = packed struct([@sizeOf(u8)]u8) { a: u8 };", "@sizeOf", .size_of);
+}
+
+test "findZirInstForNode decodes union and enum bodies" {
+    try expectLookupInTypeDeclBodies("const U = union { a: u8, b: [@sizeOf(u16)]u8 };", "@sizeOf", .size_of);
+    try expectLookupInTypeDeclBodies("const U = union { a: u8 align(@alignOf(u64)), b: u8 };", "@alignOf", .align_of);
+    try expectLookupInTypeDeclBodies("const U = union(enum(u8)) { a: u8 = 1, b: u8 = @bitSizeOf(u8) };", "@bitSizeOf", .bit_size_of);
+    try expectLookupInTypeDeclBodies("const U = union([@sizeOf(u8)]u8) { a: u8 };", "@sizeOf", .size_of);
+    try expectLookupInTypeDeclBodies("const E = enum(u8) { a, b = @sizeOf(u16) };", "@sizeOf", .size_of);
+    try expectLookupInTypeDeclBodies("const E = enum([@sizeOf(u8)]u8) { a };", "@sizeOf", .size_of);
+}
+
+test "ZirBridge loads anonymous struct parameter types" {
+    // Decoding these struct_decl bodies with the wrong layout overran
+    // `Zir.extra` or recursed without bound (issue #143).
+    const sources = [_][:0]const u8{
+        \\fn check(expected: struct { hours: u5, minutes: u6, seconds: u6 }) u5 {
+        \\    return expected.hours;
+        \\}
+        \\pub const answer = check(.{ .hours = 4, .minutes = 0, .seconds = 0 });
+        ,
+        \\fn check(expected: struct {
+        \\    hours: u5 = 0,
+        \\    minutes: u6 align(1) = 0,
+        \\    comptime seconds: u6 = 0,
+        \\    const zero = 0;
+        \\}) u5 {
+        \\    return expected.hours;
+        \\}
+        \\pub const answer = check(.{});
+        ,
+    };
+    for (sources) |code| {
+        var source = Source.init(std.testing.allocator, "test.zig", code);
+        defer source.deinit();
+
+        var bridge = ZirBridge.init(std.testing.allocator);
+        defer bridge.deinit();
+        try bridge.loadFromSource(&source);
+
+        try std.testing.expect(bridge.findDeclByName("answer") != null);
     }
 }
