@@ -140,3 +140,17 @@ fn typeFunctionCalls() *const [2]type {
     return &.{ Make(u8), std.ArrayList(u8) };
 }
 
+fn tupleCapture() *const [1]i8 {
+    inline for (.{ 1, 2 }) |v| {
+        return &.{v};
+    }
+    unreachable;
+}
+
+fn stringTupleCapture() *const [1]usize {
+    inline for (.{ "a", "bc" }) |name| {
+        return &.{name.len};
+    }
+    unreachable;
+}
+

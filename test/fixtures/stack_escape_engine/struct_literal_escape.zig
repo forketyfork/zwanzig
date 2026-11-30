@@ -16,6 +16,7 @@ fn mayFail() !i8 {
 }
 
 var counter: i8 = 0;
+var globals = [_]i8{ 1, 2 };
 var state: Pair = .{ .a = 1, .b = 2 };
 
 const state_ptr = &state;
@@ -97,22 +98,80 @@ fn titleCaseRuntimeFunction() *const Pair {
     return &.{ .a = Compute(1), .b = 2 };
 }
 
+fn globalArrayCapture() *const Pair {
+    inline for (globals) |v| {
+        return &.{ .a = v, .b = 2 };
+    }
+    unreachable;
+}
 
-// EXPECT: line=24 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=28 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=32 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=37 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=42 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=46 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=50 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=54 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=58 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=62 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=66 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=70 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=74 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=78 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=82 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=89 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=93 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
-// EXPECT: line=97 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+fn parameterArrayCapture(arr: [2]i8) *const Pair {
+    inline for (arr) |v| {
+        return &.{ .a = v, .b = 2 };
+    }
+    unreachable;
+}
+
+fn mixedTupleCapture(n: i8) *const Pair {
+    inline for (.{ n, 2 }) |v| {
+        return &.{ .a = v, .b = 2 };
+    }
+    unreachable;
+}
+
+fn localArrayCapture() *const Pair {
+    var local = [_]i8{ 1, 2 };
+    _ = &local;
+    inline for (local) |v| {
+        return &.{ .a = v, .b = 2 };
+    }
+    unreachable;
+}
+
+fn runtimeLoopCapture(items: []const i8) *const Pair {
+    for (items) |v| {
+        return &.{ .a = v, .b = 2 };
+    }
+    unreachable;
+}
+
+fn valueOverMutableAddress() *const Pair {
+    inline for (&globals) |v| {
+        return &.{ .a = v, .b = 2 };
+    }
+    unreachable;
+}
+
+fn loadThroughPointerCapture() *const Pair {
+    inline for (&globals) |*v| {
+        return &.{ .a = v.*, .b = 2 };
+    }
+    unreachable;
+}
+
+
+// EXPECT: line=25 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=29 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=33 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=38 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=43 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=47 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=51 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=55 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=59 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=63 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=67 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=71 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=75 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=79 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=83 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=90 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=94 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=98 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=103 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=110 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=117 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=126 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=133 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=140 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=147 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value

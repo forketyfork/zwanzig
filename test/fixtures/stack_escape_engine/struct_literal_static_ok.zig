@@ -8,11 +8,14 @@ const Tagged = struct { name: []const u8, pair: Pair };
 const limit: i8 = 9;
 
 var counter: i8 = 0;
+var globals = [_]i8{ 1, 2 };
 
 const Handle = struct { p: *const i8 };
 const Vtable = struct { alloc: *const fn (i8) i8, free: *const fn (i8) void };
 const Allocator = struct { vtable: *const Vtable, tag: i8 };
 const TypeBox = struct { T: type, n: i8 };
+
+const constants = [_]i8{ 1, 2 };
 
 fn identity(n: i8) i8 {
     return n;
@@ -103,5 +106,64 @@ fn lowercaseTypeFunctionCall() *const TypeBox {
 fn aliasOfTypeFunction() *const TypeBox {
     const Local = Make;
     return &.{ .T = Local(u8), .n = 1 };
+}
+
+fn tupleCapture() *const Pair {
+    inline for (.{ 1, 2 }) |v| {
+        return &.{ .a = v, .b = 2 };
+    }
+    unreachable;
+}
+
+fn constantArrayCapture() *const Pair {
+    inline for (constants) |v| {
+        return &.{ .a = v, .b = 2 };
+    }
+    unreachable;
+}
+
+fn localConstantArrayCapture() *const Pair {
+    const local = [_]i8{ 1, 2 };
+    inline for (local) |v| {
+        return &.{ .a = v, .b = 2 };
+    }
+    unreachable;
+}
+
+fn captureExpressions() *const Pair {
+    inline for (.{ 1, 2 }) |v| {
+        return &.{ .a = v + 1, .b = -v };
+    }
+    unreachable;
+}
+
+fn indexCapture() *const Pair {
+    inline for (.{ 1, 2 }, 0..) |_, i| {
+        return &.{ .a = i, .b = 2 };
+    }
+    unreachable;
+}
+
+fn nestedInlineCaptures() *const Pair {
+    inline for (.{ 1, 2 }) |v| {
+        inline for (.{ 3, 4 }) |w| {
+            return &.{ .a = v, .b = w };
+        }
+    }
+    unreachable;
+}
+
+fn pointerCaptureOfGlobal() *const Handle {
+    inline for (&globals) |*v| {
+        return &.{ .p = v };
+    }
+    unreachable;
+}
+
+fn valueOverConstantAddress() *const Pair {
+    inline for (&constants) |v| {
+        return &.{ .a = v, .b = 2 };
+    }
+    unreachable;
 }
 
