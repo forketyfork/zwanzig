@@ -961,6 +961,8 @@ The `findZirInstForNode` function provides best-effort mapping from AST node ind
 - `node` format: Parameters and declaration references store the node directly in `data.node`
 - `un_node` format: Unary operations store their source node in `data.un_node.src_node`
 
+A `src_node` is an offset from the baseline node of the body that holds the instruction, so the lookup re-expresses the target node against each body's baseline before it compares. The type, alignment and default/value bodies of a `struct`, `union` or `enum` declaration have their own baseline: the container node on Zig 0.15 and 0.16; on Zig 0.17 the first field's node for field bodies, and the container node for the backing or tag type body. Each frontend's `compat.zir.appendTypeDeclBodies` lists these bodies with their baselines. On 0.16 and 0.17 it uses the unwrapping helpers of `std.zig.Zir` (`getStructDecl`, `getUnionDecl`, `getEnumDecl`); 0.15 has none, so its adapter decodes the trailing data that `Zir.zig` documents for that release. The trailing layout changed in each of these releases, so do not decode it in shared code.
+
 ### Limitations
 
 - ZIR generation requires valid, parseable Zig code (no syntax errors)

@@ -13,6 +13,7 @@ pub const std_options = std.Options{
 };
 
 test {
+    _ = @import("ast_walk.zig");
     _ = @import("ir.zig");
     _ = @import("cfg.zig");
     _ = @import("checker.zig");

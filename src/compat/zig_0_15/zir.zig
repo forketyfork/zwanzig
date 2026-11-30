@@ -8,24 +8,159 @@ pub const DeferBody = struct {
     body: []const std.zig.Zir.Inst.Index,
 };
 
-pub fn structDeclHasBackingInt(small: std.zig.Zir.Inst.StructDecl.Small) bool {
-    return small.has_backing_int;
+/// One body of a container type declaration, with the node its instructions'
+/// `src_node` offsets are relative to.
+pub const TypeDeclBody = struct {
+    baseline: std.zig.Ast.Node.Index,
+    body: []const std.zig.Zir.Inst.Index,
+};
+
+/// Appends the backing integer type body and every field body of a
+/// `struct_decl`, and the single body of a `union_decl` or `enum_decl`, which
+/// holds all of their field expressions. Other extended instructions have no
+/// bodies. AstGen roots all of them at the container's own node. Zig 0.15 has
+/// no unwrapping helper, so this decodes the trailing data documented on
+/// `Zir.Inst.StructDecl`, `Zir.Inst.UnionDecl` and `Zir.Inst.EnumDecl`.
+pub fn appendTypeDeclBodies(
+    allocator: std.mem.Allocator,
+    zir: std.zig.Zir,
+    type_inst: std.zig.Zir.Inst.Index,
+    bodies: *std.ArrayList(TypeDeclBody),
+) !void {
+    const extended = zir.instructions.items(.data)[@intFromEnum(type_inst)].extended;
+    switch (extended.opcode) {
+        .struct_decl => try appendStructDeclBodies(allocator, zir, extended, bodies),
+        .union_decl => {
+            const small: std.zig.Zir.Inst.UnionDecl.Small = @bitCast(extended.small);
+            const extra = zir.extraData(std.zig.Zir.Inst.UnionDecl, extended.operand);
+            try appendUnionOrEnumDeclBody(allocator, zir, .{
+                .src_node = extra.data.src_node,
+                .extra_index = extra.end,
+                .has_tag_type = small.has_tag_type,
+                .has_captures_len = small.has_captures_len,
+                .has_body_len = small.has_body_len,
+                .has_fields_len = small.has_fields_len,
+                .has_decls_len = small.has_decls_len,
+            }, bodies);
+        },
+        .enum_decl => {
+            const small: std.zig.Zir.Inst.EnumDecl.Small = @bitCast(extended.small);
+            const extra = zir.extraData(std.zig.Zir.Inst.EnumDecl, extended.operand);
+            try appendUnionOrEnumDeclBody(allocator, zir, .{
+                .src_node = extra.data.src_node,
+                .extra_index = extra.end,
+                .has_tag_type = small.has_tag_type,
+                .has_captures_len = small.has_captures_len,
+                .has_body_len = small.has_body_len,
+                .has_fields_len = small.has_fields_len,
+                .has_decls_len = small.has_decls_len,
+            }, bodies);
+        },
+        else => {},
+    }
 }
 
-pub fn unionDeclHasTagType(small: std.zig.Zir.Inst.UnionDecl.Small) bool {
-    return small.has_tag_type;
+fn appendStructDeclBodies(
+    allocator: std.mem.Allocator,
+    zir: std.zig.Zir,
+    extended: std.zig.Zir.Inst.Extended.InstData,
+    bodies: *std.ArrayList(TypeDeclBody),
+) !void {
+    const small: std.zig.Zir.Inst.StructDecl.Small = @bitCast(extended.small);
+    const extra = zir.extraData(std.zig.Zir.Inst.StructDecl, extended.operand);
+    const baseline = extra.data.src_node;
+    var extra_index: usize = extra.end;
+
+    const captures_len = if (small.has_captures_len) trailingU32(zir, &extra_index) else 0;
+    const fields_len = if (small.has_fields_len) trailingU32(zir, &extra_index) else 0;
+    const decls_len = if (small.has_decls_len) trailingU32(zir, &extra_index) else 0;
+    extra_index += captures_len * 2;
+
+    if (small.has_backing_int) {
+        const backing_int_body_len = trailingU32(zir, &extra_index);
+        if (backing_int_body_len == 0) {
+            extra_index += 1; // backing_int_ref
+        } else {
+            try bodies.append(allocator, .{ .baseline = baseline, .body = zir.bodySlice(extra_index, backing_int_body_len) });
+            extra_index += backing_int_body_len;
+        }
+    }
+    extra_index += decls_len;
+
+    const fields_per_bag = 8;
+    var bit_bag_index = extra_index;
+    var field_index = extra_index + (fields_len + fields_per_bag - 1) / fields_per_bag;
+    var bodies_index = field_index;
+    var bit_bag: u32 = undefined;
+
+    // Field headers precede all field bodies; first find where the bodies start.
+    for (0..fields_len) |field_i| {
+        if (field_i % fields_per_bag == 0) {
+            bit_bag = zir.extra[bit_bag_index];
+            bit_bag_index += 1;
+        }
+        const flags: u4 = @truncate(bit_bag);
+        bit_bag >>= 4;
+        bodies_index += 2 + @as(usize, @intFromBool(flags & 0b0001 != 0)) + @intFromBool(flags & 0b0010 != 0);
+    }
+
+    bit_bag_index = extra_index;
+    for (0..fields_len) |field_i| {
+        if (field_i % fields_per_bag == 0) {
+            bit_bag = zir.extra[bit_bag_index];
+            bit_bag_index += 1;
+        }
+        const flags: u4 = @truncate(bit_bag);
+        bit_bag >>= 4;
+        const has_align = flags & 0b0001 != 0;
+        const has_default = flags & 0b0010 != 0;
+        const has_type_body = flags & 0b1000 != 0;
+
+        field_index += 1; // field_name
+        const type_body_len = if (has_type_body) zir.extra[field_index] else 0;
+        field_index += 1; // field_type or field_type_body_len
+        const align_body_len = if (has_align) trailingU32(zir, &field_index) else 0;
+        const default_body_len = if (has_default) trailingU32(zir, &field_index) else 0;
+
+        for ([_]u32{ type_body_len, align_body_len, default_body_len }) |body_len| {
+            if (body_len == 0) continue;
+            try bodies.append(allocator, .{ .baseline = baseline, .body = zir.bodySlice(bodies_index, body_len) });
+            bodies_index += body_len;
+        }
+    }
 }
 
-pub fn unionDeclHasArgTypeBody(small: std.zig.Zir.Inst.UnionDecl.Small) bool {
-    return small.has_body_len;
+const UnionOrEnumDeclHeader = struct {
+    src_node: std.zig.Ast.Node.Index,
+    extra_index: usize,
+    has_tag_type: bool,
+    has_captures_len: bool,
+    has_body_len: bool,
+    has_fields_len: bool,
+    has_decls_len: bool,
+};
+
+fn appendUnionOrEnumDeclBody(
+    allocator: std.mem.Allocator,
+    zir: std.zig.Zir,
+    header: UnionOrEnumDeclHeader,
+    bodies: *std.ArrayList(TypeDeclBody),
+) !void {
+    var extra_index = header.extra_index;
+    extra_index += @intFromBool(header.has_tag_type); // tag_type
+    const captures_len = if (header.has_captures_len) trailingU32(zir, &extra_index) else 0;
+    const body_len = if (header.has_body_len) trailingU32(zir, &extra_index) else 0;
+    extra_index += @intFromBool(header.has_fields_len); // fields_len
+    const decls_len = if (header.has_decls_len) trailingU32(zir, &extra_index) else 0;
+    extra_index += captures_len * 2 + decls_len;
+    if (body_len == 0) return;
+    try bodies.append(allocator, .{ .baseline = header.src_node, .body = zir.bodySlice(extra_index, body_len) });
 }
 
-pub fn enumDeclHasTagType(small: std.zig.Zir.Inst.EnumDecl.Small) bool {
-    return small.has_tag_type;
-}
-
-pub fn enumDeclHasBodyLen(small: std.zig.Zir.Inst.EnumDecl.Small) bool {
-    return small.has_body_len;
+fn trailingU32(zir: std.zig.Zir, extra_index: *usize) u32 {
+    const value = zir.extra[extra_index.*];
+    extra_index.* += 1;
+    return value;
 }
 
 pub fn isCImportTag(tag: std.zig.Zir.Inst.Tag) bool {
@@ -40,19 +175,6 @@ pub fn deferErrCodeBody(zir: std.zig.Zir, tag: std.zig.Zir.Inst.Tag, data: std.z
         .index = extra.index,
         .body = zir.bodySlice(extra.index, extra.len),
     };
-}
-
-test "enum body length is independent from tag type" {
-    const small: std.zig.Zir.Inst.EnumDecl.Small = .{
-        .has_tag_type = false,
-        .has_captures_len = false,
-        .has_body_len = true,
-        .has_fields_len = false,
-        .has_decls_len = false,
-        .name_strategy = .parent,
-        .nonexhaustive = false,
-    };
-    try std.testing.expect(enumDeclHasBodyLen(small));
 }
 
 pub fn appendDecls(
