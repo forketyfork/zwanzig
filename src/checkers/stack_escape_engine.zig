@@ -1390,7 +1390,7 @@ pub const StackEscapeEngineChecker = struct {
                 return .{ .kind = .stack, .token = treeMainToken(tree, address_node) };
             },
             .identifier => {
-                if (isTopLevelConst(ctx, child_node) or isLiteralConstLocal(ctx, child_node)) {
+                if (isTopLevelConst(ctx, child_node) or isComptimeConstLocal(ctx, child_node, max_type_depth)) {
                     return .{ .kind = .static, .token = treeMainToken(tree, address_node) };
                 }
                 if (isLocalDecl(ctx, child_node)) {
@@ -1400,7 +1400,7 @@ pub const StackEscapeEngineChecker = struct {
             },
             .field_access => {
                 const base_node = @intFromEnum(datas[child_node].node_and_token[0]);
-                if (isTopLevelConst(ctx, base_node) or isTypeValued(ctx, base_node, max_type_depth) or isLiteralConstLocalProjection(ctx, base_node, true)) {
+                if (isTopLevelConst(ctx, base_node) or isTypeValued(ctx, base_node, max_type_depth) or isComptimeConstLocalProjection(ctx, base_node, true)) {
                     return .{ .kind = .static, .token = treeMainToken(tree, address_node) };
                 }
                 if (isFrameStorage(ctx, state, base_node, .field)) {
@@ -1416,7 +1416,7 @@ pub const StackEscapeEngineChecker = struct {
             .array_access => {
                 const pair = datas[child_node].node_and_node;
                 const base_node = @intFromEnum(pair[0]);
-                if (isTopLevelConst(ctx, base_node) or isLiteralConstLocalProjection(ctx, base_node, true)) {
+                if (isTopLevelConst(ctx, base_node) or isComptimeConstLocalProjection(ctx, base_node, true)) {
                     return .{ .kind = .static, .token = treeMainToken(tree, address_node) };
                 }
                 if (isFrameStorage(ctx, state, base_node, .element)) {
@@ -2474,7 +2474,7 @@ pub const StackEscapeEngineChecker = struct {
         const datas = tree.nodes.items(.data);
         if (expr_node >= tags.len) return Origin.unknown();
 
-        if (isLiteralConstLocalProjection(ctx, expr_node, false)) {
+        if (isComptimeConstLocalProjection(ctx, expr_node, false)) {
             return .{ .kind = .static, .token = treeMainToken(tree, expr_node) };
         }
 
@@ -2913,25 +2913,24 @@ pub const StackEscapeEngineChecker = struct {
         }
     }
 
-    /// True when `expr_node` is a `const` local whose initializer is built only from literals,
-    /// or a field or element of one. The language reference stores a `const` whose value is known
-    /// at comptime in the global constant data section, so its address stays valid after the
-    /// function returns. Only syntax counts: a `const` that is comptime-known through comptime
-    /// parameters or evaluation is still judged as a local, because that cannot be proven here.
+    /// True when `expr_node` is a `const` local whose value is known at compile time, or a field
+    /// or element of one. The language reference stores such a `const` in the global constant
+    /// data section, so its address stays valid after the function returns. The value is known
+    /// when the initializer names no runtime value; see `mentionsRuntimeValue`.
     ///
     /// `through_fields` allows field accesses on the way. That is right for taking an address,
     /// which stays inside the constant or in comptime-known memory reached through a default
     /// field value. It is wrong for slicing a field: `r.target.view[0..]` borrows from whatever
     /// the field points to, and a default `target` pointer may point to memory that holds a
     /// stack slice.
-    fn isLiteralConstLocalProjection(ctx: *AnalysisContext, expr_node: u32, through_fields: bool) bool {
+    fn isComptimeConstLocalProjection(ctx: *AnalysisContext, expr_node: u32, through_fields: bool) bool {
         const tree = ctx.tree;
         const tags = tree.nodes.items(.tag);
         const datas = tree.nodes.items(.data);
         var node = expr_node;
         while (node < tags.len) {
             switch (tags[node]) {
-                .identifier => return isLiteralConstLocal(ctx, node),
+                .identifier => return isComptimeConstLocal(ctx, node, max_type_depth),
                 .grouped_expression => node = @intFromEnum(datas[node].node_and_token[0]),
                 .field_access => {
                     if (!through_fields) return false;
@@ -2944,82 +2943,15 @@ pub const StackEscapeEngineChecker = struct {
         return false;
     }
 
-    fn isLiteralConstLocal(ctx: *AnalysisContext, ident_node: u32) bool {
+    fn isComptimeConstLocal(ctx: *AnalysisContext, ident_node: u32, depth: u32) bool {
+        if (depth == 0) return false;
         const tree = ctx.tree;
         if (!isLocalDecl(ctx, ident_node)) return false;
         const decl_node = ctx.resolver.resolveDeclNode(ident_node) orelse return false;
         if (!isConstDeclNode(tree, decl_node)) return false;
         const full = tree.fullVarDecl(@enumFromInt(decl_node)) orelse return false;
         const init_node = full.ast.init_node.unwrap() orelse return false;
-        return isLiteralValue(ctx, @intFromEnum(init_node));
-    }
-
-    fn isLiteralValue(ctx: *AnalysisContext, expr_node: u32) bool {
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        const datas = tree.nodes.items(.data);
-        if (expr_node >= tags.len) return false;
-
-        switch (tags[expr_node]) {
-            .number_literal,
-            .char_literal,
-            .string_literal,
-            .multiline_string_literal,
-            .enum_literal,
-            .error_value,
-            => return true,
-            .identifier => {
-                const name = tree.tokenSlice(treeMainToken(tree, expr_node));
-                return std.mem.eql(u8, name, "true") or std.mem.eql(u8, name, "false") or std.mem.eql(u8, name, "null");
-            },
-            .grouped_expression => return isLiteralValue(ctx, @intFromEnum(datas[expr_node].node_and_token[0])),
-            .negation => return isLiteralValue(ctx, @intFromEnum(datas[expr_node].node)),
-            .array_init,
-            .array_init_comma,
-            .array_init_one,
-            .array_init_one_comma,
-            .array_init_dot,
-            .array_init_dot_comma,
-            .array_init_dot_two,
-            .array_init_dot_two_comma,
-            => {
-                var buf: [2]std.zig.Ast.Node.Index = undefined;
-                const array_init = tree.fullArrayInit(&buf, @enumFromInt(expr_node)) orelse return false;
-                for (array_init.ast.elements) |elem| {
-                    if (!isLiteralValue(ctx, @intFromEnum(elem))) return false;
-                }
-                return true;
-            },
-            .struct_init,
-            .struct_init_comma,
-            .struct_init_one,
-            .struct_init_one_comma,
-            .struct_init_dot,
-            .struct_init_dot_comma,
-            .struct_init_dot_two,
-            .struct_init_dot_two_comma,
-            => {
-                var buf: [2]std.zig.Ast.Node.Index = undefined;
-                const struct_init = tree.fullStructInit(&buf, @enumFromInt(expr_node)) orelse return false;
-                for (struct_init.ast.fields) |field_value| {
-                    if (!isLiteralValue(ctx, @intFromEnum(field_value))) return false;
-                }
-                return true;
-            },
-            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
-                const name = type_exprs.builtinCallName(tree, expr_node) orelse return false;
-                var buf: [2]std.zig.Ast.Node.Index = undefined;
-                const params = tree.builtinCallParams(&buf, @enumFromInt(expr_node)) orelse return false;
-                if (std.mem.eql(u8, name, "@as")) {
-                    return params.len == 2 and isLiteralValue(ctx, @intFromEnum(params[1]));
-                }
-                if (std.mem.eql(u8, name, "@splat")) {
-                    return params.len == 1 and isLiteralValue(ctx, @intFromEnum(params[0]));
-                }
-                return false;
-            },
-            else => return false,
-        }
+        return !mentionsRuntimeValueAt(ctx, @intFromEnum(init_node), depth - 1);
     }
 
     /// True unless an element of the array literal evaluates a runtime value; see `mentionsRuntimeValue`.
@@ -3048,6 +2980,8 @@ pub const StackEscapeEngineChecker = struct {
 
     const RuntimeLocalFinder = struct {
         ctx: *AnalysisContext,
+        /// Bounds the walk through the initializers of the consts the expression names.
+        depth: u32,
         /// Operand of the `&` being walked: the address of a global names static memory, whereas
         /// reading a mutable global yields a runtime value.
         address_operand: u32 = 0,
@@ -3112,14 +3046,14 @@ pub const StackEscapeEngineChecker = struct {
         fn namesRuntimeValue(self: *@This(), ident_node: u32) bool {
             const ctx = self.ctx;
             if (ctx.resolver.resolve(ident_node) == null) return false;
-            if (isComptimeIdentifier(ctx, ident_node) or isLiteralConstLocal(ctx, ident_node)) return false;
+            if (isComptimeIdentifier(ctx, ident_node) or isComptimeConstLocal(ctx, ident_node, self.depth)) return false;
             if (isTypeValued(ctx, ident_node, max_type_depth)) return false;
 
             const decl_info = ctx.resolver.resolveDeclInfo(ident_node) orelse {
                 // A capture of an `inline for` is comptime-known when its input is.
                 const var_id = ctx.resolver.resolve(ident_node) orelse return true;
                 const capture = inlineForCapture(ctx.tree, ids.varIndex(var_id)) orelse return true;
-                if (mentionsRuntimeValue(ctx, capture.input)) return true;
+                if (mentionsRuntimeValueAt(ctx, capture.input, self.depth)) return true;
                 // A value read from a mutable global array is a runtime value; a pointer to it is not.
                 return !capture.by_pointer and pointsToMutableGlobal(ctx, capture.input, max_type_depth);
             };
@@ -3273,8 +3207,9 @@ pub const StackEscapeEngineChecker = struct {
         return !std.mem.eql(u8, tree.tokenSlice(period_token + 1), "compile_time");
     }
 
-    /// True when `expr_node` is a pointer to the storage of a global `var`: `&counter`, or a
-    /// global `const` initialized with one. Reading through such a pointer yields a runtime value.
+    /// True when `expr_node` is a pointer to the storage of a global `var`: `&counter`, a cast of
+    /// one, or a global or local `const` initialized with one. Reading through such a pointer
+    /// yields a runtime value.
     fn pointsToMutableGlobal(ctx: *AnalysisContext, expr_node: u32, depth: u32) bool {
         if (depth == 0) return false;
         const tree = ctx.tree;
@@ -3288,11 +3223,31 @@ pub const StackEscapeEngineChecker = struct {
                 const root = storageRoot(tree, @intFromEnum(datas[expr_node].node)) orelse return false;
                 return namesGlobalVar(ctx, root);
             },
+            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                // Casts keep the address: `@ptrCast(&counter)` still points to the global.
+                const name = type_exprs.builtinCallName(tree, expr_node) orelse return false;
+                const casts = [_][]const u8{ "@ptrCast", "@alignCast", "@constCast", "@volatileCast", "@as" };
+                for (casts) |cast| {
+                    if (!std.mem.eql(u8, name, cast)) continue;
+                    var buf: [2]std.zig.Ast.Node.Index = undefined;
+                    const params = tree.builtinCallParams(&buf, @enumFromInt(expr_node)) orelse return false;
+                    if (params.len == 0) return false;
+                    return pointsToMutableGlobal(ctx, @intFromEnum(params[params.len - 1]), depth - 1);
+                }
+                return false;
+            },
             .identifier => {
                 if (ctx.resolver.resolve(expr_node)) |var_id| {
-                    if (ctx.resolver.resolveDeclInfo(expr_node) == null) {
+                    const decl_info = ctx.resolver.resolveDeclInfo(expr_node) orelse {
                         const capture = inlineForCapture(tree, ids.varIndex(var_id)) orelse return false;
                         return capture.by_pointer and pointsToMutableGlobal(ctx, capture.input, depth - 1);
+                    };
+                    // A local `const` alias such as `const p = &counter;` points where its initializer does.
+                    if (!decl_info.is_top_level) {
+                        const local = tree.fullVarDecl(@enumFromInt(decl_info.decl_node)) orelse return false;
+                        if (tree.tokenTag(local.ast.mut_token) != .keyword_const) return false;
+                        const init_node = local.ast.init_node.unwrap() orelse return false;
+                        return pointsToMutableGlobal(ctx, @intFromEnum(init_node), depth - 1);
                     }
                 }
                 const full = globalDecl(ctx, expr_node) orelse return false;
@@ -3324,12 +3279,16 @@ pub const StackEscapeEngineChecker = struct {
     }
 
     /// True when `expr_node` names a runtime value: a parameter or capture that is not `comptime`,
-    /// a `var` (global or local) that is read, a `const` whose value is not known from its literal
-    /// syntax, a load through a pointer to a global `var`, a call (outside `comptime` and
+    /// a `var` (global or local) that is read, a local `const` whose initializer names a runtime
+    /// value, a load through a pointer to a global `var`, a call (outside `comptime` and
     /// `@call(.compile_time, ...)`), inline assembly, or a builtin that reads machine state.
     /// Operands of `@TypeOf` are not evaluated and do not count.
     fn mentionsRuntimeValue(ctx: *AnalysisContext, expr_node: u32) bool {
-        var finder = RuntimeLocalFinder{ .ctx = ctx };
+        return mentionsRuntimeValueAt(ctx, expr_node, max_type_depth);
+    }
+
+    fn mentionsRuntimeValueAt(ctx: *AnalysisContext, expr_node: u32, depth: u32) bool {
+        var finder = RuntimeLocalFinder{ .ctx = ctx, .depth = depth };
         finder.scan(expr_node);
         return finder.found;
     }
