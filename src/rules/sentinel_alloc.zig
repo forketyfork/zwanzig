@@ -301,7 +301,7 @@ pub const SentinelAllocRule = struct {
                                     .parent_map = full_parent_map,
                                     .struct_fields = struct_fields,
                                     .type_ctx = type_ctx,
-                                    .bridge = bridge,
+                                    .decl_index = decl_index,
                                 };
                                 if (!flow.localLosesSentinel(parent, 0)) {
                                     return .{ .kind = .slice, .sentinel = .{ .value = 0 } };
@@ -367,7 +367,7 @@ pub const SentinelAllocRule = struct {
         parent_map: []const u32,
         struct_fields: []const StructField,
         type_ctx: *TypeContext,
-        bridge: ?*const ZirBridge,
+        decl_index: ?*const DeclIndex,
 
         const max_alias_depth = 4;
 
@@ -526,8 +526,8 @@ pub const SentinelAllocRule = struct {
         }
 
         fn typeNodeKeepsSentinel(self: LocalFlow, type_node: u32) bool {
-            if (self.bridge) |zir_bridge| {
-                if (zir_bridge.getTypeFromAstNode(type_node)) |ti| {
+            if (self.decl_index) |index| {
+                if (index.getTypeFromAstNode(type_node)) |ti| {
                     if (!isUnknownTypeInfo(ti)) return ti.hasSentinel();
                 }
             }
