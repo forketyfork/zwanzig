@@ -624,10 +624,8 @@ pub const TypeContext = struct {
         const tags = tree.nodes.items(.tag);
         const token_tags = tree.tokens.items(.tag);
 
-        const parent_map = try allocator.alloc(u32, tags.len);
+        const parent_map = try ast_walk.buildParentMap(allocator, tree);
         defer allocator.free(parent_map);
-        @memset(parent_map, 0);
-        for (tree.rootDecls()) |decl| ast_walk.fillParentMap(tree, @intFromEnum(decl), parent_map);
 
         var scopes: std.StringHashMapUnmanaged(std.ArrayList(VarDeclScope)) = .empty;
         errdefer {
@@ -1207,6 +1205,78 @@ test "TypeContext resolves a local to the declaration visible at the reference" 
         \\    return 0;
         \\}
     , "scoped", &.{ null, "Foo" });
+}
+
+test "TypeContext keeps locals of nested containers and initializer blocks in their own scope" {
+    // A method local is not visible in a function outside its container.
+    try expectIdentifierTypes(
+        \\const Foo = struct { a: u8 = 0 };
+        \\const Holder = struct {
+        \\    fn first() u8 {
+        \\        const item = Foo{};
+        \\        return item.a;
+        \\    }
+        \\};
+        \\fn second(item: anytype) u8 {
+        \\    return item.b;
+        \\}
+    , "item", &.{ "Foo", null });
+
+    // Neither is a local of a block that is a value of a struct initializer.
+    try expectIdentifierTypes(
+        \\const Foo = struct { a: u8 = 0 };
+        \\const Box = struct { n: u8 };
+        \\fn first() u8 {
+        \\    const box = Box{ .n = blk: {
+        \\        const item = Foo{};
+        \\        break :blk item.a;
+        \\    } };
+        \\    return box.n;
+        \\}
+        \\fn second(item: anytype) u8 {
+        \\    return item.b;
+        \\}
+    , "item", &.{ "Foo", null });
+
+    // Nor is a local of a `comptime` block.
+    try expectIdentifierTypes(
+        \\const Foo = struct { a: u8 = 0 };
+        \\comptime {
+        \\    const item = Foo{};
+        \\    _ = item.a;
+        \\}
+        \\fn second(item: anytype) u8 {
+        \\    return item.b;
+        \\}
+    , "item", &.{ "Foo", null });
+
+    // Nor is a local of the default value of a container field.
+    try expectIdentifierTypes(
+        \\const Foo = struct { a: u8 = 0 };
+        \\const Holder = struct {
+        \\    n: u8 = blk: {
+        \\        const item = Foo{};
+        \\        break :blk item.a;
+        \\    },
+        \\};
+        \\fn second(item: anytype) u8 {
+        \\    return item.b;
+        \\}
+    , "item", &.{ "Foo", null });
+
+    // A member of a nested container is visible in that container only.
+    try expectIdentifierTypes(
+        \\const Foo = struct { a: u8 = 0 };
+        \\const Holder = struct {
+        \\    const item = Foo{};
+        \\    fn first() u8 {
+        \\        return item.a;
+        \\    }
+        \\};
+        \\fn second(item: anytype) u8 {
+        \\    return item.b;
+        \\}
+    , "item", &.{ "Foo", null });
 }
 
 test "TypeContext resolves locals of different functions that are initialized from each other" {

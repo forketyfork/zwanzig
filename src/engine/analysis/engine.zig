@@ -185,21 +185,7 @@ pub const AnalysisEngine = struct {
     pub fn getParentMap(self: *AnalysisEngine, tree: *const std.zig.Ast) ![]const u32 {
         if (self.parent_map) |map| return map;
 
-        const tags = tree.nodes.items(.tag);
-        const parent_map = try self.allocator.alloc(u32, tags.len);
-        @memset(parent_map, 0);
-        for (0..tags.len) |i| {
-            switch (tags[i]) {
-                .fn_decl,
-                .test_decl,
-                .simple_var_decl,
-                .local_var_decl,
-                .global_var_decl,
-                .aligned_var_decl,
-                => ast_walk.fillParentMap(tree, @intCast(i), parent_map),
-                else => {},
-            }
-        }
+        const parent_map = try ast_walk.buildParentMap(self.allocator, tree);
         self.parent_map = parent_map;
         return parent_map;
     }

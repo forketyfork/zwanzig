@@ -66,6 +66,17 @@ const ast2 = try source.ast();
 const tokens = try source.tokens();
 ```
 
+#### AST traversal and parent maps
+
+`src/ast_walk.zig` owns every traversal that is not specific to one rule. `walkChildren` lists the child edges of each node kind once; `walk` and the parent map are built on it. A rule that needs "which function, block or `if` contains this node" asks a parent map instead of walking the tree on its own.
+
+- `fillParentMap(tree, root, map)` records the parents below one root, without entering container declarations. Checkers use it to scan one function and nothing outside it.
+- `buildParentMap(allocator, tree)` covers the whole file, including declarations nested in containers and function bodies, and links container members to their container. The analysis engine, `TypeContext` and `sentinel-alloc` use it.
+
+A node kind that `walkChildren` does not know is invisible to all of them, so a new syntax form is added there and nowhere else.
+
+A parent map says where a node is, not whether the code runs. Checkers that report on run-time behavior skip nodes for which `isInsideTypeOfOperand` is true, because `@TypeOf` does not evaluate its operand.
+
 #### Analyzer
 
 The `Analyzer` (`src/analyzer.zig`) coordinates the analysis process:
