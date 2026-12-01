@@ -647,7 +647,7 @@ fn fillCompleteParentMapInternal(tree: *const Ast, node: u32, parent: u32, paren
         parent_map[node] = parent;
     }
     var filler: ParentFiller = .{ .parent_map = parent_map, .parent = node };
-    walkChildren(ParentFiller, tree, node, &filler, ParentFiller.visitChild) catch unreachable;
+    walkChildren(ParentFiller, tree, node, &filler, ParentFiller.visitChild) catch |err| switch (err) {};
 }
 
 pub fn containsIdentifier(tree: *const Ast, root: u32, target_name: []const u8) bool {
