@@ -1,7 +1,7 @@
 //! Compile-time gate for supported Zig toolchains.
 //!
-//! Zwanzig embeds the std.zig frontend (parser, AstGen, Zir) of the compiler
-//! that builds it, and depends on unstable compiler-internal APIs. Only the
+//! Zwanzig embeds the std.zig parser of the compiler that builds it, and
+//! depends on unstable standard-library and syntax-tree APIs. Only the
 //! exact versions listed here are tested; anything else - including dev
 //! builds and untested patch releases - must fail loudly at compile time.
 

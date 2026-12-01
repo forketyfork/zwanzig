@@ -1,116 +1,85 @@
+//! Per-file index of the root declarations of a source file, with the type information that
+//! can be read from the syntax tree: declared types, initializer shapes and function return
+//! types. Nothing here comes from semantic analysis: a name that is not a primitive type is
+//! kept as text (`TypeInfo.type_str`) and is not resolved.
+
 const std = @import("std");
-const builtin = @import("builtin");
 const source_mod = @import("../source.zig");
-const type_info_mod = @import("../types/type_info.zig");
+const type_info_mod = @import("type_info.zig");
 const decls_mod = @import("decls.zig");
 
 const Ast = std.zig.Ast;
-const Zir = std.zig.Zir;
-const AstGen = std.zig.AstGen;
 
 pub const TypeInfo = type_info_mod.TypeInfo;
 pub const DeclInfo = decls_mod.DeclInfo;
-pub const ParamInfo = decls_mod.ParamInfo;
-pub const FnInfo = decls_mod.FnInfo;
-pub const CallExprTypeInfo = decls_mod.CallExprTypeInfo;
 
 const Source = source_mod.Source;
 
-pub const ZirBridgeError = std.mem.Allocator.Error || error{
-    AstGenFailed,
-    InvalidAst,
+pub const DeclIndexError = std.mem.Allocator.Error || error{
     ParseError,
 };
 
-/// Bridge for loading typed IR from Zig source via ZIR.
-/// This provides typed information that complements the AST-based analysis.
-pub const ZirBridge = struct {
+pub const DeclIndex = struct {
     allocator: std.mem.Allocator,
-    zir: ?Zir = null,
     ast: ?*const Ast = null,
     source: ?*Source = null,
 
-    /// Collected declaration information
+    /// Root declarations in source order.
     declarations: std.ArrayList(DeclInfo),
-    /// Collected function information
-    functions: std.ArrayList(FnInfo),
 
-    pub fn init(allocator: std.mem.Allocator) ZirBridge {
+    pub fn init(allocator: std.mem.Allocator) DeclIndex {
         return .{
             .allocator = allocator,
             .declarations = .empty,
-            .functions = .empty,
         };
     }
 
-    pub fn deinit(self: *ZirBridge) void {
-        if (self.zir) |*zir| {
-            zir.deinit(self.allocator);
-        }
+    pub fn deinit(self: *DeclIndex) void {
         self.declarations.deinit(self.allocator);
-        for (self.functions.items) |*fn_info| {
-            fn_info.deinit();
-        }
-        self.functions.deinit(self.allocator);
     }
 
-    /// Generate ZIR from a Source and extract typed information.
-    pub fn loadFromSource(self: *ZirBridge, source: *Source) ZirBridgeError!void {
+    /// Indexes the root declarations of `source`. Fails with `error.ParseError` when the
+    /// source has syntax errors: the tree of such a file is incomplete.
+    pub fn loadFromSource(self: *DeclIndex, source: *Source) DeclIndexError!void {
         self.clear();
 
-        self.source = source;
-
-        const tree = source.ast() catch return error.ParseError;
-        self.ast = tree;
-
+        const tree = try source.ast();
         if (tree.errors.len > 0) {
             return error.ParseError;
         }
 
-        // AstGen.generate only errors on OOM; language errors are recorded
-        // inside the Zir and must be checked explicitly, otherwise a frontend/
-        // language mismatch yields silently incomplete type information.
-        var zir = try AstGen.generate(self.allocator, tree.*);
-        if (zir.hasCompileErrors()) {
-            zir.deinit(self.allocator);
-            return error.AstGenFailed;
-        }
-        self.zir = zir;
-
+        self.source = source;
+        self.ast = tree;
         try self.extractDeclarations();
     }
 
-    /// Clear all state to allow reuse of the bridge.
-    pub fn clear(self: *ZirBridge) void {
-        if (self.zir) |*zir| {
-            zir.deinit(self.allocator);
-            self.zir = null;
-        }
+    /// Clear all state to allow reuse of the index.
+    pub fn clear(self: *DeclIndex) void {
         self.ast = null;
         self.source = null;
         self.declarations.clearRetainingCapacity();
-        for (self.functions.items) |*fn_info| {
-            fn_info.deinit();
-        }
-        self.functions.clearRetainingCapacity();
     }
 
-    fn extractDeclarations(self: *ZirBridge) ZirBridgeError!void {
+    /// True once `loadFromSource` has succeeded.
+    pub fn isLoaded(self: *const DeclIndex) bool {
+        return self.ast != null;
+    }
+
+    fn extractDeclarations(self: *DeclIndex) DeclIndexError!void {
         const tree = self.ast orelse return;
-        const zir = self.zir orelse return;
         const source = self.source orelse return;
         const source_content = source.getContent();
 
         for (tree.rootDecls()) |root_decl| {
             const node_idx: u32 = @intFromEnum(root_decl);
-            const decl_info = extractDeclFromAst(tree, zir, node_idx, source_content);
+            const decl_info = extractDeclFromAst(tree, node_idx, source_content);
             if (decl_info) |info| {
                 try self.declarations.append(self.allocator, info);
             }
         }
     }
 
-    fn extractDeclFromAst(tree: *const Ast, zir: Zir, node_idx: u32, source: []const u8) ?DeclInfo {
+    fn extractDeclFromAst(tree: *const Ast, node_idx: u32, source: []const u8) ?DeclInfo {
         const node_tag = tree.nodes.items(.tag)[node_idx];
         const token_tags = tree.tokens.items(.tag);
         const token_starts = tree.tokens.items(.start);
@@ -138,7 +107,7 @@ pub const ZirBridge = struct {
                     const full_decl = tree.fullVarDecl(@enumFromInt(node_idx));
                     if (full_decl) |decl| {
                         if (decl.ast.type_node != .none) {
-                            type_info = extractTypeFromZir(tree, zir, decl.ast.type_node, source);
+                            type_info = extractTypeFromTypeNode(tree, decl.ast.type_node, source);
                         } else if (decl.ast.init_node.unwrap()) |init_node| {
                             if (inferTypeFromInit(tree, init_node, token_tags, main_tokens)) |inferred| {
                                 type_info = inferred;
@@ -195,15 +164,14 @@ pub const ZirBridge = struct {
         return null;
     }
 
-    /// Attempt to extract type information from ZIR for a type annotation node.
-    fn extractTypeFromZir(tree: *const Ast, zir: Zir, type_node: Ast.Node.OptionalIndex, source: []const u8) TypeInfo {
+    /// Type information for an optional type annotation node; unknown when it is absent.
+    fn extractTypeFromTypeNode(tree: *const Ast, type_node: Ast.Node.OptionalIndex, source: []const u8) TypeInfo {
         const type_idx: u32 = @intFromEnum(type_node);
         if (type_idx == 0 or type_idx >= tree.nodes.len) {
             return TypeInfo.initUnknown();
         }
 
-        // Delegate to the more comprehensive extractTypeFromAstNode
-        return extractTypeFromAstNode(tree, zir, type_idx, source) orelse TypeInfo.initUnknown();
+        return extractTypeFromAstNode(tree, type_idx, source) orelse TypeInfo.initUnknown();
     }
 
     /// Infer type information from an initializer AST node when no explicit type annotation is provided.
@@ -266,10 +234,8 @@ pub const ZirBridge = struct {
         }
     }
 
-    /// Parse a built-in type name and return TypeInfo, using ZIR for validation when possible.
-    fn parseBuiltinType(type_name: []const u8, zir: Zir) TypeInfo {
-        _ = zir;
-
+    /// Type information for the name of a primitive type; unknown for any other name.
+    fn parsePrimitiveType(type_name: []const u8) TypeInfo {
         if (std.mem.eql(u8, type_name, "void")) return TypeInfo.initVoid();
         if (std.mem.eql(u8, type_name, "bool")) return TypeInfo.initBool();
         if (std.mem.eql(u8, type_name, "type")) return .{ .kind = .type_type };
@@ -300,18 +266,18 @@ pub const ZirBridge = struct {
     }
 
     /// Get the number of declarations found.
-    pub fn getDeclCount(self: *const ZirBridge) usize {
+    pub fn getDeclCount(self: *const DeclIndex) usize {
         return self.declarations.items.len;
     }
 
     /// Get declaration info by index.
-    pub fn getDecl(self: *const ZirBridge, index: usize) ?DeclInfo {
+    pub fn getDecl(self: *const DeclIndex, index: usize) ?DeclInfo {
         if (index >= self.declarations.items.len) return null;
         return self.declarations.items[index];
     }
 
     /// Find a declaration by name.
-    pub fn findDeclByName(self: *const ZirBridge, name: []const u8) ?DeclInfo {
+    pub fn findDeclByName(self: *const DeclIndex, name: []const u8) ?DeclInfo {
         for (self.declarations.items) |decl| {
             if (std.mem.eql(u8, decl.name, name)) {
                 return decl;
@@ -322,9 +288,8 @@ pub const ZirBridge = struct {
 
     /// Get the return type of a function declaration by AST node index.
     /// Returns null if the node is not a function or the return type cannot be determined.
-    pub fn getFunctionReturnType(self: *const ZirBridge, fn_ast_node: u32) ?TypeInfo {
+    pub fn getFunctionReturnType(self: *const DeclIndex, fn_ast_node: u32) ?TypeInfo {
         const tree = self.ast orelse return null;
-        const zir = self.zir orelse return null;
         const source = self.source orelse return null;
         const source_content = source.getContent();
         const tags = tree.nodes.items(.tag);
@@ -352,7 +317,7 @@ pub const ZirBridge = struct {
         if (ret_main_tok > 0 and token_tags[ret_main_tok - 1] == .bang) {
             // This is an error union return type
             var info = TypeInfo.initErrorUnion();
-            if (extractTypeFromAstNode(tree, zir, ret_node_idx, source_content)) |inner_type| {
+            if (extractTypeFromAstNode(tree, ret_node_idx, source_content)) |inner_type| {
                 info.sentinel = inner_type.sentinel;
                 if (inner_type.type_str) |inner_str| {
                     info.type_str = inner_str;
@@ -361,18 +326,17 @@ pub const ZirBridge = struct {
             return info;
         }
 
-        return extractTypeFromAstNode(tree, zir, ret_node_idx, source_content);
+        return extractTypeFromAstNode(tree, ret_node_idx, source_content);
     }
 
     /// Get type information for an AST node representing a type expression.
     /// Returns null if the node cannot be resolved.
-    pub fn getTypeFromAstNode(self: *const ZirBridge, ast_node: u32) ?TypeInfo {
+    pub fn getTypeFromAstNode(self: *const DeclIndex, ast_node: u32) ?TypeInfo {
         const tree = self.ast orelse return null;
-        const zir = self.zir orelse return null;
         const source = self.source orelse return null;
         const source_content = source.getContent();
         if (ast_node >= tree.nodes.items(.tag).len) return null;
-        return extractTypeFromAstNode(tree, zir, ast_node, source_content);
+        return extractTypeFromAstNode(tree, ast_node, source_content);
     }
 
     /// Extract sentinel value from a fullPtrType result.
@@ -449,7 +413,7 @@ pub const ZirBridge = struct {
     }
 
     /// Extract type information from an AST node representing a type expression.
-    fn extractTypeFromAstNode(tree: *const Ast, zir: Zir, type_node: u32, source: []const u8) ?TypeInfo {
+    fn extractTypeFromAstNode(tree: *const Ast, type_node: u32, source: []const u8) ?TypeInfo {
         const tags = tree.nodes.items(.tag);
         const data = tree.nodes.items(.data);
         const token_tags = tree.tokens.items(.tag);
@@ -464,7 +428,7 @@ pub const ZirBridge = struct {
                 const token = main_tokens[type_node];
                 if (token >= token_tags.len or token_tags[token] != .identifier) return null;
                 const type_name = extractIdentifier(source, token_starts[token]);
-                const builtin_type = parseBuiltinType(type_name, zir);
+                const builtin_type = parsePrimitiveType(type_name);
                 // If not a builtin type, preserve the type name as type_str
                 if (builtin_type.kind == .unknown) {
                     return .{ .kind = .unknown, .type_str = type_name };
@@ -474,7 +438,7 @@ pub const ZirBridge = struct {
             .error_union => {
                 // Error union type: T!E or anyerror!T
                 const pair = data[type_node].node_and_node;
-                const inner = extractTypeFromAstNode(tree, zir, @intFromEnum(pair[1]), source);
+                const inner = extractTypeFromAstNode(tree, @intFromEnum(pair[1]), source);
                 var info = TypeInfo.initErrorUnion();
                 if (inner) |ti| {
                     info.sentinel = ti.sentinel;
@@ -484,7 +448,7 @@ pub const ZirBridge = struct {
             .optional_type => {
                 // Optional type: ?T
                 const child = data[type_node].node;
-                const inner = extractTypeFromAstNode(tree, zir, @intFromEnum(child), source);
+                const inner = extractTypeFromAstNode(tree, @intFromEnum(child), source);
                 var info = TypeInfo.initOptional();
                 if (inner) |ti| {
                     info.sentinel = ti.sentinel;
@@ -536,69 +500,56 @@ pub const ZirBridge = struct {
             else => return TypeInfo.initUnknown(),
         }
     }
-
-    /// Check if ZIR was successfully generated.
-    pub fn hasZir(self: *const ZirBridge) bool {
-        return self.zir != null;
-    }
-
-    /// Get the number of ZIR instructions.
-    pub fn getInstructionCount(self: *const ZirBridge) usize {
-        if (self.zir) |zir| {
-            return zir.instructions.len;
-        }
-        return 0;
-    }
 };
 
-test "ZirBridge basic creation" {
+test "DeclIndex basic creation" {
     const allocator = std.testing.allocator;
 
-    var bridge = ZirBridge.init(allocator);
-    defer bridge.deinit();
+    var index = DeclIndex.init(allocator);
+    defer index.deinit();
 
-    try std.testing.expect(!bridge.hasZir());
-    try std.testing.expectEqual(@as(usize, 0), bridge.getDeclCount());
+    try std.testing.expect(!index.isLoaded());
+    try std.testing.expectEqual(@as(usize, 0), index.getDeclCount());
 }
 
-test "ZirBridge load simple module" {
+test "DeclIndex load simple module" {
     const allocator = std.testing.allocator;
 
     const code: [:0]const u8 = "const x: i32 = 42;";
     var source = Source.init(allocator, "test.zig", code);
     defer source.deinit();
 
-    var bridge = ZirBridge.init(allocator);
-    defer bridge.deinit();
+    var index = DeclIndex.init(allocator);
+    defer index.deinit();
 
-    try bridge.loadFromSource(&source);
+    try index.loadFromSource(&source);
 
-    try std.testing.expect(bridge.hasZir());
-    try std.testing.expect(bridge.getInstructionCount() > 0);
+    try std.testing.expect(index.isLoaded());
+    try std.testing.expectEqual(@as(usize, 1), index.getDeclCount());
 }
 
-test "ZirBridge extract declaration" {
+test "DeclIndex extract declaration" {
     const allocator = std.testing.allocator;
 
     const code: [:0]const u8 = "const my_const: i32 = 42;";
     var source = Source.init(allocator, "test.zig", code);
     defer source.deinit();
 
-    var bridge = ZirBridge.init(allocator);
-    defer bridge.deinit();
+    var index = DeclIndex.init(allocator);
+    defer index.deinit();
 
-    try bridge.loadFromSource(&source);
+    try index.loadFromSource(&source);
 
-    try std.testing.expect(bridge.getDeclCount() >= 1);
+    try std.testing.expect(index.getDeclCount() >= 1);
 
-    const decl = bridge.findDeclByName("my_const");
+    const decl = index.findDeclByName("my_const");
     try std.testing.expect(decl != null);
     if (decl) |d| {
         try std.testing.expectEqualStrings("my_const", d.name);
     }
 }
 
-test "ZirBridge extract function" {
+test "DeclIndex extract function" {
     const allocator = std.testing.allocator;
 
     const code: [:0]const u8 =
@@ -609,12 +560,12 @@ test "ZirBridge extract function" {
     var source = Source.init(allocator, "test.zig", code);
     defer source.deinit();
 
-    var bridge = ZirBridge.init(allocator);
-    defer bridge.deinit();
+    var index = DeclIndex.init(allocator);
+    defer index.deinit();
 
-    try bridge.loadFromSource(&source);
+    try index.loadFromSource(&source);
 
-    const fn_decl = bridge.findDeclByName("add");
+    const fn_decl = index.findDeclByName("add");
     try std.testing.expect(fn_decl != null);
     if (fn_decl) |f| {
         try std.testing.expect(f.is_fn);
@@ -623,7 +574,7 @@ test "ZirBridge extract function" {
     }
 }
 
-test "ZirBridge multiple declarations" {
+test "DeclIndex multiple declarations" {
     const allocator = std.testing.allocator;
 
     const code: [:0]const u8 =
@@ -634,19 +585,19 @@ test "ZirBridge multiple declarations" {
     var source = Source.init(allocator, "test.zig", code);
     defer source.deinit();
 
-    var bridge = ZirBridge.init(allocator);
-    defer bridge.deinit();
+    var index = DeclIndex.init(allocator);
+    defer index.deinit();
 
-    try bridge.loadFromSource(&source);
+    try index.loadFromSource(&source);
 
-    try std.testing.expect(bridge.getDeclCount() >= 3);
+    try std.testing.expect(index.getDeclCount() >= 3);
 
-    try std.testing.expect(bridge.findDeclByName("x") != null);
-    try std.testing.expect(bridge.findDeclByName("y") != null);
-    try std.testing.expect(bridge.findDeclByName("main") != null);
+    try std.testing.expect(index.findDeclByName("x") != null);
+    try std.testing.expect(index.findDeclByName("y") != null);
+    try std.testing.expect(index.findDeclByName("main") != null);
 }
 
-test "ZirBridge parse error handling" {
+test "DeclIndex parse error handling" {
     const allocator = std.testing.allocator;
 
     // Invalid Zig code
@@ -654,35 +605,49 @@ test "ZirBridge parse error handling" {
     var source = Source.init(allocator, "test.zig", code);
     defer source.deinit();
 
-    var bridge = ZirBridge.init(allocator);
-    defer bridge.deinit();
+    var index = DeclIndex.init(allocator);
+    defer index.deinit();
 
-    const result = bridge.loadFromSource(&source);
+    const result = index.loadFromSource(&source);
     try std.testing.expectError(error.ParseError, result);
+    try std.testing.expect(!index.isLoaded());
 }
 
-test "ZirBridge rejects source with AstGen compile errors" {
+test "DeclIndex indexes a source that parses but does not compile" {
     const allocator = std.testing.allocator;
 
-    // Each frontend rejects a builtin introduced by the other frontend. The
-    // parser accepts both spellings, so the error is recorded in ZIR and must
-    // be checked explicitly rather than mistaken for valid type information.
-    const code: [:0]const u8 = if (builtin.zig_version.minor >= 16)
-        "const T = @Type(.{});"
-    else
-        "const T = @Int(.signed, 8);";
-    var source = Source.init(allocator, "test.zig", code);
-    defer source.deinit();
+    // The parser accepts all of these; the compiler rejects each one later: an unused local,
+    // and a builtin that only one of the supported frontends knows (`@Type` or `@Int`).
+    // The index reads the syntax tree only, so it must not depend on that.
+    const sources = [_][:0]const u8{
+        \\fn idle() void {
+        \\    const unused: u8 = 1;
+        \\}
+        \\pub const answer: u8 = 42;
+        ,
+        \\const T = @Type(.{});
+        \\pub const answer: u8 = 42;
+        ,
+        \\const T = @Int(.signed, 8);
+        \\pub const answer: u8 = 42;
+        ,
+    };
+    for (sources) |code| {
+        var source = Source.init(allocator, "test.zig", code);
+        defer source.deinit();
 
-    var bridge = ZirBridge.init(allocator);
-    defer bridge.deinit();
+        var index = DeclIndex.init(allocator);
+        defer index.deinit();
 
-    const result = bridge.loadFromSource(&source);
-    try std.testing.expectError(error.AstGenFailed, result);
-    try std.testing.expect(!bridge.hasZir());
+        try index.loadFromSource(&source);
+        try std.testing.expect(index.isLoaded());
+
+        const decl = index.findDeclByName("answer") orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(TypeInfo.TypeKind.uint, decl.type_info.kind);
+    }
 }
 
-test "ZirBridge reuse clears previous state" {
+test "DeclIndex reuse clears previous state" {
     const allocator = std.testing.allocator;
 
     const code1: [:0]const u8 = "const x: i32 = 1;";
@@ -693,31 +658,31 @@ test "ZirBridge reuse clears previous state" {
     var source2 = Source.init(allocator, "test2.zig", code2);
     defer source2.deinit();
 
-    var bridge = ZirBridge.init(allocator);
-    defer bridge.deinit();
+    var index = DeclIndex.init(allocator);
+    defer index.deinit();
 
-    try bridge.loadFromSource(&source1);
-    try std.testing.expect(bridge.findDeclByName("x") != null);
-    try std.testing.expect(bridge.findDeclByName("y") == null);
+    try index.loadFromSource(&source1);
+    try std.testing.expect(index.findDeclByName("x") != null);
+    try std.testing.expect(index.findDeclByName("y") == null);
 
-    try bridge.loadFromSource(&source2);
-    try std.testing.expect(bridge.findDeclByName("x") == null);
-    try std.testing.expect(bridge.findDeclByName("y") != null);
+    try index.loadFromSource(&source2);
+    try std.testing.expect(index.findDeclByName("x") == null);
+    try std.testing.expect(index.findDeclByName("y") != null);
 }
 
-test "ZirBridge extracts type info from type annotation" {
+test "DeclIndex extracts type info from type annotation" {
     const allocator = std.testing.allocator;
 
     const code: [:0]const u8 = "const x: i32 = 42;";
     var source = Source.init(allocator, "test.zig", code);
     defer source.deinit();
 
-    var bridge = ZirBridge.init(allocator);
-    defer bridge.deinit();
+    var index = DeclIndex.init(allocator);
+    defer index.deinit();
 
-    try bridge.loadFromSource(&source);
+    try index.loadFromSource(&source);
 
-    const decl = bridge.findDeclByName("x");
+    const decl = index.findDeclByName("x");
     try std.testing.expect(decl != null);
     if (decl) |d| {
         try std.testing.expectEqual(TypeInfo.TypeKind.int, d.type_info.kind);
@@ -733,12 +698,12 @@ test "TypeInfo hasSentinel returns true for sentinel-terminated slice" {
     var source = Source.init(allocator, "test.zig", code);
     defer source.deinit();
 
-    var bridge = ZirBridge.init(allocator);
-    defer bridge.deinit();
+    var index = DeclIndex.init(allocator);
+    defer index.deinit();
 
-    try bridge.loadFromSource(&source);
+    try index.loadFromSource(&source);
 
-    const decl = bridge.findDeclByName("x");
+    const decl = index.findDeclByName("x");
     try std.testing.expect(decl != null);
     if (decl) |d| {
         try std.testing.expectEqual(TypeInfo.TypeKind.slice, d.type_info.kind);
@@ -756,12 +721,12 @@ test "TypeInfo hasSentinel returns false for non-sentinel slice" {
     var source = Source.init(allocator, "test.zig", code);
     defer source.deinit();
 
-    var bridge = ZirBridge.init(allocator);
-    defer bridge.deinit();
+    var index = DeclIndex.init(allocator);
+    defer index.deinit();
 
-    try bridge.loadFromSource(&source);
+    try index.loadFromSource(&source);
 
-    const decl = bridge.findDeclByName("x");
+    const decl = index.findDeclByName("x");
     try std.testing.expect(decl != null);
     if (decl) |d| {
         try std.testing.expectEqual(TypeInfo.TypeKind.slice, d.type_info.kind);
@@ -776,12 +741,12 @@ test "TypeInfo hasSentinel returns true for optional sentinel slice" {
     var source = Source.init(allocator, "test.zig", code);
     defer source.deinit();
 
-    var bridge = ZirBridge.init(allocator);
-    defer bridge.deinit();
+    var index = DeclIndex.init(allocator);
+    defer index.deinit();
 
-    try bridge.loadFromSource(&source);
+    try index.loadFromSource(&source);
 
-    const decl = bridge.findDeclByName("x");
+    const decl = index.findDeclByName("x");
     try std.testing.expect(decl != null);
     if (decl) |d| {
         try std.testing.expectEqual(TypeInfo.TypeKind.optional, d.type_info.kind);
@@ -799,12 +764,12 @@ test "TypeInfo hasSentinel returns true for error union sentinel slice" {
     var source = Source.init(allocator, "test.zig", code);
     defer source.deinit();
 
-    var bridge = ZirBridge.init(allocator);
-    defer bridge.deinit();
+    var index = DeclIndex.init(allocator);
+    defer index.deinit();
 
-    try bridge.loadFromSource(&source);
+    try index.loadFromSource(&source);
 
-    const decl = bridge.findDeclByName("x");
+    const decl = index.findDeclByName("x");
     try std.testing.expect(decl != null);
     if (decl) |d| {
         try std.testing.expectEqual(TypeInfo.TypeKind.error_union, d.type_info.kind);
@@ -812,9 +777,9 @@ test "TypeInfo hasSentinel returns true for error union sentinel slice" {
     }
 }
 
-test "ZirBridge loads anonymous struct parameter types" {
-    // Decoding these struct_decl bodies with the wrong layout overran
-    // `Zir.extra` or recursed without bound (issue #143).
+test "DeclIndex loads anonymous struct parameter types" {
+    // These sources stopped the whole run when the index still decoded compiler-internal
+    // data for them (issue #143).
     const sources = [_][:0]const u8{
         \\fn check(expected: struct { hours: u5, minutes: u6, seconds: u6 }) u5 {
         \\    return expected.hours;
@@ -836,10 +801,10 @@ test "ZirBridge loads anonymous struct parameter types" {
         var source = Source.init(std.testing.allocator, "test.zig", code);
         defer source.deinit();
 
-        var bridge = ZirBridge.init(std.testing.allocator);
-        defer bridge.deinit();
-        try bridge.loadFromSource(&source);
+        var index = DeclIndex.init(std.testing.allocator);
+        defer index.deinit();
+        try index.loadFromSource(&source);
 
-        try std.testing.expect(bridge.findDeclByName("answer") != null);
+        try std.testing.expect(index.findDeclByName("answer") != null);
     }
 }

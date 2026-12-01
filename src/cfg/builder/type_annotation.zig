@@ -14,13 +14,13 @@ pub fn mixin(comptime _Builder: type) type {
                 }
             }
 
-            // Fallback: try to get type from source's ZirBridge
+            // Fallback: try to get type from source's DeclIndex
             if (self.type_context == null) {
-                // No type context, but we can still try source's ZirBridge
-                if (source.zirBridge()) |bridge| {
-                    const count = bridge.getDeclCount();
+                // No type context, but we can still try source's DeclIndex
+                if (source.declIndex()) |decl_index| {
+                    const count = decl_index.getDeclCount();
                     for (0..count) |i| {
-                        if (bridge.getDecl(i)) |decl| {
+                        if (decl_index.getDecl(i)) |decl| {
                             if (decl.ast_node == ast_node) {
                                 return node.withType(decl.type_info);
                             }

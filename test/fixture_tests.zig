@@ -62,11 +62,15 @@ test "frontend matrix preserves shared rule diagnostics" {
     try fixture_runner.runFixture(allocator, &TodoCommentRule.rule, fixture_path, content);
 }
 
-test "frontend matrix provides type information only for the matching frontend" {
+test "frontend matrix provides type information for every fixture the parser accepts" {
+    // Type information is read from the syntax tree. A builtin that only another release
+    // knows (`@Type`, `@Int`, `@divCeil`) therefore does not take it away. The one fixture
+    // a parser rejects is `zig_0_16.zig` under Zig 0.17, which has no `**` operator.
     const allocator = std.testing.allocator;
     const all_frontends = [_]compat.Frontend{ .zig_0_15, .zig_0_16, .zig_0_17 };
     for (all_frontends) |f| {
-        try runFrontendTypeInfoFixture(allocator, frontendFixtureName(f), f == compat.frontend);
+        const parses = !(compat.frontend == .zig_0_17 and f == .zig_0_16);
+        try runFrontendTypeInfoFixture(allocator, frontendFixtureName(f), parses);
     }
 }
 

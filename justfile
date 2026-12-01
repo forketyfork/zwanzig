@@ -62,5 +62,9 @@ validate:
 
 ci: build test lint
 
+# Compare the diagnostics of BASE and the working tree on the standard library
+corpus-diff BASE="origin/main":
+    ./scripts/corpus-diff.sh {{BASE}}
+
 release-check TAG:
     ./scripts/release-check.sh {{TAG}}

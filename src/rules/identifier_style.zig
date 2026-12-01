@@ -4,7 +4,7 @@ const Rule = @import("../rule.zig").Rule;
 const Source = @import("../source.zig").Source;
 const Diagnostic = @import("../diagnostic.zig").Diagnostic;
 const RuleError = @import("../rule.zig").RuleError;
-const zir_bridge_mod = @import("../zir_bridge.zig");
+const types_mod = @import("../types.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
 
 /// Rule that enforces Zig naming conventions:
@@ -30,7 +30,7 @@ pub const IdentifierStyleRule = struct {
     };
 
     /// Result of type-aware classification for a declaration.
-    /// When ZIR-based type information is available, we can definitively
+    /// When type information from the declaration index is available, we can definitively
     /// classify the declaration. Otherwise, we fall back to heuristics.
     const DeclClassification = enum {
         type_decl, // Struct, enum, union, or type alias - should be PascalCase
@@ -41,7 +41,7 @@ pub const IdentifierStyleRule = struct {
         unknown, // Could not determine - fall back to heuristics
     };
 
-    /// Classify a declaration using ZIR-based type information.
+    /// Classify a declaration using the declaration index.
     /// Returns .unknown if type info is not available, allowing fallback to heuristics.
     fn classifyDeclWithTypeInfo(src: *Source, name: []const u8, node_idx: u32) DeclClassification {
         const decl = findDeclByAstNode(src, node_idx) orelse return .unknown;
@@ -50,7 +50,7 @@ pub const IdentifierStyleRule = struct {
         // Check if it's a function
         if (decl.is_fn) return .function;
 
-        // Check type kind from ZIR
+        // Check the type kind from the declaration index
         switch (decl.type_info.kind) {
             .@"struct" => {
                 if (isNamespaceStructDecl(src, decl)) return .unknown;
@@ -185,19 +185,19 @@ pub const IdentifierStyleRule = struct {
         else
             null;
 
-        // First, try to use ZIR-based type information for definitive classification.
+        // First, try to use the declaration index for definitive classification.
         // This provides more accurate results than heuristics when available.
         const type_classification = classifyDeclWithTypeInfo(src, name, node_idx);
         switch (type_classification) {
             .type_decl => {
-                // ZIR confirms this is a type - must be PascalCase
+                // The index says this is a type - must be PascalCase
                 if (!isPascalCase(name) and !isCTypeAliasName(name)) {
                     try emitDiagnostic(src, allocator, diagnostics, token_starts[name_token], name, "type", .pascal_case);
                 }
                 return;
             },
             .function_type => {
-                // ZIR confirms this is a function type alias - must be PascalCase
+                // The index says this is a function type alias - must be PascalCase
                 if (!isPascalCase(name) and !isCTypeAliasName(name)) {
                     try emitDiagnostic(src, allocator, diagnostics, token_starts[name_token], name, "function type", .pascal_case);
                 }
@@ -211,7 +211,7 @@ pub const IdentifierStyleRule = struct {
                 return;
             },
             .constant => {
-                // ZIR confirms this is a constant value (not a type)
+                // The index says this is a constant value (not a type)
                 // Check for external convention aliasing
                 const is_external_alias = isScreamingSnakeCase(name) and
                     (if (init_idx_opt) |init_idx|
@@ -230,19 +230,19 @@ pub const IdentifierStyleRule = struct {
                 return;
             },
             .variable => {
-                // ZIR confirms this is a variable
+                // The index says this is a variable
                 if (!isLowerSnakeCase(name)) {
                     try emitDiagnostic(src, allocator, diagnostics, token_starts[name_token], name, "variable", .snake_case);
                 }
                 return;
             },
             .unknown => {
-                // ZIR info not available, fall back to heuristic analysis
+                // Not in the index, fall back to heuristic analysis
             },
         }
 
-        // Fallback: heuristic-based analysis when ZIR type info is not available.
-        // Local declarations land here: the ZIR bridge only lists container-level ones.
+        // Fallback: heuristic-based analysis when the index has no entry.
+        // Local declarations land here: the index only lists root declarations.
         if (isTypeKeywordExpr(tree, full.ast.type_node.unwrap())) {
             if (!isPascalCase(name) and !isCTypeAliasName(name)) {
                 try emitDiagnostic(src, allocator, diagnostics, token_starts[name_token], name, "type", .pascal_case);
@@ -837,7 +837,7 @@ pub const IdentifierStyleRule = struct {
         };
     }
 
-    fn isNamespaceStructDecl(src: *Source, decl: zir_bridge_mod.DeclInfo) bool {
+    fn isNamespaceStructDecl(src: *Source, decl: types_mod.DeclInfo) bool {
         const ast_node = decl.ast_node orelse return false;
         const tree = src.ast() catch return false;
         const tags = tree.nodes.items(.tag);
@@ -854,7 +854,7 @@ pub const IdentifierStyleRule = struct {
         return !containerHasFields(tree, tags, init_idx);
     }
 
-    fn findDeclByAstNode(src: *Source, node_idx: u32) ?zir_bridge_mod.DeclInfo {
+    fn findDeclByAstNode(src: *Source, node_idx: u32) ?types_mod.DeclInfo {
         const count = src.getDeclCount();
         for (0..count) |i| {
             if (src.getDecl(i)) |decl| {

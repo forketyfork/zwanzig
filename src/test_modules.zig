@@ -52,5 +52,5 @@ test {
     _ = @import("suppression.zig");
     _ = @import("type_context.zig");
     _ = @import("types/type_info.zig");
-    _ = @import("zir/bridge.zig");
+    _ = @import("types/decl_index.zig");
 }
