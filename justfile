@@ -53,7 +53,14 @@ lint:
     esac
 
     if [ -n "${CI:-}" ]; then
+        # Findings are uploaded as code-scanning alerts, so their exit status is ignored. A
+        # source that does not parse is not an alert: the SARIF run reports it as an
+        # unsuccessful invocation, and so does an empty file for a crashed run.
         zig build run -- --use-widening --format sarif src/**/*.zig > results.sarif || true
+        if [ ! -s results.sarif ] || grep -q '"executionSuccessful": false' results.sarif; then
+            echo "zwanzig did not analyze its own sources; see results.sarif" >&2
+            exit 1
+        fi
     else
         zig build run -- --use-widening src/**/*.zig
     fi

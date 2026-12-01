@@ -4,12 +4,15 @@ const diagnostic_mod = @import("../diagnostic.zig");
 const Diagnostic = diagnostic_mod.Diagnostic;
 const Location = diagnostic_mod.Location;
 const SourceRange = diagnostic_mod.SourceRange;
+const ParseFailure = @import("../parse_failure.zig").ParseFailure;
 
 pub const SarifFormatter = struct {
     allocator: std.mem.Allocator,
     checker_manager: *const CheckerManagerWithRules,
     tool_version: []const u8,
     diagnostics: []const Diagnostic,
+    /// Files that do not parse. They fail the run, so the run reports an unsuccessful invocation.
+    parse_failures: []const ParseFailure = &.{},
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -107,6 +110,23 @@ pub const SarifFormatter = struct {
         }
 
         try jw.endArray(); // results
+
+        if (self.parse_failures.len > 0) {
+            try jw.objectField("invocations");
+            try jw.beginArray();
+            try jw.beginObject();
+            try jw.objectField("executionSuccessful");
+            try jw.write(false);
+            try jw.objectField("toolExecutionNotifications");
+            try jw.beginArray();
+            for (self.parse_failures) |failure| {
+                try failure.writeSarifNotification(&jw);
+            }
+            try jw.endArray();
+            try jw.endObject();
+            try jw.endArray();
+        }
+
         try jw.endObject(); // run
         try jw.endArray(); // runs
         try jw.endObject(); // root
@@ -179,4 +199,57 @@ test "SarifFormatter escapes special characters" {
     // Check that quotes and newlines are properly escaped
     try testing.expect(std.mem.indexOf(u8, result, "\\\"quotes\\\"") != null);
     try testing.expect(std.mem.indexOf(u8, result, "\\n") != null);
+}
+
+fn member(value: std.json.Value, name: []const u8) !std.json.Value {
+    return value.object.get(name) orelse error.TestUnexpectedResult;
+}
+
+test "SarifFormatter reports a file that does not parse as an unsuccessful invocation" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    var manager = CheckerManagerWithRules.init(allocator);
+    defer manager.deinit();
+
+    var failure: ParseFailure = .{
+        .file_path = try allocator.dupe(u8, "src/broken#1.zig"),
+        .line = 3,
+        .column = 7,
+        .message = try allocator.dupe(u8, "expected expression, found ';'"),
+    };
+    defer failure.deinit(allocator);
+
+    var formatter = SarifFormatter.init(allocator, &manager, "1.0.0", &.{});
+    formatter.parse_failures = &.{failure};
+
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    try formatter.write(&output.writer);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, output.written(), .{});
+    defer parsed.deinit();
+    const run = (try member(parsed.value, "runs")).array.items[0];
+    const invocation = (try member(run, "invocations")).array.items[0];
+    try testing.expect(!(try member(invocation, "executionSuccessful")).bool);
+    const notification = (try member(invocation, "toolExecutionNotifications")).array.items[0];
+    try testing.expectEqualStrings("error", (try member(notification, "level")).string);
+    const location = try member((try member(notification, "locations")).array.items[0], "physicalLocation");
+    try testing.expectEqualStrings("src/broken%231.zig", (try member(try member(location, "artifactLocation"), "uri")).string);
+    try testing.expectEqual(@as(i64, 3), (try member(try member(location, "region"), "startLine")).integer);
+}
+
+test "SarifFormatter has no invocations when every file parses" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    var manager = CheckerManagerWithRules.init(allocator);
+    defer manager.deinit();
+
+    var formatter = SarifFormatter.init(allocator, &manager, "1.0.0", &.{});
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    try formatter.write(&output.writer);
+
+    try testing.expect(std.mem.indexOf(u8, output.written(), "invocations") == null);
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const sarif_uri = @import("sarif_uri.zig");
 
 /// Severity levels for diagnostics
 pub const Severity = enum {
@@ -275,10 +276,7 @@ pub const Diagnostic = struct {
         try jw.beginObject();
 
         try jw.objectField("artifactLocation");
-        try jw.beginObject();
-        try jw.objectField("uri");
-        try jw.write(self.file_path);
-        try jw.endObject();
+        try sarif_uri.writeArtifactLocation(jw, self.file_path);
 
         try jw.objectField("region");
         try jw.beginObject();
@@ -303,10 +301,7 @@ pub const Diagnostic = struct {
             try jw.objectField("physicalLocation");
             try jw.beginObject();
             try jw.objectField("artifactLocation");
-            try jw.beginObject();
-            try jw.objectField("uri");
-            try jw.write(self.file_path);
-            try jw.endObject();
+            try sarif_uri.writeArtifactLocation(jw, self.file_path);
             try jw.objectField("region");
             try jw.beginObject();
             try jw.objectField("startLine");

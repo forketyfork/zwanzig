@@ -63,12 +63,18 @@ analyze() {
     (cd "$work/cwd" && "$work/$name/bin/zwanzig" "$corpus") \
         >"$work/$name.out" 2>"$work/$name.err" || status=$?
     echo "$((SECONDS - started))" >"$work/$name.seconds"
+    echo "$status" >"$work/$name.status"
+    # Zwanzig lists the files that its embedded parser rejects; a build without the
+    # list has none to count.
+    { sed -nE 's/^(error|warning): ([0-9]+) file\(s\) do not parse.*/\2/p' "$work/$name.err" || true; } |
+        head -n 1 >"$work/$name.unparsed"
+    [ -s "$work/$name.unparsed" ] || echo 0 >"$work/$name.unparsed"
     { grep -E '^[^ ].*:[0-9]+:[0-9]+: (error|warning|hint|note): \[' "$work/$name.out" || true; } |
         sed "s|^$corpus/||" | LC_ALL=C sort >"$work/$name.diags"
-    # 0 is "no diagnostics" and 1 is "diagnostics found". Configuration and file
-    # discovery errors also exit with 1 but print nothing on stdout, so a 1 without
-    # a single diagnostic is a failed run.
-    if [ "$status" -gt 1 ] || { [ "$status" -eq 1 ] && [ ! -s "$work/$name.diags" ]; }; then
+    # 0 is "no diagnostics", and 1 is "diagnostics found" or "a file does not parse".
+    # Configuration and file discovery errors also exit with 1 but print nothing on
+    # stdout, so a 1 without a diagnostic or an unparsed file is a failed run.
+    if [ "$status" -gt 1 ] || { [ "$status" -eq 1 ] && [ ! -s "$work/$name.diags" ] && [ "$(cat "$work/$name.unparsed")" -eq 0 ]; }; then
         echo "## Corpus run failed"
         echo
         echo "The $name build exited with status $status on \`$corpus\`:"
@@ -117,10 +123,10 @@ echo "## Diagnostics on the corpus"
 echo
 echo "Corpus: \`$corpus\` ($file_count files, Zig $(zig version))"
 echo
-echo "| Build | Diagnostics | Seconds |"
-echo "|---|---|---|"
-echo "| base (\`$base_ref\`, $base_sha) | $(count "$work/base.diags") | $(cat "$work/base.seconds") |"
-echo "| head (working tree) | $(count "$work/head.diags") | $(cat "$work/head.seconds") |"
+echo "| Build | Diagnostics | Files that do not parse | Exit status | Seconds |"
+echo "|---|---|---|---|---|"
+echo "| base (\`$base_ref\`, $base_sha) | $(count "$work/base.diags") | $(cat "$work/base.unparsed") | $(cat "$work/base.status") | $(cat "$work/base.seconds") |"
+echo "| head (working tree) | $(count "$work/head.diags") | $(cat "$work/head.unparsed") | $(cat "$work/head.status") | $(cat "$work/head.seconds") |"
 echo
 
 if [ "$(count "$work/removed")" -eq 0 ] && [ "$(count "$work/added")" -eq 0 ]; then

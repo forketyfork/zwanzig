@@ -10,10 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - zwanzig warns when the `minimum_zig_version` in the `build.zig.zon` of the analyzed project has another minor version than the Zig frontend that the binary embeds. Each analyzed file is checked against the manifest that governs it, so a nested project gets its own warning. The warning goes to stderr and names both versions and the release archive to use. (#206, PR #216)
-- zwanzig lists the files that its embedded Zig parser cannot parse, with the first syntax error of each, on stderr after the results. Rules that need the syntax tree skip such a file. When no issue is found, the text output says `No issues found in the files that parse.` instead of `No issues found.` The exit status is unchanged. (#206, PR #216)
+- zwanzig lists the files that its embedded Zig parser cannot parse, with the first syntax error of each, on stderr after the results. Rules that need the syntax tree skip such a file. When no issue is found, the text output says `No issues found in the files that parse.` instead of `No issues found.` (#206, PR #216)
 
 ### Fixed
 
+- The `uri` of a SARIF location is now a percent-encoded URI reference, so a file name with `#`, `?`, `%`, a space or `:` opens in SARIF viewers. (PR #221)
 - `divide-by-zero-engine` and `slice-bounds-engine` now find a division or an index inside a struct initializer, an array initializer or the operand of a bitwise operator, such as `return S{ .v = 1 / zero };`. Before, these checkers skipped the function parts that sat below such a node. (#211, PR #213)
 - `optional-unwrap` no longer reports an unwrap that a null check or an earlier assignment guards when the unwrap sits inside a struct initializer, an array initializer or the value of a destructuring declaration, and no longer reports such an unwrap in an argument of a test assertion. (#211, PR #213)
 - Local variables of a method of a nested struct, of a block inside a struct initializer, and members of a nested container no longer count as visible in the whole file, so a same-named parameter of another function no longer gets their type. (#211, PR #213)
@@ -28,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A file that does not parse now fails the run: zwanzig exits with 1, the same status as for issues, and the stderr message starts with `error:`. The `json` output has a `parse_failures` array, and the `sarif` output reports an unsuccessful invocation with one error notification per file. A project written for another Zig release, which a binary of the wrong frontend silently skipped, no longer passes. See "Exit status" in `docs/USAGE.md`. (#206, PR #221)
 - `optional-unwrap` now also reports `.?` in a `return` or `break` value, in an operand of most binary operators, in call arguments and in initializers, such as `return opt.?;`, which `docs/RULES.md` has always listed as bad. The rule skipped these positions before. (#214, PR #217)
 - Release archives for the Zig 0.15.2 frontend keep being published with every release. The plan to drop them in v0.18.0, stated in the 0.15.0 notes, no longer applies. (PR #199)
 - Type-aware checks no longer switch off for a file that parses but does not compile with the embedded Zig frontend, such as a file with an unused local or with a builtin of another Zig release. In such a file, `unused-decl` and `identifier-style` now name the kind of a declaration as in any other file, for example `Constant 'x' is never used` instead of `Declaration 'x' is never used`. Reports on code that compiles do not change. zwanzig no longer generates ZIR, which it never used for its type information, so the binaries are smaller: 24 to 31 % for a Linux `ReleaseFast` build. (PR #207)
