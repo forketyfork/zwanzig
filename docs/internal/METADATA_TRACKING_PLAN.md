@@ -2,7 +2,7 @@
 
 Extend the analysis engine to carry type metadata (including sentinel tri-state) through dataflow and summaries, and report sentinel-coercion frees via `store-violations-engine`. Typed IR is enabled automatically when any enabled checker declares `.optional` or `.required`. Parse failures become diagnostics and do not abort analysis of other files.
 
-> **Superseded in part.** `ZirBridge`, `Source.zirBridge()` and ZIR generation no longer exist: type information comes from the syntax tree (`DeclIndex`, `src/types/decl_index.zig`; see `docs/IMPLEMENTATION.md`). The steps below that describe ZIR or `ZirBridge` (Steps 3, 4 and 8, and the glossary entry for typed IR) are kept as history and must not be followed. A file with syntax errors is not turned into a diagnostic: the CLI lists it as not analyzed.
+> **Superseded in part.** `ZirBridge`, `Source.zirBridge()` and ZIR generation no longer exist: type information comes from the syntax tree (`DeclIndex`, `src/types/decl_index.zig`; see `docs/IMPLEMENTATION.md`). The steps below that describe ZIR or `ZirBridge` (Steps 3, 4 and 8, and the glossary entry for typed IR) are kept as history and must not be followed. A file with syntax errors is not turned into a diagnostic: the CLI lists it as a file that does not parse.
 
 This plan explicitly defines under-specified behaviors, splits larger steps into smaller, testable steps, and addresses known integration gaps (state equality/hashing, error-union success type usage, catch typing, deferred semantics, and summary return propagation).
 

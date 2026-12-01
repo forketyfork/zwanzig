@@ -49,7 +49,7 @@ expect_in() {
 expect_in "$work_dir/stderr.txt" "minimum_zig_version $declared"
 expect_in "$work_dir/stderr.txt" "embeds the Zig $embedded frontend"
 expect_in "$work_dir/stderr.txt" "zig-$declared"
-expect_in "$work_dir/stderr.txt" "1 file(s) do not parse and were not analyzed"
+expect_in "$work_dir/stderr.txt" "1 file(s) do not parse; rules that need the syntax tree skipped them"
 expect_in "$work_dir/stderr.txt" "broken.zig:1:11: expected expression"
 expect_in "$work_dir/stdout.txt" "No issues found in the files that parse."
 echo "CLI warnings reach a redirected stderr."

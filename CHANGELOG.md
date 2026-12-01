@@ -9,8 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- zwanzig warns when the `minimum_zig_version` in the `build.zig.zon` of the analyzed project has another minor version than the Zig frontend that the binary embeds. The warning goes to stderr and names both versions and the release archive to use. (#206, PR #216)
-- zwanzig lists the files that its embedded Zig parser cannot parse, with the first syntax error of each, on stderr after the results, because it does not analyze them. When no issue is found, the text output says `No issues found in the files that parse.` instead of `No issues found.` The exit status is unchanged. (#206, PR #216)
+- zwanzig warns when the `minimum_zig_version` in the `build.zig.zon` of the analyzed project has another minor version than the Zig frontend that the binary embeds. Each analyzed file is checked against the manifest that governs it, so a nested project gets its own warning. The warning goes to stderr and names both versions and the release archive to use. (#206, PR #216)
+- zwanzig lists the files that its embedded Zig parser cannot parse, with the first syntax error of each, on stderr after the results. Rules that need the syntax tree skip such a file. When no issue is found, the text output says `No issues found in the files that parse.` instead of `No issues found.` The exit status is unchanged. (#206, PR #216)
 
 ### Fixed
 

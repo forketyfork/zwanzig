@@ -49,7 +49,7 @@ pub const AnalysisStats = struct {
 pub const AnalysisResult = struct {
     diagnostics: std.ArrayList(Diagnostic),
     stats: AnalysisStats,
-    /// Set when the file does not parse and was therefore not fully analyzed.
+    /// Set when the file does not parse and is therefore only partly analyzed.
     parse_failure: ?ParseFailure = null,
 
     pub fn init() AnalysisResult {

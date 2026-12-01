@@ -250,15 +250,14 @@ fn discoverInputFiles(io_context: *compat.Context, allocator: std.mem.Allocator,
     };
 }
 
-fn warnOnFrontendMismatch(io_context: *compat.Context, allocator: std.mem.Allocator, cli_args: CliArgs) !void {
+fn warnOnFrontendMismatch(io_context: *compat.Context, allocator: std.mem.Allocator, files: []const []const u8) !void {
     var stderr: compat.OutputWriter = undefined;
     stderr.init(io_context, true);
     defer stderr.deinit();
-    const current_directory: []const []const u8 = &.{"."};
     const warnings = try zig_version_check.warnOnMismatch(
         io_context,
         allocator,
-        if (cli_args.paths.len == 0) current_directory else cli_args.paths,
+        files,
         builtin.zig_version,
         stderr.writer(),
     );
@@ -341,7 +340,7 @@ pub fn runParsed(allocator: std.mem.Allocator, cli_args: CliArgs, io_context: *c
         return;
     }
 
-    try warnOnFrontendMismatch(io_context, allocator, cli_args);
+    try warnOnFrontendMismatch(io_context, allocator, files);
 
     var analyzer = Analyzer.initWithContext(allocator, io_context);
     defer analyzer.deinit();

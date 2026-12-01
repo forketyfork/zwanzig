@@ -502,7 +502,7 @@ pub const Analyzer = struct {
             .json => try self.printJsonResults(writer),
             .text => {
                 var formatter = ConsoleFormatter.init(self.allocator, self.getIoContext());
-                formatter.unanalyzed_file_count = self.unparsed_files.items.len;
+                formatter.unparsed_file_count = self.unparsed_files.items.len;
                 try formatter.write(writer, self.diagnostics.items);
             },
             .sarif => {
@@ -542,13 +542,13 @@ pub const Analyzer = struct {
         try writer.writeByte('\n');
     }
 
-    /// Lists the files that do not parse and were therefore not analyzed. Writes nothing when
+    /// Lists the files that do not parse, which the rules that need the syntax tree skip. Writes nothing when
     /// every file parses.
     pub fn writeUnparsedFiles(self: *Analyzer, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         if (self.unparsed_files.items.len == 0) return;
         std.mem.sort(ParseFailure, self.unparsed_files.items, {}, ParseFailure.lessThan);
         try writer.print(
-            "warning: {d} file(s) do not parse and were not analyzed:\n",
+            "warning: {d} file(s) do not parse; rules that need the syntax tree skipped them:\n",
             .{self.unparsed_files.items.len},
         );
         const listed = @min(self.unparsed_files.items.len, max_listed_unparsed_files);
@@ -846,7 +846,7 @@ const ParseFailureProject = struct {
     }
 };
 
-test "a file that does not parse is listed as not analyzed" {
+test "a file that does not parse is listed" {
     const allocator = std.testing.allocator;
     var project = try ParseFailureProject.init(allocator);
     defer project.deinit();
@@ -864,7 +864,7 @@ test "a file that does not parse is listed as not analyzed" {
     var writer: std.Io.Writer = .fixed(&buffer);
     try project.analyzer.writeUnparsedFiles(&writer);
     const text = writer.buffered();
-    try std.testing.expect(std.mem.startsWith(u8, text, "warning: 1 file(s) do not parse and were not analyzed:\n"));
+    try std.testing.expect(std.mem.startsWith(u8, text, "warning: 1 file(s) do not parse; rules that need the syntax tree skipped them:\n"));
     try std.testing.expect(std.mem.indexOf(u8, text, "broken.zig:1:11: expected expression") != null);
 }
 
@@ -909,7 +909,7 @@ test "text output does not claim that unparsed files have no issues" {
 
     var partial_writer: std.Io.Writer = .fixed(&buffer);
     var partial = ConsoleFormatter.init(allocator, compat.defaultContext());
-    partial.unanalyzed_file_count = 1;
+    partial.unparsed_file_count = 1;
     try partial.write(&partial_writer, &.{});
     try std.testing.expectEqualStrings("No issues found in the files that parse.\n", partial_writer.buffered());
 }

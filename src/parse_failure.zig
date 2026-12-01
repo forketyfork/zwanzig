@@ -1,7 +1,7 @@
 //! The first syntax error of a file that the embedded Zig parser rejects.
 //!
-//! Such a file is not analyzed: rules that need the syntax tree skip it. The CLI lists these
-//! files so that a clean run is not mistaken for a run that checked them. A file written for
+//! Rules that need the syntax tree skip such a file; rules that read the text still run. The
+//! CLI lists these files so that a clean run is not mistaken for a run that checked them. A file written for
 //! another Zig release than the embedded frontend is the usual cause.
 
 const std = @import("std");

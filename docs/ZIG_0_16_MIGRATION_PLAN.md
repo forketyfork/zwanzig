@@ -16,7 +16,7 @@
 - Every task ends with `just test` and `just lint` green under the default (0.15.2) shell. `just lint` runs zwanzig on its own source.
 - All code formatted with `zig fmt` from Zig 0.15.2, the sole canonical formatter; the 0.16.0 CI leg validates the remaining lint checks and analyzer behavior.
 - ArrayList init uses `.empty`, allocator passed to methods (Zig 0.15.2 style, see CLAUDE.md).
-- No silent degradation: a file the embedded parser rejects is not analyzed with partial information; it is listed as not analyzed, and a project Zig version that differs from the embedded frontend gets a warning ([#206](https://github.com/forketyfork/zwanzig/issues/206)). A file that parses but does not compile is analyzed with syntax-tree types and gets no special failure (see decision 4 under "Review decisions (adopted)").
+- No silent degradation: a file the embedded parser rejects gets no type information, and rules that need the syntax tree skip it; it is listed, and a project Zig version that differs from the embedded frontend gets a warning ([#206](https://github.com/forketyfork/zwanzig/issues/206)). A file that parses but does not compile is analyzed with syntax-tree types and gets no special failure (see decision 4 under "Review decisions (adopted)").
 - User-visible changes get a `CHANGELOG.md` entry under `## [Unreleased]`.
 - Once dual support lands (Phase 2+), all zwanzig source must stay within the syntax subset parseable by **both** embedded frontends.
 - Temporary files go to `.tmp/` in the project root, never `/tmp`.
