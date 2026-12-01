@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Analysis of large functions is up to 40 % faster: copying and widening the analysis state no longer grows its hash tables entry by entry. The reports do not change. (#195, PR #196)
 - Analysis with every rule enabled is up to three times faster on code with large functions: `optional-unwrap`, `divide-by-zero-engine`, `slice-bounds-engine`, `store-violations-engine`, `empty-catch-engine` and `swallowed-error` now share one analysis of each function instead of running six identical ones. The reports do not change. (#188, PR #194)
 
 ### Fixed

@@ -196,6 +196,19 @@ pub const ConstraintManager = struct {
         null_constraints: std.ArrayList(Constraint) = .empty,
         bool_constraints: std.ArrayList(Constraint) = .empty,
 
+        fn clone(self: VarConstraintLists, allocator: std.mem.Allocator) !VarConstraintLists {
+            var int_constraints = try self.int_constraints.clone(allocator);
+            errdefer int_constraints.deinit(allocator);
+            var null_constraints = try self.null_constraints.clone(allocator);
+            errdefer null_constraints.deinit(allocator);
+            const bool_constraints = try self.bool_constraints.clone(allocator);
+            return .{
+                .int_constraints = int_constraints,
+                .null_constraints = null_constraints,
+                .bool_constraints = bool_constraints,
+            };
+        }
+
         fn deinit(self: *VarConstraintLists, allocator: std.mem.Allocator) void {
             self.int_constraints.deinit(allocator);
             self.null_constraints.deinit(allocator);
@@ -221,11 +234,20 @@ pub const ConstraintManager = struct {
         self.per_var_constraints.deinit();
     }
 
+    /// Copies the constraint list and the per-variable lists as they are. Replaying
+    /// `addConstraint` would give the same result: `constraints` and `has_contradiction` change
+    /// only there, so the source is already deduplicated, within the limit, and its per-variable
+    /// lists match the list.
     pub fn clone(self: *const ConstraintManager) !ConstraintManager {
         var new_cm = ConstraintManager.init(self.allocator);
         errdefer new_cm.deinit();
-        for (self.constraints.items) |c| {
-            try new_cm.addConstraint(c);
+        try new_cm.constraints.appendSlice(self.allocator, self.constraints.items);
+        try new_cm.per_var_constraints.ensureTotalCapacity(self.per_var_constraints.count());
+        var iter = self.per_var_constraints.iterator();
+        while (iter.next()) |entry| {
+            var lists = try entry.value_ptr.clone(self.allocator);
+            errdefer lists.deinit(self.allocator);
+            new_cm.per_var_constraints.putAssumeCapacityNoClobber(entry.key_ptr.*, lists);
         }
         new_cm.has_contradiction = self.has_contradiction;
         return new_cm;
@@ -715,6 +737,36 @@ test "ConstraintManager cloning" {
     defer cm2.deinit();
 
     try testing.expect(cm.eql(&cm2));
+}
+
+test "ConstraintManager clone keeps the per-variable lists and is independent of the source" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    var cm = ConstraintManager.init(allocator);
+    defer cm.deinit();
+    try cm.addConstraint(Constraint.intCompare(ids.varId(1), .eq, 42));
+    try cm.addConstraint(Constraint.nullCheck(ids.varId(2), true));
+    try cm.addConstraint(Constraint.boolCheck(ids.varId(3), true));
+
+    var copy = try cm.clone();
+    defer copy.deinit();
+    try testing.expect(!copy.has_contradiction);
+
+    // A constraint that contradicts one of the copied per-variable entries is detected by the
+    // copy, and only by the copy.
+    try copy.addConstraint(Constraint.intCompare(ids.varId(1), .eq, 43));
+    try testing.expect(copy.has_contradiction);
+    try testing.expect(!cm.has_contradiction);
+    try testing.expectEqual(@as(usize, 3), cm.constraints.items.len);
+
+    try cm.addConstraint(Constraint.nullCheck(ids.varId(2), false));
+    try testing.expect(cm.has_contradiction);
+
+    var contradictory = try cm.clone();
+    defer contradictory.deinit();
+    try testing.expect(contradictory.has_contradiction);
+    try testing.expect(cm.eql(&contradictory));
 }
 
 test "ConstraintManager satisfiability with environment" {

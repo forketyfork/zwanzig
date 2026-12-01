@@ -111,39 +111,38 @@ pub const Store = struct {
     }
 
     pub fn clone(self: *const Store, allocator: std.mem.Allocator) !Store {
-        var new_store = Store.init(allocator);
-        errdefer new_store.deinit();
+        var resources = try cloneMap(&self.resources, allocator);
+        errdefer resources.deinit();
+        var violations = try self.violations.clone(allocator);
+        errdefer violations.deinit(allocator);
+        var aliases = try cloneMap(&self.aliases, allocator);
+        errdefer aliases.deinit();
+        var deferred = try cloneMap(&self.deferred, allocator);
+        errdefer deferred.deinit();
+        var errdeferred = try cloneMap(&self.errdeferred, allocator);
+        errdefer errdeferred.deinit();
+        var owners = try cloneMap(&self.owners, allocator);
+        errdefer owners.deinit();
 
-        var iter = self.resources.iterator();
-        while (iter.next()) |entry| {
-            try new_store.resources.put(entry.key_ptr.*, entry.value_ptr.*);
-        }
+        return .{
+            .resources = resources,
+            .violations = violations,
+            .aliases = aliases,
+            .deferred = deferred,
+            .errdeferred = errdeferred,
+            .owners = owners,
+            .allocator = allocator,
+        };
+    }
 
-        for (self.violations.items) |violation| {
-            try new_store.violations.append(allocator, violation);
-        }
-
-        var alias_iter = self.aliases.iterator();
-        while (alias_iter.next()) |entry| {
-            try new_store.aliases.put(entry.key_ptr.*, entry.value_ptr.*);
-        }
-
-        var deferred_iter = self.deferred.iterator();
-        while (deferred_iter.next()) |entry| {
-            try new_store.deferred.put(entry.key_ptr.*, entry.value_ptr.*);
-        }
-
-        var errdeferred_iter = self.errdeferred.iterator();
-        while (errdeferred_iter.next()) |entry| {
-            try new_store.errdeferred.put(entry.key_ptr.*, entry.value_ptr.*);
-        }
-
-        var owners_iter = self.owners.iterator();
-        while (owners_iter.next()) |entry| {
-            try new_store.owners.put(entry.key_ptr.*, entry.value_ptr.*);
-        }
-
-        return new_store;
+    /// Copies a map into `allocator` in one allocation at its final capacity, unlike a
+    /// `put` per entry, which grows and rehashes the table repeatedly.
+    fn cloneMap(map: anytype, allocator: std.mem.Allocator) !@TypeOf(map.*) {
+        return .{
+            .unmanaged = try map.unmanaged.clone(allocator),
+            .allocator = allocator,
+            .ctx = map.ctx,
+        };
     }
 
     pub fn eql(self: *const Store, other: *const Store) bool {
@@ -1228,4 +1227,44 @@ test "Store subsumes preserves violations" {
     try general.markFreed(region, 2);
 
     try testing.expect(general.subsumes(&specific));
+}
+
+test "Store clone copies every component and is independent of the source" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    var store = Store.init(allocator);
+    defer store.deinit();
+
+    const a = ids.varId(10);
+    const b = ids.varId(11);
+    const c = ids.varId(12);
+    const container = ids.varId(13);
+    const alias = ids.varId(14);
+
+    try store.markAllocated(a);
+    try store.markAllocated(b);
+    try store.markFreed(b, 1);
+    try store.markFreed(b, 2); // double free: one violation
+    try store.markAllocated(c);
+    try store.markDeferredFree(c, 3, 7);
+    try store.markErrdeferredFree(a, 4, 8);
+    try store.recordOwnership(a, container);
+    try store.aliasRegion(alias, a);
+
+    var copy = try store.clone(allocator);
+    defer copy.deinit();
+
+    try testing.expect(store.eql(&copy));
+    try testing.expectEqual(store.computeHash(), copy.computeHash());
+    try testing.expectEqual(@as(usize, 1), copy.violationCount());
+    try testing.expectEqual(ResourceState.freed, copy.getState(b).?);
+    try testing.expectEqual(@as(?u32, 7), copy.pendingDeferredFreeScope(c));
+    try testing.expectEqual(@as(usize, 1), copy.errdeferred.count());
+    try testing.expectEqual(container, copy.owners.get(a).?);
+    try testing.expectEqual(a, copy.aliases.get(alias).?);
+
+    try store.markFreed(a, 5);
+    try testing.expectEqual(ResourceState.allocated, copy.getState(a).?);
+    try testing.expect(!store.eql(&copy));
 }
