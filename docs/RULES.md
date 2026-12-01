@@ -121,6 +121,7 @@ pub fn main() void {
 Detects function parameters that are never referenced.
 
 - Parameters starting with `_` are ignored (explicit opt-out)
+- A read anywhere in the body counts as a use, including the value or a target of a destructuring declaration (`const a, const b = .{ n, n + 1 };`, `p.a, p.b = .{ n, 2 };`)
 - A parameter that a function declared in the body captures (for example a comptime parameter used by a method of a returned `struct`) counts as used, unless that function declares a parameter of the same name
 
 **Bad:**
