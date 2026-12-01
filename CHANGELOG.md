@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Analysis with every rule enabled is up to three times faster on code with large functions: `optional-unwrap`, `divide-by-zero-engine`, `slice-bounds-engine`, `store-violations-engine`, `empty-catch-engine` and `swallowed-error` now share one analysis of each function instead of running six identical ones. The reports do not change. (#188, PR #194)
+
 ### Fixed
 
 - `stack-escape-engine` no longer reports the address of a field or element reached through a local pointer whose type the file declares but the rule did not resolve. Examples are `const pc = try Connection.Plain.create(gpa); return &pc.connection;`, `@as(*T, @ptrCast(...))`, `catch` of a call, file-scope functions and fields of the file's own struct (`b.graph.arena.create(...)`). An element of a call result whose type is declared in another file, such as `&keys[i]` with `const keys = slice.items(.key);`, is no longer reported either. (#185, PR #187)

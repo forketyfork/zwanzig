@@ -10,8 +10,7 @@ const config_mod = @import("../config.zig");
 const Config = config_mod.Config;
 const ResourceModel = config_mod.ResourceModel;
 const ids = @import("../ids.zig");
-const engine_mod = @import("../engine.zig");
-const AnalysisEngine = engine_mod.AnalysisEngine;
+const engine_scan = @import("engine_scan.zig");
 const store_mod = @import("../engine/store.zig");
 const StoreViolation = store_mod.StoreViolation;
 
@@ -21,9 +20,24 @@ pub const StoreViolationsEngineChecker = struct {
         .name = "store-violations-engine",
         .default_severity = .err,
         .checkAstFn = checkAst,
+        .engine_scan = &engine_scan_hooks,
     };
 
     const ReportedKey = struct { u32, store_mod.StoreViolationKind };
+
+    const engine_scan_hooks = engine_scan.scanOf(State, .typed, false, scanFunction, null);
+
+    const State = struct {
+        reported: std.AutoHashMap(ReportedKey, void),
+
+        pub fn init(allocator: std.mem.Allocator) State {
+            return .{ .reported = .init(allocator) };
+        }
+
+        pub fn deinit(self: *State) void {
+            self.reported.deinit();
+        }
+    };
 
     fn checkAst(
         src: *Source,
@@ -31,83 +45,26 @@ pub const StoreViolationsEngineChecker = struct {
         diagnostics: *std.ArrayList(Diagnostic),
         context: checker_mod.CheckerContext,
     ) CheckerError!void {
-        const tree = src.ast() catch return;
-        const tags = tree.nodes.items(.tag);
-
-        var reported: std.AutoHashMap(ReportedKey, void) = .init(allocator);
-        defer reported.deinit();
-
-        for (0..tags.len) |i| {
-            if (tags[i] == .fn_decl) {
-                try analyzeFunction(src, allocator, ids.astId(@intCast(i)), diagnostics, context, &reported);
-            }
-        }
+        try engine_scan.runScans(src, allocator, diagnostics, context, &.{&checker});
     }
 
-    fn analyzeFunction(
+    fn scanFunction(
+        state: *State,
         src: *Source,
         allocator: std.mem.Allocator,
-        fn_node: ids.AstNodeId,
         diagnostics: *std.ArrayList(Diagnostic),
-        context: checker_mod.CheckerContext,
-        reported: *std.AutoHashMap(ReportedKey, void),
+        _: checker_mod.CheckerContext,
+        _: ids.AstNodeId,
+        run: engine_scan.Run,
     ) CheckerError!void {
-        var cfg_handle = (context.getOrBuildCfg(allocator, src, fn_node) catch return) orelse return;
-        defer cfg_handle.deinit();
+        if (!run.completed) return;
 
-        var engine = AnalysisEngine.initWithSource(allocator, cfg_handle.cfg, src);
-        defer engine.deinit();
-        engine.setCheckerName("store-violations-engine");
-        if (context.type_context) |type_ctx| {
-            engine.setTypeContext(type_ctx);
-        }
-        if (context.cached_artifacts) |artifacts| {
-            engine.setCachedArtifacts(artifacts);
-        }
-        if (context.build_metadata) |metadata| {
-            engine.setBuildMetadata(metadata);
-        }
-        if (context.config) |config| {
-            engine.setConfig(config);
-        }
-        if (context.analysis_limits.max_worklist_steps) |steps| {
-            engine.setMaxWorklistSteps(steps);
-        }
-        if (context.analysis_limits.max_states_per_point) |max| {
-            engine.setMaxStatesPerPoint(max);
-        }
-        if (context.analysis_limits.use_widening) |use_w| {
-            engine.setUseWidening(use_w);
-        }
-        var run_ok = true;
-        engine.run() catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.AnalysisLimitExceeded => run_ok = false,
-        };
-        if (context.analysis_stats) |stats| {
-            stats.recordRun();
-            stats.recordWidening(engine.getGraph().getWidenedNodeCount(), engine.getGraph().getWideningConvergedCount());
-        }
-
-        // Dump visualizations if requested
-        if (context.dump_exploded_graph_dir) |dir| {
-            engine_mod.dot.writeExplodedGraphToFile(engine.getGraph(), context.io_context, dir, src.getFilePath(), cfg_handle.cfg.fn_name, allocator);
-        }
-        if (context.dump_annotated_cfg_dir) |dir| {
-            engine_mod.dot.writeAnnotatedCfgToFile(engine.getGraph(), context.io_context, dir, src.getFilePath(), cfg_handle.cfg.fn_name, allocator);
-        }
-        if (context.dump_path_trace_dir) |dir| {
-            engine_mod.dot.writePathTracesToFile(engine.getGraph(), context.io_context, dir, src.getFilePath(), cfg_handle.cfg.fn_name, allocator);
-        }
-
-        if (!run_ok) return;
-
-        for (engine.getGraph().nodes.items) |node| {
+        for (run.engine.getGraph().nodes.items) |node| {
             for (node.state.getStoreViolations()) |violation| {
                 const token = if (violation.call_token) |t| t else ids.varIndex(violation.region);
                 const key: ReportedKey = .{ token, violation.kind };
-                if (reported.contains(key)) continue;
-                try reported.put(key, {});
+                if (state.reported.contains(key)) continue;
+                try state.reported.put(key, {});
                 try emitViolationDiagnostic(src, allocator, diagnostics, violation);
             }
         }
