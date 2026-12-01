@@ -150,6 +150,9 @@ Best-effort definition of "join guaranteed":
   site (no thread is created on the error path)
  - joins on all branches count as guaranteed if no path reaches function exit
    without passing through at least one `join()` call
+- a `defer` whose body calls `join()` unconditionally counts as a `join()` at
+  the `defer` statement: every exit after the statement runs the body. An
+  `errdefer` does not count, because it runs on error exits only
 
 If post-dominator calculation is not available, use a conservative
 approximation:
