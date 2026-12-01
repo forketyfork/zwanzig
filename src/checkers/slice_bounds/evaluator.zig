@@ -541,6 +541,24 @@ fn resolveIdentifierInitWithEngine(
     return null;
 }
 
+/// A declaration is visible at a use when no `}` between them closes the block or container that
+/// holds the declaration. Zig forbids shadowing, so the closest visible declaration is the right one.
+fn declScopeReaches(token_tags: []const std.zig.Token.Tag, decl_name_token: u32, use_token: u32) bool {
+    var depth: usize = 0;
+    var token = decl_name_token + 1;
+    while (token < use_token) : (token += 1) {
+        switch (token_tags[token]) {
+            .l_brace => depth += 1,
+            .r_brace => {
+                if (depth == 0) return false;
+                depth -= 1;
+            },
+            else => {},
+        }
+    }
+    return true;
+}
+
 fn resolveIdentifierInitWithoutEngine(tree: *const std.zig.Ast, identifier_node: u32) ?IdentifierInit {
     const tags = tree.nodes.items(.tag);
     const main_tokens = tree.nodes.items(.main_token);
@@ -574,6 +592,7 @@ fn resolveIdentifierInitWithoutEngine(tree: *const std.zig.Ast, identifier_node:
 
                 const decl_pos = token_starts[name_token];
                 if (decl_pos > ident_pos) continue;
+                if (!declScopeReaches(token_tags, name_token, ident_token)) continue;
                 if (full_decl.ast.init_node.unwrap()) |init_node| {
                     if (best_init == null or decl_pos >= best_decl_pos) {
                         best_decl_pos = decl_pos;
