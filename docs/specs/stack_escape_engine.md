@@ -152,7 +152,10 @@ Best-effort definition of "join guaranteed":
    without passing through at least one `join()` call
 - a `defer` whose body calls `join()` unconditionally counts as a `join()` at
   the `defer` statement: every exit after the statement runs the body. An
-  `errdefer` does not count, because it runs on error exits only
+  `errdefer` does not count, because it runs on error exits only. Neither does
+  a `join()` in a labeled `defer` block (a `break` can skip it), in the handler
+  of a `catch`, or on a handle declared with `var` (the `defer` joins the thread
+  the handle holds on scope exit, which a reassignment can change)
 
 If post-dominator calculation is not available, use a conservative
 approximation:

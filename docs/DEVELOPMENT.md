@@ -53,7 +53,7 @@ tree, runs both on the corpus and prints a Markdown report: the number of
 diagnostics and the run time of each build, the changes per rule, and the
 diagnostics that were removed and added. The corpus defaults to the standard
 library of the `zig` on `PATH`, so the embedded frontend matches the code. The
-script exits with 1 only when a run crashes; a difference in the reports is
+script exits with 1 only when a run fails or crashes, which includes a run that exits with 1 without printing a diagnostic (a file discovery error); a difference in the reports is
 the expected result of a rule change and is for the author and the reviewer to
 judge.
 

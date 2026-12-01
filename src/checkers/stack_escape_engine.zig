@@ -699,6 +699,11 @@ pub const StackEscapeEngineChecker = struct {
     /// that passes the statement cannot leave the function without running the call. A path
     /// that leaves before the statement, such as a `try` between the spawn and the `defer`,
     /// does not pass it. An `errdefer` runs on error exits only and gives no such guarantee.
+    ///
+    /// The call must be a top-level statement of an unlabeled body: a labeled block can skip it
+    /// with `break`, and the handler of a `catch` runs on failure only. The handle must be a
+    /// `const`, because the `defer` reads it on scope exit and a reassigned `var` then holds
+    /// another thread than the one the spawn started.
     fn handleDeferredThreadCalls(
         ctx: *AnalysisContext,
         defer_node: u32,
@@ -712,6 +717,7 @@ pub const StackEscapeEngineChecker = struct {
         const tags = tree.nodes.items(.tag);
         if (defer_node >= tags.len or tags[defer_node] != .@"defer") return;
         const body: u32 = @intFromEnum(tree.nodes.items(.data)[defer_node].node);
+        if (isLabeledBlock(tree, body)) return;
 
         var stmts_buf: [ast_walk.max_block_statements]u32 = undefined;
         const stmts: []const u32 = if (ast_walk.getBlockStatements(tree, body, &stmts_buf)) |count|
@@ -719,7 +725,9 @@ pub const StackEscapeEngineChecker = struct {
         else
             &.{body};
         for (stmts) |stmt| {
-            const call_node = unwrapCallNode(tree, stmt) orelse continue;
+            if (stmt >= tags.len or !call_utils.isCallNode(tags[stmt])) continue;
+            const call_node = stmt;
+            if (!hasConstHandle(ctx, call_node)) continue;
             try handleThreadMethodCall(
                 ctx,
                 call_node,
@@ -730,6 +738,26 @@ pub const StackEscapeEngineChecker = struct {
                 direct_detach_spawns,
             );
         }
+    }
+
+    fn isLabeledBlock(tree: *const std.zig.Ast, node: u32) bool {
+        const tags = tree.nodes.items(.tag);
+        if (node >= tags.len) return false;
+        switch (tags[node]) {
+            .block, .block_semicolon, .block_two, .block_two_semicolon => {},
+            else => return false,
+        }
+        const lbrace = tree.nodes.items(.main_token)[node];
+        return lbrace > 0 and tree.tokens.items(.tag)[lbrace - 1] == .colon;
+    }
+
+    /// True unless the call's receiver is an identifier that does not name a `const`.
+    fn hasConstHandle(ctx: *AnalysisContext, call_node: u32) bool {
+        const tree = ctx.tree;
+        const method = threadMethod(tree, call_node) orelse return true;
+        if (method.base_node >= tree.nodes.len or tree.nodes.items(.tag)[method.base_node] != .identifier) return true;
+        const decl_node = ctx.resolver.resolveDeclNode(method.base_node) orelse return false;
+        return isConstDeclNode(tree, decl_node);
     }
 
     const ThreadMethod = struct {

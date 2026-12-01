@@ -140,7 +140,7 @@ jobs:
   # library of the installed Zig and writes the diagnostics that differ to the
   # job summary. A difference does not fail the job: a rule change is expected
   # to change reports, and the summary shows which ones. The job fails only
-  # when a run crashes. It is not part of the `build` gate below.
+  # when a run fails or crashes. It is not part of the `build` gate below.
   corpus-diff:
     needs: changes
     if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'

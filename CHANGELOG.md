@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `stack-escape-engine` no longer reports a value that a thread captures when the function joins the thread with `defer thread.join();`, also inside a `defer { ... }` block. A `defer` that an earlier `try` can skip, an `errdefer`, `defer thread.detach();` and a join under a condition in the `defer` body are still reported. (PR #207)
+- `stack-escape-engine` no longer reports a value that a thread captures when the function joins the thread with `defer thread.join();`, also inside a `defer { ... }` block. A `defer` that an earlier `try` can skip, an `errdefer`, `defer thread.detach();` a join under a condition in the `defer` body, a join in a labeled `defer` block or a `catch` handler, and a `var` thread handle are still reported. (PR #207)
 
 ## [0.18.0] - 2026-12-01
 

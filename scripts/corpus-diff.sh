@@ -8,7 +8,7 @@
 # corpus defaults to the standard library of the `zig` on PATH.
 #
 # Exit status: 0 when both runs finish, also when their diagnostics differ.
-# 1 when a run crashes. 2 on a usage error.
+# 1 when a run fails or crashes. 2 on a usage error.
 set -euo pipefail
 
 max_listed=50
@@ -59,8 +59,12 @@ analyze() {
     (cd "$work/cwd" && "$work/$name/bin/zwanzig" "$corpus") \
         >"$work/$name.out" 2>"$work/$name.err" || status=$?
     echo "$((SECONDS - started))" >"$work/$name.seconds"
-    # 0 is "no diagnostics" and 1 is "diagnostics found".
-    if [ "$status" -gt 1 ]; then
+    { grep -E '^[^ ].*:[0-9]+:[0-9]+: (error|warning|hint|note): \[' "$work/$name.out" || true; } |
+        sed "s|^$corpus/||" | LC_ALL=C sort >"$work/$name.diags"
+    # 0 is "no diagnostics" and 1 is "diagnostics found". Configuration and file
+    # discovery errors also exit with 1 but print nothing on stdout, so a 1 without
+    # a single diagnostic is a failed run.
+    if [ "$status" -gt 1 ] || { [ "$status" -eq 1 ] && [ ! -s "$work/$name.diags" ]; }; then
         echo "## Corpus run failed"
         echo
         echo "The $name build exited with status $status on \`$corpus\`:"
@@ -70,8 +74,6 @@ analyze() {
         echo '```'
         exit 1
     fi
-    { grep -E '^[^ ].*:[0-9]+:[0-9]+: (error|warning|hint|note): \[' "$work/$name.out" || true; } |
-        sed "s|^$corpus/||" | LC_ALL=C sort >"$work/$name.diags"
 }
 analyze base
 analyze head

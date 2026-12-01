@@ -39,7 +39,35 @@ fn conditionalJoinInDefer(wait: bool) !void {
     }
 }
 
+// A labeled `defer` block can skip its join with `break`.
+fn labeledDeferBlockSkipsJoin(skip: bool) !void {
+    var counter: u32 = 0;
+    const thread = try std.Thread.spawn(.{}, worker, .{&counter});
+    defer cleanup: {
+        if (skip) break :cleanup;
+        thread.join();
+    }
+}
+
+// The handler of a `catch` runs only when its operand fails.
+fn joinInCatchHandler(result: anyerror!void) !void {
+    var counter: u32 = 0;
+    const thread = try std.Thread.spawn(.{}, worker, .{&counter});
+    defer result catch thread.join();
+}
+
+// The `defer` joins the thread that the handle holds on scope exit, not the one spawned here.
+fn reassignedHandle(other: std.Thread) !void {
+    var counter: u32 = 0;
+    var thread = try std.Thread.spawn(.{}, worker, .{&counter});
+    defer thread.join();
+    thread = other;
+}
+
 // EXPECT: line=14 rule=stack-escape-engine severity=error message=Stack-backed value escapes via thread
 // EXPECT: line=22 rule=stack-escape-engine severity=error message=Stack-backed value escapes via thread
 // EXPECT: line=29 rule=stack-escape-engine severity=error message=Stack-backed value escapes via thread
 // EXPECT: line=36 rule=stack-escape-engine severity=error message=Stack-backed value escapes via thread
+// EXPECT: line=45 rule=stack-escape-engine severity=error message=Stack-backed value escapes via thread
+// EXPECT: line=55 rule=stack-escape-engine severity=error message=Stack-backed value escapes via thread
+// EXPECT: line=62 rule=stack-escape-engine severity=error message=Stack-backed value escapes via thread
