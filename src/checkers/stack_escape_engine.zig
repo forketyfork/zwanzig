@@ -3581,7 +3581,9 @@ pub const StackEscapeEngineChecker = struct {
                 if (params.len != 1) return false;
                 const arg = @intFromEnum(params[0]);
                 if (tree.nodes.items(.tag)[arg] != .string_literal) return false;
-                return std.mem.eql(u8, tree.tokenSlice(tree.nodes.items(.main_token)[arg]), "\"std\"");
+                // Files of the standard library import it by path.
+                const path = tree.tokenSlice(tree.nodes.items(.main_token)[arg]);
+                return std.mem.eql(u8, path, "\"std\"") or std.mem.eql(u8, path, "\"std.zig\"");
             },
             else => return false,
         }
