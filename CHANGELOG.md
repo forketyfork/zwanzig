@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Release archives for the Zig 0.15.2 frontend keep being published with every release. The plan to drop them in v0.18.0, stated in the 0.15.0 notes, no longer applies.
+- Release archives for the Zig 0.15.2 frontend keep being published with every release. The plan to drop them in v0.18.0, stated in the 0.15.0 notes, no longer applies. (PR #199)
 
 ## [0.18.0] - 2026-12-01
 
