@@ -75,6 +75,22 @@ pub const SentinelAllocRule = struct {
             }
         }
 
+        const full_parent_map = try allocator.alloc(u32, tags.len);
+        defer allocator.free(full_parent_map);
+        @memset(full_parent_map, 0);
+        for (0..tags.len) |i| {
+            switch (tags[i]) {
+                .fn_decl,
+                .test_decl,
+                .simple_var_decl,
+                .local_var_decl,
+                .global_var_decl,
+                .aligned_var_decl,
+                => ast_walk.fillCompleteParentMap(tree, @intCast(i), full_parent_map),
+                else => {},
+            }
+        }
+
         var struct_fields: std.ArrayList(StructField) = .empty;
         defer struct_fields.deinit(allocator);
         try collectStructFieldSentinels(allocator, tree, tags, datas, token_tags, main_tokens, &struct_fields);
@@ -141,6 +157,7 @@ pub const SentinelAllocRule = struct {
                 token_tags,
                 main_tokens,
                 parent_map,
+                full_parent_map,
                 struct_fields.items,
                 &type_ctx,
                 bridge,
@@ -183,6 +200,7 @@ pub const SentinelAllocRule = struct {
         token_tags: []const std.zig.Token.Tag,
         main_tokens: []const Ast.TokenIndex,
         parent_map: []const u32,
+        full_parent_map: []const u32,
         struct_fields: []const StructField,
         type_ctx: *TypeContext,
         bridge: ?*const ZirBridge,
@@ -195,6 +213,7 @@ pub const SentinelAllocRule = struct {
             token_tags,
             main_tokens,
             parent_map,
+            full_parent_map,
             struct_fields,
             type_ctx,
             bridge,
@@ -210,6 +229,7 @@ pub const SentinelAllocRule = struct {
         token_tags: []const std.zig.Token.Tag,
         main_tokens: []const Ast.TokenIndex,
         parent_map: []const u32,
+        full_parent_map: []const u32,
         struct_fields: []const StructField,
         type_ctx: *TypeContext,
         bridge: ?*const ZirBridge,
@@ -271,6 +291,22 @@ pub const SentinelAllocRule = struct {
                                     return ti;
                                 }
                             }
+                            if (type_node_opt == null and isPlainInitChain(tree, tags, datas, parent_map, call_node, @intFromEnum(init_node))) {
+                                const flow: LocalFlow = .{
+                                    .tree = tree,
+                                    .tags = tags,
+                                    .datas = datas,
+                                    .token_tags = token_tags,
+                                    .main_tokens = main_tokens,
+                                    .parent_map = full_parent_map,
+                                    .struct_fields = struct_fields,
+                                    .type_ctx = type_ctx,
+                                    .bridge = bridge,
+                                };
+                                if (!flow.localLosesSentinel(parent, 0)) {
+                                    return .{ .kind = .slice, .sentinel = .{ .value = 0 } };
+                                }
+                            }
                         }
                     }
                     return null;
@@ -315,6 +351,347 @@ pub const SentinelAllocRule = struct {
             }
         }
         return null;
+    }
+
+    /// Tracks where an un-annotated local initialised from a sentinel allocation flows.
+    /// The local keeps the allocation's sentinel type, so the allocation is only a problem
+    /// when one of the local's uses coerces it into a type without a sentinel, or when the
+    /// use cannot be classified. Unknown uses count as a loss: the rule keeps reporting
+    /// what it cannot prove safe.
+    const LocalFlow = struct {
+        tree: *const Ast,
+        tags: []const Ast.Node.Tag,
+        datas: []const Ast.Node.Data,
+        token_tags: []const std.zig.Token.Tag,
+        main_tokens: []const Ast.TokenIndex,
+        parent_map: []const u32,
+        struct_fields: []const StructField,
+        type_ctx: *TypeContext,
+        bridge: ?*const ZirBridge,
+
+        const max_alias_depth = 4;
+
+        /// Container methods that take ownership of the slice they receive.
+        const storing_methods = [_][]const u8{
+            "append",
+            "appendAssumeCapacity",
+            "put",
+            "putNoClobber",
+            "putAssumeCapacity",
+            "putAssumeCapacityNoClobber",
+            "push",
+            "prepend",
+            "insert",
+            "add",
+        };
+
+        /// Builtins that only read or fill the slice. Every other builtin may store or retype it.
+        const borrowing_builtins = [_][]const u8{
+            "@memcpy",
+            "@memset",
+            "@memmove",
+            "@TypeOf",
+            "@sizeOf",
+            "@alignOf",
+            "@intFromPtr",
+            "@min",
+            "@max",
+            "@field",
+        };
+
+        fn localLosesSentinel(self: LocalFlow, decl_node: u32, depth: u32) bool {
+            if (depth > max_alias_depth) return true;
+            const full = self.tree.fullVarDecl(@enumFromInt(decl_node)) orelse return true;
+            const name_token = full.ast.mut_token + 1;
+            if (name_token >= self.token_tags.len or self.token_tags[name_token] != .identifier) return true;
+            const name = self.tree.tokenSlice(name_token);
+
+            const block = self.parent_map[decl_node];
+            if (block == 0 or !isBlockTag(self.tags[block])) return true;
+            const decl_end = self.tree.lastToken(@enumFromInt(decl_node));
+
+            for (self.tags, 0..) |tag, i| {
+                if (tag != .identifier) continue;
+                const token = self.main_tokens[i];
+                if (token <= decl_end) continue;
+                if (!std.mem.eql(u8, self.tree.tokenSlice(token), name)) continue;
+                if (!self.isInside(block, @intCast(i))) continue;
+                if (self.useLosesSentinel(@intCast(i), depth)) return true;
+            }
+            return false;
+        }
+
+        fn isInside(self: LocalFlow, ancestor: u32, node: u32) bool {
+            var current = node;
+            while (current < self.parent_map.len) {
+                const parent = self.parent_map[current];
+                if (parent == 0) return false;
+                if (parent == ancestor) return true;
+                current = parent;
+            }
+            return false;
+        }
+
+        fn useLosesSentinel(self: LocalFlow, ident: u32, depth: u32) bool {
+            var use = ident;
+            var parent = self.parent_map[use];
+            var sentinel_dropped = false;
+            while (parent != 0) {
+                switch (self.tags[parent]) {
+                    .grouped_expression => {},
+                    .slice, .slice_open, .slice_sentinel => {
+                        const sliced = self.tree.fullSlice(@enumFromInt(parent)) orelse return true;
+                        if (@intFromEnum(sliced.ast.sliced) != use) return false;
+                        if (self.tags[parent] == .slice) sentinel_dropped = true;
+                    },
+                    else => break,
+                }
+                use = parent;
+                parent = self.parent_map[use];
+            }
+            if (parent == 0) return true;
+
+            switch (self.tags[parent]) {
+                .field_access,
+                .array_access,
+                .equal_equal,
+                .bang_equal,
+                .address_of,
+                .for_simple,
+                .@"for",
+                .@"switch",
+                .switch_comma,
+                => return false,
+                .array_init,
+                .array_init_comma,
+                .array_init_one,
+                .array_init_one_comma,
+                .array_init_dot,
+                .array_init_dot_comma,
+                .array_init_dot_two,
+                .array_init_dot_two_comma,
+                => return self.arrayElementLosesSentinel(parent),
+                .@"return" => {
+                    const fn_node = findAncestorFn(self.tags, self.parent_map, parent) orelse return true;
+                    return !self.fnReturnKeepsSentinel(fn_node);
+                },
+                .call, .call_comma, .call_one, .call_one_comma => return self.callTakesOwnership(parent, use),
+                .assign => {
+                    const pair = self.datas[parent].node_and_node;
+                    if (@intFromEnum(pair[1]) != use) return false;
+                    return !self.storeTargetKeepsSentinel(@intFromEnum(pair[0]));
+                },
+                .simple_var_decl, .local_var_decl, .global_var_decl, .aligned_var_decl => {
+                    const full = self.tree.fullVarDecl(@enumFromInt(parent)) orelse return true;
+                    const init_node = full.ast.init_node.unwrap() orelse return true;
+                    if (@intFromEnum(init_node) != use) return true;
+                    if (full.ast.type_node.unwrap()) |type_node| {
+                        return !self.typeNodeKeepsSentinel(@intFromEnum(type_node));
+                    }
+                    if (sentinel_dropped) return true;
+                    return self.localLosesSentinel(parent, depth + 1);
+                },
+                .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                    const name = type_exprs.builtinCallName(self.tree, parent) orelse return true;
+                    if (std.mem.eql(u8, name, "@as")) {
+                        var buf: [2]Ast.Node.Index = undefined;
+                        const params = self.tree.builtinCallParams(&buf, @enumFromInt(parent)) orelse return true;
+                        if (params.len < 2 or @intFromEnum(params[1]) != use) return true;
+                        return !self.typeNodeKeepsSentinel(@intFromEnum(params[0]));
+                    }
+                    for (borrowing_builtins) |borrowing| {
+                        if (std.mem.eql(u8, name, borrowing)) return false;
+                    }
+                    return true;
+                },
+                .struct_init,
+                .struct_init_comma,
+                .struct_init_one,
+                .struct_init_one_comma,
+                .struct_init_dot,
+                .struct_init_dot_comma,
+                .struct_init_dot_two,
+                .struct_init_dot_two_comma,
+                => return self.structFieldLosesSentinel(parent, use),
+                else => return true,
+            }
+        }
+
+        fn fnReturnKeepsSentinel(self: LocalFlow, fn_node: u32) bool {
+            if (self.type_ctx.getContainingFunctionReturnType(fn_node)) |ti| {
+                if (!isUnknownTypeInfo(ti)) return ti.hasSentinel();
+            }
+            const ti = returnTypeInfoFromFn(self.tree, self.tags, self.datas, fn_node) orelse return false;
+            return ti.hasSentinel();
+        }
+
+        fn typeNodeKeepsSentinel(self: LocalFlow, type_node: u32) bool {
+            if (self.bridge) |zir_bridge| {
+                if (zir_bridge.getTypeFromAstNode(type_node)) |ti| {
+                    if (!isUnknownTypeInfo(ti)) return ti.hasSentinel();
+                }
+            }
+            const ti = typeInfoFromTypeNode(self.tree, self.tags, self.datas, type_node) orelse return false;
+            return ti.hasSentinel();
+        }
+
+        fn storeTargetKeepsSentinel(self: LocalFlow, lhs: u32) bool {
+            if (self.tags[lhs] == .identifier and std.mem.eql(u8, self.tree.tokenSlice(self.main_tokens[lhs]), "_")) return true;
+            if (self.type_ctx.getExpressionTypeStrict(lhs)) |ti| {
+                if (!isUnknownTypeInfo(ti)) return ti.hasSentinel();
+            }
+            const ti = switch (self.tags[lhs]) {
+                .identifier => findVarDeclTypeInfo(self.tree, self.tags, self.datas, self.token_tags, lhs),
+                .field_access => findFieldAccessTypeInfo(self.tree, self.tags, self.datas, self.token_tags, self.main_tokens, self.struct_fields, lhs),
+                else => null,
+            };
+            return (ti orelse return false).hasSentinel();
+        }
+
+        /// A typed array initialiser stores the element in its element type. An anonymous
+        /// `.{ ... }` has no type of its own and counts as borrowed only as a call argument.
+        fn arrayElementLosesSentinel(self: LocalFlow, init_node: u32) bool {
+            var buf: [2]Ast.Node.Index = undefined;
+            const full = self.tree.fullArrayInit(&buf, @enumFromInt(init_node)) orelse return true;
+            if (full.ast.type_expr.unwrap()) |type_expr| {
+                const array = self.tree.fullArrayType(type_expr) orelse return true;
+                return !self.typeNodeKeepsSentinel(@intFromEnum(array.ast.elem_type));
+            }
+
+            var node = init_node;
+            var parent = self.parent_map[node];
+            while (parent != 0 and (self.tags[parent] == .address_of or self.tags[parent] == .grouped_expression)) {
+                node = parent;
+                parent = self.parent_map[node];
+            }
+            if (parent == 0) return true;
+            return switch (self.tags[parent]) {
+                .call, .call_comma, .call_one, .call_one_comma => false,
+                else => true,
+            };
+        }
+
+        fn structFieldLosesSentinel(self: LocalFlow, init_node: u32, value_node: u32) bool {
+            var buf: [2]Ast.Node.Index = undefined;
+            const full = self.tree.fullStructInit(&buf, @enumFromInt(init_node)) orelse return true;
+            const first = self.tree.firstToken(@enumFromInt(value_node));
+            if (first < 2) return true;
+            // Positional entries belong to a tuple, which is not a store into a typed field.
+            if (self.token_tags[first - 1] != .equal) return false;
+            if (self.token_tags[first - 2] != .identifier) return true;
+            const field_name = self.tree.tokenSlice(first - 2);
+
+            const type_expr = full.ast.type_expr.unwrap() orelse return true;
+            const type_idx = @intFromEnum(type_expr);
+            if (self.tags[type_idx] != .identifier) return true;
+            const struct_name = self.tree.tokenSlice(self.main_tokens[type_idx]);
+            const has_sentinel = findStructFieldSentinel(self.struct_fields, struct_name, field_name) orelse return true;
+            return !has_sentinel;
+        }
+
+        fn callTakesOwnership(self: LocalFlow, call_node: u32, arg_node: u32) bool {
+            var buf: [1]Ast.Node.Index = undefined;
+            const call = self.tree.fullCall(&buf, @enumFromInt(call_node)) orelse return true;
+            const callee: u32 = @intFromEnum(call.ast.fn_expr);
+            if (callee == arg_node) return false;
+
+            var arg_index: ?usize = null;
+            for (call.ast.params, 0..) |param, i| {
+                if (@intFromEnum(param) == arg_node) arg_index = i;
+            }
+            const index = arg_index orelse return true;
+
+            switch (self.tags[callee]) {
+                .field_access => {
+                    const method_token = self.datas[callee].node_and_token[1];
+                    const method = self.tree.tokenSlice(method_token);
+                    for (storing_methods) |storing| {
+                        if (std.mem.eql(u8, method, storing)) return true;
+                    }
+                    return false;
+                },
+                .identifier => return self.fnParamTakesMutableSlice(self.tree.tokenSlice(self.main_tokens[callee]), index),
+                else => return false,
+            }
+        }
+
+        /// A plain `[]T` parameter of a function in this file may own the slice it receives;
+        /// `[]const T`, sentinel slices and everything unresolved are treated as borrowing.
+        fn fnParamTakesMutableSlice(self: LocalFlow, fn_name: []const u8, param_index: usize) bool {
+            for (self.tags, 0..) |tag, i| {
+                if (tag != .fn_decl) continue;
+                var buf: [1]Ast.Node.Index = undefined;
+                const proto = self.tree.fullFnProto(&buf, self.datas[i].node_and_node[0]) orelse continue;
+                const name_token = proto.name_token orelse continue;
+                if (!std.mem.eql(u8, self.tree.tokenSlice(name_token), fn_name)) continue;
+
+                var it = proto.iterate(self.tree);
+                var current: usize = 0;
+                while (it.next()) |param| : (current += 1) {
+                    if (current != param_index) continue;
+                    const type_expr = param.type_expr orelse return false;
+                    const type_idx: u32 = @intFromEnum(type_expr);
+                    if (self.tags[type_idx] != .ptr_type_aligned and self.tags[type_idx] != .ptr_type) return false;
+                    const ptr = self.tree.fullPtrType(@enumFromInt(type_idx)) orelse return false;
+                    if (ptr.size == .slice and ptr.const_token == null and ptr.ast.sentinel == .none) return true;
+                }
+            }
+            return false;
+        }
+    };
+
+    fn isBlockTag(tag: Ast.Node.Tag) bool {
+        return switch (tag) {
+            .block, .block_semicolon, .block_two, .block_two_semicolon => true,
+            else => false,
+        };
+    }
+
+    /// True when `call_node` reaches `init_node` only through `try`, parentheses and the
+    /// operand side of `catch`, so the declared local has exactly the call's own type.
+    fn isPlainInitChain(
+        tree: *const Ast,
+        tags: []const Ast.Node.Tag,
+        datas: []const Ast.Node.Data,
+        parent_map: []const u32,
+        call_node: u32,
+        init_node: u32,
+    ) bool {
+        var node = call_node;
+        while (node != init_node) {
+            const parent = parent_map[node];
+            if (parent == 0) return false;
+            switch (tags[parent]) {
+                .grouped_expression, .@"try" => {},
+                .@"catch" => {
+                    const pair = datas[parent].node_and_node;
+                    if (@intFromEnum(pair[0]) != node) return false;
+                    if (!neverCompletes(tree, tags, @intFromEnum(pair[1]))) return false;
+                },
+                else => return false,
+            }
+            node = parent;
+        }
+        return true;
+    }
+
+    /// True for a `catch` fallback that cannot produce a value: `return`, `unreachable`,
+    /// `@panic`, `break`, `continue`, or a block that ends in one of them. A fallback that yields a
+    /// value can merge a non-sentinel type into the local.
+    fn neverCompletes(tree: *const Ast, tags: []const Ast.Node.Tag, node: u32) bool {
+        switch (tags[node]) {
+            .@"return", .unreachable_literal, .@"break", .@"continue" => return true,
+            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                const name = type_exprs.builtinCallName(tree, node) orelse return false;
+                return std.mem.eql(u8, name, "@panic") or std.mem.eql(u8, name, "@trap");
+            },
+            .block, .block_semicolon, .block_two, .block_two_semicolon => {
+                var stmts: [ast_walk.max_block_statements]u32 = undefined;
+                const count = ast_walk.getBlockStatements(tree, node, &stmts) orelse return false;
+                return count > 0 and neverCompletes(tree, tags, stmts[count - 1]);
+            },
+            else => return false,
+        }
     }
 
     fn isAssignTag(tag: Ast.Node.Tag) bool {

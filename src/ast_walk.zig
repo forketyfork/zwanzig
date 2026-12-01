@@ -624,6 +624,32 @@ fn fillParentMapInternal(tree: *const Ast, node: u32, parent: u32, parent_map: [
     }
 }
 
+/// Like `fillParentMap`, but follows every child edge that `walkChildren` knows about,
+/// including struct and array initializers, slices and binary operators.
+pub fn fillCompleteParentMap(tree: *const Ast, root: u32, parent_map: []u32) void {
+    const tags = tree.nodes.items(.tag);
+    if (root == 0 or root >= tags.len) return;
+    fillCompleteParentMapInternal(tree, root, 0, parent_map);
+}
+
+const ParentFiller = struct {
+    parent_map: []u32,
+    parent: u32,
+
+    fn visitChild(tree: *const Ast, child: u32, filler: *ParentFiller) error{}!void {
+        fillCompleteParentMapInternal(tree, child, filler.parent, filler.parent_map);
+    }
+};
+
+fn fillCompleteParentMapInternal(tree: *const Ast, node: u32, parent: u32, parent_map: []u32) void {
+    if (node == 0 or node >= parent_map.len) return;
+    if (parent != 0 and parent_map[node] == 0) {
+        parent_map[node] = parent;
+    }
+    var filler: ParentFiller = .{ .parent_map = parent_map, .parent = node };
+    walkChildren(ParentFiller, tree, node, &filler, ParentFiller.visitChild) catch unreachable;
+}
+
 pub fn containsIdentifier(tree: *const Ast, root: u32, target_name: []const u8) bool {
     var finder = IdentifierFinder{
         .target_name = target_name,
@@ -744,4 +770,40 @@ test "fillParentMap records the children of plain and sentinel-terminated array 
         checked += 1;
     }
     try std.testing.expectEqual(@as(usize, 2), checked);
+}
+
+test "fillCompleteParentMap reaches values inside struct initializers" {
+    const allocator = std.testing.allocator;
+    const source: [:0]const u8 =
+        \\fn f(x: []u8) S {
+        \\    return S{ .data = x };
+        \\}
+    ;
+    var tree = try compat.parseAst(allocator, source);
+    defer tree.deinit(allocator);
+
+    const tags = tree.nodes.items(.tag);
+    const root: u32 = @intFromEnum(tree.rootDecls()[0]);
+
+    const partial = try allocator.alloc(u32, tree.nodes.len);
+    defer allocator.free(partial);
+    @memset(partial, 0);
+    fillParentMap(&tree, root, partial);
+
+    const complete = try allocator.alloc(u32, tree.nodes.len);
+    defer allocator.free(complete);
+    @memset(complete, 0);
+    fillCompleteParentMap(&tree, root, complete);
+
+    var checked: usize = 0;
+    for (tags, 0..) |tag, index| {
+        if (tag != .struct_init_one) continue;
+        var buf: [2]Ast.Node.Index = undefined;
+        const init = tree.fullStructInit(&buf, @enumFromInt(index)) orelse return error.TestExpectedStructInit;
+        const value: u32 = @intFromEnum(init.ast.fields[0]);
+        try std.testing.expectEqual(@as(u32, 0), partial[value]);
+        try std.testing.expectEqual(@as(u32, @intCast(index)), complete[value]);
+        checked += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), checked);
 }

@@ -278,10 +278,20 @@ Detected functions:
 
 The rule uses shared result-location resolution for casts, variable declarations, assignments, and returns, so preserving `[:sentinel]T` through common factory and wrapper patterns suppresses the diagnostic.
 
-The rule reports at the allocation site and does not track how the value is used afterwards. A declaration without a type annotation is therefore reported even when the local keeps its inferred `[:0]u8` type and is freed as such. An explicit annotation silences the report:
+The rule reports at the allocation site. A declaration without a type annotation keeps the allocation's sentinel type, so the rule follows the local through the block that declares it and reports only when a use hides the sentinel:
 
 ```zig
-const path_z = try allocator.dupeZ(u8, path);          // reported
+const path_z = try allocator.dupeZ(u8, path);   // not reported: freed and passed as [:0]u8
+defer allocator.free(path_z);
+try openC(path_z);
+
+const content = try allocator.dupeZ(u8, "hi");  // reported: returned from a function that returns []u8
+return content;
+```
+
+Uses that count as losing the sentinel: returning the local from a function whose return type has no sentinel, assigning or initialising it into a variable, field or `@as` target without a sentinel (also through an un-annotated alias), passing it to a container method that stores it (`append`, `put`, `push`, ...) or to a same-file function whose parameter is a plain `[]T`, and `@ptrCast`-style casts. A use the rule cannot classify counts as a loss, so it keeps reporting what it cannot prove safe. Reads, indexing, `for` loops, `free` and other calls (for example a `[:0]const u8` parameter in another file) do not. An explicit annotation also silences the report:
+
+```zig
 const path_z: [:0]u8 = try allocator.dupeZ(u8, path);  // not reported
 ```
 
