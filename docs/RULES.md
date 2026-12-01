@@ -506,6 +506,8 @@ fn readConfig(opt: ?[]const u8) []const u8 {
 }
 ```
 
+The rule reports every `.?` in a function body, wherever the expression sits: a `return` or `break` value, an operand of a binary operator, a call argument or an initializer.
+
 #### Recognized safe patterns
 
 The checker uses flow analysis to recognize patterns where the optional is non-null before the unwrap. These **do not produce warnings**:
