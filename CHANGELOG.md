@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `unused-parameter` no longer reports a parameter that a function in a nested container captures, such as a comptime `T` or callback used by a method of a returned `struct`. A nested function that declares a parameter of the same name is still treated as using its own. (#189)
+- `unused-parameter` no longer reports a parameter that a function in a nested container captures, such as a comptime `T` or callback used by a method of a returned `struct`. A nested function that declares a parameter of the same name is still treated as using its own. (#189, PR #192)
 - `stack-escape-engine` no longer reports the address of a local `const` whose value is known at compile time, such as `const tmp = comptime encode(s); return &tmp;`, `const x = n + 1; return &x;` with a `comptime` parameter `n`, or a copy of a file-scope constant. The compiler stores such a constant in global data. A `const` that names a runtime value, such as a parameter, a `var` or a call, is still reported. (#182, PR #184)
 - `deinit-lifecycle` no longer reports `defer allocator.free(a)` together with `errdefer allocator.free(b)` as a duplicate cleanup: the two calls free different objects. The same call with the same arguments in both `defer` and `errdefer` is still reported. (#180, PR #183)
 
