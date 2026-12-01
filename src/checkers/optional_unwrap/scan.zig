@@ -108,169 +108,24 @@ pub fn scanForUnsafeUnwraps(
     }
 }
 
+const UnwrapCollector = struct {
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u32),
+    stop: bool = false,
+
+    pub fn visit(self: *UnwrapCollector, _: *const std.zig.Ast, node: u32, tag: std.zig.Ast.Node.Tag) std.mem.Allocator.Error!void {
+        if (tag == .unwrap_optional) try self.out.append(self.allocator, node);
+    }
+};
+
 fn collectUnwrapsInSubtree(
     tree: *const std.zig.Ast,
     root: u32,
     allocator: std.mem.Allocator,
     out: *std.ArrayList(u32),
 ) CheckerError!void {
-    const tags = tree.nodes.items(.tag);
-    const datas = tree.nodes.items(.data);
-
-    if (root >= tags.len) return;
-
-    // If this is an unwrap_optional node, record it
-    if (tags[root] == .unwrap_optional) {
-        try out.append(allocator, root);
-    }
-
-    // Traverse children based on node type
-    switch (tags[root]) {
-        .fn_decl => {
-            const body_node = @intFromEnum(datas[root].node_and_node[1]);
-            try collectUnwrapsInSubtree(tree, body_node, allocator, out);
-        },
-        .test_decl => {
-            const body_node = @intFromEnum(datas[root].opt_token_and_node[1]);
-            try collectUnwrapsInSubtree(tree, body_node, allocator, out);
-        },
-        .block, .block_semicolon => {
-            const extra = datas[root].extra_range;
-            const start: usize = @intFromEnum(extra.start);
-            const end: usize = @intFromEnum(extra.end);
-            for (start..end) |i| {
-                const stmt = tree.extra_data[i];
-                try collectUnwrapsInSubtree(tree, stmt, allocator, out);
-            }
-        },
-        .block_two, .block_two_semicolon => {
-            const opt_nodes = datas[root].opt_node_and_opt_node;
-            if (opt_nodes[0].unwrap()) |n| {
-                try collectUnwrapsInSubtree(tree, @intFromEnum(n), allocator, out);
-            }
-            if (opt_nodes[1].unwrap()) |n| {
-                try collectUnwrapsInSubtree(tree, @intFromEnum(n), allocator, out);
-            }
-        },
-        .@"if", .if_simple => {
-            const full_if = tree.fullIf(@enumFromInt(root)) orelse return;
-            try collectUnwrapsInSubtree(tree, @intFromEnum(full_if.ast.cond_expr), allocator, out);
-            try collectUnwrapsInSubtree(tree, @intFromEnum(full_if.ast.then_expr), allocator, out);
-            if (full_if.ast.else_expr.unwrap()) |else_node| {
-                try collectUnwrapsInSubtree(tree, @intFromEnum(else_node), allocator, out);
-            }
-        },
-        .@"for", .for_simple => {
-            const full_for = tree.fullFor(@enumFromInt(root)) orelse return;
-            try collectUnwrapsInSubtree(tree, @intFromEnum(full_for.ast.then_expr), allocator, out);
-            if (full_for.ast.else_expr.unwrap()) |else_node| {
-                try collectUnwrapsInSubtree(tree, @intFromEnum(else_node), allocator, out);
-            }
-        },
-        .@"while", .while_simple, .while_cont => {
-            const full_while = tree.fullWhile(@enumFromInt(root)) orelse return;
-            try collectUnwrapsInSubtree(tree, @intFromEnum(full_while.ast.then_expr), allocator, out);
-            if (full_while.ast.else_expr.unwrap()) |else_node| {
-                try collectUnwrapsInSubtree(tree, @intFromEnum(else_node), allocator, out);
-            }
-            if (full_while.ast.cont_expr.unwrap()) |cont_node| {
-                try collectUnwrapsInSubtree(tree, @intFromEnum(cont_node), allocator, out);
-            }
-        },
-        .@"switch", .switch_comma => {
-            const full_switch = tree.switchFull(@enumFromInt(root));
-            for (full_switch.ast.cases) |case_node| {
-                const full_case = tree.fullSwitchCase(case_node) orelse continue;
-                try collectUnwrapsInSubtree(tree, @intFromEnum(full_case.ast.target_expr), allocator, out);
-            }
-        },
-        .simple_var_decl, .local_var_decl, .global_var_decl, .aligned_var_decl => {
-            const full_decl = tree.fullVarDecl(@enumFromInt(root)) orelse return;
-            if (full_decl.ast.type_node.unwrap()) |type_node| {
-                try collectUnwrapsInSubtree(tree, @intFromEnum(type_node), allocator, out);
-            }
-            if (full_decl.ast.init_node.unwrap()) |init_node| {
-                try collectUnwrapsInSubtree(tree, @intFromEnum(init_node), allocator, out);
-            }
-        },
-        .assign => {
-            const pair = datas[root].node_and_node;
-            try collectUnwrapsInSubtree(tree, @intFromEnum(pair[0]), allocator, out);
-            try collectUnwrapsInSubtree(tree, @intFromEnum(pair[1]), allocator, out);
-        },
-        .assign_destructure => {
-            const full = tree.assignDestructure(@enumFromInt(root));
-            for (full.ast.variables) |var_node| {
-                try collectUnwrapsInSubtree(tree, @intFromEnum(var_node), allocator, out);
-            }
-            try collectUnwrapsInSubtree(tree, @intFromEnum(full.ast.value_expr), allocator, out);
-        },
-        .call, .call_comma, .call_one, .call_one_comma => {
-            var call_buf: [1]std.zig.Ast.Node.Index = undefined;
-            const full_call = tree.fullCall(&call_buf, @enumFromInt(root)) orelse return;
-            try collectUnwrapsInSubtree(tree, @intFromEnum(full_call.ast.fn_expr), allocator, out);
-            for (full_call.ast.params) |param| {
-                try collectUnwrapsInSubtree(tree, @intFromEnum(param), allocator, out);
-            }
-        },
-        .@"catch" => {
-            const pair = datas[root].node_and_node;
-            try collectUnwrapsInSubtree(tree, @intFromEnum(pair[0]), allocator, out);
-            try collectUnwrapsInSubtree(tree, @intFromEnum(pair[1]), allocator, out);
-        },
-        .@"try" => {
-            const node = datas[root].node;
-            try collectUnwrapsInSubtree(tree, @intFromEnum(node), allocator, out);
-        },
-        .field_access => {
-            const node = datas[root].node_and_token[0];
-            try collectUnwrapsInSubtree(tree, @intFromEnum(node), allocator, out);
-        },
-        .unwrap_optional, .grouped_expression => {
-            const node = datas[root].node_and_token[0];
-            try collectUnwrapsInSubtree(tree, @intFromEnum(node), allocator, out);
-        },
-        .address_of, .deref => {
-            const node = datas[root].node;
-            try collectUnwrapsInSubtree(tree, @intFromEnum(node), allocator, out);
-        },
-        .array_access => {
-            const pair = datas[root].node_and_node;
-            try collectUnwrapsInSubtree(tree, @intFromEnum(pair[0]), allocator, out);
-            try collectUnwrapsInSubtree(tree, @intFromEnum(pair[1]), allocator, out);
-        },
-        .array_init,
-        .array_init_comma,
-        .array_init_one,
-        .array_init_one_comma,
-        .array_init_dot,
-        .array_init_dot_comma,
-        .array_init_dot_two,
-        .array_init_dot_two_comma,
-        => {
-            var buf: [2]std.zig.Ast.Node.Index = undefined;
-            const array_init = tree.fullArrayInit(&buf, @enumFromInt(root)) orelse return;
-            for (array_init.ast.elements) |elem| {
-                try collectUnwrapsInSubtree(tree, @intFromEnum(elem), allocator, out);
-            }
-        },
-        .struct_init,
-        .struct_init_comma,
-        .struct_init_one,
-        .struct_init_one_comma,
-        .struct_init_dot,
-        .struct_init_dot_comma,
-        .struct_init_dot_two,
-        .struct_init_dot_two_comma,
-        => {
-            var buf: [2]std.zig.Ast.Node.Index = undefined;
-            const struct_init = tree.fullStructInit(&buf, @enumFromInt(root)) orelse return;
-            for (struct_init.ast.fields) |field| {
-                try collectUnwrapsInSubtree(tree, @intFromEnum(field), allocator, out);
-            }
-        },
-        else => {},
-    }
+    var collector: UnwrapCollector = .{ .allocator = allocator, .out = out };
+    try ast_walk.walk(UnwrapCollector, tree, root, &collector);
 }
 
 fn findCfgNodeForAst(cfg: *const Cfg, ast_node: u32, tree: *const std.zig.Ast) ?ids.CfgNodeId {

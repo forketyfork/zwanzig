@@ -511,6 +511,13 @@ const IdentifierFinder = struct {
     }
 };
 
+pub fn isBlockTag(tag: Ast.Node.Tag) bool {
+    return switch (tag) {
+        .block, .block_semicolon, .block_two, .block_two_semicolon => true,
+        else => false,
+    };
+}
+
 /// Extract statements from a block node into a buffer.
 /// Returns the number of statements, or null if the node is not a block.
 pub fn getBlockStatements(

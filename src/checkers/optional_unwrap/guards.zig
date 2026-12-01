@@ -24,9 +24,7 @@ pub fn isGuardedByLazyInit(
         const parent = parent_map[node];
         if (parent == 0 or parent >= tags.len) break;
 
-        if (tags[parent] == .block or tags[parent] == .block_two or
-            tags[parent] == .block_two_semicolon)
-        {
+        if (ast_walk.isBlockTag(tags[parent])) {
             block_node = parent;
             break;
         }
@@ -152,9 +150,7 @@ pub fn isGuardedByEarlyExit(
         const parent = parent_map[node];
         if (parent == 0 or parent >= tags.len) break;
 
-        if (tags[parent] == .block or tags[parent] == .block_two or
-            tags[parent] == .block_semicolon or tags[parent] == .block_two_semicolon)
-        {
+        if (ast_walk.isBlockTag(tags[parent])) {
             block_node = parent;
             break;
         }
@@ -187,9 +183,7 @@ pub fn isGuardedBySwitchNullCase(
         const parent = parent_map[node];
         if (parent == 0 or parent >= tags.len) break;
 
-        if (tags[parent] == .block or tags[parent] == .block_two or
-            tags[parent] == .block_semicolon or tags[parent] == .block_two_semicolon)
-        {
+        if (ast_walk.isBlockTag(tags[parent])) {
             block_node = parent;
             break;
         }
@@ -234,11 +228,11 @@ fn scanBlockForEarlyExit(
         // Check if this is an if statement
         if (tags[stmt] != .@"if" and tags[stmt] != .if_simple) continue;
 
-        // Check if the condition is `var == null`
+        // Check that a false condition implies the variable is not null
         const full = tree.fullIf(@enumFromInt(stmt)) orelse continue;
         const cond = @intFromEnum(full.ast.cond_expr);
 
-        if (!checksNull(tree, cond, unwrapped_var)) continue;
+        if (!falsityImpliesNotNull(tree, cond, unwrapped_var)) continue;
 
         // Check if the then branch is an early exit (continue, break, return)
         const then_expr = @intFromEnum(full.ast.then_expr);
@@ -396,9 +390,7 @@ pub fn isGuardedByPriorAssignment(
         const parent = parent_map[node];
         if (parent == 0 or parent >= tags.len) break;
 
-        if (tags[parent] == .block or tags[parent] == .block_two or
-            tags[parent] == .block_semicolon or tags[parent] == .block_two_semicolon)
-        {
+        if (ast_walk.isBlockTag(tags[parent])) {
             block_node = parent;
             break;
         }
@@ -588,9 +580,7 @@ pub fn isGuardedByMethodCallWithCatch(
         const parent = parent_map[node];
         if (parent == 0 or parent >= tags.len) break;
 
-        if (tags[parent] == .block or tags[parent] == .block_two or
-            tags[parent] == .block_semicolon or tags[parent] == .block_two_semicolon)
-        {
+        if (ast_walk.isBlockTag(tags[parent])) {
             block_node = parent;
             break;
         }
@@ -1214,18 +1204,18 @@ pub fn isGuardedByShortCircuit(
 
         // Check if we're inside a boolean expression (and/or)
         if (tags[parent] == .bool_and or tags[parent] == .bool_or) {
-            // For `and`, if left side checks non-null, right side is safe
+            // The right side of `and` runs only when the left side is true.
             if (tags[parent] == .bool_and) {
                 const left = @intFromEnum(datas[parent].node_and_node[0]);
-                if (checksNotNull(tree, left, unwrapped_var)) {
+                if (conditionImpliesNotNull(tree, left, unwrapped_var)) {
                     return true;
                 }
             }
 
-            // For `or`, if left side checks null, right side is safe for unwrap
+            // The right side of `or` runs only when the left side is false.
             if (tags[parent] == .bool_or) {
                 const left = @intFromEnum(datas[parent].node_and_node[0]);
-                if (checksNull(tree, left, unwrapped_var)) {
+                if (falsityImpliesNotNull(tree, left, unwrapped_var)) {
                     return true;
                 }
             }
@@ -1287,16 +1277,39 @@ fn checksNull(tree: *const std.zig.Ast, cond_node: u32, var_node: u32) bool {
     return checkNullComparison(tree, cond_node, var_node, true);
 }
 
-fn checksNotNull(tree: *const std.zig.Ast, cond_node: u32, var_node: u32) bool {
-    return checkNullComparison(tree, cond_node, var_node, false);
-}
-
 fn conditionImpliesNotNull(tree: *const std.zig.Ast, cond_node: u32, var_node: u32) bool {
     return conditionImpliesNullness(tree, cond_node, var_node, false);
 }
 
 fn conditionImpliesNull(tree: *const std.zig.Ast, cond_node: u32, var_node: u32) bool {
     return conditionImpliesNullness(tree, cond_node, var_node, true);
+}
+
+/// True when `cond_node` being false means that `var_node` is not null.
+fn falsityImpliesNotNull(tree: *const std.zig.Ast, cond_node: u32, var_node: u32) bool {
+    const tags = tree.nodes.items(.tag);
+    const datas = tree.nodes.items(.data);
+
+    if (cond_node >= tags.len) return false;
+
+    return switch (tags[cond_node]) {
+        .bool_or => blk: {
+            const lhs = @intFromEnum(datas[cond_node].node_and_node[0]);
+            const rhs = @intFromEnum(datas[cond_node].node_and_node[1]);
+            break :blk falsityImpliesNotNull(tree, lhs, var_node) or
+                falsityImpliesNotNull(tree, rhs, var_node);
+        },
+        .bool_and => blk: {
+            const lhs = @intFromEnum(datas[cond_node].node_and_node[0]);
+            const rhs = @intFromEnum(datas[cond_node].node_and_node[1]);
+            break :blk falsityImpliesNotNull(tree, lhs, var_node) and
+                falsityImpliesNotNull(tree, rhs, var_node);
+        },
+        .grouped_expression => falsityImpliesNotNull(tree, @intFromEnum(datas[cond_node].node_and_token[0]), var_node),
+        .bool_not => conditionImpliesNotNull(tree, @intFromEnum(datas[cond_node].node), var_node),
+        .equal_equal, .bang_equal => checksNull(tree, cond_node, var_node),
+        else => false,
+    };
 }
 
 fn conditionImpliesNullness(tree: *const std.zig.Ast, cond_node: u32, var_node: u32, want_null: bool) bool {

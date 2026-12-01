@@ -170,9 +170,10 @@ fn parseExpr(allocator: std.mem.Allocator, comptime decl: []const u8) !Ast {
     return compat.parseAst(allocator, "const x = " ++ decl ++ ";");
 }
 
-fn initNode(tree: *const Ast) usize {
-    const decl = tree.rootDecls()[0];
-    return @intFromEnum(tree.fullVarDecl(decl).?.ast.init_node.unwrap().?);
+fn initNode(tree: *const Ast) !usize {
+    const decl = tree.fullVarDecl(tree.rootDecls()[0]) orelse return error.TestUnexpectedResult;
+    const init_node = decl.ast.init_node.unwrap() orelse return error.TestUnexpectedResult;
+    return @intFromEnum(init_node);
 }
 
 test "a type-valued field of reflection metadata is derived from @typeInfo, a tag of it is not" {
@@ -192,7 +193,7 @@ test "a type-valued field of reflection metadata is derived from @typeInfo, a ta
     inline for (cases) |case| {
         var tree = try parseExpr(std.testing.allocator, case.source);
         defer tree.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case.derived, isTypeInfoDerivedExpr(&tree, initNode(&tree)));
+        try std.testing.expectEqual(case.derived, isTypeInfoDerivedExpr(&tree, try initNode(&tree)));
     }
 }
 
