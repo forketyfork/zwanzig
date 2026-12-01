@@ -24,7 +24,7 @@ pub const CfgError = std.mem.Allocator.Error || error{InvalidAst};
 
 /// Builds CFG from a Zig AST for a single function.
 /// When a TypeContext is provided, IR nodes are annotated with type information
-/// from ZIR, enabling type-aware analysis.
+/// read from the syntax tree, enabling type-aware analysis.
 pub const CfgBuilder = struct {
     allocator: std.mem.Allocator,
     /// Optional type context for annotating IR nodes with type information.
@@ -1805,7 +1805,7 @@ test "CfgBuilder with TypeContext annotates var decl" {
     var found_typed_var_decl = false;
     for (cfg.nodes.items) |node| {
         if (node.ir_node.tag == .var_decl) {
-            // The node should have type info attached (may be null if ZIR fails)
+            // The node should have type info attached (may be null if the type is not known)
             // At minimum, verify the node exists
             found_typed_var_decl = true;
             break;

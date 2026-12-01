@@ -405,7 +405,7 @@ fn init(allocator: Allocator) ArenaAllocator {
 **Implementation notes:**
 - Need type information to identify capacity-storing types
 - Track whether return value is a field access vs. fresh construction
-- May need `ZirBridge` for type resolution
+- May need `TypeContext` for type resolution
 
 ---
 

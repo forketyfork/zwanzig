@@ -9,8 +9,7 @@ const ids = @import("ids.zig");
 const diagnostic_mod = @import("diagnostic.zig");
 const SourceRange = diagnostic_mod.SourceRange;
 const Location = diagnostic_mod.Location;
-const zir_bridge = @import("zir_bridge.zig");
-const TypeInfo = zir_bridge.TypeInfo;
+const TypeInfo = @import("types.zig").TypeInfo;
 
 /// Magic bytes to identify cached artifact format.
 const magic: [4]u8 = .{ 'Z', 'W', 'C', 'A' };
@@ -25,7 +24,7 @@ pub const CachedArtifacts = struct {
     allocator: std.mem.Allocator,
     /// CFGs for each function in the file, keyed by function AST node index.
     cfgs: std.AutoHashMap(u32, *Cfg),
-    /// Whether ZIR/type info was available during caching.
+    /// Whether type info was available during caching.
     had_type_info: bool,
 
     pub fn init(allocator: std.mem.Allocator) CachedArtifacts {

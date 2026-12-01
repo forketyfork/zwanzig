@@ -60,7 +60,7 @@ Main components:
 - `checkers/` - Checker implementations (AST and engine-backed)
 - `cfg.zig` / `cfg/` - CFG facade and modular CFG builder/graph/dot code
 - `engine.zig` / `engine/` - Engine facade and modular analysis/state/value code
-- `zir_bridge.zig` / `zir/` / `types/` - ZIR bridge and type info plumbing
+- `types.zig` / `types/` - Declaration index and type info read from the syntax tree
 - `file_discovery.zig` - Recursive file discovery
 - `lib.zig` - Public library exports for embedding
 

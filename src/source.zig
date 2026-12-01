@@ -1,15 +1,15 @@
 const std = @import("std");
 const compat = @import("compat.zig");
 const diagnostic = @import("diagnostic.zig");
-const zir_bridge_mod = @import("zir_bridge.zig");
+const types_mod = @import("types.zig");
 const log = std.log.scoped(.source);
 
 pub const Location = diagnostic.Location;
 pub const SourceRange = diagnostic.SourceRange;
 pub const LocationMapper = diagnostic.LocationMapper;
-pub const ZirBridge = zir_bridge_mod.ZirBridge;
-pub const TypeInfo = zir_bridge_mod.TypeInfo;
-pub const DeclInfo = zir_bridge_mod.DeclInfo;
+pub const DeclIndex = types_mod.DeclIndex;
+pub const TypeInfo = types_mod.TypeInfo;
+pub const DeclInfo = types_mod.DeclInfo;
 
 pub const Source = struct {
     allocator: std.mem.Allocator,
@@ -18,8 +18,8 @@ pub const Source = struct {
 
     cached_ast: ?std.zig.Ast = null,
     cached_location_mapper: ?LocationMapper = null,
-    cached_zir_bridge: ?ZirBridge = null,
-    zir_load_attempted: bool = false,
+    cached_decl_index: ?DeclIndex = null,
+    decl_index_load_attempted: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, file_path: []const u8, content: [:0]const u8) Source {
         return Source{
@@ -28,8 +28,8 @@ pub const Source = struct {
             .content = content,
             .cached_ast = null,
             .cached_location_mapper = null,
-            .cached_zir_bridge = null,
-            .zir_load_attempted = false,
+            .cached_decl_index = null,
+            .decl_index_load_attempted = false,
         };
     }
 
@@ -40,8 +40,8 @@ pub const Source = struct {
         if (self.cached_location_mapper) |*mapper| {
             mapper.deinit();
         }
-        if (self.cached_zir_bridge) |*bridge| {
-            bridge.deinit();
+        if (self.cached_decl_index) |*decl_index| {
+            decl_index.deinit();
         }
     }
 
@@ -94,68 +94,67 @@ pub const Source = struct {
     }
 
     // =========================================================================
-    // Type Information API (ZirBridge integration)
+    // Type Information API (DeclIndex)
     // =========================================================================
 
-    /// Attempt to load ZIR-based type information for this source.
-    /// This is a lazy operation - ZIR is only generated on first access.
-    /// Returns null if parsing or AstGen fails, including unsupported syntax.
-    /// Subsequent calls return the cached result.
-    pub fn zirBridge(self: *Source) ?*const ZirBridge {
-        if (!self.zir_load_attempted) {
-            self.zir_load_attempted = true;
-            self.loadZirBridge();
+    /// The index of this source's root declarations and their syntactic type information.
+    /// It is built on the first call and cached. Returns null if the source has syntax
+    /// errors, including syntax this binary's embedded Zig parser does not support.
+    pub fn declIndex(self: *Source) ?*const DeclIndex {
+        if (!self.decl_index_load_attempted) {
+            self.decl_index_load_attempted = true;
+            self.loadDeclIndex();
         }
-        if (self.cached_zir_bridge) |*bridge| {
-            return bridge;
+        if (self.cached_decl_index) |*decl_index| {
+            return decl_index;
         }
         return null;
     }
 
-    /// Force loading of ZIR bridge (internal use).
-    fn loadZirBridge(self: *Source) void {
-        var bridge = ZirBridge.init(self.allocator);
-        bridge.loadFromSource(self) catch |err| {
+    /// Builds the declaration index (internal use).
+    fn loadDeclIndex(self: *Source) void {
+        var decl_index = DeclIndex.init(self.allocator);
+        decl_index.loadFromSource(self) catch |err| {
             // Expected for files with parse errors or syntax this binary's
-            // embedded Zig frontend does not support; typed analysis is
+            // embedded Zig parser does not support; typed analysis is
             // disabled for this file and AST/token rules still run.
-            log.debug("ZIR bridge unavailable for {s}: {s}", .{ self.file_path, @errorName(err) });
-            bridge.deinit();
+            log.debug("declaration index unavailable for {s}: {s}", .{ self.file_path, @errorName(err) });
+            decl_index.deinit();
             return;
         };
-        self.cached_zir_bridge = bridge;
+        self.cached_decl_index = decl_index;
     }
 
     /// Check if type information is available for this source.
     pub fn hasTypeInfo(self: *Source) bool {
-        return self.zirBridge() != null;
+        return self.declIndex() != null;
     }
 
     /// Find type information for a declaration by name.
-    /// Returns null if ZIR is not available or the declaration is not found.
+    /// Returns null if type information is not available or the declaration is not found.
     pub fn findDeclType(self: *Source, name: []const u8) ?TypeInfo {
-        const bridge = self.zirBridge() orelse return null;
-        const decl = bridge.findDeclByName(name) orelse return null;
+        const decl_index = self.declIndex() orelse return null;
+        const decl = decl_index.findDeclByName(name) orelse return null;
         return decl.type_info;
     }
 
     /// Find full declaration information by name.
-    /// Returns null if ZIR is not available or the declaration is not found.
+    /// Returns null if type information is not available or the declaration is not found.
     pub fn findDecl(self: *Source, name: []const u8) ?DeclInfo {
-        const bridge = self.zirBridge() orelse return null;
-        return bridge.findDeclByName(name);
+        const decl_index = self.declIndex() orelse return null;
+        return decl_index.findDeclByName(name);
     }
 
-    /// Get the number of declarations found in ZIR.
+    /// Get the number of root declarations.
     pub fn getDeclCount(self: *Source) usize {
-        const bridge = self.zirBridge() orelse return 0;
-        return bridge.getDeclCount();
+        const decl_index = self.declIndex() orelse return 0;
+        return decl_index.getDeclCount();
     }
 
     /// Get declaration info by index.
     pub fn getDecl(self: *Source, index: usize) ?DeclInfo {
-        const bridge = self.zirBridge() orelse return null;
-        return bridge.getDecl(index);
+        const decl_index = self.declIndex() orelse return null;
+        return decl_index.getDecl(index);
     }
 
     /// Check if a declaration is a function.
@@ -343,10 +342,10 @@ test "Source byteRangeToSourceRange" {
 }
 
 // =========================================================================
-// Type Information (ZirBridge) Tests
+// Type Information (DeclIndex) Tests
 // =========================================================================
 
-test "Source zirBridge caching" {
+test "Source declIndex caching" {
     const testing = std.testing;
     const allocator = testing.allocator;
 
@@ -354,15 +353,15 @@ test "Source zirBridge caching" {
     var source = Source.init(allocator, "test.zig", code);
     defer source.deinit();
 
-    try testing.expect(!source.zir_load_attempted);
-    try testing.expect(source.cached_zir_bridge == null);
+    try testing.expect(!source.decl_index_load_attempted);
+    try testing.expect(source.cached_decl_index == null);
 
-    const bridge1 = source.zirBridge();
-    try testing.expect(source.zir_load_attempted);
-    try testing.expect(bridge1 != null);
+    const first = source.declIndex();
+    try testing.expect(source.decl_index_load_attempted);
+    try testing.expect(first != null);
 
-    const bridge2 = source.zirBridge();
-    try testing.expect(bridge1 == bridge2);
+    const second = source.declIndex();
+    try testing.expect(first == second);
 }
 
 test "Source hasTypeInfo" {

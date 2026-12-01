@@ -18,8 +18,9 @@ the capture site (primary) and the origin site (secondary).
   - returned values
   - stored values (container or captured by return/receiver/global)
   - thread/async lifetimes
-- Use AST patterns for origin tracking, with ZIR when available to avoid false
-  positives on compile-time array literals
+- Use AST patterns for origin tracking, with the syntactic type information of
+  `TypeContext` when available to avoid false positives on compile-time array
+  literals
 - Provide configurable escape models in `.zwanzig.json`
 - Hard-code a minimal stdlib list in v1
 
@@ -63,8 +64,8 @@ is not stack-backed. Only a pointer or slice that borrows the array's storage is
 ### Static (safe)
 Mark as static if:
 - Address-of array literal where all elements are compile-time constants
-  (string literal, number literal, enum literal, `comptime` param, or ZIR-proven
-  constant)
+  (string literal, number literal, enum literal, `comptime` param, or a
+  declaration that `TypeContext` classifies as a constant)
 - Address-of global constants or globals with static storage
 
 ### Heap (safe)
@@ -77,9 +78,11 @@ Mark as heap if derived from:
 Fallback when origin cannot be inferred. Unknown should not trigger diagnostics
 unless the origin is later proven stack-backed by propagation.
 
-### ZIR usage
-If type info is available, use ZIR for const/decl classification. Array literal
-element checks still use AST heuristics plus comptime parameter detection.
+### Type information usage
+If type info is available, use `TypeContext` for const/decl classification.
+Array literal element checks still use AST heuristics plus comptime parameter
+detection. The type information is read from the syntax tree; the checker has
+no result of the compiler's semantic analysis.
 
 ## Propagation Rules
 Track origin through:

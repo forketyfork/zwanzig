@@ -75,15 +75,15 @@ pub const AnalysisLimits = struct {
 ///
 /// The context provides:
 /// - Build metadata (target info, build flags)
-/// - Type context for ZIR-based type queries (when available)
+/// - Type context for type queries (when available)
 /// - Config for resource models and other analyzer settings
 ///
 /// Checkers can use the type context to make type-aware decisions,
 /// reducing false positives and enabling more precise analysis.
 pub const CheckerContext = struct {
     build_metadata: ?*const BuildMetadata,
-    /// Type context for ZIR-based type queries.
-    /// This is null if the caller did not provide a type context or ZIR generation failed.
+    /// Type context for type queries, backed by the syntax tree.
+    /// This is null if the caller did not provide a type context or the source did not parse.
     type_context: ?*TypeContext = null,
     analysis_stats: ?*AnalysisStats = null,
     analysis_limits: AnalysisLimits = .{},
