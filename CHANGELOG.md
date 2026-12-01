@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-01
+
 ### Changed
 
 - Analysis of large functions is up to 40 % faster: copying and widening the analysis state no longer grows its hash tables entry by entry. The reports do not change. (#195, PR #196)
