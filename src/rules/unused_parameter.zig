@@ -67,7 +67,7 @@ pub const UnusedParameterRule = struct {
                 // Check if parameter is used in signature (other param types or return type)
                 if (isUsedInSignature(tree, proto, name)) continue;
 
-                if (isCapturedByNestedFn(tree, body_node, name)) continue;
+                if (try isCapturedByNestedFn(allocator, tree, body_node, name)) continue;
 
                 const loc = try src.tokenLocation(name_tok);
                 const message = try std.fmt.allocPrint(allocator, "Unused parameter '{s}'", .{name});
@@ -126,16 +126,26 @@ pub const UnusedParameterRule = struct {
     }
 
     /// A function declared inside the body (for example in a nested `struct`) can capture the
-    /// parameter, which `VarResolver` does not track. A nested function that declares a
-    /// parameter of the same name uses its own. Only called for parameters that would otherwise
-    /// be reported, so the scan over all nodes stays off the common path.
-    fn isCapturedByNestedFn(tree: *const Ast, body_node: u32, param_name: []const u8) bool {
+    /// parameter, which `VarResolver` does not track. Only called for parameters that would
+    /// otherwise be reported, so the scans below stay off the common path.
+    ///
+    /// A nested function that declares the name itself (as a parameter or a local) shadows the
+    /// outer parameter for its whole extent, including the functions inside it. Declarations,
+    /// labels and field names are not references.
+    fn isCapturedByNestedFn(
+        allocator: std.mem.Allocator,
+        tree: *const Ast,
+        body_node: u32,
+        param_name: []const u8,
+    ) std.mem.Allocator.Error!bool {
         const tags = tree.nodes.items(.tag);
         const datas = tree.nodes.items(.data);
         const body: Ast.Node.Index = @enumFromInt(body_node);
         const body_first = tree.firstToken(body);
         const body_last = tree.lastToken(body);
 
+        var extents: std.ArrayList(NestedFn) = .empty;
+        defer extents.deinit(allocator);
         for (tags, 0..) |tag, i| {
             if (tag != .fn_decl) continue;
             const node: Ast.Node.Index = @enumFromInt(i);
@@ -144,8 +154,34 @@ pub const UnusedParameterRule = struct {
 
             var buffer: [1]Ast.Node.Index = undefined;
             const proto = tree.fullFnProto(&buffer, datas[i].node_and_node[0]) orelse continue;
-            if (declaresParam(tree, proto, param_name)) continue;
-            if (mentionsName(tree, first, tree.lastToken(node), param_name)) return true;
+            const last = tree.lastToken(node);
+            try extents.append(allocator, .{
+                .first = first,
+                .last = last,
+                .shadows = declaresParam(tree, proto, param_name) or declaresLocal(tree, first, last, param_name),
+            });
+        }
+
+        for (extents.items) |nested| {
+            if (nested.shadows) continue;
+            var tok = nested.first;
+            while (tok <= nested.last) : (tok += 1) {
+                if (!isReference(tree, tok, param_name)) continue;
+                if (!isShadowed(extents.items, tok)) return true;
+            }
+        }
+        return false;
+    }
+
+    const NestedFn = struct {
+        first: Ast.TokenIndex,
+        last: Ast.TokenIndex,
+        shadows: bool,
+    };
+
+    fn isShadowed(extents: []const NestedFn, tok: Ast.TokenIndex) bool {
+        for (extents) |nested| {
+            if (nested.shadows and tok >= nested.first and tok <= nested.last) return true;
         }
         return false;
     }
@@ -159,17 +195,31 @@ pub const UnusedParameterRule = struct {
         return false;
     }
 
-    /// Whether an identifier token spelled `name` occurs in the token range, ignoring field
-    /// names (`x.name`) and the declared function name (`fn name`).
-    fn mentionsName(tree: *const Ast, first: Ast.TokenIndex, last: Ast.TokenIndex, name: []const u8) bool {
+    fn declaresLocal(tree: *const Ast, first: Ast.TokenIndex, last: Ast.TokenIndex, name: []const u8) bool {
         const token_tags = tree.tokens.items(.tag);
         var tok = first;
-        while (tok <= last) : (tok += 1) {
-            if (token_tags[tok] != .identifier) continue;
-            if (tok > 0 and (token_tags[tok - 1] == .period or token_tags[tok - 1] == .keyword_fn)) continue;
-            if (std.mem.eql(u8, tree.tokenSlice(tok), name)) return true;
+        while (tok < last) : (tok += 1) {
+            if (token_tags[tok] != .keyword_const and token_tags[tok] != .keyword_var) continue;
+            if (token_tags[tok + 1] == .identifier and std.mem.eql(u8, tree.tokenSlice(tok + 1), name)) return true;
         }
         return false;
+    }
+
+    /// Whether the token is an identifier expression spelled `name`: not a field name
+    /// (`x.name`), a declared name (`fn name`, `name: T`, `const name`) or a label use
+    /// (`break :name`).
+    fn isReference(tree: *const Ast, tok: Ast.TokenIndex, name: []const u8) bool {
+        const token_tags = tree.tokens.items(.tag);
+        if (token_tags[tok] != .identifier) return false;
+        if (!std.mem.eql(u8, tree.tokenSlice(tok), name)) return false;
+        if (tok > 0) {
+            switch (token_tags[tok - 1]) {
+                .period, .keyword_fn, .colon, .keyword_const, .keyword_var => return false,
+                else => {},
+            }
+        }
+        if (tok + 1 < token_tags.len and token_tags[tok + 1] == .colon) return false;
+        return true;
     }
 
     /// Recursively check if a node contains an identifier with the given name.
