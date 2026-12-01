@@ -67,6 +67,8 @@ pub const UnusedParameterRule = struct {
                 // Check if parameter is used in signature (other param types or return type)
                 if (isUsedInSignature(tree, proto, name)) continue;
 
+                if (isCapturedByNestedFn(tree, body_node, name)) continue;
+
                 const loc = try src.tokenLocation(name_tok);
                 const message = try std.fmt.allocPrint(allocator, "Unused parameter '{s}'", .{name});
                 defer allocator.free(message);
@@ -120,6 +122,53 @@ pub const UnusedParameterRule = struct {
             }
         }
 
+        return false;
+    }
+
+    /// A function declared inside the body (for example in a nested `struct`) can capture the
+    /// parameter, which `VarResolver` does not track. A nested function that declares a
+    /// parameter of the same name uses its own. Only called for parameters that would otherwise
+    /// be reported, so the scan over all nodes stays off the common path.
+    fn isCapturedByNestedFn(tree: *const Ast, body_node: u32, param_name: []const u8) bool {
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        const body: Ast.Node.Index = @enumFromInt(body_node);
+        const body_first = tree.firstToken(body);
+        const body_last = tree.lastToken(body);
+
+        for (tags, 0..) |tag, i| {
+            if (tag != .fn_decl) continue;
+            const node: Ast.Node.Index = @enumFromInt(i);
+            const first = tree.firstToken(node);
+            if (first <= body_first or first > body_last) continue;
+
+            var buffer: [1]Ast.Node.Index = undefined;
+            const proto = tree.fullFnProto(&buffer, datas[i].node_and_node[0]) orelse continue;
+            if (declaresParam(tree, proto, param_name)) continue;
+            if (mentionsName(tree, first, tree.lastToken(node), param_name)) return true;
+        }
+        return false;
+    }
+
+    fn declaresParam(tree: *const Ast, proto: Ast.full.FnProto, name: []const u8) bool {
+        var it = proto.iterate(tree);
+        while (it.next()) |param| {
+            const name_tok = param.name_token orelse continue;
+            if (std.mem.eql(u8, tree.tokenSlice(name_tok), name)) return true;
+        }
+        return false;
+    }
+
+    /// Whether an identifier token spelled `name` occurs in the token range, ignoring field
+    /// names (`x.name`) and the declared function name (`fn name`).
+    fn mentionsName(tree: *const Ast, first: Ast.TokenIndex, last: Ast.TokenIndex, name: []const u8) bool {
+        const token_tags = tree.tokens.items(.tag);
+        var tok = first;
+        while (tok <= last) : (tok += 1) {
+            if (token_tags[tok] != .identifier) continue;
+            if (tok > 0 and (token_tags[tok - 1] == .period or token_tags[tok - 1] == .keyword_fn)) continue;
+            if (std.mem.eql(u8, tree.tokenSlice(tok), name)) return true;
+        }
         return false;
     }
 
