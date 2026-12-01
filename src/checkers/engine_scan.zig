@@ -84,7 +84,8 @@ pub fn scanOf(
             diagnostics: *std.ArrayList(Diagnostic),
         ) CheckerError!void {
             const typed_state: *State = @ptrCast(@alignCast(state));
-            return finish_file.?(typed_state, src, allocator, diagnostics);
+            const finish_fn = finish_file orelse @compileError("the finish adapter requires finish_file");
+            return finish_fn(typed_state, src, allocator, diagnostics);
         }
     };
     return .{

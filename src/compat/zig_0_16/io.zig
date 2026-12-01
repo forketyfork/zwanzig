@@ -17,6 +17,7 @@ pub const Context = struct {
     }
 
     pub fn io(self: *Context) std.Io {
+        // zwanzig-disable-next-line: optional-unwrap
         return self.threaded.?.io();
     }
 };
@@ -143,6 +144,7 @@ pub fn readFileAlloc(
             // The reader exposes the underlying failure through `reader.err`.
             // zwanzig-disable-next-line: swallowed-error
         ) catch |err| switch (err) {
+            // zwanzig-disable-next-line: optional-unwrap
             error.ReadFailed => reader.err.?,
             error.OutOfMemory, error.StreamTooLong => |e| e,
         };

@@ -374,7 +374,7 @@ pub const SentinelAllocRule = struct {
             const name = self.tree.tokenSlice(name_token);
 
             const block = self.parent_map[decl_node];
-            if (block == 0 or !isBlockTag(self.tags[block])) return true;
+            if (block == 0 or !ast_walk.isBlockTag(self.tags[block])) return true;
             const decl_end = self.tree.lastToken(@enumFromInt(decl_node));
 
             for (self.tags, 0..) |tag, i| {
@@ -606,13 +606,6 @@ pub const SentinelAllocRule = struct {
             return false;
         }
     };
-
-    fn isBlockTag(tag: Ast.Node.Tag) bool {
-        return switch (tag) {
-            .block, .block_semicolon, .block_two, .block_two_semicolon => true,
-            else => false,
-        };
-    }
 
     /// True when `call_node` reaches `init_node` only through `try`, parentheses and the
     /// operand side of `catch`, so the declared local has exactly the call's own type.
