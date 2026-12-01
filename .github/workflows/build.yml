@@ -159,6 +159,7 @@ jobs:
           version: '0.17.1'
 
       - name: Compare diagnostics on the standard library
+        shell: bash
         env:
           BASE_REF: origin/${{ github.base_ref }}
         run: ./scripts/corpus-diff.sh "$BASE_REF" | tee -a "$GITHUB_STEP_SUMMARY"

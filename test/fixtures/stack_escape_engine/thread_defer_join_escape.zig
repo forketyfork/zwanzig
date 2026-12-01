@@ -64,6 +64,14 @@ fn reassignedHandle(other: std.Thread) !void {
     thread = other;
 }
 
+// A deferred `detach()` withholds the guarantee for a `var` handle too.
+fn deferredDetachOnVarHandle() !void {
+    var counter: u32 = 0;
+    var thread = try std.Thread.spawn(.{}, worker, .{&counter});
+    defer thread.detach();
+    thread.join();
+}
+
 // EXPECT: line=14 rule=stack-escape-engine severity=error message=Stack-backed value escapes via thread
 // EXPECT: line=22 rule=stack-escape-engine severity=error message=Stack-backed value escapes via thread
 // EXPECT: line=29 rule=stack-escape-engine severity=error message=Stack-backed value escapes via thread
@@ -71,3 +79,4 @@ fn reassignedHandle(other: std.Thread) !void {
 // EXPECT: line=45 rule=stack-escape-engine severity=error message=Stack-backed value escapes via thread
 // EXPECT: line=55 rule=stack-escape-engine severity=error message=Stack-backed value escapes via thread
 // EXPECT: line=62 rule=stack-escape-engine severity=error message=Stack-backed value escapes via thread
+// EXPECT: line=70 rule=stack-escape-engine severity=error message=Stack-backed value escapes via thread

@@ -751,10 +751,12 @@ pub const StackEscapeEngineChecker = struct {
         return lbrace > 0 and tree.tokens.items(.tag)[lbrace - 1] == .colon;
     }
 
-    /// True unless the call's receiver is an identifier that does not name a `const`.
+    /// True unless the call is a `join()` whose receiver is an identifier that does not name a
+    /// `const`. A deferred `detach()` is kept for any handle: it only withholds the guarantee.
     fn hasConstHandle(ctx: *AnalysisContext, call_node: u32) bool {
         const tree = ctx.tree;
         const method = threadMethod(tree, call_node) orelse return true;
+        if (method.kind == .detach) return true;
         if (method.base_node >= tree.nodes.len or tree.nodes.items(.tag)[method.base_node] != .identifier) return true;
         const decl_node = ctx.resolver.resolveDeclNode(method.base_node) orelse return false;
         return isConstDeclNode(tree, decl_node);
