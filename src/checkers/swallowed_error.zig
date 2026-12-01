@@ -10,6 +10,7 @@ const Cfg = cfg_mod.Cfg;
 const CfgNodeId = ids.CfgNodeId;
 const AstNodeId = ids.AstNodeId;
 const engine_mod = @import("../engine.zig");
+const engine_scan = @import("engine_scan.zig");
 const AnalysisEngine = engine_mod.AnalysisEngine;
 
 /// Engine-based checker that detects catch blocks that swallow errors.
@@ -26,7 +27,10 @@ pub const SwallowedErrorChecker = struct {
         .name = "swallowed-error",
         .default_severity = .warning,
         .checkAstFn = checkAst,
+        .engine_scan = &engine_scan_hooks,
     };
+
+    const engine_scan_hooks = engine_scan.scanOf(engine_scan.NoState, .untyped, false, scanFunction, null);
 
     fn checkAst(
         src: *Source,
@@ -34,78 +38,30 @@ pub const SwallowedErrorChecker = struct {
         diagnostics: *std.ArrayList(Diagnostic),
         context: checker_mod.CheckerContext,
     ) CheckerError!void {
-        const tree = src.ast() catch return;
-        const tags = tree.nodes.items(.tag);
-
-        // Find all function declarations and analyze each one
-        for (0..tags.len) |i| {
-            const tag = tags[i];
-            if (tag == .fn_decl) {
-                try analyzeFunction(src, allocator, ids.astId(@intCast(i)), diagnostics, context);
-            }
-        }
+        try engine_scan.runScans(src, allocator, diagnostics, context, &.{&checker});
     }
 
-    fn analyzeFunction(
+    fn scanFunction(
+        _: *engine_scan.NoState,
         src: *Source,
         allocator: std.mem.Allocator,
-        fn_node: AstNodeId,
         diagnostics: *std.ArrayList(Diagnostic),
-        context: checker_mod.CheckerContext,
+        _: checker_mod.CheckerContext,
+        _: AstNodeId,
+        run: engine_scan.Run,
     ) CheckerError!void {
-        var cfg_handle = (context.getOrBuildCfg(allocator, src, fn_node) catch return) orelse return;
-        defer cfg_handle.deinit();
-
+        const cfg = run.cfg;
+        const engine_ok = run.completed;
         const tree = src.ast() catch return;
         const data = tree.nodes.items(.data);
 
-        // Run the analysis engine with a worklist limit to avoid pathological cases
-        var engine = AnalysisEngine.initWithSource(allocator, cfg_handle.cfg, src);
-        defer engine.deinit();
-        engine.setCheckerName("swallowed-error");
-        if (context.cached_artifacts) |artifacts| {
-            engine.setCachedArtifacts(artifacts);
-        }
-        if (context.build_metadata) |metadata| {
-            engine.setBuildMetadata(metadata);
-        }
-        if (context.analysis_limits.max_worklist_steps) |steps| {
-            engine.setMaxWorklistSteps(steps);
-        }
-        if (context.analysis_limits.max_states_per_point) |max| {
-            engine.setMaxStatesPerPoint(max);
-        }
-        if (context.analysis_limits.use_widening) |use_w| {
-            engine.setUseWidening(use_w);
-        }
-        var engine_ok = true;
-        engine.run() catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.AnalysisLimitExceeded => engine_ok = false,
-        };
-        if (context.analysis_stats) |stats| {
-            stats.recordRun();
-            stats.recordWidening(engine.getGraph().getWidenedNodeCount(), engine.getGraph().getWideningConvergedCount());
-        }
-
-        // Dump visualizations if requested
-        if (context.dump_exploded_graph_dir) |dir| {
-            engine_mod.dot.writeExplodedGraphToFile(engine.getGraph(), context.io_context, dir, src.getFilePath(), cfg_handle.cfg.fn_name, allocator);
-        }
-        if (context.dump_annotated_cfg_dir) |dir| {
-            engine_mod.dot.writeAnnotatedCfgToFile(engine.getGraph(), context.io_context, dir, src.getFilePath(), cfg_handle.cfg.fn_name, allocator);
-        }
-        if (context.dump_path_trace_dir) |dir| {
-            engine_mod.dot.writePathTracesToFile(engine.getGraph(), context.io_context, dir, src.getFilePath(), cfg_handle.cfg.fn_name, allocator);
-        }
-
         // Examine CFG nodes for catch_expr with swallowed errors
-        for (cfg_handle.cfg.nodes.items) |cfg_node| {
+        for (cfg.nodes.items) |cfg_node| {
             if (cfg_node.ir_node.tag == .catch_expr) {
                 const catch_ast = cfg_node.ir_node.ast_node orelse continue;
                 const handler_ast = ids.astId(@intFromEnum(data[catch_ast].node_and_node[1]));
-                const engine_ptr: ?*const AnalysisEngine = if (engine_ok) &engine else null;
-                if (try isErrorSwallowed(cfg_handle.cfg, cfg_node.index, handler_ast, tree, engine_ptr, allocator)) {
+                const engine_ptr: ?*const AnalysisEngine = if (engine_ok) run.engine else null;
+                if (try isErrorSwallowed(cfg, cfg_node.index, handler_ast, tree, engine_ptr, allocator)) {
                     // Get source range from IR node
                     if (cfg_node.ir_node.source_range) |range| {
                         const diag = Diagnostic.init(

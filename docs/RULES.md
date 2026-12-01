@@ -277,6 +277,15 @@ Detected functions:
 
 The rule uses shared result-location resolution for casts, variable declarations, assignments, and returns, so preserving `[:sentinel]T` through common factory and wrapper patterns suppresses the diagnostic.
 
+The rule reports at the allocation site and does not track how the value is used afterwards. A declaration without a type annotation is therefore reported even when the local keeps its inferred `[:0]u8` type and is freed as such. An explicit annotation silences the report:
+
+```zig
+const path_z = try allocator.dupeZ(u8, path);          // reported
+const path_z: [:0]u8 = try allocator.dupeZ(u8, path);  // not reported
+```
+
+Without a config file and without `--do`/`--skip`, the rule is skipped.
+
 ### return-local-ptr
 
 Detects functions that return slices or pointers derived from local stack buffers. This catches use-after-return bugs where the returned data points to memory that becomes invalid when the function returns. The rule only reports when the function’s return type is a pointer/slice (including optional or error-union wrappers).

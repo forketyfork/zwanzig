@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Analysis with every rule enabled is up to three times faster on code with large functions: `optional-unwrap`, `divide-by-zero-engine`, `slice-bounds-engine`, `store-violations-engine`, `empty-catch-engine` and `swallowed-error` now share one analysis of each function instead of running six identical ones. The reports do not change. (#188, PR #194)
+
 ### Fixed
 
 - `unused-parameter` no longer reports a parameter that a function in a nested container captures, such as a comptime `T` or callback used by a method of a returned `struct`. A nested function that declares a parameter of the same name is still treated as using its own. (#189, PR #192)

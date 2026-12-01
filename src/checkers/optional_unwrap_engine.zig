@@ -6,8 +6,7 @@ const CheckerError = checker_mod.CheckerError;
 const Diagnostic = checker_mod.Diagnostic;
 const Source = @import("../source.zig").Source;
 const ids = @import("../ids.zig");
-const engine_mod = @import("../engine.zig");
-const AnalysisEngine = engine_mod.AnalysisEngine;
+const engine_scan = @import("engine_scan.zig");
 
 /// Engine-based checker that detects forced optional unwraps (.?) that may panic at runtime.
 /// Uses CFG analysis to track when optionals have been checked for null.
@@ -24,6 +23,21 @@ pub const OptionalUnwrapEngineChecker = struct {
         .name = "optional-unwrap",
         .default_severity = .warning,
         .checkAstFn = checkAst,
+        .engine_scan = &engine_scan_hooks,
+    };
+
+    const engine_scan_hooks = engine_scan.scanOf(State, .typed, true, scanFunction, null);
+
+    const State = struct {
+        reported: std.AutoHashMap(u32, void),
+
+        pub fn init(allocator: std.mem.Allocator) State {
+            return .{ .reported = .init(allocator) };
+        }
+
+        pub fn deinit(self: *State) void {
+            self.reported.deinit();
+        }
     };
 
     fn checkAst(
@@ -32,81 +46,21 @@ pub const OptionalUnwrapEngineChecker = struct {
         diagnostics: *std.ArrayList(Diagnostic),
         context: checker_mod.CheckerContext,
     ) CheckerError!void {
-        const tree = src.ast() catch return;
-        const tags = tree.nodes.items(.tag);
-
-        // Track reported AST nodes across all functions to avoid duplicates
-        var reported: std.AutoHashMap(u32, void) = std.AutoHashMap(u32, void).init(allocator);
-        defer reported.deinit();
-
-        for (0..tags.len) |i| {
-            if (tags[i] == .fn_decl or tags[i] == .test_decl) {
-                try analyzeFunction(src, allocator, ids.astId(@intCast(i)), diagnostics, context, &reported);
-            }
-        }
+        try engine_scan.runScans(src, allocator, diagnostics, context, &.{&checker});
     }
 
-    fn analyzeFunction(
+    fn scanFunction(
+        state: *State,
         src: *Source,
         allocator: std.mem.Allocator,
-        fn_node: ids.AstNodeId,
         diagnostics: *std.ArrayList(Diagnostic),
-        context: checker_mod.CheckerContext,
-        reported: *std.AutoHashMap(u32, void),
+        _: checker_mod.CheckerContext,
+        fn_node: ids.AstNodeId,
+        run: engine_scan.Run,
     ) CheckerError!void {
-        var cfg_handle = (context.getOrBuildCfg(allocator, src, fn_node) catch return) orelse return;
-        defer cfg_handle.deinit();
-
-        var engine = AnalysisEngine.initWithSource(allocator, cfg_handle.cfg, src);
-        defer engine.deinit();
-        engine.setCheckerName("optional-unwrap");
-        if (context.type_context) |type_ctx| {
-            engine.setTypeContext(type_ctx);
-        }
-        if (context.cached_artifacts) |artifacts| {
-            engine.setCachedArtifacts(artifacts);
-        }
-        if (context.build_metadata) |metadata| {
-            engine.setBuildMetadata(metadata);
-        }
-        if (context.config) |config| {
-            engine.setConfig(config);
-        }
-        if (context.analysis_limits.max_worklist_steps) |steps| {
-            engine.setMaxWorklistSteps(steps);
-        }
-        if (context.analysis_limits.max_states_per_point) |max| {
-            engine.setMaxStatesPerPoint(max);
-        }
-        if (context.analysis_limits.use_widening) |use_w| {
-            engine.setUseWidening(use_w);
-        }
-        var run_ok = true;
-        engine.run() catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.AnalysisLimitExceeded => run_ok = false,
-        };
-        if (context.analysis_stats) |stats| {
-            stats.recordRun();
-            stats.recordWidening(engine.getGraph().getWidenedNodeCount(), engine.getGraph().getWideningConvergedCount());
-        }
-
-        // Dump visualizations if requested
-        if (context.dump_exploded_graph_dir) |dir| {
-            engine_mod.dot.writeExplodedGraphToFile(engine.getGraph(), context.io_context, dir, src.getFilePath(), cfg_handle.cfg.fn_name, allocator);
-        }
-        if (context.dump_annotated_cfg_dir) |dir| {
-            engine_mod.dot.writeAnnotatedCfgToFile(engine.getGraph(), context.io_context, dir, src.getFilePath(), cfg_handle.cfg.fn_name, allocator);
-        }
-        if (context.dump_path_trace_dir) |dir| {
-            engine_mod.dot.writePathTracesToFile(engine.getGraph(), context.io_context, dir, src.getFilePath(), cfg_handle.cfg.fn_name, allocator);
-        }
-
-        if (!run_ok) return;
-
-        // Scan AST for unwrap_optional nodes and check nullability
+        if (!run.completed) return;
         const tree = src.ast() catch return;
-        try scan.scanForUnsafeUnwraps(src, allocator, diagnostics, tree, &engine, cfg_handle.cfg, reported, fn_node);
+        try scan.scanForUnsafeUnwraps(src, allocator, diagnostics, tree, run.engine, run.cfg, &state.reported, fn_node);
     }
 };
 
