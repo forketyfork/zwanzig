@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `stack-escape-engine` no longer reports the address of a field or element reached through a local pointer whose type the file declares but the rule did not resolve. Examples are `const pc = try Connection.Plain.create(gpa); return &pc.connection;`, `@as(*T, @ptrCast(...))`, `catch` of a call, file-scope functions and fields of the file's own struct (`b.graph.arena.create(...)`). An element of a call result whose type is declared in another file, such as `&keys[i]` with `const keys = slice.items(.key);`, is no longer reported either. (#185)
+
 ## [0.17.0] - 2026-12-01
 
 ### Changed
