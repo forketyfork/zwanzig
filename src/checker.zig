@@ -21,6 +21,8 @@ pub const Cfg = cfg_mod.Cfg;
 pub const CfgBuilder = cfg_mod.CfgBuilder;
 pub const CfgError = cfg_mod.CfgError;
 pub const CachedArtifacts = cached_artifacts_mod.CachedArtifacts;
+const engine_mod = @import("engine.zig");
+const AnalysisEngine = engine_mod.AnalysisEngine;
 
 pub const AnalysisStats = struct {
     total_runs: u64 = 0,
@@ -205,6 +207,50 @@ pub const CheckerError = error{
     InvalidCharacter,
 };
 
+/// Which inputs the engine receives. Checkers with different profiles never share a run.
+///
+/// The profiles run in declaration order. Every run dumps its graphs to files named after the
+/// source and the function, so the last run wins; `typed` comes last because its graphs carry the
+/// type and resource-model information.
+pub const EngineScanProfile = enum {
+    /// Neither the type context nor the config is set.
+    untyped,
+    /// Type context and config (resource models) are set on the engine.
+    typed,
+};
+
+/// A finished engine run for one function.
+pub const EngineRun = struct {
+    engine: *AnalysisEngine,
+    cfg: *const Cfg,
+    /// False when the run stopped at an analysis limit: the graph is partial.
+    completed: bool,
+};
+
+pub const EngineScan = struct {
+    profile: EngineScanProfile,
+    /// Whether the checker also scans `test` declarations.
+    include_tests: bool,
+    createStateFn: *const fn (allocator: std.mem.Allocator) std.mem.Allocator.Error!*anyopaque,
+    destroyStateFn: *const fn (state: *anyopaque, allocator: std.mem.Allocator) void,
+    scanFn: *const fn (
+        state: *anyopaque,
+        src: *Source,
+        allocator: std.mem.Allocator,
+        diagnostics: *std.ArrayList(Diagnostic),
+        context: CheckerContext,
+        fn_node: ids.AstNodeId,
+        run: EngineRun,
+    ) CheckerError!void,
+    /// Runs once per file after all functions, for checks that do not need the engine.
+    finishFn: ?*const fn (
+        state: *anyopaque,
+        src: *Source,
+        allocator: std.mem.Allocator,
+        diagnostics: *std.ArrayList(Diagnostic),
+    ) CheckerError!void = null,
+};
+
 /// The Checker interface defines hooks that are called during the analysis pipeline.
 /// Checkers can implement one or more hooks to perform analysis at different stages.
 ///
@@ -232,6 +278,12 @@ pub const Checker = struct {
         diagnostics: *std.ArrayList(Diagnostic),
         context: CheckerContext,
     ) CheckerError!void = null,
+
+    /// Set by checkers that only scan the exploded graph of each function. The analyzer
+    /// explores each function once for all enabled checkers with the same engine inputs and
+    /// calls their scans, instead of calling `checkAstFn`. A checker with an `engine_scan`
+    /// still sets `checkAstFn`, which runs the same scan on its own.
+    engine_scan: ?*const EngineScan = null,
 
     /// Invoke the AST check hook if defined.
     pub fn checkAst(
