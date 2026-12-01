@@ -305,6 +305,8 @@ pub const StackEscapeEngineChecker = struct {
         param_types: *const std.AutoHashMap(ids.VarId, u32),
         field_names: *FieldNames,
         unique_root_decls: *const std.StringHashMapUnmanaged(u32),
+        /// How many functions of each name the file declares, at any depth.
+        fn_decl_counts: *const std.StringHashMapUnmanaged(u32),
         /// Locals whose storage may be reached through a pointer; see `collectAddressTaken`.
         address_taken: *const std.AutoHashMap(ids.VarId, void),
     };
@@ -321,11 +323,29 @@ pub const StackEscapeEngineChecker = struct {
         var unique_root_decls: std.StringHashMapUnmanaged(u32) = .empty;
         defer unique_root_decls.deinit(allocator);
         try collectUniqueRootDecls(allocator, tree, &unique_root_decls);
+        var fn_decl_counts: std.StringHashMapUnmanaged(u32) = .empty;
+        defer fn_decl_counts.deinit(allocator);
+        try countFnDecls(allocator, tree, &fn_decl_counts);
 
         for (0..tags.len) |i| {
             if (tags[i] == .fn_decl) {
-                try analyzeFunction(src, allocator, ids.astId(@intCast(i)), diagnostics, context, &unique_root_decls);
+                try analyzeFunction(src, allocator, ids.astId(@intCast(i)), diagnostics, context, &unique_root_decls, &fn_decl_counts);
             }
+        }
+    }
+
+    fn countFnDecls(
+        allocator: std.mem.Allocator,
+        tree: *const std.zig.Ast,
+        out: *std.StringHashMapUnmanaged(u32),
+    ) !void {
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            if (tag != .fn_decl) continue;
+            var buf: [1]std.zig.Ast.Node.Index = undefined;
+            const proto = tree.fullFnProto(&buf, @enumFromInt(i)) orelse continue;
+            const name = identifierName(tree, proto.name_token orelse continue) orelse continue;
+            const entry = try out.getOrPut(allocator, name);
+            entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
         }
     }
 
@@ -366,6 +386,7 @@ pub const StackEscapeEngineChecker = struct {
         diagnostics: *std.ArrayList(Diagnostic),
         context: checker_mod.CheckerContext,
         unique_root_decls: *const std.StringHashMapUnmanaged(u32),
+        fn_decl_counts: *const std.StringHashMapUnmanaged(u32),
     ) CheckerError!void {
         var cfg_handle = (context.getOrBuildCfg(allocator, src, fn_node) catch return) orelse return;
         defer cfg_handle.deinit();
@@ -402,6 +423,7 @@ pub const StackEscapeEngineChecker = struct {
             .param_types = &param_types,
             .field_names = &field_names,
             .unique_root_decls = unique_root_decls,
+            .fn_decl_counts = fn_decl_counts,
             .address_taken = &address_taken,
         };
 
@@ -2054,6 +2076,9 @@ pub const StackEscapeEngineChecker = struct {
                 return errorUnionPayload(tree, operand_type);
             },
             .@"catch" => {
+                // A handler that yields a value takes part in peer type resolution, so the
+                // payload type alone may be wrong: `get() catch fallback_slice` is a slice.
+                if (!isNoreturnHandler(tree, @intFromEnum(datas[expr_node].node_and_node[1]))) return null;
                 const operand_type = declaredTypeOf(ctx, @intFromEnum(datas[expr_node].node_and_node[0]), depth - 1) orelse return null;
                 return errorUnionPayload(tree, operand_type);
             },
@@ -2105,7 +2130,7 @@ pub const StackEscapeEngineChecker = struct {
                 // nested container may be the one in scope, so only a name the file declares once counts.
                 if (ctx.resolver.resolve(callee) != null) return null;
                 method_name = identifierName(tree, tree.nodes.items(.main_token)[callee]) orelse return null;
-                if (fnDeclCount(tree, method_name) != 1) return null;
+                if (ctx.fn_decl_counts.get(method_name) != 1) return null;
             },
             else => return null,
         }
@@ -2124,16 +2149,25 @@ pub const StackEscapeEngineChecker = struct {
         return null;
     }
 
-    fn fnDeclCount(tree: *const std.zig.Ast, name: []const u8) usize {
-        var count: usize = 0;
-        for (tree.nodes.items(.tag), 0..) |tag, i| {
-            if (tag != .fn_decl) continue;
-            var buf: [1]std.zig.Ast.Node.Index = undefined;
-            const proto = tree.fullFnProto(&buf, @enumFromInt(i)) orelse continue;
-            const name_token = proto.name_token orelse continue;
-            if (std.mem.eql(u8, tree.tokenSlice(name_token), name)) count += 1;
+    /// A `catch` handler that never yields a value: `unreachable`, `return`, `@panic(...)`,
+    /// `@trap()`, or a block that ends in one of these.
+    fn isNoreturnHandler(tree: *const std.zig.Ast, node: u32) bool {
+        const tags = tree.nodes.items(.tag);
+        switch (tags[node]) {
+            .unreachable_literal, .@"return" => return true,
+            .grouped_expression => return isNoreturnHandler(tree, @intFromEnum(tree.nodes.items(.data)[node].node_and_token[0])),
+            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                const name = type_exprs.builtinCallName(tree, node) orelse return false;
+                return std.mem.eql(u8, name, "@panic") or std.mem.eql(u8, name, "@trap");
+            },
+            .block, .block_semicolon, .block_two, .block_two_semicolon => {
+                var buf: [2]std.zig.Ast.Node.Index = undefined;
+                const statements = tree.blockStatements(&buf, @enumFromInt(node)) orelse return false;
+                if (statements.len == 0) return false;
+                return isNoreturnHandler(tree, @intFromEnum(statements[statements.len - 1]));
+            },
+            else => return false,
         }
-        return count;
     }
 
     /// `fn f() !T` declares `T` as its return type; only `E!T` has an error union node.
@@ -2243,6 +2277,9 @@ pub const StackEscapeEngineChecker = struct {
         if (full.ast.type_node != .none) return false;
         const init_node: u32 = @intFromEnum(full.ast.init_node.unwrap() orelse return false);
         if (unwrapCallNode(tree, init_node) == null) return false;
+        // `make() catch @as([4]u8, @splat(0))` may yield the handler's array by value.
+        if (tree.nodes.items(.tag)[init_node] == .@"catch" and
+            !isNoreturnHandler(tree, @intFromEnum(tree.nodes.items(.data)[init_node].node_and_node[1]))) return false;
         return declaredTypeOf(ctx, init_node, max_type_depth) == null;
     }
 

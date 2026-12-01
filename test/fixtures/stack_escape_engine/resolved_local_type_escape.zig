@@ -48,8 +48,36 @@ fn fieldOfOtherFileValue(gpa: std.mem.Allocator) *const []u8 {
     return &list.items;
 }
 
+const other = @import("other.zig");
+
+fn getArray() error{Oops}!*const [4]u8 {
+    return error.Oops;
+}
+
+fn @"make-array"(n: u8) [4]u8 {
+    return @splat(n);
+}
+
+fn lenOfCatchSliceFallback(fallback: []const u8) *const usize {
+    const bytes = getArray() catch fallback;
+    return &bytes.len;
+}
+
+fn elementOfQuotedNameArray(n: u8) *const u8 {
+    const bytes = @"make-array"(n);
+    return &bytes[0];
+}
+
+fn elementOfCatchArrayFallback() *const u8 {
+    const bytes = other.makeArray() catch @as([4]u8, @splat(0));
+    return &bytes[0];
+}
+
 // EXPECT: line=28 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=33 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=38 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=43 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=48 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=63 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=68 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=73 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
