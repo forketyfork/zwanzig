@@ -38,6 +38,7 @@ test {
     _ = @import("engine/store.zig");
     _ = @import("engine/summary.zig");
     _ = @import("engine/value.zig");
+    _ = @import("engine/var_resolver.zig");
     _ = @import("file_discovery.zig");
     _ = @import("formatters/console.zig");
     _ = @import("formatters/sarif.zig");
