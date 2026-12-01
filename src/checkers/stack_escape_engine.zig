@@ -2150,7 +2150,8 @@ pub const StackEscapeEngineChecker = struct {
     }
 
     /// A `catch` handler that never yields a value: `unreachable`, `return`, `@panic(...)`,
-    /// `@trap()`, or a block that ends in one of these.
+    /// `@trap()`, a block that ends in one of these, or a `switch` or `if` whose every branch is
+    /// one of these, as in `catch |err| switch (err) { error.A => return error.B, ... }`.
     fn isNoreturnHandler(tree: *const std.zig.Ast, node: u32) bool {
         const tags = tree.nodes.items(.tag);
         switch (tags[node]) {
@@ -2165,6 +2166,20 @@ pub const StackEscapeEngineChecker = struct {
                 const statements = tree.blockStatements(&buf, @enumFromInt(node)) orelse return false;
                 if (statements.len == 0) return false;
                 return isNoreturnHandler(tree, @intFromEnum(statements[statements.len - 1]));
+            },
+            .@"switch", .switch_comma => {
+                const full = tree.switchFull(@enumFromInt(node));
+                for (full.ast.cases) |case_node| {
+                    const case = tree.fullSwitchCase(case_node) orelse return false;
+                    if (!isNoreturnHandler(tree, @intFromEnum(case.ast.target_expr))) return false;
+                }
+                return full.ast.cases.len != 0;
+            },
+            .@"if", .if_simple => {
+                const full = tree.fullIf(@enumFromInt(node)) orelse return false;
+                const else_node = full.ast.else_expr.unwrap() orelse return false;
+                return isNoreturnHandler(tree, @intFromEnum(full.ast.then_expr)) and
+                    isNoreturnHandler(tree, @intFromEnum(else_node));
             },
             else => return false,
         }

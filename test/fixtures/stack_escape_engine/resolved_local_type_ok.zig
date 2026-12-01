@@ -76,3 +76,15 @@ fn elementOfTryCallResult(gpa: Allocator, i: usize) !*u8 {
     const bytes = try gpa.dupe(u8, "abc");
     return &bytes[i];
 }
+
+fn catchSwitchOfReturns(gpa: Allocator) error{ OutOfMemory, Failed }!*Conn {
+    const pc = Connection.Plain.create(gpa) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+    };
+    return &pc.connection;
+}
+
+fn catchIfOfReturns(gpa: Allocator, strict: bool) error{ OutOfMemory, Failed }!*Conn {
+    const pc = Connection.Plain.create(gpa) catch if (strict) return error.Failed else unreachable;
+    return &pc.connection;
+}

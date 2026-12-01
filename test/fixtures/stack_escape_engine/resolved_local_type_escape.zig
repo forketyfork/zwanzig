@@ -73,6 +73,13 @@ fn elementOfCatchArrayFallback() *const u8 {
     return &bytes[0];
 }
 
+fn lenOfCatchSwitchFallback(fallback: []const u8) *const usize {
+    const bytes = getArray() catch |err| switch (err) {
+        error.Oops => fallback,
+    };
+    return &bytes.len;
+}
+
 // EXPECT: line=28 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=33 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=38 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
@@ -81,3 +88,4 @@ fn elementOfCatchArrayFallback() *const u8 {
 // EXPECT: line=63 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=68 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=73 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=80 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
