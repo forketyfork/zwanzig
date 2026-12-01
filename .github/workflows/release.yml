@@ -149,3 +149,4 @@ jobs:
         uses: softprops/action-gh-release@v3.0.4
         with:
           files: dist/*
+          generate_release_notes: true

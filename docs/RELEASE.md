@@ -14,7 +14,7 @@
    ./scripts/release-check.sh v0.3.0
    ```
 
-4. Tag and publish the release from the checked commit.
+4. Tag and publish the release from the checked commit. The release workflow generates the release notes (GitHub's list of merged pull requests since the previous tag) when it publishes the assets.
 
 ## Frontend artifacts
 
