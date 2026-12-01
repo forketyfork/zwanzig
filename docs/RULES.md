@@ -121,6 +121,7 @@ pub fn main() void {
 Detects function parameters that are never referenced.
 
 - Parameters starting with `_` are ignored (explicit opt-out)
+- A parameter that a function declared in the body captures (for example a comptime parameter used by a method of a returned `struct`) counts as used, unless that function declares a parameter of the same name
 
 **Bad:**
 ```zig
