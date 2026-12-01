@@ -259,16 +259,20 @@ pub const DeinitLifecycleRule = struct {
             };
         }
 
+        /// Joins the argument tokens, so that whitespace and comments between
+        /// them do not affect whether two cleanup calls are the same.
         fn argumentText(self: *const Scanner, params: []const Ast.Node.Index) RuleError![]const u8 {
             var text: std.ArrayList(u8) = .empty;
             errdefer text.deinit(self.receiver_allocator);
 
-            const token_starts = self.tree.tokens.items(.start);
             for (params) |param| {
                 const first = self.tree.firstToken(param);
                 const last = self.tree.lastToken(param);
-                const end = token_starts[last] + self.tree.tokenSlice(last).len;
-                try text.appendSlice(self.receiver_allocator, self.tree.source[token_starts[first]..end]);
+                var token = first;
+                while (token <= last) : (token += 1) {
+                    try text.appendSlice(self.receiver_allocator, self.tree.tokenSlice(token));
+                    try text.append(self.receiver_allocator, ' ');
+                }
                 try text.append(self.receiver_allocator, 0);
             }
             return try text.toOwnedSlice(self.receiver_allocator);
