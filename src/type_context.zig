@@ -1,14 +1,14 @@
 const std = @import("std");
 const Source = @import("source.zig").Source;
-const zir_bridge_mod = @import("zir_bridge.zig");
+const types_mod = @import("types.zig");
 const ast_walk = @import("ast_walk.zig");
 
-pub const TypeInfo = zir_bridge_mod.TypeInfo;
-pub const DeclInfo = zir_bridge_mod.DeclInfo;
-pub const ZirBridge = zir_bridge_mod.ZirBridge;
+pub const TypeInfo = types_mod.TypeInfo;
+pub const DeclInfo = types_mod.DeclInfo;
+pub const DeclIndex = types_mod.DeclIndex;
 
 /// TypeContext provides a unified interface for type information queries.
-/// It wraps ZirBridge and provides convenient methods for checkers and rules
+/// It wraps DeclIndex and provides convenient methods for checkers and rules
 /// to query type information during analysis.
 ///
 /// The context supports:
@@ -21,7 +21,7 @@ pub const TypeContext = struct {
     source: *Source,
 
     /// Cache for frequently queried types by AST node index.
-    /// This avoids repeated ZIR lookups for the same nodes.
+    /// This avoids repeated lookups for the same nodes.
     node_type_cache: std.AutoHashMap(u32, TypeInfo),
 
     /// Variable declarations by name with the token range where each is visible.
@@ -70,9 +70,9 @@ pub const TypeContext = struct {
         return self.source.hasTypeInfo();
     }
 
-    /// Get the ZirBridge if available.
-    pub fn getZirBridge(self: *TypeContext) ?*const ZirBridge {
-        return self.source.zirBridge();
+    /// Get the DeclIndex if available.
+    pub fn getDeclIndex(self: *TypeContext) ?*const DeclIndex {
+        return self.source.declIndex();
     }
 
     // =========================================================================
@@ -136,13 +136,13 @@ pub const TypeContext = struct {
             return cached;
         }
 
-        // Try to find type from ZirBridge
-        const bridge = self.source.zirBridge() orelse return null;
+        // Try to find type from DeclIndex
+        const decl_index = self.source.declIndex() orelse return null;
 
         // Search declarations for matching AST node
-        const count = bridge.getDeclCount();
+        const count = decl_index.getDeclCount();
         for (0..count) |i| {
-            if (bridge.getDecl(i)) |decl| {
+            if (decl_index.getDecl(i)) |decl| {
                 if (decl.ast_node == ast_node) {
                     // Cache and return
                     self.node_type_cache.put(ast_node, decl.type_info) catch |err| {
@@ -240,10 +240,10 @@ pub const TypeContext = struct {
         const fn_name = tree.tokenSlice(ident_token);
 
         // Look up the function declaration by name
-        const bridge = self.source.zirBridge() orelse return null;
-        if (bridge.findDeclByName(fn_name)) |decl| {
+        const decl_index = self.source.declIndex() orelse return null;
+        if (decl_index.findDeclByName(fn_name)) |decl| {
             if (decl.is_fn and decl.ast_node != null) {
-                return bridge.getFunctionReturnType(decl.ast_node.?);
+                return decl_index.getFunctionReturnType(decl.ast_node.?);
             }
         }
 
@@ -455,7 +455,7 @@ pub const TypeContext = struct {
         const main_tokens = tree.nodes.items(.main_token);
         const token_tags = tree.tokens.items(.tag);
 
-        const bridge = self.source.zirBridge() orelse return null;
+        const decl_index = self.source.declIndex() orelse return null;
 
         for (0..tags.len) |i| {
             if (tags[i] != .fn_decl) continue;
@@ -485,7 +485,7 @@ pub const TypeContext = struct {
             const fn_name = tree.tokenSlice(name_token);
             if (!std.mem.eql(u8, fn_name, name)) continue;
 
-            return bridge.getFunctionReturnType(fn_node);
+            return decl_index.getFunctionReturnType(fn_node);
         }
 
         return null;
@@ -698,8 +698,8 @@ pub const TypeContext = struct {
 
     /// Get the return type of the containing function for a return expression.
     pub fn getContainingFunctionReturnType(self: *TypeContext, fn_ast_node: u32) ?TypeInfo {
-        const bridge = self.source.zirBridge() orelse return null;
-        return bridge.getFunctionReturnType(fn_ast_node);
+        const decl_index = self.source.declIndex() orelse return null;
+        return decl_index.getFunctionReturnType(fn_ast_node);
     }
 
     fn extractIdentifier(source: []const u8, start: usize) []const u8 {
@@ -717,8 +717,8 @@ pub const TypeContext = struct {
     }
 
     pub fn getTypeFromAstNode(self: *TypeContext, ast_node: u32) ?TypeInfo {
-        const bridge = self.source.zirBridge() orelse return null;
-        return bridge.getTypeFromAstNode(ast_node);
+        const decl_index = self.source.declIndex() orelse return null;
+        return decl_index.getTypeFromAstNode(ast_node);
     }
 
     fn getTypeFromInit(self: *TypeContext, tree: *const std.zig.Ast, init_node: u32, decl_name: []const u8) ?TypeInfo {
@@ -1238,6 +1238,32 @@ test "TypeContext keeps locals of nested containers and initializer blocks in th
         \\}
     , "item", &.{ "Foo", null });
 
+    // Nor is a local of a `comptime` block.
+    try expectIdentifierTypes(
+        \\const Foo = struct { a: u8 = 0 };
+        \\comptime {
+        \\    const item = Foo{};
+        \\    _ = item.a;
+        \\}
+        \\fn second(item: anytype) u8 {
+        \\    return item.b;
+        \\}
+    , "item", &.{ "Foo", null });
+
+    // Nor is a local of the default value of a container field.
+    try expectIdentifierTypes(
+        \\const Foo = struct { a: u8 = 0 };
+        \\const Holder = struct {
+        \\    n: u8 = blk: {
+        \\        const item = Foo{};
+        \\        break :blk item.a;
+        \\    },
+        \\};
+        \\fn second(item: anytype) u8 {
+        \\    return item.b;
+        \\}
+    , "item", &.{ "Foo", null });
+
     // A member of a nested container is visible in that container only.
     try expectIdentifierTypes(
         \\const Foo = struct { a: u8 = 0 };
@@ -1270,7 +1296,7 @@ test "TypeContext resolves locals of different functions that are initialized fr
 }
 
 test "TypeContext stops at initializers that lead back to the same declaration" {
-    // The local lookup gives up on the cycle, and the declaration type from ZIR remains.
+    // The local lookup gives up on the cycle, and the declaration type from the index remains.
     try expectIdentifierTypes(
         \\const a = b;
         \\const b = c;

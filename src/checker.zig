@@ -21,6 +21,7 @@ pub const Cfg = cfg_mod.Cfg;
 pub const CfgBuilder = cfg_mod.CfgBuilder;
 pub const CfgError = cfg_mod.CfgError;
 pub const CachedArtifacts = cached_artifacts_mod.CachedArtifacts;
+const ParseFailure = @import("parse_failure.zig").ParseFailure;
 const engine_mod = @import("engine.zig");
 const AnalysisEngine = engine_mod.AnalysisEngine;
 
@@ -48,6 +49,8 @@ pub const AnalysisStats = struct {
 pub const AnalysisResult = struct {
     diagnostics: std.ArrayList(Diagnostic),
     stats: AnalysisStats,
+    /// Set when the file does not parse and is therefore only partly analyzed.
+    parse_failure: ?ParseFailure = null,
 
     pub fn init() AnalysisResult {
         return .{
@@ -61,6 +64,7 @@ pub const AnalysisResult = struct {
             diag.deinit(allocator);
         }
         self.diagnostics.deinit(allocator);
+        if (self.parse_failure) |*failure| failure.deinit(allocator);
     }
 };
 
@@ -75,15 +79,15 @@ pub const AnalysisLimits = struct {
 ///
 /// The context provides:
 /// - Build metadata (target info, build flags)
-/// - Type context for ZIR-based type queries (when available)
+/// - Type context for type queries (when available)
 /// - Config for resource models and other analyzer settings
 ///
 /// Checkers can use the type context to make type-aware decisions,
 /// reducing false positives and enabling more precise analysis.
 pub const CheckerContext = struct {
     build_metadata: ?*const BuildMetadata,
-    /// Type context for ZIR-based type queries.
-    /// This is null if the caller did not provide a type context or ZIR generation failed.
+    /// Type context for type queries, backed by the syntax tree.
+    /// This is null if the caller did not provide a type context or the source did not parse.
     type_context: ?*TypeContext = null,
     analysis_stats: ?*AnalysisStats = null,
     analysis_limits: AnalysisLimits = .{},

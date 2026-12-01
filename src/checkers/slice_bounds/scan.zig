@@ -49,6 +49,7 @@ pub fn scanForBoundsViolations(
     for (0..tags.len) |i| {
         const node = @as(u32, @intCast(i));
         if (!isInFunctionSubtree(node, fn_index, parent_map)) continue;
+        if (ast_walk.isInsideTypeOfOperand(tree, node, parent_map)) continue;
 
         if (tags[i] == .array_access) {
             const pair = datas[i].node_and_node;

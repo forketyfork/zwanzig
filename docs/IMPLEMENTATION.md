@@ -14,19 +14,19 @@ Larger subsystems are split into focused submodules with thin facades:
 - `src/formatters/` - Output formatters (console text and SARIF)
 - `src/cfg/` - CFG graph types, builder, and DOT output (facade: `src/cfg.zig`)
 - `src/engine/` - Analysis engine internals (analysis, state, values, constraints, summaries, store) (facade: `src/engine.zig`)
-- `src/zir/` + `src/types/` - ZIR bridge implementation and shared type info (facade: `src/zir_bridge.zig`)
+- `src/types/` - Declaration index and type info read from the syntax tree (facade: `src/types.zig`)
 - `src/lib.zig` - Public library exports for embedding
 
 #### Zig frontend compatibility
 
-Zwanzig supports the exact Zig 0.15.2 and 0.16.0 toolchains. `src/compat.zig`
+Zwanzig supports the exact Zig 0.15.2, 0.16.0 and 0.17.1 toolchains. `src/compat.zig`
 enforces that support boundary and selects the matching adapter at compile time.
 The I/O adapter carries the application context through file discovery,
 analysis, caching, formatting, and DOT output, while the executor and mutex
-adapters preserve parallel-analysis behavior across the two standard-library
-concurrency APIs. ZIR declaration and switch decoding is isolated in the
-version-specific adapters under `src/compat/`, so the analyzer and checkers
-operate on the shared type-information model.
+adapters preserve parallel-analysis behavior across the standard-library
+concurrency APIs. The only part of the compiler frontend that zwanzig embeds is
+the parser (`std.zig.Ast`); the differences between its releases are wrapped in
+`src/compat.zig`. Zwanzig does not generate or read ZIR.
 
 ### Core components
 
@@ -74,6 +74,8 @@ const tokens = try source.tokens();
 - `buildParentMap(allocator, tree)` covers the whole file, including declarations nested in containers and function bodies, and links container members to their container. The analysis engine, `TypeContext` and `sentinel-alloc` use it.
 
 A node kind that `walkChildren` does not know is invisible to all of them, so a new syntax form is added there and nowhere else.
+
+A parent map says where a node is, not whether the code runs. Checkers that report on run-time behavior skip nodes for which `isInsideTypeOfOperand` is true, because `@TypeOf` does not evaluate its operand.
 
 #### Analyzer
 
@@ -238,6 +240,13 @@ Zwanzig uses Zig's standard library parser (`std.zig.Ast.parse`). Parsing happen
 6. `source.deinit()` releases the cached AST
 
 This avoids parsing if no rule needs the AST and avoids redundant parsing when multiple rules need it.
+
+### Parse failures and frontend mismatch
+
+The embedded parser accepts the syntax of one Zig release, so a project written for another release can fail to parse or be analyzed with the wrong assumptions. Two explicit signals make this visible; both go to stderr, so `json` and `sarif` output on stdout stay machine-readable:
+
+- **Files that do not parse.** `Analyzer.analyzeFileResultWithScratchAllocator` always parses the file (the type information needs the tree anyway) and records the first syntax error as a `ParseFailure` (`src/parse_failure.zig`) in the `AnalysisResult`. `Analyzer.mergeResult` collects them, and rules that need the syntax tree skip the file, while rules that read the text still run on it. The CLI prints the list after the results with `file:line:column` and the parser's message, cut after 20 files with a count of the rest. The text format then prints `No issues found in the files that parse.` instead of `No issues found.` The exit status is unchanged: it is 1 only when there are diagnostics. 
+- **Frontend mismatch.** `src/zig_version_check.zig` reads `.minimum_zig_version` from the `build.zig.zon` that governs each discovered file (the one in its directory or the nearest one above it, up to 16 levels; each directory is looked up once), before the analysis starts. A nested project is checked against its own manifest. More than five mismatching manifests are summarized. When the minor version differs from the embedded frontend, one warning per distinct version names both versions and the release archive built with the matching frontend. The root field is found with `std.zig.Tokenizer`, because the std ZON parser has a different API in each supported Zig release.
 
 ## Parallel analysis
 
@@ -885,17 +894,19 @@ var_decl ◄──────────┘
   ...
 ```
 
-## Typed IR bridge (ZIR integration)
+## Type information
 
-The `ZirBridge` module (`src/zir_bridge.zig`) bridges Zwanzig's analysis pipeline and Zig's typed intermediate representation (ZIR). Implementation is in `src/zir/bridge.zig`, with declaration models in `src/zir/decls.zig` and shared type definitions in `src/types/type_info.zig`.
+Zwanzig reads type information from the syntax tree. It does not run the compiler's semantic analysis (Sema), and it does not generate or read ZIR: ZIR is the compiler's untyped intermediate representation, so it holds no resolved types either. The types that zwanzig knows are therefore the ones the source text states:
 
-### Overview
+- the type annotation of a declaration (`const x: u32 = ...`, `fn f() !void`)
+- the shape of an initializer (`struct { ... }`, `enum { ... }`, an error set, a pointer or array type expression)
+- the return type that a function declares in the same file
 
-ZIR (Zig Intermediate Representation) is the typed IR produced by the Zig compiler during semantic analysis. The ZirBridge uses `std.zig.AstGen` to generate ZIR from parsed source code, providing:
+A name that is not a primitive type is kept as text in `TypeInfo.type_str` and is not resolved. A type that is declared in another file, inferred from a call, or computed at compile time is unknown (`TypeKind.unknown`) unless a checker resolves it itself.
 
-- Declaration types (variables, constants, functions)
-- Function signatures and parameter types
-- Type inference results
+Type information is available for every file that parses. A file that parses but does not compile (an unused local, a duplicate declaration, a builtin that only another Zig release knows) is analyzed with the same syntax-tree types as a file that compiles, and gets no special failure. A file that does not parse has no type information and produces no diagnostics; the CLI lists it (see "Parse failures and frontend mismatch" below).
+
+The code is in `src/types/` (facade: `src/types.zig`): `DeclIndex` in `decl_index.zig`, the declaration model in `decls.zig`, and the shared type definitions in `type_info.zig`.
 
 ### Types
 
@@ -920,7 +931,7 @@ pub const TypeKind = enum {
 
 #### DeclInfo
 
-Information about a declaration extracted from ZIR:
+A root declaration of a file, as read from the syntax tree:
 
 ```zig
 pub const DeclInfo = struct {
@@ -933,33 +944,30 @@ pub const DeclInfo = struct {
 };
 ```
 
-### ZirBridge usage
+### DeclIndex usage
+
+`DeclIndex` lists the root declarations of one file and answers type questions about type expressions and function return types in that file.
 
 ```zig
-const ZirBridge = @import("zir_bridge.zig").ZirBridge;
+const DeclIndex = @import("types.zig").DeclIndex;
 
-var bridge = ZirBridge.init(allocator);
-defer bridge.deinit();
+var index = DeclIndex.init(allocator);
+defer index.deinit();
 
-// Load typed IR from a source file
-try bridge.loadFromSource(&source);
+// Fails with error.ParseError if the source has syntax errors
+try index.loadFromSource(&source);
 
-// Query typed information
-if (bridge.hasZir()) {
-    std.debug.print("Instructions: {d}\n", .{bridge.getInstructionCount()});
-
-    // Find a declaration by name
-    if (bridge.findDeclByName("my_function")) |decl| {
-        if (decl.is_fn) {
-            std.debug.print("Found function: {s}\n", .{decl.name});
-        }
+// Find a declaration by name
+if (index.findDeclByName("my_function")) |decl| {
+    if (decl.is_fn) {
+        std.debug.print("Found function: {s}\n", .{decl.name});
     }
+}
 
-    // Iterate all declarations
-    for (0..bridge.getDeclCount()) |i| {
-        if (bridge.getDecl(i)) |decl| {
-            std.debug.print("{s}: {}\n", .{decl.name, decl.type_info});
-        }
+// Iterate all declarations
+for (0..index.getDeclCount()) |i| {
+    if (index.getDecl(i)) |decl| {
+        std.debug.print("{s}: {}\n", .{decl.name, decl.type_info});
     }
 }
 ```
@@ -967,23 +975,23 @@ if (bridge.hasZir()) {
 ### How it works
 
 1. **AST parsing**: Source code is parsed into `std.zig.Ast` via `Source`
-2. **ZIR generation**: `std.zig.AstGen.generate()` converts AST to ZIR
-3. **Declaration extraction**: Root declarations are extracted from both AST and ZIR
-4. **Type mapping**: ZIR instruction types are mapped to `TypeInfo`
+2. **Declaration extraction**: Each root declaration is read from its AST node
+3. **Type mapping**: The type annotation, or else the initializer, is mapped to `TypeInfo`
 
 ### Limitations
 
-- ZIR generation requires valid, parseable Zig code (no syntax errors)
-- Full type resolution requires the complete compilation context; standalone analysis provides limited type inference
-- Currently supports module-level declarations; nested scopes require future work
+- The source must parse. A file with syntax errors, including syntax that the embedded Zig parser does not support, has no type information; AST and token rules still run on it.
+- The source does not have to compile. A file that the compiler rejects after parsing, for example because of an unused local or a builtin of another Zig release, has the same type information as any other file.
+- There are no resolved types: no cross-file lookup, no inference through calls, no compile-time evaluation.
+- `DeclIndex` covers root declarations; `TypeContext` adds locals and expressions.
 
 ### Integration with analysis
 
-ZirBridge typed information is used throughout the analysis pipeline for type-aware rules, CFG-based analysis, and IR nodes carrying `TypeInfo`.
+The type information is used throughout the analysis pipeline for type-aware rules, CFG-based analysis, and IR nodes carrying `TypeInfo`.
 
 ### TypeContext
 
-The `TypeContext` (`src/type_context.zig`) provides a unified interface for type queries, wrapping ZirBridge with caching and convenience methods:
+The `TypeContext` (`src/type_context.zig`) provides a unified interface for type queries, wrapping `DeclIndex` with caching and convenience methods:
 
 ```zig
 const TypeContext = @import("type_context.zig").TypeContext;
@@ -1004,7 +1012,7 @@ switch (ctx.classifyIdentifier("MyType")) {
     .function => {},    // function
     .constant => {},    // const declaration
     .variable => {},    // var declaration
-    .unknown => {},     // not found or ZIR unavailable
+    .unknown => {},     // not found or no type information
 }
 
 // Type kind queries
@@ -1053,7 +1061,7 @@ An identifier resolves to the variable declaration that is visible at the refere
 
 ### Source type API
 
-The `Source` struct (`src/source.zig`) provides access to type information via lazy-loaded ZirBridge:
+The `Source` struct (`src/source.zig`) provides access to type information via a lazily built `DeclIndex`:
 
 ```zig
 var source = Source.init(allocator, "test.zig", code);
@@ -1108,7 +1116,7 @@ pub const IrNode = struct {
     source_range: ?SourceRange,
     operand_node: ?u32,
     operand2_node: ?u32,
-    type_info: ?TypeInfo,  // NEW: Type info from ZIR
+    type_info: ?TypeInfo,  // Type info read from the syntax tree
 
     // Type query helpers
     pub fn hasType(self: *const IrNode) bool;

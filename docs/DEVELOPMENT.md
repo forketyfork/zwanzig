@@ -36,6 +36,31 @@ The default Zig 0.16.0 shell validates the current frontend. It does not
 establish a competing formatting baseline; `just lint` checks formatting only
 when run in the Zig 0.15.2 compatibility shell.
 
+## Checking a change on real code
+
+The fixtures show that a rule handles the cases its author thought of. To see
+what a change does to code nobody wrote for the rule, compare the diagnostics
+of two builds on the Zig standard library:
+
+```bash
+just corpus-diff              # base is origin/main
+just corpus-diff v0.18.0      # or any other ref
+./scripts/corpus-diff.sh origin/main path/to/other/project
+```
+
+`scripts/corpus-diff.sh` builds zwanzig at the base ref and from the working
+tree, runs both on the corpus and prints a Markdown report: the number of
+diagnostics and the run time of each build, the changes per rule, and the
+diagnostics that were removed and added. The corpus defaults to the standard
+library of the `zig` on `PATH`, so the embedded frontend matches the code. The
+script exits with 1 only when a run fails or crashes, which includes a run that exits with 1 without printing a diagnostic (a file discovery error); a difference in the reports is
+the expected result of a rule change and is for the author and the reviewer to
+judge.
+
+CI runs the same comparison on every pull request that changes code (job
+`corpus-diff` in `.github/workflows/build.yml`) and writes the report to the
+job summary and the job log.
+
 ## macOS SDK workaround
 
 On current macOS hosts the active `MacOSX.sdk/usr/lib/libSystem.tbd` can advertise only `arm64e-macos`, so Zig 0.15.2 cannot link the build runner and emits a long list of undefined libSystem symbols (`__availability_version_check`, `_realpath$DARWIN_EXTSN`, etc.). Upstream tracker: <https://codeberg.org/ziglang/zig/issues/31756>.
@@ -60,7 +85,7 @@ Main components:
 - `checkers/` - Checker implementations (AST and engine-backed)
 - `cfg.zig` / `cfg/` - CFG facade and modular CFG builder/graph/dot code
 - `engine.zig` / `engine/` - Engine facade and modular analysis/state/value code
-- `zir_bridge.zig` / `zir/` / `types/` - ZIR bridge and type info plumbing
+- `types.zig` / `types/` - Declaration index and type info read from the syntax tree
 - `file_discovery.zig` - Recursive file discovery
 - `lib.zig` - Public library exports for embedding
 

@@ -194,7 +194,9 @@ pub const OutputWriter = struct {
 
     pub fn init(self: *OutputWriter, _: *Context, stderr: bool) void {
         self.file = if (stderr) std.fs.File.stderr() else std.fs.File.stdout();
-        self.file_writer = self.file.writer(&self.buffer);
+        // Streaming mode: positional writes would overwrite each other when stderr or stdout
+        // is redirected to a file and several writers (and the log) share it.
+        self.file_writer = self.file.writerStreaming(&self.buffer);
     }
 
     pub fn writer(self: *OutputWriter) *std.Io.Writer {
