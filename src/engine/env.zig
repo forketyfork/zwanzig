@@ -22,13 +22,10 @@ pub const Environment = struct {
     }
 
     pub fn clone(self: *const Environment) !Environment {
-        var new_env = Environment.init(self.allocator);
-        errdefer new_env.deinit();
-        var iter = self.bindings.iterator();
-        while (iter.next()) |entry| {
-            try new_env.bindings.put(entry.key_ptr.*, entry.value_ptr.*);
-        }
-        return new_env;
+        return .{
+            .bindings = try self.bindings.clone(),
+            .allocator = self.allocator,
+        };
     }
 
     pub fn get(self: *const Environment, var_id: VarId) ?AbstractValue {
@@ -86,6 +83,14 @@ pub const Environment = struct {
     pub fn widen(self: *const Environment, other: *const Environment) !Environment {
         var result = Environment.init(self.allocator);
         errdefer result.deinit();
+
+        // Size the table once: growing it entry by entry rehashes it repeatedly.
+        var only_in_other: u32 = 0;
+        var other_keys = other.bindings.keyIterator();
+        while (other_keys.next()) |var_id| {
+            if (!self.bindings.contains(var_id.*)) only_in_other += 1;
+        }
+        try result.bindings.ensureTotalCapacity(self.bindings.count() + only_in_other);
 
         // Process variables from self
         var self_iter = self.bindings.iterator();
