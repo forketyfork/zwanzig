@@ -226,6 +226,7 @@ pub const VarResolver = struct {
             => try self.scanSwitch(node),
             .@"catch" => try self.scanCatch(node),
             .@"errdefer" => try self.scanErrdefer(node),
+            .assign_destructure => try self.scanAssignDestructure(node),
             .container_decl,
             .container_decl_trailing,
             .container_decl_two,
@@ -406,6 +407,16 @@ pub const VarResolver = struct {
         if (name_token >= token_tags.len or token_tags[name_token] != .identifier) return;
         const name = self.tree.tokenSlice(name_token);
         try self.addBinding(name, ids.varId(name_token), node, false);
+    }
+
+    /// `const a, var b, s.c = value;` reads `value` before it binds `a` and `b`. A target that is
+    /// not a declaration, such as `s.c`, is an expression.
+    fn scanAssignDestructure(self: *VarResolver, node: u32) ResolveError!void {
+        const full = self.tree.assignDestructure(@enumFromInt(node));
+        try self.scanNode(@intFromEnum(full.ast.value_expr));
+        for (full.ast.variables) |variable| {
+            try self.scanNode(@intFromEnum(variable));
+        }
     }
 
     fn scanBlock(self: *VarResolver, node: u32) ResolveError!void {
@@ -641,3 +652,49 @@ pub const VarResolver = struct {
         }
     }
 };
+
+fn findIdentifier(tree: *const std.zig.Ast, name: []const u8, occurrence: usize) u32 {
+    var seen: usize = 0;
+    for (tree.nodes.items(.tag), 0..) |tag, i| {
+        if (tag != .identifier) continue;
+        if (!std.mem.eql(u8, tree.tokenSlice(tree.nodes.items(.main_token)[i]), name)) continue;
+        if (seen == occurrence) return @intCast(i);
+        seen += 1;
+    }
+    unreachable;
+}
+
+fn firstFnDecl(tree: *const std.zig.Ast) ids.AstNodeId {
+    for (tree.nodes.items(.tag), 0..) |tag, i| {
+        if (tag == .fn_decl) return ids.astId(@intCast(i));
+    }
+    unreachable;
+}
+
+test "destructuring declaration reads its value and binds its names" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\fn f(n: u32, s: *struct { c: u32 }) u32 {
+        \\    const a, var b, s.c = .{ n, n + 1, 2 };
+        \\    b += 1;
+        \\    return a + b;
+        \\}
+    ;
+    var tree = try compat.parseAst(allocator, source);
+    defer tree.deinit(allocator);
+
+    var resolver = try VarResolver.init(allocator, &tree, firstFnDecl(&tree));
+    defer resolver.deinit();
+
+    // `n` in the value and `s` in the target resolve to the parameters, which have no declaration node.
+    try std.testing.expect(resolver.resolve(findIdentifier(&tree, "n", 0)) != null);
+    try std.testing.expect(resolver.resolve(findIdentifier(&tree, "s", 0)) != null);
+
+    // `b` and `a` after the declaration resolve to the destructured locals.
+    for ([_][]const u8{ "b", "a" }) |name| {
+        const info = resolver.resolveDeclInfo(findIdentifier(&tree, name, 0)) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(!info.is_top_level);
+        const decl = tree.fullVarDecl(@enumFromInt(info.decl_node)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(name, tree.tokenSlice(decl.ast.mut_token + 1));
+    }
+}

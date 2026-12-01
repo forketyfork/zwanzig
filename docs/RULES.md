@@ -121,6 +121,7 @@ pub fn main() void {
 Detects function parameters that are never referenced.
 
 - Parameters starting with `_` are ignored (explicit opt-out)
+- A read anywhere in the body counts as a use, including the value or a target of a destructuring declaration (`const a, const b = .{ n, n + 1 };`, `p.a, p.b = .{ n, 2 };`)
 
 **Bad:**
 ```zig

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `unused-parameter` no longer reports a parameter that is used only in a destructuring declaration, such as `const a, const b = .{ n, n + 1 };`. Names declared by a destructuring declaration now also resolve in the other rules and checkers. (#186)
 - `deinit-lifecycle` no longer reports `defer allocator.free(a)` together with `errdefer allocator.free(b)` as a duplicate cleanup: the two calls free different objects. The same call with the same arguments in both `defer` and `errdefer` is still reported. (#180, PR #183)
 
 ## [0.17.0] - 2026-12-01
