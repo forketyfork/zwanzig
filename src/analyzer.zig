@@ -49,7 +49,7 @@ pub const Analyzer = struct {
     dump_annotated_cfg_dir: ?[]const u8 = null,
     dump_path_trace_dir: ?[]const u8 = null,
     io_context: ?*compat.Context = null,
-    /// Files that do not parse, in the order of analysis until `sortUnparsedFiles` runs.
+    /// Files that do not parse, in the order of analysis until `sortedUnparsedFiles` runs.
     unparsed_files: std.ArrayList(ParseFailure) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) Analyzer {
@@ -512,6 +512,7 @@ pub const Analyzer = struct {
                     self.tool_version,
                     self.diagnostics.items,
                 );
+                formatter.parse_failures = self.sortedUnparsedFiles();
                 try formatter.write(writer);
             },
         }
@@ -536,6 +537,12 @@ pub const Analyzer = struct {
         try jw.endArray();
         try jw.objectField("total");
         try jw.write(self.diagnostics.items.len);
+        try jw.objectField("parse_failures");
+        try jw.beginArray();
+        for (self.sortedUnparsedFiles()) |failure| {
+            try failure.writeJsonValue(&jw);
+        }
+        try jw.endArray();
         try jw.endObject();
 
         try writer.writeAll(alloc_writer.written());
@@ -546,9 +553,9 @@ pub const Analyzer = struct {
     /// every file parses.
     pub fn writeUnparsedFiles(self: *Analyzer, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         if (self.unparsed_files.items.len == 0) return;
-        std.mem.sort(ParseFailure, self.unparsed_files.items, {}, ParseFailure.lessThan);
+        _ = self.sortedUnparsedFiles();
         try writer.print(
-            "warning: {d} file(s) do not parse; rules that need the syntax tree skipped them:\n",
+            "error: {d} file(s) do not parse; rules that need the syntax tree skipped them:\n",
             .{self.unparsed_files.items.len},
         );
         const listed = @min(self.unparsed_files.items.len, max_listed_unparsed_files);
@@ -558,6 +565,18 @@ pub const Analyzer = struct {
         if (listed < self.unparsed_files.items.len) {
             try writer.print("  ... and {d} more\n", .{self.unparsed_files.items.len - listed});
         }
+    }
+
+    /// The files that do not parse, in path order. The files are analyzed in parallel, so the
+    /// order of collection is not stable.
+    pub fn sortedUnparsedFiles(self: *Analyzer) []const ParseFailure {
+        std.mem.sort(ParseFailure, self.unparsed_files.items, {}, ParseFailure.lessThan);
+        return self.unparsed_files.items;
+    }
+
+    /// True when the run does not end clean: it found issues or a file does not parse.
+    pub fn hasFailures(self: *const Analyzer) bool {
+        return self.diagnostics.items.len > 0 or self.unparsed_files.items.len > 0;
     }
 
     pub fn hasDiagnostics(self: *Analyzer) bool {
@@ -864,7 +883,7 @@ test "a file that does not parse is listed" {
     var writer: std.Io.Writer = .fixed(&buffer);
     try project.analyzer.writeUnparsedFiles(&writer);
     const text = writer.buffered();
-    try std.testing.expect(std.mem.startsWith(u8, text, "warning: 1 file(s) do not parse; rules that need the syntax tree skipped them:\n"));
+    try std.testing.expect(std.mem.startsWith(u8, text, "error: 1 file(s) do not parse; rules that need the syntax tree skipped them:\n"));
     try std.testing.expect(std.mem.indexOf(u8, text, "broken.zig:1:11: expected expression") != null);
 }
 
@@ -930,8 +949,52 @@ test "a long list of unparsed files is cut" {
     var writer: std.Io.Writer = .fixed(&buffer);
     try project.analyzer.writeUnparsedFiles(&writer);
     const text = writer.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, text, "warning: 23 file(s) do not parse") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "error: 23 file(s) do not parse") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "broken19.zig:") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "broken20.zig:") == null);
     try std.testing.expect(std.mem.endsWith(u8, text, "  ... and 3 more\n"));
+}
+
+fn jsonMember(value: std.json.Value, name: []const u8) !std.json.Value {
+    return value.object.get(name) orelse error.TestUnexpectedResult;
+}
+
+test "a file that does not parse fails the run and appears in the json output" {
+    const allocator = std.testing.allocator;
+    var project = try ParseFailureProject.init(allocator);
+    defer project.deinit();
+
+    try project.analyze("ok.zig", "pub fn ok() void {}\n");
+    try std.testing.expect(!project.analyzer.hasFailures());
+
+    try project.analyze("broken.zig", "const x = ;\n");
+    try std.testing.expect(project.analyzer.hasFailures());
+    try std.testing.expect(!project.analyzer.hasDiagnostics());
+
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    try project.analyzer.printJsonResults(&output.writer);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, output.written(), .{});
+    defer parsed.deinit();
+    const failures = try jsonMember(parsed.value, "parse_failures");
+    try std.testing.expectEqual(@as(usize, 1), failures.array.items.len);
+    const failure = failures.array.items[0];
+    try std.testing.expect(std.mem.endsWith(u8, (try jsonMember(failure, "file")).string, "broken.zig"));
+    try std.testing.expectEqual(@as(i64, 1), (try jsonMember(failure, "line")).integer);
+    try std.testing.expectEqual(@as(i64, 11), (try jsonMember(failure, "column")).integer);
+    try std.testing.expect(std.mem.indexOf(u8, (try jsonMember(failure, "message")).string, "expected") != null);
+}
+
+test "the json output of a project that parses has no parse failures" {
+    const allocator = std.testing.allocator;
+    var project = try ParseFailureProject.init(allocator);
+    defer project.deinit();
+    try project.analyze("ok.zig", "pub fn ok() void {}\n");
+
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    try project.analyzer.printJsonResults(&output.writer);
+
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\"parse_failures\": []") != null);
 }

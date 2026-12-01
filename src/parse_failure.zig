@@ -57,6 +57,57 @@ pub const ParseFailure = struct {
         };
     }
 
+    pub fn writeJsonValue(self: ParseFailure, jw: *std.json.Stringify) !void {
+        try jw.beginObject();
+        try jw.objectField("file");
+        try jw.write(self.file_path);
+        try jw.objectField("line");
+        try jw.write(self.line);
+        try jw.objectField("column");
+        try jw.write(self.column);
+        try jw.objectField("message");
+        try jw.write(self.message);
+        try jw.endObject();
+    }
+
+    /// A SARIF `toolExecutionNotification` (SARIF 2.1.0, 3.58) of level `error`.
+    pub fn writeSarifNotification(self: ParseFailure, jw: *std.json.Stringify) !void {
+        try jw.beginObject();
+        try jw.objectField("level");
+        try jw.write("error");
+        try jw.objectField("message");
+        try jw.beginObject();
+        try jw.objectField("text");
+        try jw.write(self.message);
+        try jw.endObject();
+        try jw.objectField("descriptor");
+        try jw.beginObject();
+        try jw.objectField("id");
+        try jw.write("parse-error");
+        try jw.endObject();
+        try jw.objectField("locations");
+        try jw.beginArray();
+        try jw.beginObject();
+        try jw.objectField("physicalLocation");
+        try jw.beginObject();
+        try jw.objectField("artifactLocation");
+        try jw.beginObject();
+        try jw.objectField("uri");
+        try jw.write(self.file_path);
+        try jw.endObject();
+        try jw.objectField("region");
+        try jw.beginObject();
+        try jw.objectField("startLine");
+        try jw.write(self.line);
+        try jw.objectField("startColumn");
+        try jw.write(self.column);
+        try jw.endObject(); // region
+        try jw.endObject(); // physicalLocation
+        try jw.endObject(); // location
+        try jw.endArray(); // locations
+        try jw.endObject();
+    }
+
     pub fn lessThan(_: void, a: ParseFailure, b: ParseFailure) bool {
         return std.mem.lessThan(u8, a.file_path, b.file_path);
     }

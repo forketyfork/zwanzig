@@ -356,7 +356,7 @@ pub fn runParsed(allocator: std.mem.Allocator, cli_args: CliArgs, io_context: *c
     try analyzer.printResults(cli_args.output_format);
     try reportUnparsedFiles(io_context, &analyzer);
 
-    if (analyzer.hasDiagnostics()) {
+    if (analyzer.hasFailures()) {
         std.process.exit(1);
     }
 }

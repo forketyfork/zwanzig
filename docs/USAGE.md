@@ -49,11 +49,20 @@ warning: ./build.zig.zon declares minimum_zig_version 0.17.1, but this zwanzig e
   Files written for another Zig release may not parse or may be analyzed wrongly.
   Use the release archive built with Zig 0.17.1 (zwanzig-<version>-zig-0.17.1-<platform>): https://github.com/forketyfork/zwanzig/releases/latest
 No issues found in the files that parse.
-warning: 1 file(s) do not parse; rules that need the syntax tree skipped them:
+error: 1 file(s) do not parse; rules that need the syntax tree skipped them:
   src/broken.zig:1:11: expected expression, found ';'
 ```
 
-The exit status is not changed by either message. Output in the `json` and `sarif` formats stays on stdout; the warnings go to stderr.
+A file that does not parse fails the run (see "Exit status" below); the version warning does not. The `json` and `sarif` formats stay on stdout, and the parse failures are part of them: `json` has a `parse_failures` array (`file`, `line`, `column`, `message`), and `sarif` reports an unsuccessful invocation (`runs[].invocations[].executionSuccessful: false`) with one `toolExecutionNotifications` entry of level `error` per file. The stderr messages are printed in every format.
+
+### Exit status
+
+| Status | Meaning |
+|---|---|
+| 0 | Every file parses and no issue is found. |
+| 1 | The run did not end clean: an issue is found, a file does not parse, or the command line, the config or the file discovery failed. |
+
+Zwanzig has no separate code per cause: issues and usage errors already share 1, and a CI step fails on any non-zero status. A file that does not parse uses 1 for the same reason, because the run could not check it. To tell the causes apart, read the `json` output: `total` counts issues and `parse_failures` lists the files that do not parse.
 
 ### Files and directories
 
