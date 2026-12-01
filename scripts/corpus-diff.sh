@@ -21,6 +21,10 @@ base_ref="$1"
 corpus="${2:-}"
 
 repo_root="$(git rev-parse --show-toplevel)"
+if ! git -C "$repo_root" rev-parse --verify --quiet "$base_ref^{commit}" >/dev/null; then
+    echo "base ref not found: $base_ref" >&2
+    exit 2
+fi
 if [ -z "$corpus" ]; then
     lib_dir="$(zig env | sed -n 's/^ *\.lib_dir = "\(.*\)",$/\1/p')"
     if [ -z "$lib_dir" ]; then
@@ -86,7 +90,7 @@ count() {
 }
 
 rule_counts() {
-    sed -n 's/^.*: \[\([a-z0-9-]*\)\].*$/\1/p' "$1" | LC_ALL=C sort | uniq -c |
+    sed -n 's/^[^ ].*:[0-9]*:[0-9]*: [a-z]*: \[\([a-z0-9-]*\)\].*$/\1/p' "$1" | LC_ALL=C sort | uniq -c |
         awk '{ print $2 " " $1 }'
 }
 

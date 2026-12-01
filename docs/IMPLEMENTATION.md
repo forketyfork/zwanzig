@@ -886,6 +886,8 @@ Zwanzig reads type information from the syntax tree. It does not run the compile
 
 A name that is not a primitive type is kept as text in `TypeInfo.type_str` and is not resolved. A type that is declared in another file, inferred from a call, or computed at compile time is unknown (`TypeKind.unknown`) unless a checker resolves it itself.
 
+Type information is available for every file that parses. A file that parses but does not compile (an unused local, a duplicate declaration, a builtin that only another Zig release knows) is analyzed with the same syntax-tree types as a file that compiles, and gets no special failure. A file that does not parse has no type information and produces no diagnostics; reporting it is tracked in [#206](https://github.com/forketyfork/zwanzig/issues/206).
+
 The code is in `src/types/` (facade: `src/types.zig`): `DeclIndex` in `decl_index.zig`, the declaration model in `decls.zig`, and the shared type definitions in `type_info.zig`.
 
 ### Types

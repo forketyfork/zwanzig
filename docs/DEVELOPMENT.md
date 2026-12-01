@@ -59,7 +59,7 @@ judge.
 
 CI runs the same comparison on every pull request that changes code (job
 `corpus-diff` in `.github/workflows/build.yml`) and writes the report to the
-job summary.
+job summary and the job log.
 
 ## macOS SDK workaround
 

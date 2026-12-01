@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Ship zwanzig as two engine binaries built from one source tree — one embedding the Zig 0.15.2 frontend (for analyzing 0.15.2 projects) and one embedding the Zig 0.16.0 frontend (for 0.16.0 projects) — with explicit failure on frontend/language mismatch.
+**Goal:** Ship zwanzig as two engine binaries built from one source tree — one embedding the Zig 0.15.2 frontend (for analyzing 0.15.2 projects) and one embedding the Zig 0.16.0 frontend (for 0.16.0 projects) — where the frontend parses the project's source. Reporting a mismatch is tracked in [#206](https://github.com/forketyfork/zwanzig/issues/206).
 
-**Architecture:** Zwanzig embeds `std.zig` (parser, AstGen, Zir) from the toolchain that compiles it, and each frontend accepts a different language version, so one binary cannot do typed/ZIR analysis for both. Version-specific code (I/O context, thread executor, ZIR decoding) is isolated behind `src/compat/` adapters selected at `comptime` on `builtin.zig_version`; the analyzer, CFG, engine, and rules stay shared. A compile-time gate rejects untested toolchains.
+**Architecture:** Zwanzig embeds the `std.zig` parser from the toolchain that compiles it, and each frontend accepts a different language version, so one binary analyzes the syntax of one language version. Type information comes from the syntax tree (`DeclIndex`), not from ZIR. Version-specific code (I/O context, thread executor, parser entry points) is isolated behind `src/compat.zig` and `src/compat/io.zig`, selected at `comptime` on `builtin.zig_version`; the analyzer, CFG, engine, and rules stay shared. A compile-time gate rejects untested toolchains.
 
 **Tech Stack:** Zig 0.15.2 and 0.16.0, Nix flakes (mitchellh/zig-overlay), just, GitHub Actions.
 
@@ -16,7 +16,7 @@
 - Every task ends with `just test` and `just lint` green under the default (0.15.2) shell. `just lint` runs zwanzig on its own source.
 - All code formatted with `zig fmt` from Zig 0.15.2, the sole canonical formatter; the 0.16.0 CI leg validates the remaining lint checks and analyzer behavior.
 - ArrayList init uses `.empty`, allocator passed to methods (Zig 0.15.2 style, see CLAUDE.md).
-- No silent degradation: a frontend/language mismatch must produce an explicit failure, never incomplete type information (project rule: no speculative fallbacks).
+- No silent degradation: a file the embedded parser rejects is not analyzed with partial information; reporting it explicitly is tracked in [#206](https://github.com/forketyfork/zwanzig/issues/206). A file that parses but does not compile is analyzed with syntax-tree types and gets no special failure (see decision 4 under "Review decisions (adopted)").
 - User-visible changes get a `CHANGELOG.md` entry under `## [Unreleased]`.
 - Once dual support lands (Phase 2+), all zwanzig source must stay within the syntax subset parseable by **both** embedded frontends.
 - Temporary files go to `.tmp/` in the project root, never `/tmp`.
@@ -50,6 +50,8 @@ Sources: [0.16.0 release notes](https://ziglang.org/download/0.16.0/release-note
 ---
 
 ### Task 1: Fail explicitly when AstGen records compile errors
+
+> Superseded by decision 4 under "Review decisions (adopted)": zwanzig no longer runs AstGen, so this task's contract does not apply.
 
 The bridge treats `AstGen.generate`'s error return as the failure signal, but that error set is `Allocator.Error` only — real language errors (e.g. 0.16-only syntax analyzed by a 0.15.2 binary) are recorded inside the Zir and currently ignored, producing silently incomplete type info.
 
@@ -520,6 +522,15 @@ Complete the migration's remaining user-facing contract:
    usage documentation select the frontend explicitly, avoiding another
    compatibility and distribution surface. Create a separate launcher plan
    only if user demand shows that filename selection is insufficient.
+4. **No compiler check on type information:** zwanzig does not run AstGen, and
+   a file that parses but does not compile is analyzed with syntax-tree types
+   like any other file, without a special failure. The check only switched type
+   information off for such a file and silently degraded the analysis, while
+   the types come from the syntax tree and do not depend on it. Reporting
+   files that do not parse and a mismatch between the project's Zig version
+   and the embedded frontend is tracked in
+   [#206](https://github.com/forketyfork/zwanzig/issues/206). Fixture:
+   `test/fixtures/identifier_style/detects_in_file_that_parses_but_does_not_compile.zig`.
 
 These decisions close the policy review for the remaining migration work.
 
@@ -530,6 +541,8 @@ remaining work.
 ---
 
 ### Task 8: Add the frontend fixture matrix
+
+> Superseded in part by decision 4 under "Review decisions (adopted)": `hasTypeInfo()` is true for every fixture the parser accepts, so the mismatch assertion below no longer holds.
 
 #### Status quo
 
