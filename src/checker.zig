@@ -208,11 +208,15 @@ pub const CheckerError = error{
 };
 
 /// Which inputs the engine receives. Checkers with different profiles never share a run.
+///
+/// The profiles run in declaration order. Every run dumps its graphs to files named after the
+/// source and the function, so the last run wins; `typed` comes last because its graphs carry the
+/// type and resource-model information.
 pub const EngineScanProfile = enum {
-    /// Type context and config (resource models) are set on the engine.
-    typed,
     /// Neither the type context nor the config is set.
     untyped,
+    /// Type context and config (resource models) are set on the engine.
+    typed,
 };
 
 /// A finished engine run for one function.

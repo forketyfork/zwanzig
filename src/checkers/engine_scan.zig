@@ -331,3 +331,45 @@ test "runScans reports the same diagnostics as running each checker on its own" 
         try std.testing.expectEqual(entry.value_ptr.*, together_counts.get(entry.key_ptr.*) orelse 0);
     }
 }
+
+const OrderProbe = struct {
+    var seen: [4]Profile = undefined;
+    var count: usize = 0;
+
+    fn scanner(comptime profile: Profile) Scan {
+        const Hooks = struct {
+            fn scanFunction(
+                _: *NoState,
+                _: *Source,
+                _: std.mem.Allocator,
+                _: *std.ArrayList(Diagnostic),
+                _: CheckerContext,
+                _: ids.AstNodeId,
+                _: Run,
+            ) CheckerError!void {
+                seen[count] = profile;
+                count += 1;
+            }
+        };
+        return scanOf(NoState, profile, false, Hooks.scanFunction, null);
+    }
+};
+
+test "runScans runs the typed profile last so its graph dumps are the ones left on disk" {
+    const untyped_scan = OrderProbe.scanner(.untyped);
+    const typed_scan = OrderProbe.scanner(.typed);
+    const untyped_checker: Checker = .{ .name = "untyped-probe", .default_severity = .warning, .checkAstFn = null, .engine_scan = &untyped_scan };
+    const typed_checker: Checker = .{ .name = "typed-probe", .default_severity = .warning, .checkAstFn = null, .engine_scan = &typed_scan };
+
+    const allocator = std.testing.allocator;
+    var source = Source.init(allocator, "sample.zig", "fn a() void {}\nfn b() void {}\n");
+    defer source.deinit();
+    var diagnostics: std.ArrayList(Diagnostic) = .empty;
+    defer freeDiagnostics(allocator, &diagnostics);
+
+    OrderProbe.count = 0;
+    // The typed checker is registered first on purpose: the order must not depend on registration.
+    try runScans(&source, allocator, &diagnostics, .{ .build_metadata = null }, &.{ &typed_checker, &untyped_checker });
+
+    try std.testing.expectEqualSlices(Profile, &.{ .untyped, .untyped, .typed, .typed }, OrderProbe.seen[0..OrderProbe.count]);
+}
