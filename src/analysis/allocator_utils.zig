@@ -8,6 +8,31 @@ pub fn isAllocatorExpr(tree: *const std.zig.Ast, type_ctx: ?*TypeContext, expr_n
     return false;
 }
 
+/// A method of `std.mem.Allocator` whose result is newly allocated memory, in any supported
+/// Zig version: `print` and `printSentinel` are 0.17 names, `dupeZ` is gone in 0.17.
+pub fn isAllocatingMethod(name: []const u8) bool {
+    const methods = [_][]const u8{
+        "alignedAlloc",
+        "alignedCreate",
+        "alloc",
+        "allocAdvancedWithRetAddr",
+        "allocBytesAligned",
+        "allocSentinel",
+        "allocWithOptions",
+        "allocWithOptionsRetAddr",
+        "create",
+        "dupe",
+        "dupeSentinel",
+        "dupeZ",
+        "print",
+        "printSentinel",
+    };
+    for (methods) |method| {
+        if (std.mem.eql(u8, name, method)) return true;
+    }
+    return false;
+}
+
 fn isAllocatorType(type_ctx: ?*TypeContext, expr_node: u32) bool {
     const ctx = type_ctx orelse return false;
     const info = ctx.getExpressionType(expr_node) orelse return false;
