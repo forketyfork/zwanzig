@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `sentinel-alloc` no longer reports a local without a type annotation that keeps the `[:0]` type of `dupeZ`, `allocSentinel`, `allocPrintSentinel` or a sentinel `allocWithOptions`/`readToEndAllocOptions`, such as `const path_z = try allocator.dupeZ(u8, path); defer allocator.free(path_z); try openC(path_z);`. The rule now follows the local through its block and still reports when it is returned from a function that returns `[]u8`, stored in a field or variable without a sentinel, appended to a container, or passed to a `[]T` parameter. (#181, PR #PRNUM)
+
 ### Changed
 
 - Release archives for the Zig 0.15.2 frontend keep being published with every release. The plan to drop them in v0.18.0, stated in the 0.15.0 notes, no longer applies. (PR #199)
