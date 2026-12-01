@@ -85,6 +85,39 @@ fn comptimeMixedWithRuntime(comptime k: u32, n: u32) *const u32 {
     return &x;
 }
 
+var pair: Pair = .{ .a = 1, .b = 2 };
+var table: [3]u8 = .{ 1, 2, 3 };
+
+fn derefThroughLocalAlias() *const u32 {
+    const p = &counter;
+    const x = p.*;
+    return &x;
+}
+
+fn fieldThroughLocalAlias() *const u8 {
+    const p = &pair;
+    const x = p.a;
+    return &x;
+}
+
+fn elementThroughLocalAlias() *const u8 {
+    const p = &table;
+    const x = p[0];
+    return &x;
+}
+
+fn elementThroughLocalSlice() *const u8 {
+    const s = table[0..];
+    const x = s[1];
+    return &x;
+}
+
+fn derefThroughLocalCast() *const u32 {
+    const p: *const u32 = @ptrCast(&counter);
+    const x = p.*;
+    return &x;
+}
+
 // EXPECT: line=5 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=10 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=15 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
@@ -98,3 +131,8 @@ fn comptimeMixedWithRuntime(comptime k: u32, n: u32) *const u32 {
 // EXPECT: line=74 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=80 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=85 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=94 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=100 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=106 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=112 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=118 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value

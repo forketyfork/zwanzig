@@ -3089,8 +3089,9 @@ pub const StackEscapeEngineChecker = struct {
         return !std.mem.eql(u8, tree.tokenSlice(period_token + 1), "compile_time");
     }
 
-    /// True when `expr_node` is a pointer to the storage of a global `var`: `&counter`, or a
-    /// global `const` initialized with one. Reading through such a pointer yields a runtime value.
+    /// True when `expr_node` is a pointer to the storage of a global `var`: `&counter`, a cast of
+    /// one, or a global or local `const` initialized with one. Reading through such a pointer
+    /// yields a runtime value.
     fn pointsToMutableGlobal(ctx: *AnalysisContext, expr_node: u32, depth: u32) bool {
         if (depth == 0) return false;
         const tree = ctx.tree;
@@ -3104,11 +3105,31 @@ pub const StackEscapeEngineChecker = struct {
                 const root = storageRoot(tree, @intFromEnum(datas[expr_node].node)) orelse return false;
                 return namesGlobalVar(ctx, root);
             },
+            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                // Casts keep the address: `@ptrCast(&counter)` still points to the global.
+                const name = type_exprs.builtinCallName(tree, expr_node) orelse return false;
+                const casts = [_][]const u8{ "@ptrCast", "@alignCast", "@constCast", "@volatileCast", "@as" };
+                for (casts) |cast| {
+                    if (!std.mem.eql(u8, name, cast)) continue;
+                    var buf: [2]std.zig.Ast.Node.Index = undefined;
+                    const params = tree.builtinCallParams(&buf, @enumFromInt(expr_node)) orelse return false;
+                    if (params.len == 0) return false;
+                    return pointsToMutableGlobal(ctx, @intFromEnum(params[params.len - 1]), depth - 1);
+                }
+                return false;
+            },
             .identifier => {
                 if (ctx.resolver.resolve(expr_node)) |var_id| {
-                    if (ctx.resolver.resolveDeclInfo(expr_node) == null) {
+                    const decl_info = ctx.resolver.resolveDeclInfo(expr_node) orelse {
                         const capture = inlineForCapture(tree, ids.varIndex(var_id)) orelse return false;
                         return capture.by_pointer and pointsToMutableGlobal(ctx, capture.input, depth - 1);
+                    };
+                    // A local `const` alias such as `const p = &counter;` points where its initializer does.
+                    if (!decl_info.is_top_level) {
+                        const local = tree.fullVarDecl(@enumFromInt(decl_info.decl_node)) orelse return false;
+                        if (tree.tokenTag(local.ast.mut_token) != .keyword_const) return false;
+                        const init_node = local.ast.init_node.unwrap() orelse return false;
+                        return pointsToMutableGlobal(ctx, @intFromEnum(init_node), depth - 1);
                     }
                 }
                 const full = globalDecl(ctx, expr_node) orelse return false;
