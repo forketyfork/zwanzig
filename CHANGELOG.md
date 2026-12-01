@@ -7,8 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- zwanzig warns when the `minimum_zig_version` in the `build.zig.zon` of the analyzed project has another minor version than the Zig frontend that the binary embeds. Each analyzed file is checked against the manifest that governs it, so a nested project gets its own warning. The warning goes to stderr and names both versions and the release archive to use. (#206, PR #216)
+- zwanzig lists the files that its embedded Zig parser cannot parse, with the first syntax error of each, on stderr after the results. Rules that need the syntax tree skip such a file. When no issue is found, the text output says `No issues found in the files that parse.` instead of `No issues found.` The exit status is unchanged. (#206, PR #216)
+
 ### Fixed
 
+- Output that is redirected to a file, such as `zwanzig src 2> warnings.txt`, no longer loses lines: the log lines, the warnings and the results overwrote each other. (PR #216)
 - `swallowed-error` no longer reports `catch |err| switch (err) {}`, the form that discards an empty error set. A `switch` with prongs that drop the error is still reported. (#209, PR #210)
 - `sentinel-alloc` no longer reports a local without a type annotation that keeps the `[:0]` type of `dupeZ`, `allocSentinel`, `allocPrintSentinel` or a sentinel `allocWithOptions`/`readToEndAllocOptions`, such as `const path_z = try allocator.dupeZ(u8, path); defer allocator.free(path_z); try openC(path_z);`. The rule now follows the local through its block and still reports when it is returned from a function that returns `[]u8`, stored in a field or variable without a sentinel, appended to a container, or passed to a `[]T` parameter. (#181, PR #208)
 
