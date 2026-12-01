@@ -59,7 +59,9 @@ pub const SwallowedErrorChecker = struct {
         for (cfg.nodes.items) |cfg_node| {
             if (cfg_node.ir_node.tag == .catch_expr) {
                 const catch_ast = cfg_node.ir_node.ast_node orelse continue;
-                const handler_ast = ids.astId(@intFromEnum(data[catch_ast].node_and_node[1]));
+                const handler_node: u32 = @intFromEnum(data[catch_ast].node_and_node[1]);
+                if (isProngLessSwitch(tree, handler_node)) continue;
+                const handler_ast = ids.astId(handler_node);
                 const engine_ptr: ?*const AnalysisEngine = if (engine_ok) run.engine else null;
                 if (try isErrorSwallowed(cfg, cfg_node.index, handler_ast, tree, engine_ptr, allocator)) {
                     // Get source range from IR node
@@ -77,6 +79,15 @@ pub const SwallowedErrorChecker = struct {
                     }
                 }
             }
+        }
+    }
+
+    /// `catch |err| switch (err) {}` is how code discards an empty error set: the compiler
+    /// rejects it for any other set, and the handler never runs.
+    fn isProngLessSwitch(tree: *const std.zig.Ast, node: u32) bool {
+        switch (tree.nodes.items(.tag)[node]) {
+            .@"switch", .switch_comma => return tree.switchFull(@enumFromInt(node)).ast.cases.len == 0,
+            else => return false,
         }
     }
 
@@ -259,6 +270,66 @@ pub const SwallowedErrorChecker = struct {
         return .{ .has_return = has_return, .has_call = has_call };
     }
 };
+
+test "swallowed_error - no diagnostic for catch with a prong-less switch" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const code: [:0]const u8 =
+        \\const E = error{};
+        \\fn foo() E!i32 {
+        \\    return 1;
+        \\}
+        \\fn bar() i32 {
+        \\    return foo() catch |err| switch (err) {};
+        \\}
+    ;
+    var source = Source.init(allocator, "test.zig", code);
+    defer source.deinit();
+
+    var diagnostics: std.ArrayList(Diagnostic) = .empty;
+    defer diagnostics.deinit(allocator);
+    defer for (diagnostics.items) |diag| allocator.free(@constCast(diag.message));
+
+    const context = checker_mod.CheckerContext{ .build_metadata = null };
+    try SwallowedErrorChecker.checker.checkAst(&source, allocator, &diagnostics, context);
+
+    try testing.expectEqual(@as(usize, 0), diagnostics.items.len);
+}
+
+test "swallowed_error - diagnostic for catch with a switch whose prongs drop the error" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const code: [:0]const u8 =
+        \\fn foo() anyerror!i32 {
+        \\    return 1;
+        \\}
+        \\fn bar() i32 {
+        \\    var y: i32 = 0;
+        \\    _ = foo() catch |err| switch (err) {
+        \\        error.A => {
+        \\            y = 1;
+        \\        },
+        \\        else => {
+        \\            y = 2;
+        \\        },
+        \\    };
+        \\    return y;
+        \\}
+    ;
+    var source = Source.init(allocator, "test.zig", code);
+    defer source.deinit();
+
+    var diagnostics: std.ArrayList(Diagnostic) = .empty;
+    defer diagnostics.deinit(allocator);
+    defer for (diagnostics.items) |diag| allocator.free(@constCast(diag.message));
+
+    const context = checker_mod.CheckerContext{ .build_metadata = null };
+    try SwallowedErrorChecker.checker.checkAst(&source, allocator, &diagnostics, context);
+
+    try testing.expectEqual(@as(usize, 1), diagnostics.items.len);
+}
 
 test "swallowed_error - no diagnostic for catch that returns error" {
     const testing = std.testing;
