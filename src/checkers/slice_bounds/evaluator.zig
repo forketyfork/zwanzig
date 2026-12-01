@@ -499,13 +499,6 @@ fn evaluateBuiltinLength(
         if (params.len < 2) return .unknown;
         return evaluateLength(tree, @intFromEnum(params[1]), state, engine, cfg, depth + 1);
     }
-    if (std.mem.eql(u8, builtin_name, "@intCast") or
-        std.mem.eql(u8, builtin_name, "@truncate") or
-        std.mem.eql(u8, builtin_name, "@bitCast"))
-    {
-        if (params.len < 1) return .unknown;
-        return evaluateLength(tree, @intFromEnum(params[0]), state, engine, cfg, depth + 1);
-    }
 
     return .unknown;
 }
@@ -518,13 +511,6 @@ fn evaluateBuiltinLengthWithoutState(tree: *const std.zig.Ast, node: u32) Abstra
     if (std.mem.eql(u8, builtin_name, "@as")) {
         if (params.len < 2) return .unknown;
         return evaluateLengthWithoutState(tree, @intFromEnum(params[1]));
-    }
-    if (std.mem.eql(u8, builtin_name, "@intCast") or
-        std.mem.eql(u8, builtin_name, "@truncate") or
-        std.mem.eql(u8, builtin_name, "@bitCast"))
-    {
-        if (params.len < 1) return .unknown;
-        return evaluateLengthWithoutState(tree, @intFromEnum(params[0]));
     }
 
     return .unknown;

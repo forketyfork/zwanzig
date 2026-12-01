@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `divide-by-zero-engine` and `slice-bounds-engine` now find a division or an index inside a struct initializer, an array initializer or the operand of a bitwise operator, such as `return S{ .v = 1 / zero };`. Before, these checkers skipped the function parts that sat below such a node. (#211, PR #213)
+- `optional-unwrap` no longer reports an unwrap that a null check or an earlier assignment guards when the unwrap sits inside a struct initializer, an array initializer or the value of a destructuring declaration, and no longer reports such an unwrap in an argument of a test assertion. (#211, PR #213)
+- Local variables of a method of a nested struct, of a block inside a struct initializer, and members of a nested container no longer count as visible in the whole file, so a same-named parameter of another function no longer gets their type. (#211, PR #213)
+- `slice-bounds-engine` no longer reports an index into a variable initialized with `@bitCast` of an array literal, such as `const blk: [4]u64 = @bitCast([_][16]u8{ a, b });`. (#212, PR #213)
 - `swallowed-error` no longer reports `catch |err| switch (err) {}`, the form that discards an empty error set. A `switch` with prongs that drop the error is still reported. (#209, PR #210)
 - `sentinel-alloc` no longer reports a local without a type annotation that keeps the `[:0]` type of `dupeZ`, `allocSentinel`, `allocPrintSentinel` or a sentinel `allocWithOptions`/`readToEndAllocOptions`, such as `const path_z = try allocator.dupeZ(u8, path); defer allocator.free(path_z); try openC(path_z);`. The rule now follows the local through its block and still reports when it is returned from a function that returns `[]u8`, stored in a field or variable without a sentinel, appended to a container, or passed to a `[]T` parameter. (#181, PR #208)
 

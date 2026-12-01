@@ -105,8 +105,23 @@ pub fn walkChildren(
         },
         .simple_var_decl, .local_var_decl, .global_var_decl, .aligned_var_decl => {
             const full = tree.fullVarDecl(@enumFromInt(node)) orelse return;
+            if (full.ast.type_node.unwrap()) |type_node| {
+                try child_fn(tree, @intFromEnum(type_node), visitor);
+                if (shouldStop(Visitor, visitor)) return;
+            }
             if (full.ast.init_node.unwrap()) |init| {
                 try child_fn(tree, @intFromEnum(init), visitor);
+            }
+            return;
+        },
+        .assign_destructure => {
+            const full = tree.assignDestructure(@enumFromInt(node));
+            // The value is evaluated before the variables come into scope.
+            try child_fn(tree, @intFromEnum(full.ast.value_expr), visitor);
+            if (shouldStop(Visitor, visitor)) return;
+            for (full.ast.variables) |variable| {
+                try child_fn(tree, @intFromEnum(variable), visitor);
+                if (shouldStop(Visitor, visitor)) return;
             }
             return;
         },
@@ -227,7 +242,7 @@ pub fn walkChildren(
             }
             return;
         },
-        .@"break" => {
+        .@"break", .@"continue" => {
             if (datas[node].opt_token_and_opt_node[1].unwrap()) |break_node| {
                 try child_fn(tree, @intFromEnum(break_node), visitor);
             }
@@ -411,225 +426,43 @@ fn shouldStop(comptime Visitor: type, visitor: *Visitor) bool {
     return false;
 }
 
+/// Records the parent of every node below `root`, following each child edge that `walkChildren`
+/// knows about. The first parent recorded for a node wins; `0` means "no parent".
+/// It does not enter container declarations, so a scan of one function stays inside that function.
 pub fn fillParentMap(tree: *const Ast, root: u32, parent_map: []u32) void {
     const tags = tree.nodes.items(.tag);
     if (root == 0 or root >= tags.len) return;
     fillParentMapInternal(tree, root, 0, parent_map);
 }
 
-fn fillParentMapInternal(tree: *const Ast, node: u32, parent: u32, parent_map: []u32) void {
-    if (node == 0) return;
-
+/// The parent map of the whole tree. Every function, test and variable declaration is a root, so
+/// declarations nested in function bodies and containers are covered, and the members of every
+/// container are linked to it.
+pub fn buildParentMap(allocator: std.mem.Allocator, tree: *const Ast) std.mem.Allocator.Error![]u32 {
     const tags = tree.nodes.items(.tag);
-    if (node >= tags.len) return;
-
-    if (parent != 0 and node < parent_map.len and parent_map[node] == 0) {
-        parent_map[node] = parent;
-    }
-
-    if (tree.fullSwitchCase(@enumFromInt(node))) |full_case| {
-        for (full_case.ast.values) |value| {
-            fillParentMapInternal(tree, @intFromEnum(value), node, parent_map);
+    const parent_map = try allocator.alloc(u32, tags.len);
+    @memset(parent_map, 0);
+    for (tags, 0..) |tag, i| {
+        switch (tag) {
+            .fn_decl,
+            .test_decl,
+            .simple_var_decl,
+            .local_var_decl,
+            .global_var_decl,
+            .aligned_var_decl,
+            => fillParentMap(tree, @intCast(i), parent_map),
+            else => {},
         }
-        fillParentMapInternal(tree, @intFromEnum(full_case.ast.target_expr), node, parent_map);
-        return;
     }
-
-    const datas = tree.nodes.items(.data);
-
-    switch (tags[node]) {
-        .block, .block_semicolon => {
-            const extra_range = datas[node].extra_range;
-            const start = @intFromEnum(extra_range.start);
-            const end = @intFromEnum(extra_range.end);
-            const statements = tree.extra_data[start..end];
-            for (statements) |stmt| {
-                fillParentMapInternal(tree, stmt, node, parent_map);
-            }
-            return;
-        },
-        .block_two, .block_two_semicolon => {
-            const pair = datas[node].opt_node_and_opt_node;
-            if (pair[0].unwrap()) |n| {
-                fillParentMapInternal(tree, @intFromEnum(n), node, parent_map);
-            }
-            if (pair[1].unwrap()) |n| {
-                fillParentMapInternal(tree, @intFromEnum(n), node, parent_map);
-            }
-            return;
-        },
-        .fn_decl => {
-            const body = @intFromEnum(datas[node].node_and_node[1]);
-            if (body != 0) {
-                fillParentMapInternal(tree, body, node, parent_map);
-            }
-            return;
-        },
-        .test_decl => {
-            const body = @intFromEnum(datas[node].opt_token_and_node[1]);
-            if (body != 0) {
-                fillParentMapInternal(tree, body, node, parent_map);
-            }
-            return;
-        },
-        .simple_var_decl, .local_var_decl, .global_var_decl, .aligned_var_decl => {
-            const full = tree.fullVarDecl(@enumFromInt(node)) orelse return;
-            if (full.ast.init_node.unwrap()) |init| {
-                fillParentMapInternal(tree, @intFromEnum(init), node, parent_map);
-            }
-            return;
-        },
-        .@"if", .if_simple => {
-            const full = tree.fullIf(@enumFromInt(node)) orelse return;
-            fillParentMapInternal(tree, @intFromEnum(full.ast.cond_expr), node, parent_map);
-            fillParentMapInternal(tree, @intFromEnum(full.ast.then_expr), node, parent_map);
-            if (full.ast.else_expr.unwrap()) |else_node| {
-                fillParentMapInternal(tree, @intFromEnum(else_node), node, parent_map);
-            }
-            return;
-        },
-        .@"while", .while_simple, .while_cont => {
-            const full = tree.fullWhile(@enumFromInt(node)) orelse return;
-            fillParentMapInternal(tree, @intFromEnum(full.ast.cond_expr), node, parent_map);
-            fillParentMapInternal(tree, @intFromEnum(full.ast.then_expr), node, parent_map);
-            if (full.ast.else_expr.unwrap()) |else_node| {
-                fillParentMapInternal(tree, @intFromEnum(else_node), node, parent_map);
-            }
-            if (full.ast.cont_expr.unwrap()) |cont| {
-                fillParentMapInternal(tree, @intFromEnum(cont), node, parent_map);
-            }
-            return;
-        },
-        .@"for", .for_simple => {
-            const full = tree.fullFor(@enumFromInt(node)) orelse return;
-            for (full.ast.inputs) |input| {
-                fillParentMapInternal(tree, @intFromEnum(input), node, parent_map);
-            }
-            fillParentMapInternal(tree, @intFromEnum(full.ast.then_expr), node, parent_map);
-            if (full.ast.else_expr.unwrap()) |else_node| {
-                fillParentMapInternal(tree, @intFromEnum(else_node), node, parent_map);
-            }
-            return;
-        },
-        .call, .call_comma, .call_one, .call_one_comma => {
-            var buf: [1]Ast.Node.Index = undefined;
-            const full = tree.fullCall(&buf, @enumFromInt(node)) orelse return;
-            fillParentMapInternal(tree, @intFromEnum(full.ast.fn_expr), node, parent_map);
-            for (full.ast.params) |param| {
-                fillParentMapInternal(tree, @intFromEnum(param), node, parent_map);
-            }
-            return;
-        },
-        .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
-            var buf: [2]Ast.Node.Index = undefined;
-            const params = tree.builtinCallParams(&buf, @enumFromInt(node)) orelse return;
-            for (params) |param| {
-                fillParentMapInternal(tree, @intFromEnum(param), node, parent_map);
-            }
-            return;
-        },
-        .@"switch", .switch_comma => {
-            const full = tree.switchFull(@enumFromInt(node));
-            fillParentMapInternal(tree, @intFromEnum(full.ast.condition), node, parent_map);
-            for (full.ast.cases) |case_node| {
-                fillParentMapInternal(tree, @intFromEnum(case_node), node, parent_map);
-            }
-            return;
-        },
-        .@"return" => {
-            if (datas[node].opt_node.unwrap()) |ret_node| {
-                fillParentMapInternal(tree, @intFromEnum(ret_node), node, parent_map);
-            }
-            return;
-        },
-        .@"errdefer" => {
-            const body = @intFromEnum(compat.errdeferData(datas[node]).body_node);
-            if (body != 0) {
-                fillParentMapInternal(tree, body, node, parent_map);
-            }
-            return;
-        },
-        .ptr_type, .ptr_type_aligned, .ptr_type_sentinel, .ptr_type_bit_range => {
-            const ptr_info = tree.fullPtrType(@enumFromInt(node)) orelse return;
-            fillParentMapInternal(tree, @intFromEnum(ptr_info.ast.child_type), node, parent_map);
-            return;
-        },
-        .array_type, .array_type_sentinel => {
-            const arr_type = tree.fullArrayType(@enumFromInt(node)) orelse return;
-            fillParentMapInternal(tree, @intFromEnum(arr_type.ast.elem_count), node, parent_map);
-            if (arr_type.ast.sentinel.unwrap()) |sentinel| {
-                fillParentMapInternal(tree, @intFromEnum(sentinel), node, parent_map);
-            }
-            fillParentMapInternal(tree, @intFromEnum(arr_type.ast.elem_type), node, parent_map);
-            return;
-        },
-        .slice, .slice_open, .slice_sentinel => {
-            const slice = tree.fullSlice(@enumFromInt(node)) orelse return;
-            const sliced = @intFromEnum(slice.ast.sliced);
-            if (sliced != 0) {
-                fillParentMapInternal(tree, sliced, node, parent_map);
-            }
-            const start = @intFromEnum(slice.ast.start);
-            if (start != 0) {
-                fillParentMapInternal(tree, start, node, parent_map);
-            }
-            if (slice.ast.end.unwrap()) |end_node| {
-                fillParentMapInternal(tree, @intFromEnum(end_node), node, parent_map);
-            }
-            if (slice.ast.sentinel.unwrap()) |sentinel_node| {
-                fillParentMapInternal(tree, @intFromEnum(sentinel_node), node, parent_map);
-            }
-            return;
-        },
-        .optional_type => {
-            const child = @intFromEnum(datas[node].node);
-            if (child != 0) {
-                fillParentMapInternal(tree, child, node, parent_map);
-            }
-            return;
-        },
-        .error_union => {
-            const pair = datas[node].node_and_node;
-            fillParentMapInternal(tree, @intFromEnum(pair[0]), node, parent_map);
-            fillParentMapInternal(tree, @intFromEnum(pair[1]), node, parent_map);
-            return;
-        },
-        .bool_not, .negation, .address_of, .@"try", .deref, .@"defer", .@"comptime", .@"nosuspend" => {
-            const child = @intFromEnum(datas[node].node);
-            if (child != 0) {
-                fillParentMapInternal(tree, child, node, parent_map);
-            }
-            return;
-        },
-        .unwrap_optional, .grouped_expression, .field_access => {
-            const child = @intFromEnum(datas[node].node_and_token[0]);
-            if (child != 0) {
-                fillParentMapInternal(tree, child, node, parent_map);
-            }
-            return;
-        },
-        .bool_and, .bool_or, .assign, .bang_equal, .equal_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .add, .sub, .mul, .div, .mod, .@"orelse", .@"catch", .array_access => {
-            const pair = datas[node].node_and_node;
-            const lhs = @intFromEnum(pair[0]);
-            const rhs = @intFromEnum(pair[1]);
-            if (lhs != 0) {
-                fillParentMapInternal(tree, lhs, node, parent_map);
-            }
-            if (rhs != 0) {
-                fillParentMapInternal(tree, rhs, node, parent_map);
-            }
-            return;
-        },
-        else => {},
+    for (0..tags.len) |i| {
+        var buffer: [2]Ast.Node.Index = undefined;
+        const container = tree.fullContainerDecl(&buffer, @enumFromInt(i)) orelse continue;
+        for (container.ast.members) |member| {
+            const member_node = @intFromEnum(member);
+            if (parent_map[member_node] == 0) parent_map[member_node] = @intCast(i);
+        }
     }
-}
-
-/// Like `fillParentMap`, but follows every child edge that `walkChildren` knows about,
-/// including struct and array initializers, slices and binary operators.
-pub fn fillCompleteParentMap(tree: *const Ast, root: u32, parent_map: []u32) void {
-    const tags = tree.nodes.items(.tag);
-    if (root == 0 or root >= tags.len) return;
-    fillCompleteParentMapInternal(tree, root, 0, parent_map);
+    return parent_map;
 }
 
 const ParentFiller = struct {
@@ -637,11 +470,11 @@ const ParentFiller = struct {
     parent: u32,
 
     fn visitChild(tree: *const Ast, child: u32, filler: *ParentFiller) error{}!void {
-        fillCompleteParentMapInternal(tree, child, filler.parent, filler.parent_map);
+        fillParentMapInternal(tree, child, filler.parent, filler.parent_map);
     }
 };
 
-fn fillCompleteParentMapInternal(tree: *const Ast, node: u32, parent: u32, parent_map: []u32) void {
+fn fillParentMapInternal(tree: *const Ast, node: u32, parent: u32, parent_map: []u32) void {
     if (node == 0 or node >= parent_map.len) return;
     if (parent != 0 and parent_map[node] == 0) {
         parent_map[node] = parent;
@@ -772,38 +605,82 @@ test "fillParentMap records the children of plain and sentinel-terminated array 
     try std.testing.expectEqual(@as(usize, 2), checked);
 }
 
-test "fillCompleteParentMap reaches values inside struct initializers" {
+test "buildParentMap gives every node of a function body a parent" {
     const allocator = std.testing.allocator;
     const source: [:0]const u8 =
-        \\fn f(x: []u8) S {
-        \\    return S{ .data = x };
+        \\const S = struct { a: u8, b: []const u8 };
+        \\fn f(x: []const u8, n: u8) S {
+        \\    const arr = [_]u8{ x[0] | n, n << 1 };
+        \\    const s = S{ .a = arr[0] & 1, .b = x[1..] };
+        \\    for (0..n) |i| {
+        \\        _ = i;
+        \\    }
+        \\    const v = blk: {
+        \\        if (n == 0) break :blk @as(u8, 1) | 2;
+        \\        break :blk n ++ 1;
+        \\    };
+        \\    _ = v;
+        \\    const p, const q = .{ n + 1, n + 2 };
+        \\    var typed: [n * 2 + 1]u8 = undefined;
+        \\    sw: switch (n) {
+        \\        0 => continue :sw n + 1,
+        \\        else => {},
+        \\    }
+        \\    _ = .{ p, q, &typed };
+        \\    return s;
         \\}
     ;
     var tree = try compat.parseAst(allocator, source);
     defer tree.deinit(allocator);
 
+    const parent_map = try buildParentMap(allocator, &tree);
+    defer allocator.free(parent_map);
+
     const tags = tree.nodes.items(.tag);
-    const root: u32 = @intFromEnum(tree.rootDecls()[0]);
-
-    const partial = try allocator.alloc(u32, tree.nodes.len);
-    defer allocator.free(partial);
-    @memset(partial, 0);
-    fillParentMap(&tree, root, partial);
-
-    const complete = try allocator.alloc(u32, tree.nodes.len);
-    defer allocator.free(complete);
-    @memset(complete, 0);
-    fillCompleteParentMap(&tree, root, complete);
+    const body = for (tags, 0..) |tag, index| {
+        if (tag == .fn_decl) break tree.nodes.items(.data)[index].node_and_node[1];
+    } else return error.TestExpectedFnDecl;
+    const first_token = tree.firstToken(body);
+    const last_token = tree.lastToken(body);
 
     var checked: usize = 0;
-    for (tags, 0..) |tag, index| {
-        if (tag != .struct_init_one) continue;
-        var buf: [2]Ast.Node.Index = undefined;
-        const init = tree.fullStructInit(&buf, @enumFromInt(index)) orelse return error.TestExpectedStructInit;
-        const value: u32 = @intFromEnum(init.ast.fields[0]);
-        try std.testing.expectEqual(@as(u32, 0), partial[value]);
-        try std.testing.expectEqual(@as(u32, @intCast(index)), complete[value]);
+    for (1..tags.len) |index| {
+        const node: Ast.Node.Index = @enumFromInt(index);
+        if (@intFromEnum(node) == @intFromEnum(body)) continue;
+        if (tree.firstToken(node) < first_token or tree.lastToken(node) > last_token) continue;
+        try std.testing.expect(parent_map[index] != 0);
         checked += 1;
     }
-    try std.testing.expectEqual(@as(usize, 1), checked);
+    try std.testing.expect(checked > 30);
+}
+
+test "buildParentMap links container members to their container" {
+    const allocator = std.testing.allocator;
+    const source: [:0]const u8 =
+        \\const Holder = struct {
+        \\    const item = 1;
+        \\    fn method() void {}
+        \\};
+    ;
+    var tree = try compat.parseAst(allocator, source);
+    defer tree.deinit(allocator);
+
+    const parent_map = try buildParentMap(allocator, &tree);
+    defer allocator.free(parent_map);
+
+    const tags = tree.nodes.items(.tag);
+    var container: u32 = 0;
+    for (tags, 0..) |_, index| {
+        var buffer: [2]Ast.Node.Index = undefined;
+        if (tree.fullContainerDecl(&buffer, @enumFromInt(index)) != null) container = @intCast(index);
+    }
+    try std.testing.expect(container != 0);
+
+    var buffer: [2]Ast.Node.Index = undefined;
+    const full = tree.fullContainerDecl(&buffer, @enumFromInt(container)) orelse return error.TestExpectedContainer;
+    const members = full.ast.members;
+    try std.testing.expectEqual(@as(usize, 2), members.len);
+    for (members) |member| {
+        try std.testing.expectEqual(container, parent_map[@intFromEnum(member)]);
+    }
 }

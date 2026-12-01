@@ -59,37 +59,8 @@ pub const SentinelAllocRule = struct {
         defer type_ctx.deinit();
         const bridge = type_ctx.getZirBridge();
 
-        const parent_map = try allocator.alloc(u32, tags.len);
+        const parent_map = try ast_walk.buildParentMap(allocator, tree);
         defer allocator.free(parent_map);
-        @memset(parent_map, 0);
-        for (0..tags.len) |i| {
-            switch (tags[i]) {
-                .fn_decl,
-                .test_decl,
-                .simple_var_decl,
-                .local_var_decl,
-                .global_var_decl,
-                .aligned_var_decl,
-                => ast_walk.fillParentMap(tree, @intCast(i), parent_map),
-                else => {},
-            }
-        }
-
-        const full_parent_map = try allocator.alloc(u32, tags.len);
-        defer allocator.free(full_parent_map);
-        @memset(full_parent_map, 0);
-        for (0..tags.len) |i| {
-            switch (tags[i]) {
-                .fn_decl,
-                .test_decl,
-                .simple_var_decl,
-                .local_var_decl,
-                .global_var_decl,
-                .aligned_var_decl,
-                => ast_walk.fillCompleteParentMap(tree, @intCast(i), full_parent_map),
-                else => {},
-            }
-        }
 
         var struct_fields: std.ArrayList(StructField) = .empty;
         defer struct_fields.deinit(allocator);
@@ -157,7 +128,6 @@ pub const SentinelAllocRule = struct {
                 token_tags,
                 main_tokens,
                 parent_map,
-                full_parent_map,
                 struct_fields.items,
                 &type_ctx,
                 bridge,
@@ -200,7 +170,6 @@ pub const SentinelAllocRule = struct {
         token_tags: []const std.zig.Token.Tag,
         main_tokens: []const Ast.TokenIndex,
         parent_map: []const u32,
-        full_parent_map: []const u32,
         struct_fields: []const StructField,
         type_ctx: *TypeContext,
         bridge: ?*const ZirBridge,
@@ -213,7 +182,6 @@ pub const SentinelAllocRule = struct {
             token_tags,
             main_tokens,
             parent_map,
-            full_parent_map,
             struct_fields,
             type_ctx,
             bridge,
@@ -229,7 +197,6 @@ pub const SentinelAllocRule = struct {
         token_tags: []const std.zig.Token.Tag,
         main_tokens: []const Ast.TokenIndex,
         parent_map: []const u32,
-        full_parent_map: []const u32,
         struct_fields: []const StructField,
         type_ctx: *TypeContext,
         bridge: ?*const ZirBridge,
@@ -298,7 +265,7 @@ pub const SentinelAllocRule = struct {
                                     .datas = datas,
                                     .token_tags = token_tags,
                                     .main_tokens = main_tokens,
-                                    .parent_map = full_parent_map,
+                                    .parent_map = parent_map,
                                     .struct_fields = struct_fields,
                                     .type_ctx = type_ctx,
                                     .bridge = bridge,
