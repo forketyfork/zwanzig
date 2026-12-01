@@ -160,7 +160,8 @@ pub fn isGuardedByEarlyExit(
     const block = block_node orelse return false;
 
     // Scan the block for early exit pattern
-    const proof: NullProof = .{ .tree = tree, .var_node = unwrapped_var, .unwrap_node = unwrap_node, .parent_map = parent_map };
+    var flag_budget: u32 = NullProof.flag_expansions;
+    const proof: NullProof = .{ .tree = tree, .var_node = unwrapped_var, .unwrap_node = unwrap_node, .parent_map = parent_map, .flag_budget = &flag_budget };
     return scanBlockForEarlyExit(proof, block, tags, datas, main_tokens, token_starts);
 }
 
@@ -1198,7 +1199,8 @@ pub fn isGuardedByShortCircuit(
 ) bool {
     const tags = tree.nodes.items(.tag);
     const datas = tree.nodes.items(.data);
-    const proof: NullProof = .{ .tree = tree, .var_node = unwrapped_var, .unwrap_node = unwrap_node, .parent_map = parent_map };
+    var flag_budget: u32 = NullProof.flag_expansions;
+    const proof: NullProof = .{ .tree = tree, .var_node = unwrapped_var, .unwrap_node = unwrap_node, .parent_map = parent_map, .flag_budget = &flag_budget };
 
     var node = unwrap_node;
     var depth: u32 = 0;
@@ -1280,6 +1282,11 @@ const NullProof = struct {
     var_node: u32,
     unwrap_node: u32,
     parent_map: []const u32,
+    /// Flags that the proof may still look through. Flags can be built from flags, and a flag
+    /// that proves nothing is reported, so the budget bounds the work for adversarial sources.
+    flag_budget: *u32,
+
+    const flag_expansions = 32;
 };
 
 /// True when `cond_node` evaluating to `truth` means that the unwrapped variable is not null.
@@ -1294,12 +1301,13 @@ fn impliesNotNullWhen(proof: NullProof, cond_node: u32, truth: bool) bool {
         .bool_and, .bool_or => blk: {
             const lhs = @intFromEnum(datas[cond_node].node_and_node[0]);
             const rhs = @intFromEnum(datas[cond_node].node_and_node[1]);
-            const lhs_implies = impliesNotNullWhen(proof, lhs, truth);
-            const rhs_implies = impliesNotNullWhen(proof, rhs, truth);
             // `and` is true, and `or` is false, only when both operands have that value; otherwise
             // only one of them is known to.
             const both_operands_have_the_value = (tags[cond_node] == .bool_and) == truth;
-            break :blk if (both_operands_have_the_value) lhs_implies or rhs_implies else lhs_implies and rhs_implies;
+            if (both_operands_have_the_value) {
+                break :blk impliesNotNullWhen(proof, lhs, truth) or impliesNotNullWhen(proof, rhs, truth);
+            }
+            break :blk impliesNotNullWhen(proof, lhs, truth) and impliesNotNullWhen(proof, rhs, truth);
         },
         .grouped_expression => impliesNotNullWhen(proof, @intFromEnum(datas[cond_node].node_and_token[0]), truth),
         .bool_not => impliesNotNullWhen(proof, @intFromEnum(datas[cond_node].node), !truth),
@@ -1312,15 +1320,42 @@ fn impliesNotNullWhen(proof: NullProof, cond_node: u32, truth: bool) bool {
     };
 }
 
+/// Finds an assignment to the variable that runs before `before_pos`, at any depth of a statement.
+const AssignmentFinder = struct {
+    var_node: u32,
+    before_pos: u32,
+    found: bool = false,
+    stop: bool = false,
+
+    pub fn visit(self: *AssignmentFinder, tree: *const std.zig.Ast, node: u32, tag: std.zig.Ast.Node.Tag) error{}!void {
+        if (tree.tokens.items(.start)[tree.nodes.items(.main_token)[node]] >= self.before_pos) return;
+        switch (tag) {
+            .assign => {
+                const lhs = @intFromEnum(tree.nodes.items(.data)[node].node_and_node[0]);
+                self.found = sameVariable(tree, lhs, self.var_node);
+            },
+            .assign_destructure => {
+                for (tree.assignDestructure(@enumFromInt(node)).ast.variables) |target| {
+                    if (sameVariable(tree, @intFromEnum(target), self.var_node)) self.found = true;
+                }
+            },
+            else => {},
+        }
+        self.stop = self.found;
+    }
+};
+
 /// The initializer of the `const` that `ident_node` names, when that `const` is declared in a block
 /// around the unwrap and the unwrapped variable is not assigned between the declaration and the unwrap.
 fn constFlagInitializer(proof: NullProof, ident_node: u32) ?u32 {
     const tree = proof.tree;
     const tags = tree.nodes.items(.tag);
-    const datas = tree.nodes.items(.data);
     const main_tokens = tree.nodes.items(.main_token);
     const token_tags = tree.tokens.items(.tag);
     const token_starts = tree.tokens.items(.start);
+
+    if (proof.flag_budget.* == 0) return null;
+    proof.flag_budget.* -= 1;
 
     const name = tree.tokenSlice(main_tokens[ident_node]);
     const unwrap_pos = token_starts[main_tokens[proof.unwrap_node]];
@@ -1349,9 +1384,11 @@ fn constFlagInitializer(proof: NullProof, ident_node: u32) ?u32 {
         }
 
         const declared_at = declaration_index orelse continue;
+        var finder: AssignmentFinder = .{ .var_node = proof.var_node, .before_pos = unwrap_pos };
         for (stmts_buf[declared_at + 1 .. stmt_count]) |stmt| {
-            if (token_starts[tree.lastToken(@enumFromInt(stmt))] >= unwrap_pos) break;
-            if (assignsToVariable(tree, stmt, proof.var_node, tags, datas)) return null;
+            if (token_starts[main_tokens[stmt]] >= unwrap_pos) break;
+            ast_walk.walk(AssignmentFinder, tree, stmt, &finder) catch |err| switch (err) {};
+            if (finder.found) return null;
         }
         return initializer;
     }
