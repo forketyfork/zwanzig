@@ -213,7 +213,7 @@ test "SarifFormatter reports a file that does not parse as an unsuccessful invoc
     defer manager.deinit();
 
     var failure: ParseFailure = .{
-        .file_path = try allocator.dupe(u8, "src/broken.zig"),
+        .file_path = try allocator.dupe(u8, "src/broken#1.zig"),
         .line = 3,
         .column = 7,
         .message = try allocator.dupe(u8, "expected expression, found ';'"),
@@ -235,7 +235,7 @@ test "SarifFormatter reports a file that does not parse as an unsuccessful invoc
     const notification = (try member(invocation, "toolExecutionNotifications")).array.items[0];
     try testing.expectEqualStrings("error", (try member(notification, "level")).string);
     const location = try member((try member(notification, "locations")).array.items[0], "physicalLocation");
-    try testing.expectEqualStrings("src/broken.zig", (try member(try member(location, "artifactLocation"), "uri")).string);
+    try testing.expectEqualStrings("src/broken%231.zig", (try member(try member(location, "artifactLocation"), "uri")).string);
     try testing.expectEqual(@as(i64, 3), (try member(try member(location, "region"), "startLine")).integer);
 }
 

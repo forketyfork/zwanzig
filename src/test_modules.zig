@@ -44,6 +44,7 @@ test {
     _ = @import("formatters/sarif.zig");
     _ = @import("ir.zig");
     _ = @import("parse_failure.zig");
+    _ = @import("sarif_uri.zig");
     _ = @import("project_unused_decl.zig");
     _ = @import("rules/identifier_style.zig");
     _ = @import("rules/return_local_pointer.zig");

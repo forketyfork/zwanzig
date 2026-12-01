@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const compat = @import("compat.zig");
+const sarif_uri = @import("sarif_uri.zig");
 
 pub const ParseFailure = struct {
     file_path: []u8,
@@ -91,10 +92,7 @@ pub const ParseFailure = struct {
         try jw.objectField("physicalLocation");
         try jw.beginObject();
         try jw.objectField("artifactLocation");
-        try jw.beginObject();
-        try jw.objectField("uri");
-        try jw.write(self.file_path);
-        try jw.endObject();
+        try sarif_uri.writeArtifactLocation(jw, self.file_path);
         try jw.objectField("region");
         try jw.beginObject();
         try jw.objectField("startLine");

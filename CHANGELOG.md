@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The `uri` of a SARIF location is now a percent-encoded URI reference, so a file name with `#`, `?`, `%`, a space or `:` opens in SARIF viewers. (PR #221)
 - `divide-by-zero-engine` and `slice-bounds-engine` now find a division or an index inside a struct initializer, an array initializer or the operand of a bitwise operator, such as `return S{ .v = 1 / zero };`. Before, these checkers skipped the function parts that sat below such a node. (#211, PR #213)
 - `optional-unwrap` no longer reports an unwrap that a null check or an earlier assignment guards when the unwrap sits inside a struct initializer, an array initializer or the value of a destructuring declaration, and no longer reports such an unwrap in an argument of a test assertion. (#211, PR #213)
 - Local variables of a method of a nested struct, of a block inside a struct initializer, and members of a nested container no longer count as visible in the whole file, so a same-named parameter of another function no longer gets their type. (#211, PR #213)
