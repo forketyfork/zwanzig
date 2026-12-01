@@ -42,10 +42,6 @@ zwanzig --version
 
 Zwanzig embeds the Zig frontend used to build it, so frontend-specific syntax is interpreted according to that embedded version. Source builds support exactly Zig 0.15.2, Zig 0.16.0, and Zig 0.17.1. Release archive names include the selected frontend: use an archive containing `zig-0.15.2` for a Zig 0.15.2 project, `zig-0.16.0` for a Zig 0.16.0 project, and `zig-0.17.1` for a Zig 0.17.1 project. The selected frontend is also included in `--version`; when analyzing code that uses version-specific language features, use a Zwanzig binary built with the matching frontend.
 
-The Zig 0.15.2 artifact is maintained through the v0.17.x release line.
-v0.18.0 is the first planned release without a Zig 0.15.2 artifact; users on
-Zig 0.15.2 should stay on the latest v0.17.x release.
-
 ### Files and directories
 
 ```bash

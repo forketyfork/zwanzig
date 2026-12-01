@@ -509,12 +509,9 @@ Complete the migration's remaining user-facing contract:
 
 #### Review decisions (adopted)
 
-1. **0.15.2 support lifetime:** retain both frontend artifacts through the
-   v0.17.x release line, and make v0.18.0 the first release without a 0.15.2
-   artifact. With the current v0.14.0 package as the baseline, this gives the
-   first dual-frontend release and two subsequent release lines for migration.
-   A fixed sunset limits the ongoing release and CI matrix while giving users a
-   specific compatibility window.
+1. **0.15.2 support lifetime:** retain both frontend artifacts with no fixed
+   end date. Zwanzig releases are not aligned with Zig releases, so a frontend
+   is dropped only by an explicit decision, not by a release number.
 2. **Canonical formatter:** keep Zig 0.15.2 as the sole `zig fmt --check`
    authority. The 0.16.0 CI leg still runs `just lint`, but its formatter check
    is skipped so formatter differences cannot redefine the repository baseline.
@@ -731,10 +728,8 @@ actually passed.
 
 #### Tech Notes
 
-- If 0.15.2 is sunset, document the first release that drops its artifact and
-  preserve the old binary-selection guidance until that release. If support is
-  indefinite, state the maintenance commitment instead of leaving an implied
-  deadline.
+- Support for 0.15.2 is indefinite: state the maintenance commitment instead of
+  leaving an implied deadline.
 - Record the canonical formatter choice in `CLAUDE.md`, `docs/DEVELOPMENT.md`
   (which currently states no formatter policy), and the CI workflow so
   contributors know which `zig fmt` output is expected.
