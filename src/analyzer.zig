@@ -5,6 +5,7 @@ const Diagnostic = @import("rule.zig").Diagnostic;
 const Source = @import("source.zig").Source;
 const RuleFilter = @import("rule_filter.zig").RuleFilter;
 const checker_mod = @import("checker.zig");
+const engine_scan_mod = @import("checkers/engine_scan.zig");
 const Checker = checker_mod.Checker;
 const CheckerManagerWithRules = checker_mod.CheckerManagerWithRules;
 const TypeContext = checker_mod.TypeContext;
@@ -434,13 +435,24 @@ pub const Analyzer = struct {
             .io_context = self.getIoContext(),
         };
 
-        // Run native checkers
+        // Run native checkers. Checkers that scan an engine run share one run per function.
+        var engine_scan_checkers: std.ArrayList(*const checker_mod.Checker) = .empty;
+        defer engine_scan_checkers.deinit(scratch_allocator);
         for (self.checker_manager.checkers.items) |chkr| {
             if (self.isRuleEnabled(chkr.name)) {
+                if (chkr.engine_scan != null) {
+                    try engine_scan_checkers.append(scratch_allocator, chkr);
+                    continue;
+                }
                 log.debug("checker: start {s} ({s})", .{ source.getFilePath(), chkr.name });
                 try chkr.checkAst(source, scratch_allocator, diagnostics, context);
                 log.debug("checker: done {s} ({s})", .{ source.getFilePath(), chkr.name });
             }
+        }
+        if (engine_scan_checkers.items.len > 0) {
+            log.debug("checkers: start {s} ({d} sharing engine runs)", .{ source.getFilePath(), engine_scan_checkers.items.len });
+            try engine_scan_mod.runScans(source, scratch_allocator, diagnostics, context, engine_scan_checkers.items);
+            log.debug("checkers: done {s}", .{source.getFilePath()});
         }
 
         // Run adapted rules

@@ -10,8 +10,7 @@ const cfg_mod = @import("../cfg.zig");
 const Cfg = cfg_mod.Cfg;
 const CfgNodeId = ids.CfgNodeId;
 const AstNodeId = ids.AstNodeId;
-const engine_mod = @import("../engine.zig");
-const AnalysisEngine = engine_mod.AnalysisEngine;
+const engine_scan = @import("engine_scan.zig");
 
 /// Engine-based checker that detects empty catch blocks using CFG and ProgramState.
 /// This checker uses control-flow analysis to identify catch expressions where the
@@ -26,7 +25,10 @@ pub const EmptyCatchEngineChecker = struct {
         .name = "empty-catch-engine",
         .default_severity = .warning,
         .checkAstFn = checkAst,
+        .engine_scan = &engine_scan_hooks,
     };
+
+    const engine_scan_hooks = engine_scan.scanOf(engine_scan.NoState, .untyped, false, scanFunction, finishFile);
 
     fn checkAst(
         src: *Source,
@@ -34,18 +36,16 @@ pub const EmptyCatchEngineChecker = struct {
         diagnostics: *std.ArrayList(Diagnostic),
         context: checker_mod.CheckerContext,
     ) CheckerError!void {
-        const tree = src.ast() catch return;
-        const tags = tree.nodes.items(.tag);
+        try engine_scan.runScans(src, allocator, diagnostics, context, &.{&checker});
+    }
 
-        // Find all function declarations and analyze each one
-        for (0..tags.len) |i| {
-            const tag = tags[i];
-            if (tag == .fn_decl) {
-                try analyzeFunction(src, allocator, ids.astId(@intCast(i)), diagnostics, context);
-            }
-        }
-
-        // Also check for empty catch blocks at file scope (top-level declarations)
+    /// Catches at file scope (outside any function) have no CFG, so they are checked on the AST.
+    fn finishFile(
+        _: *engine_scan.NoState,
+        src: *Source,
+        allocator: std.mem.Allocator,
+        diagnostics: *std.ArrayList(Diagnostic),
+    ) CheckerError!void {
         try checkTopLevelCatches(src, allocator, diagnostics);
     }
 
@@ -150,59 +150,21 @@ pub const EmptyCatchEngineChecker = struct {
         return false;
     }
 
-    fn analyzeFunction(
+    fn scanFunction(
+        _: *engine_scan.NoState,
         src: *Source,
         allocator: std.mem.Allocator,
-        fn_node: AstNodeId,
         diagnostics: *std.ArrayList(Diagnostic),
-        context: checker_mod.CheckerContext,
+        _: checker_mod.CheckerContext,
+        _: AstNodeId,
+        run: engine_scan.Run,
     ) CheckerError!void {
-        var cfg_handle = (context.getOrBuildCfg(allocator, src, fn_node) catch return) orelse return;
-        defer cfg_handle.deinit();
-
-        // Run the analysis engine with a worklist limit to avoid pathological cases
-        var engine = AnalysisEngine.initWithSource(allocator, cfg_handle.cfg, src);
-        defer engine.deinit();
-        engine.setCheckerName("empty-catch-engine");
-        if (context.cached_artifacts) |artifacts| {
-            engine.setCachedArtifacts(artifacts);
-        }
-        if (context.build_metadata) |metadata| {
-            engine.setBuildMetadata(metadata);
-        }
-        if (context.analysis_limits.max_worklist_steps) |steps| {
-            engine.setMaxWorklistSteps(steps);
-        }
-        if (context.analysis_limits.max_states_per_point) |max| {
-            engine.setMaxStatesPerPoint(max);
-        }
-        if (context.analysis_limits.use_widening) |use_w| {
-            engine.setUseWidening(use_w);
-        }
-        engine.run() catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.AnalysisLimitExceeded => {},
-        };
-        if (context.analysis_stats) |stats| {
-            stats.recordRun();
-            stats.recordWidening(engine.getGraph().getWidenedNodeCount(), engine.getGraph().getWideningConvergedCount());
-        }
-
-        // Dump visualizations if requested
-        if (context.dump_exploded_graph_dir) |dir| {
-            engine_mod.dot.writeExplodedGraphToFile(engine.getGraph(), context.io_context, dir, src.getFilePath(), cfg_handle.cfg.fn_name, allocator);
-        }
-        if (context.dump_annotated_cfg_dir) |dir| {
-            engine_mod.dot.writeAnnotatedCfgToFile(engine.getGraph(), context.io_context, dir, src.getFilePath(), cfg_handle.cfg.fn_name, allocator);
-        }
-        if (context.dump_path_trace_dir) |dir| {
-            engine_mod.dot.writePathTracesToFile(engine.getGraph(), context.io_context, dir, src.getFilePath(), cfg_handle.cfg.fn_name, allocator);
-        }
+        const cfg = run.cfg;
 
         // Examine CFG nodes for catch_expr with empty handlers
-        for (cfg_handle.cfg.nodes.items) |cfg_node| {
+        for (cfg.nodes.items) |cfg_node| {
             if (cfg_node.ir_node.tag == .catch_expr) {
-                if (hasEmptyHandler(cfg_handle.cfg, cfg_node.index)) {
+                if (hasEmptyHandler(cfg, cfg_node.index)) {
                     // Get source range from IR node
                     if (cfg_node.ir_node.source_range) |range| {
                         const diag = Diagnostic.init(

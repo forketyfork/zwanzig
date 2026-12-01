@@ -7,9 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Analysis with every rule enabled is up to three times faster on code with large functions: `optional-unwrap`, `divide-by-zero-engine`, `slice-bounds-engine`, `store-violations-engine`, `empty-catch-engine` and `swallowed-error` now share one analysis of each function instead of running six identical ones. The reports do not change. (#188, PR #194)
+
 ### Fixed
 
 - `unused-parameter` no longer reports a parameter that is used only in a destructuring declaration, such as `const a, const b = .{ n, n + 1 };`. Names declared by a destructuring declaration now also resolve in the other rules and checkers. (#186, PR #193)
+- `stack-escape-engine` no longer reports the address of a field or element reached through a local pointer whose type the file declares but the rule did not resolve. Examples are `const pc = try Connection.Plain.create(gpa); return &pc.connection;`, `@as(*T, @ptrCast(...))`, `catch` of a call, file-scope functions and fields of the file's own struct (`b.graph.arena.create(...)`). An element of a call result whose type is declared in another file, such as `&keys[i]` with `const keys = slice.items(.key);`, is no longer reported either. (#185, PR #187)
 - `unused-parameter` no longer reports a parameter that a function in a nested container captures, such as a comptime `T` or callback used by a method of a returned `struct`. A nested function that declares a parameter of the same name is still treated as using its own. (#189, PR #192)
 - `stack-escape-engine` no longer reports the address of a local `const` whose value is known at compile time, such as `const tmp = comptime encode(s); return &tmp;`, `const x = n + 1; return &x;` with a `comptime` parameter `n`, or a copy of a file-scope constant. The compiler stores such a constant in global data. A `const` that names a runtime value, such as a parameter, a `var` or a call, is still reported. (#182, PR #184)
 - `deinit-lifecycle` no longer reports `defer allocator.free(a)` together with `errdefer allocator.free(b)` as a duplicate cleanup: the two calls free different objects. The same call with the same arguments in both `defer` and `errdefer` is still reported. (#180, PR #183)
