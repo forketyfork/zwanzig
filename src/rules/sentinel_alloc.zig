@@ -291,7 +291,7 @@ pub const SentinelAllocRule = struct {
                                     return ti;
                                 }
                             }
-                            if (type_node_opt == null and isPlainInitChain(tags, datas, parent_map, call_node, @intFromEnum(init_node))) {
+                            if (type_node_opt == null and isPlainInitChain(tree, tags, datas, parent_map, call_node, @intFromEnum(init_node))) {
                                 const flow: LocalFlow = .{
                                     .tree = tree,
                                     .tags = tags,
@@ -385,13 +385,18 @@ pub const SentinelAllocRule = struct {
             "add",
         };
 
-        const retyping_builtins = [_][]const u8{
-            "@ptrCast",
-            "@constCast",
-            "@alignCast",
-            "@bitCast",
-            "@volatileCast",
-            "@addrSpaceCast",
+        /// Builtins that only read or fill the slice. Every other builtin may store or retype it.
+        const borrowing_builtins = [_][]const u8{
+            "@memcpy",
+            "@memset",
+            "@memmove",
+            "@TypeOf",
+            "@sizeOf",
+            "@alignOf",
+            "@intFromPtr",
+            "@min",
+            "@max",
+            "@field",
         };
 
         fn localLosesSentinel(self: LocalFlow, decl_node: u32, depth: u32) bool {
@@ -430,7 +435,17 @@ pub const SentinelAllocRule = struct {
         fn useLosesSentinel(self: LocalFlow, ident: u32, depth: u32) bool {
             var use = ident;
             var parent = self.parent_map[use];
-            while (parent != 0 and self.tags[parent] == .grouped_expression) {
+            var sentinel_dropped = false;
+            while (parent != 0) {
+                switch (self.tags[parent]) {
+                    .grouped_expression => {},
+                    .slice, .slice_open, .slice_sentinel => {
+                        const sliced = self.tree.fullSlice(@enumFromInt(parent)) orelse return true;
+                        if (@intFromEnum(sliced.ast.sliced) != use) return false;
+                        if (self.tags[parent] == .slice) sentinel_dropped = true;
+                    },
+                    else => break,
+                }
                 use = parent;
                 parent = self.parent_map[use];
             }
@@ -439,9 +454,6 @@ pub const SentinelAllocRule = struct {
             switch (self.tags[parent]) {
                 .field_access,
                 .array_access,
-                .slice,
-                .slice_open,
-                .slice_sentinel,
                 .equal_equal,
                 .bang_equal,
                 .address_of,
@@ -449,6 +461,7 @@ pub const SentinelAllocRule = struct {
                 .@"for",
                 .@"switch",
                 .switch_comma,
+                => return false,
                 .array_init,
                 .array_init_comma,
                 .array_init_one,
@@ -457,7 +470,7 @@ pub const SentinelAllocRule = struct {
                 .array_init_dot_comma,
                 .array_init_dot_two,
                 .array_init_dot_two_comma,
-                => return false,
+                => return self.arrayElementLosesSentinel(parent),
                 .@"return" => {
                     const fn_node = findAncestorFn(self.tags, self.parent_map, parent) orelse return true;
                     return !self.fnReturnKeepsSentinel(fn_node);
@@ -475,6 +488,7 @@ pub const SentinelAllocRule = struct {
                     if (full.ast.type_node.unwrap()) |type_node| {
                         return !self.typeNodeKeepsSentinel(@intFromEnum(type_node));
                     }
+                    if (sentinel_dropped) return true;
                     return self.localLosesSentinel(parent, depth + 1);
                 },
                 .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
@@ -485,10 +499,10 @@ pub const SentinelAllocRule = struct {
                         if (params.len < 2 or @intFromEnum(params[1]) != use) return true;
                         return !self.typeNodeKeepsSentinel(@intFromEnum(params[0]));
                     }
-                    for (retyping_builtins) |retyping| {
-                        if (std.mem.eql(u8, name, retyping)) return true;
+                    for (borrowing_builtins) |borrowing| {
+                        if (std.mem.eql(u8, name, borrowing)) return false;
                     }
-                    return false;
+                    return true;
                 },
                 .struct_init,
                 .struct_init_comma,
@@ -532,6 +546,29 @@ pub const SentinelAllocRule = struct {
                 else => null,
             };
             return (ti orelse return false).hasSentinel();
+        }
+
+        /// A typed array initialiser stores the element in its element type. An anonymous
+        /// `.{ ... }` has no type of its own and counts as borrowed only as a call argument.
+        fn arrayElementLosesSentinel(self: LocalFlow, init_node: u32) bool {
+            var buf: [2]Ast.Node.Index = undefined;
+            const full = self.tree.fullArrayInit(&buf, @enumFromInt(init_node)) orelse return true;
+            if (full.ast.type_expr.unwrap()) |type_expr| {
+                const array = self.tree.fullArrayType(type_expr) orelse return true;
+                return !self.typeNodeKeepsSentinel(@intFromEnum(array.ast.elem_type));
+            }
+
+            var node = init_node;
+            var parent = self.parent_map[node];
+            while (parent != 0 and (self.tags[parent] == .address_of or self.tags[parent] == .grouped_expression)) {
+                node = parent;
+                parent = self.parent_map[node];
+            }
+            if (parent == 0) return true;
+            return switch (self.tags[parent]) {
+                .call, .call_comma, .call_one, .call_one_comma => false,
+                else => true,
+            };
         }
 
         fn structFieldLosesSentinel(self: LocalFlow, init_node: u32, value_node: u32) bool {
@@ -596,7 +633,7 @@ pub const SentinelAllocRule = struct {
                     const type_idx: u32 = @intFromEnum(type_expr);
                     if (self.tags[type_idx] != .ptr_type_aligned and self.tags[type_idx] != .ptr_type) return false;
                     const ptr = self.tree.fullPtrType(@enumFromInt(type_idx)) orelse return false;
-                    if (ptr.size == .slice and ptr.const_token == null) return true;
+                    if (ptr.size == .slice and ptr.const_token == null and ptr.ast.sentinel == .none) return true;
                 }
             }
             return false;
@@ -613,6 +650,7 @@ pub const SentinelAllocRule = struct {
     /// True when `call_node` reaches `init_node` only through `try`, parentheses and the
     /// operand side of `catch`, so the declared local has exactly the call's own type.
     fn isPlainInitChain(
+        tree: *const Ast,
         tags: []const Ast.Node.Tag,
         datas: []const Ast.Node.Data,
         parent_map: []const u32,
@@ -625,12 +663,35 @@ pub const SentinelAllocRule = struct {
             if (parent == 0) return false;
             switch (tags[parent]) {
                 .grouped_expression, .@"try" => {},
-                .@"catch" => if (@intFromEnum(datas[parent].node_and_node[0]) != node) return false,
+                .@"catch" => {
+                    const pair = datas[parent].node_and_node;
+                    if (@intFromEnum(pair[0]) != node) return false;
+                    if (!neverCompletes(tree, tags, @intFromEnum(pair[1]))) return false;
+                },
                 else => return false,
             }
             node = parent;
         }
         return true;
+    }
+
+    /// True for a `catch` fallback that cannot produce a value: `return`, `unreachable`,
+    /// `@panic`, `break`, `continue`, or a block that ends in one of them. A fallback that yields a
+    /// value can merge a non-sentinel type into the local.
+    fn neverCompletes(tree: *const Ast, tags: []const Ast.Node.Tag, node: u32) bool {
+        switch (tags[node]) {
+            .@"return", .unreachable_literal, .@"break", .@"continue" => return true,
+            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                const name = type_exprs.builtinCallName(tree, node) orelse return false;
+                return std.mem.eql(u8, name, "@panic") or std.mem.eql(u8, name, "@trap");
+            },
+            .block, .block_semicolon, .block_two, .block_two_semicolon => {
+                var stmts: [ast_walk.max_block_statements]u32 = undefined;
+                const count = ast_walk.getBlockStatements(tree, node, &stmts) orelse return false;
+                return count > 0 and neverCompletes(tree, tags, stmts[count - 1]);
+            },
+            else => return false,
+        }
     }
 
     fn isAssignTag(tag: Ast.Node.Tag) bool {

@@ -29,3 +29,26 @@ pub fn show(allocator: std.mem.Allocator) !void {
     const same = std.mem.eql(u8, msg, "hi");
     _ = same;
 }
+
+fn takesAligned(path: [:0]align(1) u8) void {
+    _ = path;
+}
+
+pub fn aligned(allocator: std.mem.Allocator) !void {
+    const path_z = try allocator.dupeZ(u8, "p");
+    defer allocator.free(path_z);
+    takesAligned(path_z);
+}
+
+pub fn handledCatch(allocator: std.mem.Allocator) !usize {
+    const a = allocator.dupeZ(u8, "a") catch return 0;
+    defer allocator.free(a);
+    const b = allocator.dupeZ(u8, "b") catch |err| {
+        std.log.err("{}", .{err});
+        return err;
+    };
+    defer allocator.free(b);
+    const c = allocator.dupeZ(u8, "c") catch unreachable;
+    defer allocator.free(c);
+    return a.len + b.len + c[1..].len;
+}
