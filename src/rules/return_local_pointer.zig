@@ -478,7 +478,7 @@ pub const ReturnLocalPointerRule = struct {
         // Pattern 6: return func(&local)
         if (call_utils.isCallNode(tag)) {
             // `allocator.dupe(u8, &buf)` copies into new memory, which outlives the local.
-            if (isAllocatorResultCall(tree, tags, datas, main_tokens, fn_node, ret_expr)) return false;
+            if (isAllocatorResultCall(tree, tags, datas, main_tokens, fn_node, ret_expr, local_inits)) return false;
             return checkCallTakesAddressOfLocal(tree, tags, datas, main_tokens, ret_expr, local_name);
         }
 
@@ -495,9 +495,10 @@ pub const ReturnLocalPointerRule = struct {
         return false;
     }
 
-    /// A call of an allocating method on an allocator: one named like `allocator` or
-    /// `std.heap.page_allocator`, the result of `x.allocator()`, or a parameter declared as
-    /// `Allocator` or `std.mem.Allocator`.
+    /// A call of an allocating method on an allocator that the function did not create: one
+    /// named like `allocator` or `std.heap.page_allocator`, the result of `x.allocator()`, or a
+    /// parameter of type `std.mem.Allocator`. A local allocator may hand out memory of a local
+    /// buffer, as a `FixedBufferAllocator` over one does, so it does not count.
     fn isAllocatorResultCall(
         tree: *const Ast,
         tags: []const Ast.Node.Tag,
@@ -505,19 +506,71 @@ pub const ReturnLocalPointerRule = struct {
         main_tokens: []const Ast.TokenIndex,
         fn_node: u32,
         call_node: u32,
+        local_inits: []const LocalValueInfo,
     ) bool {
         var buf: [1]Ast.Node.Index = undefined;
         const full = tree.fullCall(&buf, @enumFromInt(call_node)) orelse return false;
         const callee = @intFromEnum(full.ast.fn_expr);
         if (tags[callee] != .field_access) return false;
         const base, const method_token = datas[callee].node_and_token;
-        if (!allocator_utils.isAllocatingMethod(tree.tokenSlice(method_token))) return false;
+        const method = tree.tokenSlice(method_token);
+        if (!allocator_utils.isAllocatingMethod(method)) return false;
+        if (copiesPointers(tree, tags, main_tokens, method, full.ast.params)) return false;
+
         const base_node = @intFromEnum(base);
+        const root = storageRoot(tags, datas, base_node) orelse return false;
+        if (resolveLocalInit(local_inits, tree.tokenSlice(main_tokens[root])) != null) return false;
+
         if (allocator_utils.isAllocatorExpr(tree, null, base_node)) return true;
         if (isAllocatorMethodResult(tree, tags, datas, base_node)) return true;
         if (tags[base_node] != .identifier) return false;
         const type_node = paramType(tree, fn_node, tree.tokenSlice(main_tokens[base_node])) orelse return false;
-        return isAllocatorTypeName(tree, tags, datas, main_tokens, type_node);
+        return isStdAllocatorType(tree, tags, datas, main_tokens, type_node, 8);
+    }
+
+    /// `dupe` copies the elements, not what they point to: `gpa.dupe([]u8, &.{&buf})` still holds
+    /// a pointer to `buf`. Only a copy of plain values, such as `u8`, is independent of the local.
+    fn copiesPointers(
+        tree: *const Ast,
+        tags: []const Ast.Node.Tag,
+        main_tokens: []const Ast.TokenIndex,
+        method: []const u8,
+        params: []const Ast.Node.Index,
+    ) bool {
+        const dupes = [_][]const u8{ "dupe", "dupeZ", "dupeSentinel" };
+        for (dupes) |dupe| {
+            if (!std.mem.eql(u8, method, dupe)) continue;
+            if (params.len == 0) return true;
+            const elem_type = @intFromEnum(params[0]);
+            if (tags[elem_type] != .identifier) return true;
+            return !isPlainValueTypeName(tree.tokenSlice(main_tokens[elem_type]));
+        }
+        return false;
+    }
+
+    fn isPlainValueTypeName(name: []const u8) bool {
+        const names = [_][]const u8{ "bool", "usize", "isize", "c_char", "f16", "f32", "f64", "f80", "f128" };
+        for (names) |plain| {
+            if (std.mem.eql(u8, name, plain)) return true;
+        }
+        if (name.len < 2 or (name[0] != 'u' and name[0] != 'i')) return false;
+        for (name[1..]) |c| {
+            if (!std.ascii.isDigit(c)) return false;
+        }
+        return true;
+    }
+
+    /// The identifier at the root of `a`, `a.b.c` or `a.b()`.
+    fn storageRoot(tags: []const Ast.Node.Tag, datas: []const Ast.Node.Data, node: u32) ?u32 {
+        var current = node;
+        while (true) {
+            switch (tags[current]) {
+                .identifier => return current,
+                .field_access => current = @intFromEnum(datas[current].node_and_token[0]),
+                .call_one, .call_one_comma => current = @intFromEnum(datas[current].node_and_opt_node[0]),
+                else => return null,
+            }
+        }
     }
 
     fn isAllocatorMethodResult(tree: *const Ast, tags: []const Ast.Node.Tag, datas: []const Ast.Node.Data, node: u32) bool {
@@ -542,20 +595,91 @@ pub const ReturnLocalPointerRule = struct {
         return null;
     }
 
-    /// `Allocator`, or a field access that ends in `.Allocator`, such as `std.mem.Allocator`.
-    fn isAllocatorTypeName(
+    /// `std.mem.Allocator`, also through file-scope aliases such as `const mem = std.mem;` and
+    /// `const Allocator = mem.Allocator;`. A user-defined type named `Allocator` does not count.
+    fn isStdAllocatorType(
         tree: *const Ast,
         tags: []const Ast.Node.Tag,
         datas: []const Ast.Node.Data,
         main_tokens: []const Ast.TokenIndex,
         type_node: u32,
+        depth: u32,
     ) bool {
-        const name_token = switch (tags[type_node]) {
-            .identifier => main_tokens[type_node],
-            .field_access => datas[type_node].node_and_token[1],
+        if (depth == 0) return false;
+        switch (tags[type_node]) {
+            .identifier => {
+                const init_node = rootDeclInit(tree, tree.tokenSlice(main_tokens[type_node])) orelse return false;
+                return isStdAllocatorType(tree, tags, datas, main_tokens, init_node, depth - 1);
+            },
+            .field_access => {
+                const base, const field_token = datas[type_node].node_and_token;
+                if (!std.mem.eql(u8, tree.tokenSlice(field_token), "Allocator")) return false;
+                return isStdMember(tree, tags, datas, main_tokens, @intFromEnum(base), "mem", depth - 1);
+            },
             else => return false,
-        };
-        return std.mem.eql(u8, tree.tokenSlice(name_token), "Allocator");
+        }
+    }
+
+    /// `std.<name>`, where `std` is `@import("std")` (or `@import("std.zig")` inside the standard
+    /// library), also through file-scope aliases.
+    fn isStdMember(
+        tree: *const Ast,
+        tags: []const Ast.Node.Tag,
+        datas: []const Ast.Node.Data,
+        main_tokens: []const Ast.TokenIndex,
+        node: u32,
+        name: []const u8,
+        depth: u32,
+    ) bool {
+        if (depth == 0) return false;
+        switch (tags[node]) {
+            .identifier => {
+                const init_node = rootDeclInit(tree, tree.tokenSlice(main_tokens[node])) orelse return false;
+                return isStdMember(tree, tags, datas, main_tokens, init_node, name, depth - 1);
+            },
+            .field_access => {
+                const base, const field_token = datas[node].node_and_token;
+                if (!std.mem.eql(u8, tree.tokenSlice(field_token), name)) return false;
+                return isStdImport(tree, tags, datas, main_tokens, @intFromEnum(base), depth - 1);
+            },
+            else => return false,
+        }
+    }
+
+    fn isStdImport(
+        tree: *const Ast,
+        tags: []const Ast.Node.Tag,
+        datas: []const Ast.Node.Data,
+        main_tokens: []const Ast.TokenIndex,
+        node: u32,
+        depth: u32,
+    ) bool {
+        if (depth == 0) return false;
+        switch (tags[node]) {
+            .identifier => {
+                const init_node = rootDeclInit(tree, tree.tokenSlice(main_tokens[node])) orelse return false;
+                return isStdImport(tree, tags, datas, main_tokens, init_node, depth - 1);
+            },
+            .builtin_call_two, .builtin_call_two_comma => {
+                if (!std.mem.eql(u8, tree.tokenSlice(main_tokens[node]), "@import")) return false;
+                const arg = datas[node].opt_node_and_opt_node[0].unwrap() orelse return false;
+                if (tags[@intFromEnum(arg)] != .string_literal) return false;
+                const path = tree.tokenSlice(main_tokens[@intFromEnum(arg)]);
+                return std.mem.eql(u8, path, "\"std\"") or std.mem.eql(u8, path, "\"std.zig\"");
+            },
+            else => return false,
+        }
+    }
+
+    /// The initializer of the file-scope `const` named `name`.
+    fn rootDeclInit(tree: *const Ast, name: []const u8) ?u32 {
+        for (tree.rootDecls()) |decl| {
+            const full = tree.fullVarDecl(decl) orelse continue;
+            if (tree.tokenTag(full.ast.mut_token) != .keyword_const) continue;
+            if (!std.mem.eql(u8, tree.tokenSlice(full.ast.mut_token + 1), name)) continue;
+            return @intFromEnum(full.ast.init_node.unwrap() orelse return null);
+        }
+        return null;
     }
 
     fn isIdentifierLocal(

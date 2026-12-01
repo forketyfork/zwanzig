@@ -33,6 +33,29 @@ fn createOfParamNotAllocator(gpa: *Pool) []u8 {
     return gpa.create(fill(&buf));
 }
 
+fn dupeOfPointerElements(gpa: std.mem.Allocator) ![][]u8 {
+    var buf: [8]u8 = undefined;
+    return gpa.dupe([]u8, &[_][]u8{&buf});
+}
+
+fn dupeFromLocalBufferAllocator() ![]u8 {
+    var backing: [64]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&backing);
+    var buf: [8]u8 = undefined;
+    return fba.allocator().dupe(u8, fill(&buf));
+}
+
+fn dupeFromLocalAllocatorAlias() ![]u8 {
+    var backing: [64]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&backing);
+    const allocator = fba.allocator();
+    var buf: [8]u8 = undefined;
+    return allocator.dupe(u8, fill(&buf));
+}
+
 // EXPECT: line=23 rule=return-local-ptr severity=warning
 // EXPECT: line=28 rule=return-local-ptr severity=warning
 // EXPECT: line=33 rule=return-local-ptr severity=warning
+// EXPECT: line=38 rule=return-local-ptr severity=warning
+// EXPECT: line=45 rule=return-local-ptr severity=warning
+// EXPECT: line=53 rule=return-local-ptr severity=warning
