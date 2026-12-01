@@ -44,6 +44,47 @@ fn throughDefaultPointer() []const u8 {
     return r.target.view[0..];
 }
 
+var counter: u32 = 5;
+
+fn makeArr(n: u8) [3]u8 {
+    return .{ n, n, n };
+}
+
+fn copyOfGlobalVar() *const u32 {
+    const x = counter;
+    return &x;
+}
+
+fn runtimeCall() *const [3]u8 {
+    const x = makeArr(4);
+    return &x;
+}
+
+fn ifOnRuntimeFlag(flag: bool) *const u32 {
+    const x: u32 = if (flag) 1 else 2;
+    return &x;
+}
+
+fn labeledBlockReadingVar() *const u32 {
+    const x = blk: {
+        var y: u32 = 5;
+        y += 1;
+        break :blk y;
+    };
+    return &x;
+}
+
+fn chainFromRuntimeParameter(n: u32) *const u32 {
+    const a = n * 2;
+    const b = a + 1;
+    return &b;
+}
+
+fn comptimeMixedWithRuntime(comptime k: u32, n: u32) *const u32 {
+    const x = k + n;
+    return &x;
+}
+
 // EXPECT: line=5 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=10 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=15 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
@@ -51,3 +92,9 @@ fn throughDefaultPointer() []const u8 {
 // EXPECT: line=25 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=31 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=44 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=55 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=60 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=65 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=74 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=80 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=85 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value

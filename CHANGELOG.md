@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `stack-escape-engine` no longer reports the address of a local `const` whose value is known at compile time, such as `const tmp = comptime encode(s); return &tmp;`, `const x = n + 1; return &x;` with a `comptime` parameter `n`, or a copy of a file-scope constant. The compiler stores such a constant in global data. A `const` that names a runtime value, such as a parameter, a `var` or a call, is still reported. (#182)
+
 ## [0.17.0] - 2026-12-01
 
 ### Changed
