@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `deinit-lifecycle` no longer reports `defer allocator.free(a)` together with `errdefer allocator.free(b)` as a duplicate cleanup: the two calls free different objects. The same call with the same arguments in both `defer` and `errdefer` is still reported. (#180)
+
 ## [0.17.0] - 2026-12-01
 
 ### Changed

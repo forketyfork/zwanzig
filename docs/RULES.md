@@ -315,7 +315,7 @@ This rule complements `stack-escape-engine` by catching patterns where the escap
 
 Detects two lifecycle patterns that often produce double-cleanup bugs during error unwind:
 
-- **Warning:** the same cleanup call (for example, `x.deinit()`) is registered in both `defer` and `errdefer` within the same block.
+- **Warning:** the same cleanup call (for example, `x.deinit()`) is registered in both `defer` and `errdefer` within the same block. Calls are the same when receiver, method and arguments match: `defer allocator.free(a)` with `errdefer allocator.free(b)` releases two different objects and is not reported.
 - **Hint:** a cleanup call such as `x.deinit()` or `x.close()` is followed later in the same block by `x = try ...`, while a deferred cleanup for the same method is active. Any intervening statements are allowed, as long as the receiver is not assigned a new value first.
 
 The hint does not trigger when:

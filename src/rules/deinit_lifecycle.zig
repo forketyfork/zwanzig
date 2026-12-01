@@ -19,20 +19,31 @@ pub const DeinitLifecycleRule = struct {
     const DeferredCleanup = struct {
         receiver: []const u8,
         method: []const u8,
+        args: []const u8,
         has_defer: bool = false,
         has_errdefer: bool = false,
         defer_stmt: ?u32 = null,
         errdefer_stmt: ?u32 = null,
     };
 
+    /// `args` is the source text of the call arguments: `allocator.free(a)` and
+    /// `allocator.free(b)` release different objects through the same receiver.
     const MethodCall = struct {
         receiver: []const u8,
         method: []const u8,
+        args: []const u8,
+
+        fn isSameCleanup(self: MethodCall, receiver: []const u8, method: []const u8, args: []const u8) bool {
+            return std.mem.eql(u8, self.receiver, receiver) and
+                std.mem.eql(u8, self.method, method) and
+                std.mem.eql(u8, self.args, args);
+        }
     };
 
     const ActiveCleanup = struct {
         receiver: []const u8,
         method: []const u8,
+        args: []const u8,
     };
 
     const cleanup_methods = [_][]const u8{
@@ -132,13 +143,7 @@ pub const DeinitLifecycleRule = struct {
 
                 if (try self.extractDeferredMethodCall(stmt)) |call| {
                     if (!isCleanupMethod(call.method)) continue;
-                    try self.recordDeferredCleanup(
-                        &deferred_cleanups,
-                        call.receiver,
-                        call.method,
-                        stmt,
-                        is_defer,
-                    );
+                    try self.recordDeferredCleanup(&deferred_cleanups, call, stmt, is_defer);
                 }
             }
 
@@ -151,10 +156,11 @@ pub const DeinitLifecycleRule = struct {
                 switch (self.tags[stmt]) {
                     .@"defer", .@"errdefer" => {
                         if (try self.extractDeferredMethodCall(stmt)) |call| {
-                            if (isCleanupMethod(call.method) and !self.hasActiveCleanup(call.receiver, call.method)) {
+                            if (isCleanupMethod(call.method) and !self.hasActiveCleanup(call)) {
                                 try self.active_cleanup_receivers.append(self.allocator, .{
                                     .receiver = call.receiver,
                                     .method = call.method,
+                                    .args = call.args,
                                 });
                             }
                         }
@@ -163,7 +169,7 @@ pub const DeinitLifecycleRule = struct {
                 }
 
                 if (try self.extractDirectCleanupCall(stmt)) |call| {
-                    if (self.hasActiveCleanup(call.receiver, call.method) and
+                    if (self.hasActiveCleanup(call) and
                         (try self.findTryReinit(statements[idx + 1 ..], call.receiver)) != null)
                     {
                         try self.emitCleanupBeforeTryReinit(stmt, call.receiver, call.method);
@@ -249,7 +255,23 @@ pub const DeinitLifecycleRule = struct {
             return .{
                 .receiver = receiver,
                 .method = self.tree.tokenSlice(method_token),
+                .args = try self.argumentText(full_call.ast.params),
             };
+        }
+
+        fn argumentText(self: *const Scanner, params: []const Ast.Node.Index) RuleError![]const u8 {
+            var text: std.ArrayList(u8) = .empty;
+            errdefer text.deinit(self.receiver_allocator);
+
+            const token_starts = self.tree.tokens.items(.start);
+            for (params) |param| {
+                const first = self.tree.firstToken(param);
+                const last = self.tree.lastToken(param);
+                const end = token_starts[last] + self.tree.tokenSlice(last).len;
+                try text.appendSlice(self.receiver_allocator, self.tree.source[token_starts[first]..end]);
+                try text.append(self.receiver_allocator, 0);
+            }
+            return try text.toOwnedSlice(self.receiver_allocator);
         }
 
         fn canonicalReceiver(self: *const Scanner, receiver_node: u32) RuleError!?[]const u8 {
@@ -299,13 +321,12 @@ pub const DeinitLifecycleRule = struct {
         fn recordDeferredCleanup(
             self: *Scanner,
             cleanups: *std.ArrayList(DeferredCleanup),
-            receiver: []const u8,
-            method: []const u8,
+            call: MethodCall,
             stmt: u32,
             is_defer: bool,
         ) RuleError!void {
             for (cleanups.items) |*cleanup| {
-                if (std.mem.eql(u8, cleanup.receiver, receiver) and std.mem.eql(u8, cleanup.method, method)) {
+                if (call.isSameCleanup(cleanup.receiver, cleanup.method, cleanup.args)) {
                     if (is_defer) {
                         cleanup.has_defer = true;
                         if (cleanup.defer_stmt == null) cleanup.defer_stmt = stmt;
@@ -318,8 +339,9 @@ pub const DeinitLifecycleRule = struct {
             }
 
             var cleanup = DeferredCleanup{
-                .receiver = receiver,
-                .method = method,
+                .receiver = call.receiver,
+                .method = call.method,
+                .args = call.args,
             };
             if (is_defer) {
                 cleanup.has_defer = true;
@@ -339,9 +361,9 @@ pub const DeinitLifecycleRule = struct {
             }
         }
 
-        fn hasActiveCleanup(self: *const Scanner, receiver: []const u8, method: []const u8) bool {
+        fn hasActiveCleanup(self: *const Scanner, call: MethodCall) bool {
             for (self.active_cleanup_receivers.items) |active| {
-                if (std.mem.eql(u8, active.receiver, receiver) and std.mem.eql(u8, active.method, method)) return true;
+                if (call.isSameCleanup(active.receiver, active.method, active.args)) return true;
             }
             return false;
         }
