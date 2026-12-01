@@ -42,6 +42,19 @@ zwanzig --version
 
 Zwanzig embeds the Zig frontend used to build it, so frontend-specific syntax is interpreted according to that embedded version. Source builds support exactly Zig 0.15.2, Zig 0.16.0, and Zig 0.17.1. Release archive names include the selected frontend: use an archive containing `zig-0.15.2` for a Zig 0.15.2 project, `zig-0.16.0` for a Zig 0.16.0 project, and `zig-0.17.1` for a Zig 0.17.1 project. The selected frontend is also included in `--version`; when analyzing code that uses version-specific language features, use a Zwanzig binary built with the matching frontend.
 
+Zwanzig reports a mismatch itself. It reads `minimum_zig_version` from the `build.zig.zon` of the analyzed project (the one in the directory of an analyzed path or in a parent directory). When the minor version differs from the embedded frontend, it prints a warning to stderr that names both versions and the release archive to use. It also lists every file that the embedded parser cannot parse, with the first syntax error, because such a file is not analyzed:
+
+```text
+warning: ./build.zig.zon declares minimum_zig_version 0.17.1, but this zwanzig embeds the Zig 0.15.2 frontend.
+  Files written for another Zig release may not parse or may be analyzed wrongly.
+  Use the release archive built with Zig 0.17.1 (zwanzig-<version>-zig-0.17.1-<platform>): https://github.com/forketyfork/zwanzig/releases/latest
+No issues found in the files that parse.
+warning: 1 file(s) do not parse and were not analyzed:
+  src/broken.zig:1:11: expected expression, found ';'
+```
+
+The exit status is not changed by either message. Output in the `json` and `sarif` formats stays on stdout; the warnings go to stderr.
+
 ### Files and directories
 
 ```bash

@@ -2,11 +2,13 @@
 
 Extend the analysis engine to carry type metadata (including sentinel tri-state) through dataflow and summaries, and report sentinel-coercion frees via `store-violations-engine`. Typed IR is enabled automatically when any enabled checker declares `.optional` or `.required`. Parse failures become diagnostics and do not abort analysis of other files.
 
+> **Superseded in part.** `ZirBridge`, `Source.zirBridge()` and ZIR generation no longer exist: type information comes from the syntax tree (`DeclIndex`, `src/types/decl_index.zig`; see `docs/IMPLEMENTATION.md`). The steps below that describe ZIR or `ZirBridge` (Steps 3, 4 and 8, and the glossary entry for typed IR) are kept as history and must not be followed. A file with syntax errors is not turned into a diagnostic: the CLI lists it as not analyzed.
+
 This plan explicitly defines under-specified behaviors, splits larger steps into smaller, testable steps, and addresses known integration gaps (state equality/hashing, error-union success type usage, catch typing, deferred semantics, and summary return propagation).
 
 ## Glossary / Definitions
 
-- **Typed IR**: ZIR-derived type information surfaced through `TypeContext` (not full semantic analysis). Availability is per-file and may fail on parse/AstGen errors.
+- **Typed IR**: type information surfaced through `TypeContext` (not full semantic analysis). Availability is per-file and absent for a file with syntax errors. (Originally ZIR-derived; see the note at the top.)
 - **Sentinel state**: Tri-state representation of sentinel presence on slices/pointers: `.none`, `.present_unknown`, `.present_value`.
 - **Sentinel coercion**: Assigning a sentinel-terminated value into a non-sentinel type, losing sentinel metadata and making `free` size-mismatched.
 - **TypeInfo**: Compiler-derived type summary (kind, size, sentinel state, error-union success type).
@@ -62,6 +64,8 @@ Allow each checker to declare `.none`, `.optional`, or `.required` typed-IR usag
 
 ## Step 3: Remove analyzer-owned ZirBridge and add explicit required-ZIR APIs
 
+> Superseded: `ZirBridge` and the required-ZIR APIs are gone; see the note at the top.
+
 ### Status Quo
 - `Source.zirBridge()` lazily loads ZIR and swallows parse/AstGen failures.
 - `Analyzer` owns `zir_bridge` and `use_typed_ir`.
@@ -85,6 +89,8 @@ Make typed IR availability explicit and remove duplicated ZIR ownership. Require
 - `just test` passes.
 
 ## Step 4: Remove typed-IR fallback in CfgBuilder
+
+> Superseded: `Source.zirBridge()` is gone; see the note at the top.
 
 ### Status Quo
 - `CfgBuilder.annotateWithType` falls back to `Source.zirBridge()` even when `type_context` is null.
@@ -170,6 +176,8 @@ Use the new `error_union.success` field instead of relying on `type_str` in erro
 - `just test` passes.
 
 ## Step 8: Populate new TypeInfo fields in ZirBridge
+
+> Superseded: `ZirBridge` and `zir_bridge.zig` are gone; see the note at the top.
 
 ### Status Quo
 - ZIR extraction only preserves sentinel value when a literal is found.

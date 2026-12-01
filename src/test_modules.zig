@@ -43,6 +43,7 @@ test {
     _ = @import("formatters/console.zig");
     _ = @import("formatters/sarif.zig");
     _ = @import("ir.zig");
+    _ = @import("parse_failure.zig");
     _ = @import("project_unused_decl.zig");
     _ = @import("rules/identifier_style.zig");
     _ = @import("rules/return_local_pointer.zig");
@@ -53,4 +54,5 @@ test {
     _ = @import("type_context.zig");
     _ = @import("types/type_info.zig");
     _ = @import("types/decl_index.zig");
+    _ = @import("zig_version_check.zig");
 }

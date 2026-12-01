@@ -230,6 +230,13 @@ Zwanzig uses Zig's standard library parser (`std.zig.Ast.parse`). Parsing happen
 
 This avoids parsing if no rule needs the AST and avoids redundant parsing when multiple rules need it.
 
+### Parse failures and frontend mismatch
+
+The embedded parser accepts the syntax of one Zig release, so a project written for another release can fail to parse or be analyzed with the wrong assumptions. Two explicit signals make this visible; both go to stderr, so `json` and `sarif` output on stdout stay machine-readable:
+
+- **Files that do not parse.** `Analyzer.analyzeFileResultWithScratchAllocator` always parses the file (the type information needs the tree anyway) and records the first syntax error as a `ParseFailure` (`src/parse_failure.zig`) in the `AnalysisResult`. `Analyzer.mergeResult` collects them, and the CLI prints the list after the results with `file:line:column` and the parser's message, cut after 20 files with a count of the rest. The text format then prints `No issues found in the files that parse.` instead of `No issues found.` The exit status is unchanged: it is 1 only when there are diagnostics. Rules that need the syntax tree skip such a file, as before.
+- **Frontend mismatch.** `src/zig_version_check.zig` reads `.minimum_zig_version` from the `build.zig.zon` in the directory of each analyzed path or in the nearest parent directory (up to 16 levels), before the analysis starts. When the minor version differs from the embedded frontend, one warning per distinct version names both versions and the release archive built with the matching frontend. The field is found by a line scan because the std ZON parser has a different API in each supported Zig release.
+
 ## Parallel analysis
 
 File-level analysis runs in parallel by default. The `--threads` flag controls thread pool size. Each worker uses a per-task arena allocator to reduce contention, and diagnostics are merged and sorted for deterministic output.
@@ -886,7 +893,7 @@ Zwanzig reads type information from the syntax tree. It does not run the compile
 
 A name that is not a primitive type is kept as text in `TypeInfo.type_str` and is not resolved. A type that is declared in another file, inferred from a call, or computed at compile time is unknown (`TypeKind.unknown`) unless a checker resolves it itself.
 
-Type information is available for every file that parses. A file that parses but does not compile (an unused local, a duplicate declaration, a builtin that only another Zig release knows) is analyzed with the same syntax-tree types as a file that compiles, and gets no special failure. A file that does not parse has no type information and produces no diagnostics; reporting it is tracked in [#206](https://github.com/forketyfork/zwanzig/issues/206).
+Type information is available for every file that parses. A file that parses but does not compile (an unused local, a duplicate declaration, a builtin that only another Zig release knows) is analyzed with the same syntax-tree types as a file that compiles, and gets no special failure. A file that does not parse has no type information and produces no diagnostics; the CLI lists it as not analyzed (see "Parse failures and frontend mismatch" below).
 
 The code is in `src/types/` (facade: `src/types.zig`): `DeclIndex` in `decl_index.zig`, the declaration model in `decls.zig`, and the shared type definitions in `type_info.zig`.
 

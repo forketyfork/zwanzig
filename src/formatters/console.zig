@@ -6,6 +6,8 @@ pub const ConsoleFormatter = struct {
     allocator: std.mem.Allocator,
     io_context: *compat.Context,
     file_cache: std.StringHashMap([]const u8),
+    /// Files that were not analyzed. A clean run must not claim that they have no issues.
+    unanalyzed_file_count: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, io_context: *compat.Context) ConsoleFormatter {
         return .{
@@ -27,7 +29,10 @@ pub const ConsoleFormatter = struct {
         defer self.deinit();
 
         if (diagnostics.len == 0) {
-            try writer.writeAll("No issues found.\n");
+            try writer.writeAll(if (self.unanalyzed_file_count == 0)
+                "No issues found.\n"
+            else
+                "No issues found in the files that parse.\n");
             return;
         }
 

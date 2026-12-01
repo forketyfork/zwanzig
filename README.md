@@ -36,6 +36,8 @@ On Windows, run `.\zwanzig.exe src\` instead.
 
 Zwanzig embeds the Zig frontend used to build it. Source builds support Zig 0.15.2, Zig 0.16.0, and Zig 0.17.1, and select the matching compatibility layer automatically. Release archive names include the embedded frontend version, so choose the `zig-0.15.2` archive for a Zig 0.15.2 project, the `zig-0.16.0` archive for a Zig 0.16.0 project, and the `zig-0.17.1` archive for a Zig 0.17.1 project. Run `zwanzig --version` to verify which frontend a binary contains.
 
+Zwanzig warns when the `minimum_zig_version` of the analyzed project has another minor version than the embedded frontend, and it lists the files that the embedded parser cannot parse. See [docs/USAGE.md](docs/USAGE.md#zig-frontend-compatibility).
+
 To build from source with the 0.16.0 frontend, use the default shell:
 
 ```bash

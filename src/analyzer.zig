@@ -24,6 +24,11 @@ const log = std.log.scoped(.analyzer);
 const diagnostic_mod = @import("diagnostic.zig");
 const suppression = @import("suppression.zig");
 const project_unused_decl = @import("project_unused_decl.zig");
+const ParseFailure = @import("parse_failure.zig").ParseFailure;
+
+/// A project written for another Zig release can have hundreds of files that do not parse;
+/// the first ones show the cause.
+const max_listed_unparsed_files = 20;
 
 pub const Analyzer = struct {
     allocator: std.mem.Allocator,
@@ -44,6 +49,8 @@ pub const Analyzer = struct {
     dump_annotated_cfg_dir: ?[]const u8 = null,
     dump_path_trace_dir: ?[]const u8 = null,
     io_context: ?*compat.Context = null,
+    /// Files that do not parse, in the order of analysis until `sortUnparsedFiles` runs.
+    unparsed_files: std.ArrayList(ParseFailure) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) Analyzer {
         return Analyzer{
@@ -74,6 +81,8 @@ pub const Analyzer = struct {
             diag.deinit(self.allocator);
         }
         self.diagnostics.deinit(self.allocator);
+        for (self.unparsed_files.items) |*failure| failure.deinit(self.allocator);
+        self.unparsed_files.deinit(self.allocator);
         if (self.build_metadata) |*meta| {
             var meta_mut = meta.*;
             meta_mut.deinit(self.allocator);
@@ -247,12 +256,17 @@ pub const Analyzer = struct {
         // we haven't moved any diagnostics yet, so errdefer in analyzeFile
         // can safely free result's diagnostics.
         try self.diagnostics.ensureUnusedCapacity(self.allocator, result.diagnostics.items.len);
+        if (result.parse_failure != null) try self.unparsed_files.ensureUnusedCapacity(self.allocator, 1);
         for (result.diagnostics.items) |diag| {
             self.diagnostics.appendAssumeCapacity(diag);
         }
         // Only free the backing array, not the diagnostics (now owned by self)
         result.diagnostics.deinit(self.allocator);
         result.diagnostics = .empty;
+        if (result.parse_failure) |failure| {
+            self.unparsed_files.appendAssumeCapacity(failure);
+            result.parse_failure = null;
+        }
     }
 
     /// Analyze a single file and return an isolated AnalysisResult.
@@ -335,6 +349,13 @@ pub const Analyzer = struct {
         // Initialize result early so we can use its stats field
         var result = AnalysisResult.init();
         errdefer result.deinit(self.allocator);
+
+        if (try ParseFailure.fromTree(scratch_allocator, file_path, try source.ast())) |scratch_failure| {
+            var failure = scratch_failure;
+            defer failure.deinit(scratch_allocator);
+            log.debug("analyzeResult: {s} does not parse: {s}", .{ file_path, failure.message });
+            result.parse_failure = try failure.clone(self.allocator);
+        }
 
         // Use a temporary list for diagnostics created with scratch allocator
         var scratch_diagnostics: std.ArrayList(Diagnostic) = .empty;
@@ -481,6 +502,7 @@ pub const Analyzer = struct {
             .json => try self.printJsonResults(writer),
             .text => {
                 var formatter = ConsoleFormatter.init(self.allocator, self.getIoContext());
+                formatter.unanalyzed_file_count = self.unparsed_files.items.len;
                 try formatter.write(writer, self.diagnostics.items);
             },
             .sarif => {
@@ -518,6 +540,24 @@ pub const Analyzer = struct {
 
         try writer.writeAll(alloc_writer.written());
         try writer.writeByte('\n');
+    }
+
+    /// Lists the files that do not parse and were therefore not analyzed. Writes nothing when
+    /// every file parses.
+    pub fn writeUnparsedFiles(self: *Analyzer, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.unparsed_files.items.len == 0) return;
+        std.mem.sort(ParseFailure, self.unparsed_files.items, {}, ParseFailure.lessThan);
+        try writer.print(
+            "warning: {d} file(s) do not parse and were not analyzed:\n",
+            .{self.unparsed_files.items.len},
+        );
+        const listed = @min(self.unparsed_files.items.len, max_listed_unparsed_files);
+        for (self.unparsed_files.items[0..listed]) |failure| {
+            try writer.print("  {s}:{d}:{d}: {s}\n", .{ failure.file_path, failure.line, failure.column, failure.message });
+        }
+        if (listed < self.unparsed_files.items.len) {
+            try writer.print("  ... and {d} more\n", .{self.unparsed_files.items.len - listed});
+        }
     }
 
     pub fn hasDiagnostics(self: *Analyzer) bool {
@@ -774,4 +814,124 @@ test "Analyzer cache hit still produces diagnostics" {
         try analyzer2.analyzeFile(test_file_path);
         try testing.expectEqual(first_run_diag_count, analyzer2.diagnostics.items.len);
     }
+}
+
+const ParseFailureProject = struct {
+    io_context: compat.Context,
+    dir: compat.TestDir,
+    analyzer: Analyzer,
+
+    fn init(allocator: std.mem.Allocator) !ParseFailureProject {
+        var project: ParseFailureProject = .{
+            .io_context = try compat.Context.init(allocator, 1),
+            .dir = compat.TestDir.init(),
+            .analyzer = undefined,
+        };
+        project.analyzer = Analyzer.init(allocator);
+        return project;
+    }
+
+    fn deinit(self: *ParseFailureProject) void {
+        self.analyzer.deinit();
+        self.dir.cleanup();
+        self.io_context.deinit();
+    }
+
+    fn analyze(self: *ParseFailureProject, name: []const u8, content: []const u8) !void {
+        try self.dir.writeFile(name, content);
+        const path = try std.fs.path.join(self.analyzer.allocator, &.{ self.dir.path(), name });
+        defer self.analyzer.allocator.free(path);
+        self.analyzer.setIoContext(&self.io_context);
+        try self.analyzer.analyzeFile(path);
+    }
+};
+
+test "a file that does not parse is listed as not analyzed" {
+    const allocator = std.testing.allocator;
+    var project = try ParseFailureProject.init(allocator);
+    defer project.deinit();
+
+    try project.analyze("ok.zig", "pub fn ok() void {}\n");
+    try project.analyze("broken.zig", "const x = ;\n");
+
+    try std.testing.expectEqual(@as(usize, 1), project.analyzer.unparsed_files.items.len);
+    const failure = project.analyzer.unparsed_files.items[0];
+    try std.testing.expect(std.mem.endsWith(u8, failure.file_path, "broken.zig"));
+    try std.testing.expectEqual(@as(usize, 1), failure.line);
+    try std.testing.expectEqual(@as(usize, 11), failure.column);
+
+    var buffer: [1024]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try project.analyzer.writeUnparsedFiles(&writer);
+    const text = writer.buffered();
+    try std.testing.expect(std.mem.startsWith(u8, text, "warning: 1 file(s) do not parse and were not analyzed:\n"));
+    try std.testing.expect(std.mem.indexOf(u8, text, "broken.zig:1:11: expected expression") != null);
+}
+
+test "a project whose files all parse lists nothing" {
+    const allocator = std.testing.allocator;
+    var project = try ParseFailureProject.init(allocator);
+    defer project.deinit();
+
+    try project.analyze("ok.zig", "pub fn ok() void {}\n");
+
+    var buffer: [64]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try project.analyzer.writeUnparsedFiles(&writer);
+    try std.testing.expectEqualStrings("", writer.buffered());
+}
+
+test "unparsed files are listed in path order" {
+    const allocator = std.testing.allocator;
+    var project = try ParseFailureProject.init(allocator);
+    defer project.deinit();
+
+    try project.analyze("b.zig", "const x = ;\n");
+    try project.analyze("a.zig", "const y = ;\n");
+
+    var buffer: [1024]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try project.analyzer.writeUnparsedFiles(&writer);
+    const text = writer.buffered();
+    const a = std.mem.indexOf(u8, text, "a.zig:") orelse return error.TestUnexpectedResult;
+    const b = std.mem.indexOf(u8, text, "b.zig:") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(a < b);
+}
+
+test "text output does not claim that unparsed files have no issues" {
+    const allocator = std.testing.allocator;
+    var buffer: [128]u8 = undefined;
+
+    var clean_writer: std.Io.Writer = .fixed(&buffer);
+    var clean = ConsoleFormatter.init(allocator, compat.defaultContext());
+    try clean.write(&clean_writer, &.{});
+    try std.testing.expectEqualStrings("No issues found.\n", clean_writer.buffered());
+
+    var partial_writer: std.Io.Writer = .fixed(&buffer);
+    var partial = ConsoleFormatter.init(allocator, compat.defaultContext());
+    partial.unanalyzed_file_count = 1;
+    try partial.write(&partial_writer, &.{});
+    try std.testing.expectEqualStrings("No issues found in the files that parse.\n", partial_writer.buffered());
+}
+
+test "a long list of unparsed files is cut" {
+    const allocator = std.testing.allocator;
+    var project = try ParseFailureProject.init(allocator);
+    defer project.deinit();
+
+    const count = max_listed_unparsed_files + 3;
+    for (0..count) |i| {
+        var name_buffer: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buffer, "broken{d:0>2}.zig", .{i});
+        try project.analyze(name, "const x = ;\n");
+    }
+
+    var buffer: [8192]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try project.analyzer.writeUnparsedFiles(&writer);
+    const text = writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, text, "warning: 23 file(s) do not parse") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "broken19.zig:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "broken20.zig:") == null);
+    try std.testing.expect(std.mem.endsWith(u8, text, "  ... and 3 more\n"));
 }
