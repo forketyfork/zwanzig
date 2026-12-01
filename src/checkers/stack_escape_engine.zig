@@ -3385,16 +3385,7 @@ pub const StackEscapeEngineChecker = struct {
     fn isAllocatorMethodCall(ctx: *AnalysisContext, call_info: CallInfo) bool {
         const base_node = call_info.base_node orelse return false;
         if (!isAllocator(ctx, base_node)) return false;
-
-        return std.mem.eql(u8, call_info.method_name, "alloc") or
-            std.mem.eql(u8, call_info.method_name, "allocWithOptions") or
-            std.mem.eql(u8, call_info.method_name, "allocAdvanced") or
-            std.mem.eql(u8, call_info.method_name, "allocSentinel") or
-            std.mem.eql(u8, call_info.method_name, "allocSentinelAdvanced") or
-            std.mem.eql(u8, call_info.method_name, "create") or
-            std.mem.eql(u8, call_info.method_name, "dupe") or
-            std.mem.eql(u8, call_info.method_name, "dupeZ") or
-            std.mem.eql(u8, call_info.method_name, "dupeSentinel");
+        return allocator_utils.isAllocatingMethod(call_info.method_name);
     }
 
     fn isAllocPrintCall(ctx: *AnalysisContext, call_info: CallInfo) bool {

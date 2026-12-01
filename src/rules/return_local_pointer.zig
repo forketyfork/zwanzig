@@ -4,6 +4,7 @@ const Source = @import("../source.zig").Source;
 const Diagnostic = @import("../diagnostic.zig").Diagnostic;
 const RuleError = @import("../rule.zig").RuleError;
 const ast_walk = @import("../ast_walk.zig");
+const allocator_utils = @import("../analysis/allocator_utils.zig");
 const call_utils = @import("../analysis/call_utils.zig");
 
 const Ast = std.zig.Ast;
@@ -129,6 +130,7 @@ pub const ReturnLocalPointerRule = struct {
                     tags,
                     datas,
                     main_tokens,
+                    fn_node,
                     ret_expr_idx,
                     local_info.name,
                     local_inits.items,
@@ -411,6 +413,7 @@ pub const ReturnLocalPointerRule = struct {
         tags: []const Ast.Node.Tag,
         datas: []const Ast.Node.Data,
         main_tokens: []const Ast.TokenIndex,
+        fn_node: u32,
         ret_expr: u32,
         local_name: []const u8,
         local_inits: []const LocalValueInfo,
@@ -435,6 +438,7 @@ pub const ReturnLocalPointerRule = struct {
                     tags,
                     datas,
                     main_tokens,
+                    fn_node,
                     init_node,
                     local_name,
                     local_inits,
@@ -461,32 +465,97 @@ pub const ReturnLocalPointerRule = struct {
         if (tag == .slice or tag == .slice_open or tag == .slice_sentinel) {
             const slice = tree.fullSlice(@enumFromInt(ret_expr)) orelse return false;
             const sliced = @intFromEnum(slice.ast.sliced);
-            return checkReturnDerivedFromLocal(tree, tags, datas, main_tokens, sliced, local_name, local_inits, depth + 1);
+            return checkReturnDerivedFromLocal(tree, tags, datas, main_tokens, fn_node, sliced, local_name, local_inits, depth + 1);
         }
 
         // Pattern 4: return func(&local).field
         // Pattern 5: return func(&local).field.subfield (chain of field accesses)
         if (tag == .field_access) {
             const base = @intFromEnum(datas[ret_expr].node_and_token[0]);
-            return checkReturnDerivedFromLocal(tree, tags, datas, main_tokens, base, local_name, local_inits, depth + 1);
+            return checkReturnDerivedFromLocal(tree, tags, datas, main_tokens, fn_node, base, local_name, local_inits, depth + 1);
         }
 
         // Pattern 6: return func(&local)
         if (call_utils.isCallNode(tag)) {
+            // `allocator.dupe(u8, &buf)` copies into new memory, which outlives the local.
+            if (isAllocatorResultCall(tree, tags, datas, main_tokens, fn_node, ret_expr)) return false;
             return checkCallTakesAddressOfLocal(tree, tags, datas, main_tokens, ret_expr, local_name);
         }
 
         // Pattern 7: return switch (...) { ... => func(&local).field, ... }
         if (tag == .@"switch" or tag == .switch_comma) {
-            return checkSwitchReturnsLocalPointer(tree, tags, datas, main_tokens, ret_expr, local_name, local_inits, depth + 1);
+            return checkSwitchReturnsLocalPointer(tree, tags, datas, main_tokens, fn_node, ret_expr, local_name, local_inits, depth + 1);
         }
 
         // Pattern 8: return if (...) expr else expr
         if (tag == .@"if" or tag == .if_simple) {
-            return checkIfReturnsLocalPointer(tree, tags, datas, main_tokens, ret_expr, local_name, local_inits, depth + 1);
+            return checkIfReturnsLocalPointer(tree, tags, datas, main_tokens, fn_node, ret_expr, local_name, local_inits, depth + 1);
         }
 
         return false;
+    }
+
+    /// A call of an allocating method on an allocator: one named like `allocator` or
+    /// `std.heap.page_allocator`, the result of `x.allocator()`, or a parameter declared as
+    /// `Allocator` or `std.mem.Allocator`.
+    fn isAllocatorResultCall(
+        tree: *const Ast,
+        tags: []const Ast.Node.Tag,
+        datas: []const Ast.Node.Data,
+        main_tokens: []const Ast.TokenIndex,
+        fn_node: u32,
+        call_node: u32,
+    ) bool {
+        var buf: [1]Ast.Node.Index = undefined;
+        const full = tree.fullCall(&buf, @enumFromInt(call_node)) orelse return false;
+        const callee = @intFromEnum(full.ast.fn_expr);
+        if (tags[callee] != .field_access) return false;
+        const base, const method_token = datas[callee].node_and_token;
+        if (!allocator_utils.isAllocatingMethod(tree.tokenSlice(method_token))) return false;
+        const base_node = @intFromEnum(base);
+        if (allocator_utils.isAllocatorExpr(tree, null, base_node)) return true;
+        if (isAllocatorMethodResult(tree, tags, datas, base_node)) return true;
+        if (tags[base_node] != .identifier) return false;
+        const type_node = paramType(tree, fn_node, tree.tokenSlice(main_tokens[base_node])) orelse return false;
+        return isAllocatorTypeName(tree, tags, datas, main_tokens, type_node);
+    }
+
+    fn isAllocatorMethodResult(tree: *const Ast, tags: []const Ast.Node.Tag, datas: []const Ast.Node.Data, node: u32) bool {
+        var buf: [1]Ast.Node.Index = undefined;
+        const full = tree.fullCall(&buf, @enumFromInt(node)) orelse return false;
+        if (full.ast.params.len != 0) return false;
+        const callee = @intFromEnum(full.ast.fn_expr);
+        if (tags[callee] != .field_access) return false;
+        return std.mem.eql(u8, tree.tokenSlice(datas[callee].node_and_token[1]), "allocator");
+    }
+
+    fn paramType(tree: *const Ast, fn_node: u32, name: []const u8) ?u32 {
+        var buf: [1]Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&buf, tree.nodes.items(.data)[fn_node].node_and_node[0]) orelse return null;
+        var it = proto.iterate(tree);
+        while (it.next()) |param| {
+            const name_token = param.name_token orelse continue;
+            if (!std.mem.eql(u8, tree.tokenSlice(name_token), name)) continue;
+            const type_expr = param.type_expr orelse return null;
+            return @intFromEnum(type_expr);
+        }
+        return null;
+    }
+
+    /// `Allocator`, or a field access that ends in `.Allocator`, such as `std.mem.Allocator`.
+    fn isAllocatorTypeName(
+        tree: *const Ast,
+        tags: []const Ast.Node.Tag,
+        datas: []const Ast.Node.Data,
+        main_tokens: []const Ast.TokenIndex,
+        type_node: u32,
+    ) bool {
+        const name_token = switch (tags[type_node]) {
+            .identifier => main_tokens[type_node],
+            .field_access => datas[type_node].node_and_token[1],
+            else => return false,
+        };
+        return std.mem.eql(u8, tree.tokenSlice(name_token), "Allocator");
     }
 
     fn isIdentifierLocal(
@@ -569,6 +638,7 @@ pub const ReturnLocalPointerRule = struct {
         tags: []const Ast.Node.Tag,
         datas: []const Ast.Node.Data,
         main_tokens: []const Ast.TokenIndex,
+        fn_node: u32,
         switch_node: u32,
         local_name: []const u8,
         local_inits: []const LocalValueInfo,
@@ -586,6 +656,7 @@ pub const ReturnLocalPointerRule = struct {
                 tags,
                 datas,
                 main_tokens,
+                fn_node,
                 target_expr,
                 local_name,
                 local_inits,
@@ -603,6 +674,7 @@ pub const ReturnLocalPointerRule = struct {
         tags: []const Ast.Node.Tag,
         datas: []const Ast.Node.Data,
         main_tokens: []const Ast.TokenIndex,
+        fn_node: u32,
         if_node: u32,
         local_name: []const u8,
         local_inits: []const LocalValueInfo,
@@ -615,6 +687,7 @@ pub const ReturnLocalPointerRule = struct {
             tags,
             datas,
             main_tokens,
+            fn_node,
             then_expr,
             local_name,
             local_inits,
@@ -629,6 +702,7 @@ pub const ReturnLocalPointerRule = struct {
                 tags,
                 datas,
                 main_tokens,
+                fn_node,
                 else_expr,
                 local_name,
                 local_inits,
