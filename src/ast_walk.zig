@@ -114,6 +114,16 @@ pub fn walkChildren(
             }
             return;
         },
+        .container_field_init, .container_field_align, .container_field => {
+            const full = tree.fullContainerField(@enumFromInt(node)) orelse return;
+            inline for (.{ full.ast.type_expr, full.ast.align_expr, full.ast.value_expr }) |maybe_child| {
+                if (maybe_child.unwrap()) |child| {
+                    try child_fn(tree, @intFromEnum(child), visitor);
+                    if (shouldStop(Visitor, visitor)) return;
+                }
+            }
+            return;
+        },
         .assign_destructure => {
             const full = tree.assignDestructure(@enumFromInt(node));
             // The value is evaluated before the variables come into scope.
@@ -435,7 +445,7 @@ pub fn fillParentMap(tree: *const Ast, root: u32, parent_map: []u32) void {
     fillParentMapInternal(tree, root, 0, parent_map);
 }
 
-/// The parent map of the whole tree. Every function, test and variable declaration is a root, so
+/// The parent map of the whole tree. Every function, test, `comptime` block, container field and variable declaration is a root, so
 /// declarations nested in function bodies and containers are covered, and the members of every
 /// container are linked to it.
 pub fn buildParentMap(allocator: std.mem.Allocator, tree: *const Ast) std.mem.Allocator.Error![]u32 {
@@ -446,6 +456,10 @@ pub fn buildParentMap(allocator: std.mem.Allocator, tree: *const Ast) std.mem.Al
         switch (tag) {
             .fn_decl,
             .test_decl,
+            .@"comptime",
+            .container_field_init,
+            .container_field_align,
+            .container_field,
             .simple_var_decl,
             .local_var_decl,
             .global_var_decl,
@@ -573,6 +587,27 @@ pub fn isAncestor(ancestor_node: u32, descendant_node: u32, parent_map: []const 
     return false;
 }
 
+/// True when `node` sits inside the operand of `@TypeOf`, which the compiler does not evaluate.
+pub fn isInsideTypeOfOperand(tree: *const Ast, node: u32, parent_map: []const u32) bool {
+    const tags = tree.nodes.items(.tag);
+    const main_tokens = tree.nodes.items(.main_token);
+
+    var current = node;
+    var depth: usize = 0;
+    while (current < parent_map.len and depth < parent_map.len) : (depth += 1) {
+        const parent = parent_map[current];
+        if (parent == 0) return false;
+        switch (tags[parent]) {
+            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                if (std.mem.eql(u8, tree.tokenSlice(main_tokens[parent]), "@TypeOf")) return true;
+            },
+            else => {},
+        }
+        current = parent;
+    }
+    return false;
+}
+
 test "fillParentMap records the children of plain and sentinel-terminated array types" {
     const allocator = std.testing.allocator;
     const source: [:0]const u8 =
@@ -683,4 +718,33 @@ test "buildParentMap links container members to their container" {
     for (members) |member| {
         try std.testing.expectEqual(container, parent_map[@intFromEnum(member)]);
     }
+}
+
+test "isInsideTypeOfOperand tells unevaluated operands from evaluated code" {
+    const allocator = std.testing.allocator;
+    const source: [:0]const u8 =
+        \\fn f(a: [3]u8) u8 {
+        \\    const r: @TypeOf(a[1]) = a[2];
+        \\    return r;
+        \\}
+    ;
+    var tree = try compat.parseAst(allocator, source);
+    defer tree.deinit(allocator);
+
+    const parent_map = try buildParentMap(allocator, &tree);
+    defer allocator.free(parent_map);
+
+    const tags = tree.nodes.items(.tag);
+    const main_tokens = tree.nodes.items(.main_token);
+    var inside: u32 = 0;
+    var outside: u32 = 0;
+    for (tags, 0..) |tag, index| {
+        if (tag != .array_access) continue;
+        const index_token = main_tokens[index] + 1;
+        if (std.mem.eql(u8, tree.tokenSlice(index_token), "1")) inside = @intCast(index);
+        if (std.mem.eql(u8, tree.tokenSlice(index_token), "2")) outside = @intCast(index);
+    }
+    try std.testing.expect(inside != 0 and outside != 0);
+    try std.testing.expect(isInsideTypeOfOperand(&tree, inside, parent_map));
+    try std.testing.expect(!isInsideTypeOfOperand(&tree, outside, parent_map));
 }

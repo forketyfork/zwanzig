@@ -1238,6 +1238,32 @@ test "TypeContext keeps locals of nested containers and initializer blocks in th
         \\}
     , "item", &.{ "Foo", null });
 
+    // Nor is a local of a `comptime` block.
+    try expectIdentifierTypes(
+        \\const Foo = struct { a: u8 = 0 };
+        \\comptime {
+        \\    const item = Foo{};
+        \\    _ = item.a;
+        \\}
+        \\fn second(item: anytype) u8 {
+        \\    return item.b;
+        \\}
+    , "item", &.{ "Foo", null });
+
+    // Nor is a local of the default value of a container field.
+    try expectIdentifierTypes(
+        \\const Foo = struct { a: u8 = 0 };
+        \\const Holder = struct {
+        \\    n: u8 = blk: {
+        \\        const item = Foo{};
+        \\        break :blk item.a;
+        \\    },
+        \\};
+        \\fn second(item: anytype) u8 {
+        \\    return item.b;
+        \\}
+    , "item", &.{ "Foo", null });
+
     // A member of a nested container is visible in that container only.
     try expectIdentifierTypes(
         \\const Foo = struct { a: u8 = 0 };

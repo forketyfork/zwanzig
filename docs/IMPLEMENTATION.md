@@ -75,6 +75,8 @@ const tokens = try source.tokens();
 
 A node kind that `walkChildren` does not know is invisible to all of them, so a new syntax form is added there and nowhere else.
 
+A parent map says where a node is, not whether the code runs. Checkers that report on run-time behavior skip nodes for which `isInsideTypeOfOperand` is true, because `@TypeOf` does not evaluate its operand.
+
 #### Analyzer
 
 The `Analyzer` (`src/analyzer.zig`) coordinates the analysis process:
