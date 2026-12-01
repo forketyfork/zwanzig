@@ -1,6 +1,6 @@
 const std = @import("std");
 
-/// Type information extracted from ZIR for a declaration or expression.
+/// Type information read from the syntax tree for a declaration or expression.
 pub const TypeInfo = struct {
     /// The kind of type (e.g., integer, pointer, function, etc.)
     kind: TypeKind,

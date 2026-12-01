@@ -8,8 +8,8 @@ const TypeContext = @import("../type_context.zig").TypeContext;
 const ast_walk = @import("../ast_walk.zig");
 const call_utils = @import("../analysis/call_utils.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
-const ZirBridge = @import("../zir_bridge.zig").ZirBridge;
-const TypeInfo = @import("../zir_bridge.zig").TypeInfo;
+const DeclIndex = @import("../types.zig").DeclIndex;
+const TypeInfo = @import("../types.zig").TypeInfo;
 
 /// Detects sentinel-terminated allocations that can cause memory mismatch bugs.
 ///
@@ -57,7 +57,7 @@ pub const SentinelAllocRule = struct {
 
         var type_ctx = TypeContext.init(allocator, src);
         defer type_ctx.deinit();
-        const bridge = type_ctx.getZirBridge();
+        const decl_index = type_ctx.getDeclIndex();
 
         const parent_map = try ast_walk.buildParentMap(allocator, tree);
         defer allocator.free(parent_map);
@@ -130,7 +130,7 @@ pub const SentinelAllocRule = struct {
                 parent_map,
                 struct_fields.items,
                 &type_ctx,
-                bridge,
+                decl_index,
                 @intCast(i),
             )) {
                 continue;
@@ -172,7 +172,7 @@ pub const SentinelAllocRule = struct {
         parent_map: []const u32,
         struct_fields: []const StructField,
         type_ctx: *TypeContext,
-        bridge: ?*const ZirBridge,
+        decl_index: ?*const DeclIndex,
         call_node: u32,
     ) bool {
         const context_type = findContextType(
@@ -184,7 +184,7 @@ pub const SentinelAllocRule = struct {
             parent_map,
             struct_fields,
             type_ctx,
-            bridge,
+            decl_index,
             call_node,
         ) orelse return false;
         return context_type.hasSentinel();
@@ -199,7 +199,7 @@ pub const SentinelAllocRule = struct {
         parent_map: []const u32,
         struct_fields: []const StructField,
         type_ctx: *TypeContext,
-        bridge: ?*const ZirBridge,
+        decl_index: ?*const DeclIndex,
         call_node: u32,
     ) ?TypeInfo {
         if (call_utils.resolveResultLocationType(tree, type_ctx, parent_map, call_node)) |ti| {
@@ -228,8 +228,8 @@ pub const SentinelAllocRule = struct {
                             if (!ast_walk.isAncestor(value_node, call_node, parent_map)) {
                                 return null;
                             }
-                            if (bridge) |zir_bridge| {
-                                return zir_bridge.getTypeFromAstNode(type_node);
+                            if (decl_index) |index| {
+                                return index.getTypeFromAstNode(type_node);
                             }
                             if (typeInfoFromTypeNode(tree, tags, datas, type_node)) |ti| {
                                 return ti;
@@ -242,8 +242,8 @@ pub const SentinelAllocRule = struct {
                     const full = tree.fullVarDecl(@enumFromInt(parent)) orelse return null;
                     const type_node_opt = full.ast.type_node.unwrap();
                     if (type_node_opt) |type_node| {
-                        if (bridge) |zir_bridge| {
-                            if (zir_bridge.getTypeFromAstNode(@intFromEnum(type_node))) |ti| {
+                        if (decl_index) |index| {
+                            if (index.getTypeFromAstNode(@intFromEnum(type_node))) |ti| {
                                 return ti;
                             }
                         }
@@ -268,7 +268,7 @@ pub const SentinelAllocRule = struct {
                                     .parent_map = parent_map,
                                     .struct_fields = struct_fields,
                                     .type_ctx = type_ctx,
-                                    .bridge = bridge,
+                                    .decl_index = decl_index,
                                 };
                                 if (!flow.localLosesSentinel(parent, 0)) {
                                     return .{ .kind = .slice, .sentinel = .{ .value = 0 } };
@@ -334,7 +334,7 @@ pub const SentinelAllocRule = struct {
         parent_map: []const u32,
         struct_fields: []const StructField,
         type_ctx: *TypeContext,
-        bridge: ?*const ZirBridge,
+        decl_index: ?*const DeclIndex,
 
         const max_alias_depth = 4;
 
@@ -493,8 +493,8 @@ pub const SentinelAllocRule = struct {
         }
 
         fn typeNodeKeepsSentinel(self: LocalFlow, type_node: u32) bool {
-            if (self.bridge) |zir_bridge| {
-                if (zir_bridge.getTypeFromAstNode(type_node)) |ti| {
+            if (self.decl_index) |index| {
+                if (index.getTypeFromAstNode(type_node)) |ti| {
                     if (!isUnknownTypeInfo(ti)) return ti.hasSentinel();
                 }
             }

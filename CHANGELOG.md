@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- zwanzig warns when the `minimum_zig_version` in the `build.zig.zon` of the analyzed project has another minor version than the Zig frontend that the binary embeds. Each analyzed file is checked against the manifest that governs it, so a nested project gets its own warning. The warning goes to stderr and names both versions and the release archive to use. (#206, PR #216)
+- zwanzig lists the files that its embedded Zig parser cannot parse, with the first syntax error of each, on stderr after the results. Rules that need the syntax tree skip such a file. When no issue is found, the text output says `No issues found in the files that parse.` instead of `No issues found.` The exit status is unchanged. (#206, PR #216)
+
 ### Fixed
 
 - `divide-by-zero-engine` and `slice-bounds-engine` now find a division or an index inside a struct initializer, an array initializer or the operand of a bitwise operator, such as `return S{ .v = 1 / zero };`. Before, these checkers skipped the function parts that sat below such a node. (#211, PR #213)
@@ -14,12 +19,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Local variables of a method of a nested struct, of a block inside a struct initializer, and members of a nested container no longer count as visible in the whole file, so a same-named parameter of another function no longer gets their type. (#211, PR #213)
 - `divide-by-zero-engine` and `slice-bounds-engine` no longer report a division or an index inside the operand of `@TypeOf`, which the compiler does not evaluate, such as `const r: @TypeOf(a[5]) = 1;`. (#211, PR #213)
 - `slice-bounds-engine` no longer reports an index into a variable initialized with `@bitCast` of an array literal, such as `const blk: [4]u64 = @bitCast([_][16]u8{ a, b });`. (#212, PR #213)
+- Output that is redirected to a file, such as `zwanzig src 2> warnings.txt`, no longer loses lines: the log lines, the warnings and the results overwrote each other. (PR #216)
 - `swallowed-error` no longer reports `catch |err| switch (err) {}`, the form that discards an empty error set. A `switch` with prongs that drop the error is still reported. (#209, PR #210)
 - `sentinel-alloc` no longer reports a local without a type annotation that keeps the `[:0]` type of `dupeZ`, `allocSentinel`, `allocPrintSentinel` or a sentinel `allocWithOptions`/`readToEndAllocOptions`, such as `const path_z = try allocator.dupeZ(u8, path); defer allocator.free(path_z); try openC(path_z);`. The rule now follows the local through its block and still reports when it is returned from a function that returns `[]u8`, stored in a field or variable without a sentinel, appended to a container, or passed to a `[]T` parameter. (#181, PR #208)
 
 ### Changed
 
 - Release archives for the Zig 0.15.2 frontend keep being published with every release. The plan to drop them in v0.18.0, stated in the 0.15.0 notes, no longer applies. (PR #199)
+- Type-aware checks no longer switch off for a file that parses but does not compile with the embedded Zig frontend, such as a file with an unused local or with a builtin of another Zig release. In such a file, `unused-decl` and `identifier-style` now name the kind of a declaration as in any other file, for example `Constant 'x' is never used` instead of `Declaration 'x' is never used`. Reports on code that compiles do not change. zwanzig no longer generates ZIR, which it never used for its type information, so the binaries are smaller: 24 to 31 % for a Linux `ReleaseFast` build. (PR #207)
+- For users of zwanzig as a library: `ZirBridge` is now `DeclIndex` (`src/types/decl_index.zig`, facade `src/types.zig`), `Source.zirBridge()` is `Source.declIndex()` and `TypeContext.getZirBridge()` is `TypeContext.getDeclIndex()`. `hasZir()`, `getInstructionCount()`, `error.AstGenFailed` and the unused `ParamInfo`, `FnInfo` and `CallExprTypeInfo` types are removed. (PR #207)
+
+### Fixed
+
+- `stack-escape-engine` no longer reports a value that a thread captures when the function joins the thread with `defer thread.join();`, also inside a `defer { ... }` block. A `defer` that an earlier `try` can skip, an `errdefer`, `defer thread.detach();` a join under a condition in the `defer` body, a join in a labeled `defer` block or a `catch` handler, and a `var` thread handle are still reported. (PR #207)
 
 ## [0.18.0] - 2026-12-01
 

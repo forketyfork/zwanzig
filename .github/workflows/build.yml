@@ -136,6 +136,34 @@ jobs:
         with:
           sarif_file: zwanzig/results.sarif
 
+  # Builds the base branch and the pull request, runs both on the standard
+  # library of the installed Zig and writes the diagnostics that differ to the
+  # job summary and the job log. A difference does not fail the job: a rule
+  # change is expected to change reports, and the summary shows which ones. The
+  # job fails only when a run fails or crashes. It is not part of the `build` gate below.
+  corpus-diff:
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.1'
+
+      - name: Compare diagnostics on the standard library
+        shell: bash
+        env:
+          BASE_REF: origin/${{ github.base_ref }}
+        run: ./scripts/corpus-diff.sh "$BASE_REF" | tee -a "$GITHUB_STEP_SUMMARY"
+
   build:
     name: build
     needs: [documentation-versions, changes, build-matrix]

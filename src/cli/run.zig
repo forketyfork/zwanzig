@@ -10,6 +10,7 @@ const build_metadata = @import("../build_metadata.zig");
 const args_mod = @import("args.zig");
 const merge_mod = @import("config_merge.zig");
 const registry = @import("registry.zig");
+const zig_version_check = @import("../zig_version_check.zig");
 
 const Analyzer = analyzer_mod.Analyzer;
 const AnalysisResult = analyzer_mod.AnalysisResult;
@@ -249,6 +250,29 @@ fn discoverInputFiles(io_context: *compat.Context, allocator: std.mem.Allocator,
     };
 }
 
+fn warnOnFrontendMismatch(io_context: *compat.Context, allocator: std.mem.Allocator, files: []const []const u8) !void {
+    var stderr: compat.OutputWriter = undefined;
+    stderr.init(io_context, true);
+    defer stderr.deinit();
+    const warnings = try zig_version_check.warnOnMismatch(
+        io_context,
+        allocator,
+        files,
+        builtin.zig_version,
+        stderr.writer(),
+    );
+    if (warnings > 0) try stderr.flush();
+}
+
+fn reportUnparsedFiles(io_context: *compat.Context, analyzer: *Analyzer) !void {
+    if (analyzer.unparsed_files.items.len == 0) return;
+    var stderr: compat.OutputWriter = undefined;
+    stderr.init(io_context, true);
+    defer stderr.deinit();
+    try analyzer.writeUnparsedFiles(stderr.writer());
+    try stderr.flush();
+}
+
 fn configureBuildMetadata(analyzer: *Analyzer, metadata: ?BuildMetadata) !void {
     if (metadata) |value| {
         try analyzer.setBuildMetadata(value);
@@ -316,6 +340,8 @@ pub fn runParsed(allocator: std.mem.Allocator, cli_args: CliArgs, io_context: *c
         return;
     }
 
+    try warnOnFrontendMismatch(io_context, allocator, files);
+
     var analyzer = Analyzer.initWithContext(allocator, io_context);
     defer analyzer.deinit();
 
@@ -328,6 +354,7 @@ pub fn runParsed(allocator: std.mem.Allocator, cli_args: CliArgs, io_context: *c
     analyzer.logAnalysisStats();
 
     try analyzer.printResults(cli_args.output_format);
+    try reportUnparsedFiles(io_context, &analyzer);
 
     if (analyzer.hasDiagnostics()) {
         std.process.exit(1);

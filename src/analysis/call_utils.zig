@@ -1,7 +1,7 @@
 const std = @import("std");
 const call_resolver = @import("call_resolver.zig");
 const TypeContext = @import("../type_context.zig").TypeContext;
-const TypeInfo = @import("../zir_bridge.zig").TypeInfo;
+const TypeInfo = @import("../types.zig").TypeInfo;
 
 pub const CallInfo = call_resolver.CallInfo;
 pub const ProjectTypeResolver = call_resolver.ProjectTypeResolver;

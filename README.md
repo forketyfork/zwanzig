@@ -4,7 +4,7 @@
 [![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Zig](https://img.shields.io/badge/language-Zig-f7a41d.svg)](https://ziglang.org/)
 
-Zwanzig is a static analyzer and linter for Zig code, combining fast AST/token rules with CFG-driven analysis built on ZIR output.
+Zwanzig is a static analyzer and linter for Zig code, combining fast AST/token rules with CFG-driven, path-sensitive analysis.
 
 ## Installation and usage
 
@@ -35,6 +35,8 @@ On Windows, run `.\zwanzig.exe src\` instead.
 ### Zig frontend compatibility
 
 Zwanzig embeds the Zig frontend used to build it. Source builds support Zig 0.15.2, Zig 0.16.0, and Zig 0.17.1, and select the matching compatibility layer automatically. Release archive names include the embedded frontend version, so choose the `zig-0.15.2` archive for a Zig 0.15.2 project, the `zig-0.16.0` archive for a Zig 0.16.0 project, and the `zig-0.17.1` archive for a Zig 0.17.1 project. Run `zwanzig --version` to verify which frontend a binary contains.
+
+Zwanzig warns when the `minimum_zig_version` of the analyzed project has another minor version than the embedded frontend, and it lists the files that the embedded parser cannot parse. See [docs/USAGE.md](docs/USAGE.md#zig-frontend-compatibility).
 
 To build from source with the 0.16.0 frontend, use the default shell:
 
@@ -128,7 +130,7 @@ Pinning the version keeps CI reproducible. Update `ZWANZIG_VERSION` when you wan
 
 - Rule/checker registration with shared `--do`/`--skip` filtering
 - Lazy parsing with cached AST/tokens per file
-- Type-aware analysis via ZIR
+- Type-aware analysis from declared types and initializers in the syntax tree
 - CFG-based, path-sensitive checkers
 - Graphviz DOT dumps for CFGs, exploded graphs, and path traces
 - Parallel analysis across files
@@ -163,8 +165,8 @@ Engine-backed checkers:
 
 ## Limitations
 
-- ZIR/type info requires valid, parseable Zig code
-- Full type resolution needs complete build context; standalone analysis has limited type inference
+- Type info requires Zig code that parses
+- Types are read from the syntax tree, not from the compiler's semantic analysis: a type that is declared in another file, inferred, or computed at compile time is often unknown
 - Nested-scope type info is still limited to module-level declarations
 - Interprocedural analysis is limited to simple direct calls in a single file; cross-file calls are treated as external
 - Incremental cache stores metadata only; CFG caching is planned but not yet wired in

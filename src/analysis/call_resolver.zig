@@ -2,7 +2,7 @@ const std = @import("std");
 const import_resolver = @import("import_resolver.zig");
 const type_exprs = @import("type_exprs.zig");
 const TypeContext = @import("../type_context.zig").TypeContext;
-const TypeInfo = @import("../zir_bridge.zig").TypeInfo;
+const TypeInfo = @import("../types.zig").TypeInfo;
 
 pub const ResolvedType = struct {
     file_index: usize,

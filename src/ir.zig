@@ -1,10 +1,10 @@
 const std = @import("std");
 const diagnostic = @import("diagnostic.zig");
-const zir_bridge = @import("zir_bridge.zig");
+const types = @import("types.zig");
 
 pub const SourceRange = diagnostic.SourceRange;
 pub const Location = diagnostic.Location;
-pub const TypeInfo = zir_bridge.TypeInfo;
+pub const TypeInfo = types.TypeInfo;
 
 /// IR node tags representing different kinds of statements and expressions.
 /// This is a minimal IR designed for control-flow analysis.
@@ -47,7 +47,7 @@ pub const IrTag = enum {
 
 /// A single IR node representing a statement or expression.
 /// IR nodes are lightweight references that map back to AST nodes
-/// and source locations. When ZIR is available, type information
+/// and source locations. When the source has type information, it
 /// is attached to enable type-aware analysis.
 pub const IrNode = struct {
     /// The kind of IR node
@@ -60,7 +60,7 @@ pub const IrNode = struct {
     operand_node: ?u32,
     /// Second operand for tags that need two (e.g., RHS of assign)
     operand2_node: ?u32,
-    /// Type information from ZIR (when available)
+    /// Type information read from the syntax tree (when available)
     type_info: ?TypeInfo,
 
     pub fn init(tag: IrTag) IrNode {
