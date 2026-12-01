@@ -160,7 +160,8 @@ pub fn isGuardedByEarlyExit(
     const block = block_node orelse return false;
 
     // Scan the block for early exit pattern
-    return scanBlockForEarlyExit(tree, block, unwrap_node, unwrapped_var, tags, datas, main_tokens, token_starts);
+    const proof: NullProof = .{ .tree = tree, .var_node = unwrapped_var, .unwrap_node = unwrap_node, .parent_map = parent_map };
+    return scanBlockForEarlyExit(proof, block, tags, datas, main_tokens, token_starts);
 }
 
 pub fn isGuardedBySwitchNullCase(
@@ -196,15 +197,15 @@ pub fn isGuardedBySwitchNullCase(
 }
 
 fn scanBlockForEarlyExit(
-    tree: *const std.zig.Ast,
+    proof: NullProof,
     block: u32,
-    unwrap_node: u32,
-    unwrapped_var: u32,
     tags: []const std.zig.Ast.Node.Tag,
     datas: []const std.zig.Ast.Node.Data,
     main_tokens: []const u32,
     token_starts: []const u32,
 ) bool {
+    const tree = proof.tree;
+    const unwrap_node = proof.unwrap_node;
     if (block >= tags.len) return false;
 
     // Get position of the unwrap node
@@ -235,7 +236,7 @@ fn scanBlockForEarlyExit(
         const full = tree.fullIf(@enumFromInt(stmt)) orelse continue;
         const cond = @intFromEnum(full.ast.cond_expr);
 
-        if (!impliesNotNullWhen(tree, cond, unwrapped_var, false)) continue;
+        if (!impliesNotNullWhen(proof, cond, false)) continue;
 
         // Check if the then branch is an early exit (continue, break, return)
         const then_expr = @intFromEnum(full.ast.then_expr);
@@ -1197,6 +1198,7 @@ pub fn isGuardedByShortCircuit(
 ) bool {
     const tags = tree.nodes.items(.tag);
     const datas = tree.nodes.items(.data);
+    const proof: NullProof = .{ .tree = tree, .var_node = unwrapped_var, .unwrap_node = unwrap_node, .parent_map = parent_map };
 
     var node = unwrap_node;
     var depth: u32 = 0;
@@ -1211,7 +1213,7 @@ pub fn isGuardedByShortCircuit(
             @intFromEnum(datas[parent].node_and_node[1]) == node)
         {
             const left = @intFromEnum(datas[parent].node_and_node[0]);
-            if (impliesNotNullWhen(tree, left, unwrapped_var, tags[parent] == .bool_and)) {
+            if (impliesNotNullWhen(proof, left, tags[parent] == .bool_and)) {
                 return true;
             }
         }
@@ -1223,7 +1225,7 @@ pub fn isGuardedByShortCircuit(
 
             // If the unwrap is in the then branch, condition should check non-null
             if (isInSubtree(tree, @intFromEnum(full_if.ast.then_expr), unwrap_node)) {
-                if (impliesNotNullWhen(tree, cond, unwrapped_var, true)) {
+                if (impliesNotNullWhen(proof, cond, true)) {
                     return true;
                 }
             }
@@ -1231,7 +1233,7 @@ pub fn isGuardedByShortCircuit(
             // If the unwrap is in the else branch, condition should check null
             if (full_if.ast.else_expr.unwrap()) |else_node| {
                 if (isInSubtree(tree, @intFromEnum(else_node), unwrap_node)) {
-                    if (impliesNotNullWhen(tree, cond, unwrapped_var, false)) {
+                    if (impliesNotNullWhen(proof, cond, false)) {
                         return true;
                     }
                 }
@@ -1272,8 +1274,17 @@ fn checksNull(tree: *const std.zig.Ast, cond_node: u32, var_node: u32) bool {
     return nonNullWhen(tree, cond_node, var_node) == false;
 }
 
-/// True when `cond_node` evaluating to `truth` means that `var_node` is not null.
-fn impliesNotNullWhen(tree: *const std.zig.Ast, cond_node: u32, var_node: u32, truth: bool) bool {
+/// What a guard condition has to prove, and where the unwrap that it guards sits.
+const NullProof = struct {
+    tree: *const std.zig.Ast,
+    var_node: u32,
+    unwrap_node: u32,
+    parent_map: []const u32,
+};
+
+/// True when `cond_node` evaluating to `truth` means that the unwrapped variable is not null.
+fn impliesNotNullWhen(proof: NullProof, cond_node: u32, truth: bool) bool {
+    const tree = proof.tree;
     const tags = tree.nodes.items(.tag);
     const datas = tree.nodes.items(.data);
 
@@ -1283,18 +1294,68 @@ fn impliesNotNullWhen(tree: *const std.zig.Ast, cond_node: u32, var_node: u32, t
         .bool_and, .bool_or => blk: {
             const lhs = @intFromEnum(datas[cond_node].node_and_node[0]);
             const rhs = @intFromEnum(datas[cond_node].node_and_node[1]);
-            const lhs_implies = impliesNotNullWhen(tree, lhs, var_node, truth);
-            const rhs_implies = impliesNotNullWhen(tree, rhs, var_node, truth);
+            const lhs_implies = impliesNotNullWhen(proof, lhs, truth);
+            const rhs_implies = impliesNotNullWhen(proof, rhs, truth);
             // `and` is true, and `or` is false, only when both operands have that value; otherwise
             // only one of them is known to.
             const both_operands_have_the_value = (tags[cond_node] == .bool_and) == truth;
             break :blk if (both_operands_have_the_value) lhs_implies or rhs_implies else lhs_implies and rhs_implies;
         },
-        .grouped_expression => impliesNotNullWhen(tree, @intFromEnum(datas[cond_node].node_and_token[0]), var_node, truth),
-        .bool_not => impliesNotNullWhen(tree, @intFromEnum(datas[cond_node].node), var_node, !truth),
-        .equal_equal, .bang_equal => nonNullWhen(tree, cond_node, var_node) == truth,
+        .grouped_expression => impliesNotNullWhen(proof, @intFromEnum(datas[cond_node].node_and_token[0]), truth),
+        .bool_not => impliesNotNullWhen(proof, @intFromEnum(datas[cond_node].node), !truth),
+        .equal_equal, .bang_equal => nonNullWhen(tree, cond_node, proof.var_node) == truth,
+        .identifier => if (constFlagInitializer(proof, cond_node)) |initializer|
+            impliesNotNullWhen(proof, initializer, truth)
+        else
+            false,
         else => false,
     };
+}
+
+/// The initializer of the `const` that `ident_node` names, when that `const` is declared in a block
+/// around the unwrap and the unwrapped variable is not assigned between the declaration and the unwrap.
+fn constFlagInitializer(proof: NullProof, ident_node: u32) ?u32 {
+    const tree = proof.tree;
+    const tags = tree.nodes.items(.tag);
+    const datas = tree.nodes.items(.data);
+    const main_tokens = tree.nodes.items(.main_token);
+    const token_tags = tree.tokens.items(.tag);
+    const token_starts = tree.tokens.items(.start);
+
+    const name = tree.tokenSlice(main_tokens[ident_node]);
+    const unwrap_pos = token_starts[main_tokens[proof.unwrap_node]];
+
+    var node = proof.unwrap_node;
+    var depth: usize = 0;
+    while (node < proof.parent_map.len and depth < proof.parent_map.len) : (depth += 1) {
+        const parent = proof.parent_map[node];
+        if (parent == 0 or parent >= tags.len) return null;
+        node = parent;
+        if (!ast_walk.isBlockTag(tags[node])) continue;
+
+        var stmts_buf: [ast_walk.max_block_statements]u32 = undefined;
+        const stmt_count = ast_walk.getBlockStatements(tree, node, &stmts_buf) orelse return null;
+
+        var declaration_index: ?usize = null;
+        var initializer: u32 = 0;
+        for (stmts_buf[0..stmt_count], 0..) |stmt, index| {
+            if (token_starts[tree.lastToken(@enumFromInt(stmt))] >= unwrap_pos) break;
+            const full = tree.fullVarDecl(@enumFromInt(stmt)) orelse continue;
+            if (token_tags[full.ast.mut_token] != .keyword_const) continue;
+            if (!std.mem.eql(u8, tree.tokenSlice(full.ast.mut_token + 1), name)) continue;
+            const init_node = full.ast.init_node.unwrap() orelse continue;
+            declaration_index = index;
+            initializer = @intFromEnum(init_node);
+        }
+
+        const declared_at = declaration_index orelse continue;
+        for (stmts_buf[declared_at + 1 .. stmt_count]) |stmt| {
+            if (token_starts[tree.lastToken(@enumFromInt(stmt))] >= unwrap_pos) break;
+            if (assignsToVariable(tree, stmt, proof.var_node, tags, datas)) return null;
+        }
+        return initializer;
+    }
+    return null;
 }
 
 /// For `var == null` and `var != null`: the value of the comparison for which `var` is not null.
