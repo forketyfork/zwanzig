@@ -8,6 +8,8 @@ Zwanzig is a static analyzer and linter for Zig code, combining fast AST/token r
 
 ## Installation and usage
 
+For a Zig project, prefer the [Zig build dependency](#zig-build-dependency): `build.zig.zon` pins one version for local runs and CI, and Zwanzig always embeds the frontend of the Zig release that builds your project. Use a [release binary](#release-binary) when you do not want Zwanzig in your build, or for a standalone CI job.
+
 ### Release binary
 
 Download the archive for your platform from the [latest release](https://github.com/forketyfork/zwanzig/releases/latest):
@@ -32,13 +34,11 @@ Extract the archive and either add its directory to `PATH` or invoke the executa
 
 On Windows, run `.\zwanzig.exe src\` instead.
 
+The x86_64 binaries run on any x86-64 CPU; they do not need AVX or other extensions.
+
 ### Zig frontend compatibility
 
 Zwanzig embeds the Zig frontend used to build it. Source builds support Zig 0.15.2, Zig 0.16.0, and Zig 0.17.1, and select the matching compatibility layer automatically. Release archive names include the embedded frontend version, so choose the `zig-0.15.2` archive for a Zig 0.15.2 project, the `zig-0.16.0` archive for a Zig 0.16.0 project, and the `zig-0.17.1` archive for a Zig 0.17.1 project. Run `zwanzig --version` to verify which frontend a binary contains.
-
-The Zig 0.15.2 artifact is maintained through the v0.17.x release line.
-v0.18.0 is the first planned release without a Zig 0.15.2 artifact; users on
-Zig 0.15.2 should stay on the latest v0.17.x release.
 
 To build from source with the 0.16.0 frontend, use the default shell:
 
@@ -57,7 +57,7 @@ nix develop .#zig015 -c just build
 Pin Zwanzig as a dependency in your Zig project. This command adds the dependency URL and content hash to `build.zig.zon`:
 
 ```bash
-zig fetch --save=zwanzig https://github.com/forketyfork/zwanzig/archive/refs/tags/v0.18.0.tar.gz
+zig fetch --save=zwanzig https://github.com/forketyfork/zwanzig/archive/refs/tags/v0.18.1.tar.gz
 ```
 
 Add a lint step to `build.zig`:
@@ -98,7 +98,7 @@ permissions:
   security-events: write
 
 env:
-  ZWANZIG_VERSION: v0.18.0
+  ZWANZIG_VERSION: v0.18.1
   ZWANZIG_ZIG_FRONTEND: 0.15.2
 
 jobs:

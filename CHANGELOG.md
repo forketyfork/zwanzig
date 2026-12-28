@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-28
+
+### Fixed
+
+- The release binaries no longer crash with `Illegal instruction` on a CPU without AVX-512 or other extensions of the machine that built them. The x86_64 binaries now run on any x86-64 CPU. (#226, PR #227)
+
 ## [0.18.0] - 2026-12-01
 
 ### Changed
