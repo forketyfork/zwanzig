@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-28
+
 ### Added
 
 - zwanzig warns when the `minimum_zig_version` in the `build.zig.zon` of the analyzed project has another minor version than the Zig frontend that the binary embeds. Each analyzed file is checked against the manifest that governs it, so a nested project gets its own warning. The warning goes to stderr and names both versions and the release archive to use. (#206, PR #216)
@@ -14,7 +16,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- The release binaries no longer crash with `Illegal instruction` on a CPU without AVX-512 or other extensions of the machine that built them. The x86_64 binaries now run on any x86-64 CPU. (#226, PR #227)
 - The `uri` of a SARIF location is now a percent-encoded URI reference, so a file name with `#`, `?`, `%`, a space or `:` opens in SARIF viewers. (PR #221)
 - `divide-by-zero-engine` and `slice-bounds-engine` now find a division or an index inside a struct initializer, an array initializer or the operand of a bitwise operator, such as `return S{ .v = 1 / zero };`. Before, these checkers skipped the function parts that sat below such a node. (#211, PR #213)
 - `optional-unwrap` no longer reports an unwrap that a null check or an earlier assignment guards when the unwrap sits inside a struct initializer, an array initializer or the value of a destructuring declaration, and no longer reports such an unwrap in an argument of a test assertion. (#211, PR #213)
@@ -41,6 +42,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `stack-escape-engine` no longer reports a value that a thread captures when the function joins the thread with `defer thread.join();`, also inside a `defer { ... }` block. A `defer` that an earlier `try` can skip, an `errdefer`, `defer thread.detach();` a join under a condition in the `defer` body, a join in a labeled `defer` block or a `catch` handler, and a `var` thread handle are still reported. (PR #207)
+
+## [0.18.1] - 2026-12-28
+
+### Fixed
+
+- The release binaries no longer crash with `Illegal instruction` on a CPU without AVX-512 or other extensions of the machine that built them. The x86_64 binaries now run on any x86-64 CPU. (#226, PR #227)
 
 ## [0.18.0] - 2026-12-01
 
