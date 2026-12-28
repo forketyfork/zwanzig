@@ -568,6 +568,12 @@ std.debug.assert(opt != null);
 const value = opt.?;  // Safe: assert guarantees non-null
 ```
 
+**Test assertion guard:**
+```zig
+try std.testing.expect(entry.expires_at != null);
+entry.expires_at.? -= 1;  // Safe: the test has already failed if the value is null
+```
+
 **Switch null-case guard:**
 ```zig
 switch (opt) {
@@ -595,6 +601,15 @@ fn render(self: *Self) void {
 ```zig
 self.path = try allocator.dupe(u8, input);
 const basename = getBasename(self.path.?);  // Safe: try succeeded, so path is non-null
+```
+
+A `catch` that never yields a value works in the same way:
+```zig
+text = load() catch |err| {
+    log.err("failed to load: {s}", .{@errorName(err)});
+    return err;
+};
+use(text.?);  // Safe: only reached when load() succeeded
 ```
 
 **Labeled block invariant:**

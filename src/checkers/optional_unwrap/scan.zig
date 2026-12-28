@@ -92,7 +92,7 @@ pub fn scanForUnsafeUnwraps(
         if (guards.isGuardedByLabeledBlockInvariant(tree, ast_node, unwrapped_node, parent_map)) continue;
 
         // Find the CFG node containing this AST node
-        const cfg_node_idx = findCfgNodeForAst(cfg, ast_node, tree);
+        const cfg_node_idx = findCfgNodeForAst(cfg, ast_node, tree, parent_map);
         const node_idx = cfg_node_idx orelse {
             // AST node not in CFG (possibly unreachable code) - report conservatively
             try diagnostics.reportUnsafeUnwrap(src, allocator, diagnostics_list, main_tokens[ast_node], token_starts);
@@ -128,13 +128,15 @@ fn collectUnwrapsInSubtree(
     try ast_walk.walk(UnwrapCollector, tree, root, &collector);
 }
 
-fn findCfgNodeForAst(cfg: *const Cfg, ast_node: u32, tree: *const std.zig.Ast) ?ids.CfgNodeId {
+fn findCfgNodeForAst(cfg: *const Cfg, ast_node: u32, tree: *const std.zig.Ast, parent_map: []const u32) ?ids.CfgNodeId {
     const main_tokens = tree.nodes.items(.main_token);
     const token_starts = tree.tokens.items(.start);
 
     if (ast_node >= main_tokens.len) return null;
 
     const target_pos = token_starts[main_tokens[ast_node]];
+
+    if (findCfgNodeWithTrailingToken(cfg, ast_node, tree, parent_map)) |cfg_node| return cfg_node;
 
     var best_match: ?ids.CfgNodeId = null;
     var best_start: u32 = 0;
@@ -154,6 +156,27 @@ fn findCfgNodeForAst(cfg: *const Cfg, ast_node: u32, tree: *const std.zig.Ast) ?
     }
 
     return best_match;
+}
+
+/// The main token of an assignment, a binary operator or a call sits after its left operand, so the
+/// search by token position misses it for an unwrap in that operand, as in `x.? -= 1;`, and takes the
+/// statement before. This finds the innermost such parent that has a CFG node.
+fn findCfgNodeWithTrailingToken(
+    cfg: *const Cfg,
+    ast_node: u32,
+    tree: *const std.zig.Ast,
+    parent_map: []const u32,
+) ?ids.CfgNodeId {
+    const main_tokens = tree.nodes.items(.main_token);
+
+    var node = parent_map[ast_node];
+    while (node != 0) : (node = parent_map[node]) {
+        if (main_tokens[node] <= main_tokens[ast_node]) continue;
+        for (cfg.nodes.items, 0..) |cfg_node, idx| {
+            if (cfg_node.ir_node.ast_node == node) return ids.cfgId(@intCast(idx));
+        }
+    }
+    return null;
 }
 
 fn isProvenNonNull(
