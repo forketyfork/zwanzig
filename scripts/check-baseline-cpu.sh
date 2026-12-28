@@ -39,6 +39,7 @@ awk -F '\t' '
 # The binary has to load a baseline libc of the same version, taken from the image.
 sysroot="$work_dir/sysroot"
 mkdir "$sysroot"
+# shellcheck source=/dev/null
 ubuntu_version=$(. /etc/os-release && echo "$VERSION_ID")
 container=$(docker create --platform linux/amd64 "ubuntu:$ubuntu_version")
 docker export "$container" | tar -x -C "$sysroot" lib lib64 usr/lib usr/lib64
