@@ -96,8 +96,17 @@ jobs:
             echo "$workaround_root/bin" >> "$GITHUB_PATH"
           fi
 
+      # Without -Dcpu, Zig targets the CPU of the runner, and the binary crashes
+      # with an illegal instruction on machines that lack its extensions.
       - name: Build release binary
-        run: zig build -Doptimize=ReleaseFast
+        run: zig build -Doptimize=ReleaseFast -Dcpu=baseline
+
+      - name: Check that the binary runs on a baseline CPU
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils qemu-user
+          ./scripts/check-baseline-cpu.sh zig-out/bin/zwanzig
 
       - name: Set archive name
         id: archive_name

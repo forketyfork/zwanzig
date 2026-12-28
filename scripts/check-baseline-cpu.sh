@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Verifies that a Linux x86_64 binary runs on any x86-64 CPU. Running it on the
+# build machine proves nothing: that machine supports whatever it compiled for.
+# Needs objdump (binutils) and qemu-x86_64 (qemu-user).
+set -euo pipefail
+
+if [ "$#" -ne 1 ]; then
+    echo "Usage: $0 <binary>" >&2
+    exit 2
+fi
+
+binary="$1"
+work_dir=$(mktemp -d)
+trap 'rm -rf "$work_dir"' EXIT
+
+objdump -d --no-show-raw-insn "$binary" > "$work_dir/disassembly"
+
+# tzcnt is absent from the list on purpose: LLVM emits its encoding for baseline
+# targets too, because older CPUs execute it as bsf.
+awk -F '\t' '
+    NF < 2 { next }
+    { instructions++ }
+    $2 ~ /^v[a-z0-9]+ .*%[xyz]mm/ ||
+    $2 ~ /%[yz]mm/ ||
+    $2 ~ /^(andn|bextr|blsi|blsmsk|blsr|bzhi|mulx|pdep|pext|rorx|sarx|shlx|shrx|lzcnt)[lqw]? / {
+        if (found++ < 5) print "  " $0
+    }
+    END {
+        if (instructions == 0) { print "  no x86-64 instructions disassembled"; exit 1 }
+        if (found > 0) { print "  " found " of " instructions " instructions need AVX or BMI"; exit 1 }
+    }
+' "$work_dir/disassembly" > "$work_dir/report" || {
+    echo "$binary is not a baseline x86-64 binary:" >&2
+    cat "$work_dir/report" >&2
+    exit 1
+}
+
+# qemu64 is an old CPU model without AVX, so an unsupported instruction kills the
+# process with SIGILL. Exit status 1 only means that the analysis found issues.
+run_emulated() {
+    local status=0
+    qemu-x86_64 -cpu qemu64 "$binary" "$@" > "$work_dir/output" 2>&1 || status=$?
+    if [ "$status" -gt 1 ]; then
+        echo "$binary $* failed on an emulated baseline CPU with exit status $status:" >&2
+        tail -n 20 "$work_dir/output" >&2
+        exit 1
+    fi
+}
+
+run_emulated --version
+grep -q '^zwanzig ' "$work_dir/output" || {
+    echo "$binary --version printed no version:" >&2
+    cat "$work_dir/output" >&2
+    exit 1
+}
+run_emulated src/rules
+
+echo "$binary runs on a baseline x86-64 CPU"
