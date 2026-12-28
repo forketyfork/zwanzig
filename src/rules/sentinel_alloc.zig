@@ -8,6 +8,7 @@ const TypeContext = @import("../type_context.zig").TypeContext;
 const ast_walk = @import("../ast_walk.zig");
 const call_utils = @import("../analysis/call_utils.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
+const control_flow = @import("../analysis/control_flow.zig");
 const DeclIndex = @import("../types.zig").DeclIndex;
 const TypeInfo = @import("../types.zig").TypeInfo;
 
@@ -626,32 +627,14 @@ pub const SentinelAllocRule = struct {
                 .@"catch" => {
                     const pair = datas[parent].node_and_node;
                     if (@intFromEnum(pair[0]) != node) return false;
-                    if (!neverCompletes(tree, tags, @intFromEnum(pair[1]))) return false;
+                    // A fallback that yields a value can merge a non-sentinel type into the local.
+                    if (!control_flow.neverYieldsValue(tree, @intFromEnum(pair[1]))) return false;
                 },
                 else => return false,
             }
             node = parent;
         }
         return true;
-    }
-
-    /// True for a `catch` fallback that cannot produce a value: `return`, `unreachable`,
-    /// `@panic`, `break`, `continue`, or a block that ends in one of them. A fallback that yields a
-    /// value can merge a non-sentinel type into the local.
-    fn neverCompletes(tree: *const Ast, tags: []const Ast.Node.Tag, node: u32) bool {
-        switch (tags[node]) {
-            .@"return", .unreachable_literal, .@"break", .@"continue" => return true,
-            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
-                const name = type_exprs.builtinCallName(tree, node) orelse return false;
-                return std.mem.eql(u8, name, "@panic") or std.mem.eql(u8, name, "@trap");
-            },
-            .block, .block_semicolon, .block_two, .block_two_semicolon => {
-                var stmts: [ast_walk.max_block_statements]u32 = undefined;
-                const count = ast_walk.getBlockStatements(tree, node, &stmts) orelse return false;
-                return count > 0 and neverCompletes(tree, tags, stmts[count - 1]);
-            },
-            else => return false,
-        }
     }
 
     fn isAssignTag(tag: Ast.Node.Tag) bool {

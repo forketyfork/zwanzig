@@ -2,7 +2,7 @@ const std = @import("std");
 const compat = @import("../../compat.zig");
 const ast_walk = @import("../../ast_walk.zig");
 const call_utils = @import("../../analysis/call_utils.zig");
-const type_exprs = @import("../../analysis/type_exprs.zig");
+const control_flow = @import("../../analysis/control_flow.zig");
 const ids = @import("../../ids.zig");
 
 pub fn isGuardedByLazyInit(
@@ -458,7 +458,7 @@ fn scanBlockForPriorAssignment(
                 }
                 // A `catch` that never yields a value works as `try`: the next statement runs only on success
                 if (rhs < tags.len and tags[rhs] == .@"catch" and
-                    neverYieldsValue(tree, @intFromEnum(datas[rhs].node_and_node[1])))
+                    control_flow.neverYieldsValue(tree, @intFromEnum(datas[rhs].node_and_node[1])))
                 {
                     return true;
                 }
@@ -471,45 +471,6 @@ fn scanBlockForPriorAssignment(
     }
 
     return false;
-}
-
-/// True for a `catch` handler that leaves the enclosing code on every path: an exit statement,
-/// `unreachable`, `@panic(...)`, `@trap()`, or a block, `if` or `switch` that ends in them.
-/// A labeled block is rejected, because a `break` to its label yields a value.
-fn neverYieldsValue(tree: *const std.zig.Ast, node: u32) bool {
-    const tags = tree.nodes.items(.tag);
-
-    switch (tags[node]) {
-        .@"return", .@"break", .@"continue", .unreachable_literal => return true,
-        .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
-            const name = type_exprs.builtinCallName(tree, node) orelse return false;
-            return std.mem.eql(u8, name, "@panic") or std.mem.eql(u8, name, "@trap");
-        },
-        .block, .block_semicolon, .block_two, .block_two_semicolon => {
-            const brace_token = tree.nodes.items(.main_token)[node];
-            if (brace_token > 0 and tree.tokens.items(.tag)[brace_token - 1] == .colon) return false;
-
-            var buf: [2]std.zig.Ast.Node.Index = undefined;
-            const statements = tree.blockStatements(&buf, @enumFromInt(node)) orelse return false;
-            if (statements.len == 0) return false;
-            return neverYieldsValue(tree, @intFromEnum(statements[statements.len - 1]));
-        },
-        .@"if", .if_simple => {
-            const full = tree.fullIf(@enumFromInt(node)) orelse return false;
-            const else_node = full.ast.else_expr.unwrap() orelse return false;
-            return neverYieldsValue(tree, @intFromEnum(full.ast.then_expr)) and
-                neverYieldsValue(tree, @intFromEnum(else_node));
-        },
-        .@"switch", .switch_comma => {
-            const full = tree.switchFull(@enumFromInt(node));
-            for (full.ast.cases) |case_node| {
-                const case = tree.fullSwitchCase(case_node) orelse return false;
-                if (!neverYieldsValue(tree, @intFromEnum(case.ast.target_expr))) return false;
-            }
-            return full.ast.cases.len > 0;
-        },
-        else => return false,
-    }
 }
 
 fn isOrelseWithEarlyExit(
