@@ -11,7 +11,12 @@ fi
 
 binary="$1"
 work_dir=$(mktemp -d)
-trap 'rm -rf "$work_dir"' EXIT
+container=""
+cleanup() {
+    if [ -n "$container" ]; then docker rm "$container" > /dev/null; fi
+    rm -rf "$work_dir"
+}
+trap cleanup EXIT
 
 objdump -d --no-show-raw-insn "$binary" > "$work_dir/disassembly"
 
@@ -42,8 +47,7 @@ mkdir "$sysroot"
 # shellcheck source=/dev/null
 ubuntu_version=$(. /etc/os-release && echo "$VERSION_ID")
 container=$(docker create --platform linux/amd64 "ubuntu:$ubuntu_version")
-docker export "$container" | tar -x -C "$sysroot" lib lib64 usr/lib usr/lib64
-docker rm "$container" > /dev/null
+docker export "$container" | tar -x -C "$sysroot" lib lib64 usr/lib64 usr/lib/x86_64-linux-gnu
 
 # qemu64 is an old CPU model without AVX, so an unsupported instruction kills the
 # process with SIGILL. Exit status 1 only means that the analysis found issues.
