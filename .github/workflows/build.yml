@@ -4,7 +4,7 @@ on:
   push:
     branches: [ main ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, 'release/**' ]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -136,6 +136,37 @@ jobs:
         with:
           sarif_file: zwanzig/results.sarif
 
+  # Builds the Linux binaries as the release workflow does, so that a binary that
+  # needs a newer CPU fails the pull request and not the release.
+  release-binary:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    name: release binary (${{ matrix.zig_version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        zig_version:
+          - '0.15.2'
+          - '0.16.0'
+          - '0.17.1'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ matrix.zig_version }}
+
+      - name: Build release binary
+        run: zig build -Doptimize=ReleaseFast -Dcpu=baseline
+
+      - name: Check that the binary runs on a baseline CPU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils qemu-user
+          ./scripts/check-baseline-cpu.sh zig-out/bin/zwanzig
+
   # Builds the base branch and the pull request, runs both on the standard
   # library of the installed Zig and writes the diagnostics that differ to the
   # job summary and the job log. A difference does not fail the job: a rule
@@ -166,7 +197,7 @@ jobs:
 
   build:
     name: build
-    needs: [documentation-versions, changes, build-matrix]
+    needs: [documentation-versions, changes, build-matrix, release-binary]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -181,7 +212,8 @@ jobs:
             echo "Documentation-only change, skipping build"
             exit 0
           fi
-          if [[ "${{ needs.build-matrix.result }}" == "success" ]]; then
+          if [[ "${{ needs.build-matrix.result }}" == "success" &&
+                "${{ needs.release-binary.result }}" == "success" ]]; then
             echo "Build succeeded"
             exit 0
           fi
