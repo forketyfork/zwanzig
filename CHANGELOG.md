@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `optional-unwrap` no longer reports an unwrap after an assignment whose `catch` leaves the code on every path, such as `x = f() catch |err| { log(err); return err; }; use(x.?);`. A `catch` that can yield a value, such as `catch null`, still does not guard. (#226, PR #228)
 - `swallowed-error` no longer reports `catch |err| switch (err) {}`, the form that discards an empty error set. A `switch` with prongs that drop the error is still reported. (#209, PR #210)
 - `sentinel-alloc` no longer reports a local without a type annotation that keeps the `[:0]` type of `dupeZ`, `allocSentinel`, `allocPrintSentinel` or a sentinel `allocWithOptions`/`readToEndAllocOptions`, such as `const path_z = try allocator.dupeZ(u8, path); defer allocator.free(path_z); try openC(path_z);`. The rule now follows the local through its block and still reports when it is returned from a function that returns `[]u8`, stored in a field or variable without a sentinel, appended to a container, or passed to a `[]T` parameter. (#181, PR #208)
+- `stack-escape-engine` no longer reports a value that a thread captures when the function joins the thread with `defer thread.join();`, also inside a `defer { ... }` block. A `defer` that an earlier `try` can skip, an `errdefer`, `defer thread.detach();` a join under a condition in the `defer` body, a join in a labeled `defer` block or a `catch` handler, and a `var` thread handle are still reported. (PR #207)
 
 ### Changed
 
@@ -38,10 +39,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Release archives for the Zig 0.15.2 frontend keep being published with every release. The plan to drop them in v0.18.0, stated in the 0.15.0 notes, no longer applies. (PR #199)
 - Type-aware checks no longer switch off for a file that parses but does not compile with the embedded Zig frontend, such as a file with an unused local or with a builtin of another Zig release. In such a file, `unused-decl` and `identifier-style` now name the kind of a declaration as in any other file, for example `Constant 'x' is never used` instead of `Declaration 'x' is never used`. Reports on code that compiles do not change. zwanzig no longer generates ZIR, which it never used for its type information, so the binaries are smaller: 24 to 31 % for a Linux `ReleaseFast` build. (PR #207)
 - For users of zwanzig as a library: `ZirBridge` is now `DeclIndex` (`src/types/decl_index.zig`, facade `src/types.zig`), `Source.zirBridge()` is `Source.declIndex()` and `TypeContext.getZirBridge()` is `TypeContext.getDeclIndex()`. `hasZir()`, `getInstructionCount()`, `error.AstGenFailed` and the unused `ParamInfo`, `FnInfo` and `CallExprTypeInfo` types are removed. (PR #207)
-
-### Fixed
-
-- `stack-escape-engine` no longer reports a value that a thread captures when the function joins the thread with `defer thread.join();`, also inside a `defer { ... }` block. A `defer` that an earlier `try` can skip, an `errdefer`, `defer thread.detach();` a join under a condition in the `defer` body, a join in a labeled `defer` block or a `catch` handler, and a `var` thread handle are still reported. (PR #207)
 
 ## [0.18.1] - 2026-12-28
 
