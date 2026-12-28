@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Verifies that a Linux x86_64 binary runs on any x86-64 CPU. Running it on the
 # build machine proves nothing: that machine supports whatever it compiled for.
-# Needs objdump (binutils) and qemu-x86_64 (qemu-user).
+# Needs an Ubuntu machine with objdump (binutils), qemu-x86_64 (qemu-user) and docker.
 set -euo pipefail
 
 if [ "$#" -ne 1 ]; then
@@ -35,11 +35,20 @@ awk -F '\t' '
     exit 1
 }
 
+# The libc of a GitHub runner is Ubuntu's amd64v3 variant, which itself needs AVX2.
+# The binary has to load a baseline libc of the same version, taken from the image.
+sysroot="$work_dir/sysroot"
+mkdir "$sysroot"
+ubuntu_version=$(. /etc/os-release && echo "$VERSION_ID")
+container=$(docker create --platform linux/amd64 "ubuntu:$ubuntu_version")
+docker export "$container" | tar -x -C "$sysroot" lib lib64 usr/lib usr/lib64
+docker rm "$container" > /dev/null
+
 # qemu64 is an old CPU model without AVX, so an unsupported instruction kills the
 # process with SIGILL. Exit status 1 only means that the analysis found issues.
 run_emulated() {
     local status=0
-    qemu-x86_64 -cpu qemu64 "$binary" "$@" > "$work_dir/output" 2>&1 || status=$?
+    qemu-x86_64 -L "$sysroot" -cpu qemu64 "$binary" "$@" > "$work_dir/output" 2>&1 || status=$?
     if [ "$status" -gt 1 ]; then
         echo "$binary $* failed on an emulated baseline CPU with exit status $status:" >&2
         tail -n 20 "$work_dir/output" >&2
