@@ -16,6 +16,7 @@ const ast_walk = @import("../ast_walk.zig");
 const call_utils = @import("../analysis/call_utils.zig");
 const allocator_utils = @import("../analysis/allocator_utils.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
+const control_flow = @import("../analysis/control_flow.zig");
 
 const default_helper_depth: u32 = 3;
 
@@ -2155,7 +2156,7 @@ pub const StackEscapeEngineChecker = struct {
             .@"catch" => {
                 // A handler that yields a value takes part in peer type resolution, so the
                 // payload type alone may be wrong: `get() catch fallback_slice` is a slice.
-                if (!isNoreturnHandler(tree, @intFromEnum(datas[expr_node].node_and_node[1]))) return null;
+                if (!control_flow.neverYieldsValue(tree, @intFromEnum(datas[expr_node].node_and_node[1]))) return null;
                 const operand_type = declaredTypeOf(ctx, @intFromEnum(datas[expr_node].node_and_node[0]), depth - 1) orelse return null;
                 return errorUnionPayload(tree, operand_type);
             },
@@ -2224,42 +2225,6 @@ pub const StackEscapeEngineChecker = struct {
             return @intFromEnum(proto.ast.return_type.unwrap() orelse return null);
         }
         return null;
-    }
-
-    /// A `catch` handler that never yields a value: `unreachable`, `return`, `@panic(...)`,
-    /// `@trap()`, a block that ends in one of these, or a `switch` or `if` whose every branch is
-    /// one of these, as in `catch |err| switch (err) { error.A => return error.B, ... }`.
-    fn isNoreturnHandler(tree: *const std.zig.Ast, node: u32) bool {
-        const tags = tree.nodes.items(.tag);
-        switch (tags[node]) {
-            .unreachable_literal, .@"return" => return true,
-            .grouped_expression => return isNoreturnHandler(tree, @intFromEnum(tree.nodes.items(.data)[node].node_and_token[0])),
-            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
-                const name = type_exprs.builtinCallName(tree, node) orelse return false;
-                return std.mem.eql(u8, name, "@panic") or std.mem.eql(u8, name, "@trap");
-            },
-            .block, .block_semicolon, .block_two, .block_two_semicolon => {
-                var buf: [2]std.zig.Ast.Node.Index = undefined;
-                const statements = tree.blockStatements(&buf, @enumFromInt(node)) orelse return false;
-                if (statements.len == 0) return false;
-                return isNoreturnHandler(tree, @intFromEnum(statements[statements.len - 1]));
-            },
-            .@"switch", .switch_comma => {
-                const full = tree.switchFull(@enumFromInt(node));
-                for (full.ast.cases) |case_node| {
-                    const case = tree.fullSwitchCase(case_node) orelse return false;
-                    if (!isNoreturnHandler(tree, @intFromEnum(case.ast.target_expr))) return false;
-                }
-                return full.ast.cases.len != 0;
-            },
-            .@"if", .if_simple => {
-                const full = tree.fullIf(@enumFromInt(node)) orelse return false;
-                const else_node = full.ast.else_expr.unwrap() orelse return false;
-                return isNoreturnHandler(tree, @intFromEnum(full.ast.then_expr)) and
-                    isNoreturnHandler(tree, @intFromEnum(else_node));
-            },
-            else => return false,
-        }
     }
 
     /// `fn f() !T` declares `T` as its return type; only `E!T` has an error union node.
@@ -2371,7 +2336,7 @@ pub const StackEscapeEngineChecker = struct {
         if (unwrapCallNode(tree, init_node) == null) return false;
         // `make() catch @as([4]u8, @splat(0))` may yield the handler's array by value.
         if (tree.nodes.items(.tag)[init_node] == .@"catch" and
-            !isNoreturnHandler(tree, @intFromEnum(tree.nodes.items(.data)[init_node].node_and_node[1]))) return false;
+            !control_flow.neverYieldsValue(tree, @intFromEnum(tree.nodes.items(.data)[init_node].node_and_node[1]))) return false;
         return declaredTypeOf(ctx, init_node, max_type_depth) == null;
     }
 
