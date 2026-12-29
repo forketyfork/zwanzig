@@ -71,7 +71,7 @@ const tokens = try source.tokens();
 `src/ast_walk.zig` owns every traversal that is not specific to one rule. `walkChildren` lists the child edges of each node kind once; `walk` and the parent map are built on it. A rule that needs "which function, block or `if` contains this node" asks a parent map instead of walking the tree on its own.
 
 - `fillParentMap(tree, root, map)` records the parents below one root, without entering container declarations. Checkers use it to scan one function and nothing outside it.
-- `buildParentMap(allocator, tree)` covers the whole file, including declarations nested in containers and function bodies, and links container members to their container. The analysis engine, `TypeContext` and `sentinel-alloc` use it.
+- `buildParentMap(allocator, tree)` covers the whole file, including declarations nested in containers and function bodies, and links container members to their container. The analysis engine and `sentinel-alloc` use it.
 
 A node kind that `walkChildren` does not know is invisible to all of them, so a new syntax form is added there and nowhere else.
 
@@ -1096,7 +1096,7 @@ Expression type queries handle:
 - **Error values**: Returns error union type
 - **Identifiers**: Looks up declared type (including local error variables)
 
-An identifier resolves to the variable declaration that is visible at the reference: a container member anywhere in its container, a local from its name to the end of its block. Zig forbids shadowing, so there is at most one. A name bound by a parameter or a capture has no local type, and a same-named local of another function is never used. If initializers in one scope lead back to the declaration being resolved, such as the container-level `const a = b; const b = a;`, that declaration has no known type.
+An identifier resolves through the file's name bindings (see "Name bindings") to the variable declaration it refers to. A name bound by a function, a parameter or a capture has no local type, and a same-named local of another function is never used. If initializers in one scope lead back to the declaration being resolved, such as the container-level `const a = b; const b = a;`, that declaration has no known type.
 
 ### Source type API
 
