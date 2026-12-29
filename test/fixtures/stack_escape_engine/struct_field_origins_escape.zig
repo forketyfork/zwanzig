@@ -217,3 +217,5 @@ fn writeThroughLocalPointer(other: *Holder, input: []u8) []u8 {
 // EXPECT: line=174 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=187 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=196 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=186 rule=stack-escape-engine severity=error message=Stack-backed value escapes via store through a pointer
+// EXPECT: line=195 rule=stack-escape-engine severity=error message=Stack-backed value escapes via store through a pointer

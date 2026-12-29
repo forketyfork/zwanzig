@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- An escape model with `captures_into: receiver` now reports only when the receiver outlives the function (it is reached through a parameter or a container-level variable) and the capture is not undone before the exit. A capture into a local receiver is no longer reported. Its `receiver_type` now also matches a receiver held through a pointer, a field, and an instance of a generic type, by the declared type as the source spells it (`sink: *Sink` is a `Sink`, `list: *std.ArrayList(T)` is a `std.ArrayList`). (#202)
+
+### Fixed
+
+- `stack-escape-engine` now reports a stack-backed value that the function stores where it outlives the call: through a pointer parameter (`out.* = &n;`, `self.p = &x;`), in a container-level `var`, or in a standard container that outlives the function (`list.append(gpa, &x)`, `map.put(key, &x)`). A store that is undone before the function returns, such as `self.top = &frame; defer self.top = null;`, is not reported, and neither is a store into a `threadlocal var`. (#202)
+- `stack-escape-engine` no longer reports a value copied out of a view of a local: `return view.len;` or `return view[0];` after `const view = buf[0..n];`, an element that is a struct of scalars declared in the file, or a field read through a pointer to a local, such as `return head.status;` after `const head = &response.head;`. (#202, #247)
 ### Added
 
 - The `--exclude <pattern>` flag (repeatable) and the `exclude` key of the config file keep files and directories out of a directory scan, for example `zwanzig --exclude .tmp --exclude vendor .`. A name matches at any depth; a pattern with `/` is a path relative to the current directory (flag) or to the directory of the config file (key); `*`, `?` and `**` are supported. A path that you name is analyzed even when a pattern matches it. See "Exclude paths" in `docs/USAGE.md`. (#240)
@@ -23,9 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An error in the config file now names the file, the key and what the value must be, for example `invalid config file .zwanzig.json: "enabled_rules" must be an array of strings` or `"resource_models[1].kind" must be "alloc", "free", "free_owned", "open" or "close"`. A JSON syntax error has the line and the column. Before, the message was `Invalid config file format` or `Invalid JSON in config file`. A config file that cannot be read, such as a directory, is no longer reported as invalid JSON. (#253)
 - An error about the value of a flag now names the flag and the value, for example `invalid value 'none' for --threads: expected a positive integer`. (#253)
 - The log line `analyzing with N rule(s)` now gives the number of rules and checkers that run, not the number that exist. (#239)
+- `stack-escape-engine` now reports a function that returns a view of a local buffer made by the standard library, such as `var buf: [32]u8 = undefined; return try std.fmt.bufPrint(&buf, "{d}", .{n});`, also through a local, a struct literal or an alias such as `const fmt = std.fmt;`. The functions are `std.fmt.bufPrint`, `bufPrintZ` and `bufPrintSentinel`, `std.ascii.lowerString` and `upperString`, `std.fs.path.basename`, `extension` and `stem`, and `std.mem.sliceTo`, `span`, `trim`, `trimStart`, `trimEnd`, `asBytes`, `sliceAsBytes`, `bytesAsSlice` and `bytesAsValue`. A scalar read through the view, such as `text.len` or `text[0]`, is not reported. (#201)
 - A directory scan now skips `.zig-cache/`, the local cache of current Zig releases, and `zig-pkg/`, where Zig 0.16.0 and later put the fetched dependencies. Before, zwanzig analyzed the generated files and the code of the dependencies. A path that you name, such as `zwanzig zig-pkg/some-dependency`, is still analyzed. (#234)
 - `stack-escape-engine` no longer reports a field of a pointer from `f() catch continue` or `f() catch break`, such as `const node = get() catch continue; return &node.base;`. (PR #232)
+- `stack-escape-engine` no longer reports the address of a field of memory from `x.allocator().create(T)`, such as `const n = fba.allocator().create(Node) catch unreachable; return &n.base;` with a `FixedBufferAllocator` over a buffer of the caller. It now reports memory from a `FixedBufferAllocator` over a local buffer that leaves the function, such as `var fba = std.heap.FixedBufferAllocator.init(&buf); return fba.allocator().create(Node) catch unreachable;`, also when the allocator is first stored in a local such as `const allocator = fba.allocator();`. (#203)
 - `sentinel-alloc` now reports a local whose `catch` yields a plain slice from a labeled block, such as `dupeZ(u8, path) catch blk: { ...; break :blk fallback; }`, as it does for `catch fallback`. (PR #232)
+- `optional-unwrap` now reports an unwrap when the optional is assigned again after its null check, such as `try expect(x != null); x = next(); x.?` or `if (x == null) return; x = next(); x.?`. This holds for variables, fields and array elements, and for every kind of guard. An assignment of a value that cannot be `null`, such as `x = 5`, keeps the guard. (#230)
+- `optional-unwrap` no longer reports `x = x.? + 1` when a `const` flag or a `try` assignment guards it, or `self.value.?` right after `self.value = 5`. (#230)
 
 ## [0.19.0] - 2026-12-28
 
