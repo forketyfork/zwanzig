@@ -237,7 +237,12 @@ fn parseInlineConfig(allocator: std.mem.Allocator, content: []const u8) !?config
     }
 
     if (config_text) |text| {
-        return try config_mod.parseConfig(allocator, text);
+        var diagnostic: config_mod.Diagnostic = .{};
+        defer diagnostic.deinit(allocator);
+        return config_mod.parseConfig(allocator, text, &diagnostic) catch |err| {
+            std.debug.print("invalid CONFIG line: {s}\n", .{diagnostic.message});
+            return err;
+        };
     }
     return null;
 }

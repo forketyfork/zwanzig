@@ -81,6 +81,21 @@ zwanzig src/ tests/ main.zig
 
 # Using --file flag (can be repeated)
 zwanzig --file src --file tests
+
+# A path that starts with '-': every argument after '--' is a path
+zwanzig --do todo -- -generated.zig
+```
+
+### Flags
+
+`zwanzig --help` lists the flags. A flag and its value are two arguments: `--do todo`, not `--do=todo`.
+
+An argument that starts with `-` is a flag, except a lone `-` and the arguments after `--`. A flag that zwanzig does not know is a usage error: zwanzig prints the flag and the nearest known flag if there is one, exits with status 1 and analyzes no file. A flag without its value, or with a value that is not valid, is a usage error that names the flag and the value.
+
+```
+$ zwanzig --exclud vendor .
+Error: unknown flag '--exclud'; did you mean '--exclude'?
+Run 'zwanzig --help' for the list of flags. A path that starts with '-' goes after '--'.
 ```
 
 ### File discovery

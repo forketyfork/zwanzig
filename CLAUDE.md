@@ -44,7 +44,7 @@ project's sole canonical formatter: use `nix develop .#zig015 -c zig fmt src`. T
 default Zig 0.16.0 shell is used to build, test and validate the current embedded
 frontend; its formatter output is not authoritative.
 
-Any changes or additions to the existing rules/checkers must be documented.
+Any changes or additions to the existing rules/checkers must be documented. `just lint` runs `scripts/check-doc-rule-names.sh`: each rule needs a `### <name>` section in `docs/RULES.md` and an entry in the rule list of `README.md`, and the examples in the documentation can only name rules that exist.
 
 ## Changelog
 
@@ -123,6 +123,8 @@ See existing rules in `src/rules/` for patterns. For CFG-based checkers, see `sr
 - `--dump-exploded-graph <dir>`: Dump exploded graph showing all (CFG node, state) pairs
 - `--dump-annotated-cfg <dir>`: Dump CFG with state annotations overlaid
 - `--dump-path-trace <dir>`: Dump path traces to violations
+- `--`: every following argument is a path
+- A flag that zwanzig does not know is a usage error. `Flag` in `src/cli/args.zig` is the flag set; a test in `src/cli/run.zig` checks the `--help` text against it
 
 See [docs/VISUALIZATION.md](docs/VISUALIZATION.md) for detailed visualization documentation.
 

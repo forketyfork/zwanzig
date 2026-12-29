@@ -3,6 +3,11 @@
 # exclude paths, and checks what the process prints and how it exits:
 # - a rule name that zwanzig does not know is a usage error on the command line and in
 #   the config file, and the rule count in the log is the number of rules that run;
+# - a flag that zwanzig does not know is a usage error, and so is a key of the config file
+#   that it does not know; an error in the config file names the file, the key and what
+#   the value must be;
+# - a suppression comment that names a rule that zwanzig does not know gives a diagnostic
+#   in every output format, and text in a string literal is not a suppression comment;
 # - `--exclude` and the `exclude` key of the config file keep files out of a directory
 #   scan, each relative to its own base directory, and an invalid pattern is a usage error.
 set -euo pipefail
@@ -92,6 +97,152 @@ expect_not_in stderr.txt "analyzing with 2 rule(s)"
 expect_in stdout.txt "No issues found."
 
 echo "CLI rejects unknown rule names and reports the number of rules that run."
+
+rm "$work_dir/custom.json"
+
+run --no-such-flag --do todo a.zig
+expect_status 1 "a flag that zwanzig does not know"
+expect_in stderr.txt "Error: unknown flag '--no-such-flag'"
+expect_in stderr.txt "Run 'zwanzig --help' for the list of flags."
+expect_not_in stderr.txt "did you mean"
+expect_not_in stdout.txt "Found"
+
+run --exclud vendor .
+expect_status 1 "a mistyped flag"
+expect_in stderr.txt "Error: unknown flag '--exclud'; did you mean '--exclude'?"
+expect_not_in stdout.txt "Found"
+
+run -threads 2 a.zig
+expect_status 1 "a flag with one '-'"
+expect_in stderr.txt "Error: unknown flag '-threads'; did you mean '--threads'?"
+
+run --do=todo a.zig
+expect_status 1 "a flag with '='"
+expect_in stderr.txt "Error: unknown flag '--do=todo'; write the value as a separate argument: --do todo"
+
+run --do todo a.zig --threads
+expect_status 1 "a flag without its value"
+expect_in stderr.txt "Error: flag '--threads' requires a value"
+
+run --threads none a.zig
+expect_status 1 "a flag with a value that is not a number"
+expect_in stderr.txt "Error: invalid value 'none' for --threads: expected a positive integer"
+
+cp "$work_dir/a.zig" "$work_dir/-odd.zig"
+run --do todo -- -odd.zig
+expect_status 1 "a path that starts with '-' after '--'"
+expect_in stdout.txt "Found 1 issue(s)"
+expect_in stdout.txt "-odd.zig"
+rm "$work_dir/-odd.zig"
+
+# Every flag that --help documents is a flag that the parser accepts: a flag that takes a
+# value fails on the missing value, not as an unknown flag.
+run --help
+expect_status 0 "--help"
+help_flags="$(grep -oE '^  (-h, )?--[a-z-]+' "$work_dir/stdout.txt" | grep -oE -- '--[a-z-]+$')"
+[ "$(printf '%s\n' "$help_flags" | wc -l)" -ge 18 ] || fail "expected the flags in the --help output"
+for flag in $help_flags; do
+    case "$flag" in
+        --help | --version) continue ;;
+    esac
+    run "$flag"
+    expect_not_in stderr.txt "unknown flag"
+done
+
+echo "CLI rejects unknown flags."
+
+run --config missing.json a.zig
+expect_status 1 "a config file that does not exist"
+expect_in stderr.txt "Error: config file not found: missing.json"
+
+printf '{"enabled_rule": ["todo"], "excludes": 1}\n' > "$work_dir/.zwanzig.json"
+run a.zig
+expect_status 1 "a config key that zwanzig does not know"
+expect_in stderr.txt "Error: invalid config file .zwanzig.json: unknown key \"enabled_rule\"; did you mean \"enabled_rules\"?"
+expect_not_in stdout.txt "Found"
+
+printf '{"enabled_rules": "todo"}\n' > "$work_dir/.zwanzig.json"
+run a.zig
+expect_status 1 "a config value of the wrong type"
+expect_in stderr.txt "Error: invalid config file .zwanzig.json: \"enabled_rules\" must be an array of strings"
+
+printf '{"enabled_rules": ["todo"], "disabled_rules": []}\n' > "$work_dir/.zwanzig.json"
+run a.zig
+expect_status 1 "enabled_rules with disabled_rules"
+expect_in stderr.txt "Error: invalid config file .zwanzig.json: \"enabled_rules\" and \"disabled_rules\" are mutually exclusive"
+rm "$work_dir/.zwanzig.json"
+
+printf '{"resource_models": [{"kind": "open", "method_name": "acquire"}, {"kind": "close", "methodName": "release"}]}\n' > "$work_dir/custom.json"
+run --config custom.json a.zig
+expect_status 1 "a key of a resource model that zwanzig does not know"
+expect_in stderr.txt "Error: invalid config file custom.json: unknown key \"methodName\" in \"resource_models[1]\"; did you mean \"method_name\"?"
+
+printf '{"escape_models": [{"fqn": "a.b", "param_indices": [0], "captures_into": "heap"}]}\n' > "$work_dir/custom.json"
+run --config custom.json a.zig
+expect_status 1 "an escape model with a wrong value"
+expect_in stderr.txt "Error: invalid config file custom.json: \"escape_models[0].captures_into\" must be \"return\", \"receiver\", \"global\" or \"thread\""
+
+printf '{\n  "enabled_rules": ["todo"],\n  exclude: []\n}\n' > "$work_dir/custom.json"
+run --config custom.json a.zig
+expect_status 1 "a config file that is not JSON"
+expect_in stderr.txt "Error: invalid JSON in config file custom.json: line 3, column 3: syntax error"
+
+mkdir "$work_dir/custom.dir"
+run --config custom.dir a.zig
+expect_status 1 "a config path that is a directory"
+expect_in stderr.txt "Error: cannot read config file custom.dir: "
+rmdir "$work_dir/custom.dir"
+
+printf '{"resource_models": [{"kind": "open", "method_name": "acquire"}, {"kind": "close", "method_name": "release"}]}\n' > "$work_dir/custom.json"
+run --config custom.json --skip todo a.zig
+expect_status 0 "a config file with resource models"
+expect_in stdout.txt "No issues found."
+
+run --config "$repo_root/docs/zwanzig.sample.json" a.zig
+expect_status 1 "the sample config file of the documentation"
+expect_in stdout.txt "Found 1 issue(s)"
+
+echo "CLI rejects unknown config keys and explains config errors."
+
+# A suppression comment that names an unknown rule is a diagnostic, not a usage error.
+cat > "$work_dir/s.zig" <<'ZIG'
+pub const help = "// zwanzig-disable";
+pub fn f() void {
+    // zwanzig-disable-next-line: todo-comment
+    // TODO x
+}
+// zwanzig-disable-next-line: no-such-rule, todo
+// TODO y
+ZIG
+
+run s.zig
+expect_status 1 "a suppression comment with an unknown rule"
+expect_in stdout.txt "Found 3 issue(s)"
+expect_in stdout.txt "s.zig:3:35: warning: [unknown-suppression] Suppression comment names the unknown rule 'todo-comment'; did you mean 'todo'?"
+expect_in stdout.txt "s.zig:4:5: hint: [todo] x"
+expect_in stdout.txt "s.zig:6:31: warning: [unknown-suppression] Suppression comment names the unknown rule 'no-such-rule'"
+expect_not_in stdout.txt "[todo] y"
+
+run --format json s.zig
+expect_status 1 "a suppression comment with an unknown rule, json"
+expect_in stdout.txt '"rule": "unknown-suppression"'
+expect_in stdout.txt '"total": 3'
+
+run --format sarif s.zig
+expect_status 1 "a suppression comment with an unknown rule, sarif"
+expect_in stdout.txt '"ruleId": "unknown-suppression"'
+expect_in stdout.txt '"id": "unknown-suppression"'
+
+run --skip unknown-suppression --skip todo s.zig
+expect_status 0 "--skip unknown-suppression"
+expect_in stdout.txt "No issues found."
+
+run --do unknown-suppresion s.zig
+expect_status 1 "--do with a mistyped unknown-suppression"
+expect_in stderr.txt "Error: unknown rule 'unknown-suppresion' in --do; did you mean 'unknown-suppression'?"
+rm "$work_dir/s.zig"
+
+echo "CLI reports suppression comments that name unknown rules."
 
 # Each file has one TODO comment, so the issue count is the number of analyzed files.
 rm "$work_dir/a.zig" "$work_dir/custom.json"
