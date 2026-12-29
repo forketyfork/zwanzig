@@ -138,6 +138,7 @@ pub const UnusedDeclRule = struct {
             const decl_info = switch (tag) {
                 .simple_var_decl,
                 .aligned_var_decl,
+                .local_var_decl,
                 .global_var_decl,
                 => extractVarDecl(tree, @intCast(idx), token_starts, false, null, null),
                 .fn_decl,
@@ -192,6 +193,7 @@ pub const UnusedDeclRule = struct {
                         const decl_info = switch (member_tag) {
                             .simple_var_decl,
                             .aligned_var_decl,
+                            .local_var_decl,
                             .global_var_decl,
                             => extractVarDecl(
                                 tree,
