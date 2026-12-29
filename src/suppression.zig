@@ -1,4 +1,5 @@
 const std = @import("std");
+const CommentIterator = @import("comments.zig").CommentIterator;
 
 const SuppressionError = error{
     OutOfMemory,
@@ -121,30 +122,22 @@ pub fn parseSuppressions(
     var active = ActiveSuppressions.init(allocator);
     defer active.deinit();
 
-    var line_number: usize = 1;
-    var i: usize = 0;
+    var comment_iter = CommentIterator.init(content);
+    while (comment_iter.next()) |comment| {
+        var i = comment.start;
+        while (i + 1 < comment.end) {
+            if (content[i] == '/' and content[i + 1] == '/') {
+                i += 2;
 
-    while (i < content.len) {
-        if (content[i] == '\n') {
-            line_number += 1;
+                while (i < comment.end and (content[i] == ' ' or content[i] == '\t')) {
+                    i += 1;
+                }
+
+                if (try tryParseDirective(content, i, comment.line, &map, &active) != null) break;
+            }
+
             i += 1;
-            continue;
         }
-
-        if (i + 1 < content.len and content[i] == '/' and content[i + 1] == '/') {
-            i += 2;
-
-            while (i < content.len and (content[i] == ' ' or content[i] == '\t')) {
-                i += 1;
-            }
-
-            if (try tryParseDirective(content, i, line_number, &map, &active)) |new_i| {
-                i = new_i;
-                continue;
-            }
-        }
-
-        i += 1;
     }
 
     if (active.all_rules_start) |start| {
@@ -460,4 +453,38 @@ test "parseSuppressions: repeated rule-specific disable preserves first start" {
     try std.testing.expect(map.isSuppressed(4, "todo"));
     try std.testing.expect(!map.isSuppressed(5, "todo"));
     try std.testing.expect(!map.isSuppressed(6, "todo"));
+}
+
+test "parseSuppressions: directive text in a literal is not a directive" {
+    const allocator = std.testing.allocator;
+    const content =
+        \\const a = "// zwanzig-disable";
+        \\const b = "// zwanzig-disable-next-line";
+        \\const c = '/'; const d = '/'; const e =
+        \\    \\// zwanzig-disable: todo
+        \\;
+        \\const @"// zwanzig-disable" = 1;
+    ;
+
+    var map = try parseSuppressions(allocator, content);
+    defer map.deinit();
+
+    var line: usize = 1;
+    while (line <= 8) : (line += 1) {
+        try std.testing.expect(!map.isSuppressed(line, "todo"));
+    }
+}
+
+test "parseSuppressions: directive after a literal with slashes" {
+    const allocator = std.testing.allocator;
+    const content =
+        \\const url = "http://x"; // zwanzig-disable-next-line: todo
+        \\const x = 1;
+    ;
+
+    var map = try parseSuppressions(allocator, content);
+    defer map.deinit();
+
+    try std.testing.expect(map.isSuppressed(2, "todo"));
+    try std.testing.expect(!map.isSuppressed(2, "empty-catch"));
 }

@@ -30,6 +30,7 @@ test {
     _ = @import("cli/registry.zig");
     _ = @import("cli/rule_names.zig");
     _ = @import("cli/run.zig");
+    _ = @import("comments.zig");
     _ = @import("compat.zig");
     _ = @import("config.zig");
     _ = @import("diagnostic.zig");
