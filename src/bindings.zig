@@ -101,7 +101,7 @@ pub const Bindings = struct {
             .token_tags = tree.tokens.items(.tag),
         };
         defer builder.deinit();
-        try builder.scanMembers(tree.rootDecls());
+        try builder.scanMembers(tree.rootDecls(), false);
 
         return self;
     }
@@ -301,12 +301,7 @@ const Builder = struct {
             .@"switch", .switch_comma => try self.scanSwitch(node),
             .@"catch" => try self.scanCatch(node),
             .@"errdefer" => try self.scanErrdefer(node),
-            .container_field, .container_field_init, .container_field_align => {
-                const field = self.tree.fullContainerField(@enumFromInt(node)) orelse return;
-                try self.scanOptional(field.ast.type_expr);
-                try self.scanOptional(field.ast.align_expr);
-                try self.scanOptional(field.ast.value_expr);
-            },
+            .container_field, .container_field_init, .container_field_align => try self.scanField(node, false),
             .@"asm" => {
                 const full = self.tree.asmFull(@enumFromInt(node));
                 try self.scanNode(@intFromEnum(full.ast.template));
@@ -318,7 +313,11 @@ const Builder = struct {
                     try self.scanOptional(container.ast.arg);
                     const frame = try self.enter(.container, node);
                     defer self.leave(frame);
-                    try self.scanMembers(container.ast.members);
+                    const has_bare_fields = switch (self.token_tags[container.ast.main_token]) {
+                        .keyword_enum, .keyword_union => true,
+                        else => false,
+                    };
+                    try self.scanMembers(container.ast.members, has_bare_fields);
                     return;
                 }
                 try ast_walk.walkChildren(Builder, self.tree, node, self, visitChild);
@@ -330,9 +329,20 @@ const Builder = struct {
         try self.scanNode(child);
     }
 
+    /// The parser reads a field without a type, such as `red` in `enum { red, green }`, as a
+    /// tuple field whose type is the identifier `red`. In an enum or a union
+    /// (`has_bare_fields`) that identifier is the field name and refers to nothing.
+    fn scanField(self: *Builder, node: u32, has_bare_fields: bool) Error!void {
+        var field = self.tree.fullContainerField(@enumFromInt(node)) orelse return;
+        if (has_bare_fields) field.convertToNonTupleLike(self.tree);
+        try self.scanOptional(field.ast.type_expr);
+        try self.scanOptional(field.ast.align_expr);
+        try self.scanOptional(field.ast.value_expr);
+    }
+
     /// Declares every member of the container before it scans any of them, because a member
     /// is visible in the whole container.
-    fn scanMembers(self: *Builder, members: []const Ast.Node.Index) Error!void {
+    fn scanMembers(self: *Builder, members: []const Ast.Node.Index, has_bare_fields: bool) Error!void {
         for (members) |member_index| {
             const member: u32 = @intFromEnum(member_index);
             switch (self.tags[member]) {
@@ -362,6 +372,7 @@ const Builder = struct {
                 .local_var_decl,
                 .global_var_decl,
                 => try self.scanVarDeclParts(member),
+                .container_field, .container_field_init, .container_field_align => try self.scanField(member, has_bare_fields),
                 else => try self.scanNode(member),
             }
         }
@@ -866,4 +877,19 @@ test "field and declaration types, alignments and default values resolve" {
     try file.expectUse("zero", 0, .container_var, 5);
     try std.testing.expectEqual(@as(u32, 3), file.bindings.useCount(try file.declAtLine("Int", 1)));
     try std.testing.expectEqual(@as(u32, 2), file.bindings.useCount(try file.declAtLine("alignment", 2)));
+}
+
+test "a field of an enum or a union without a type is a name, a tuple field is a type" {
+    var file = try TestFile.init(
+        \\const red = 1;
+        \\const Item = u8;
+        \\const Color = enum { red, green = red };
+        \\const Shape = union(enum) { red, square: Item };
+        \\const Pair = struct { Item, Item };
+    );
+    defer file.deinit();
+
+    // The only use of `red` is the value of `green`.
+    try std.testing.expectEqual(@as(u32, 1), file.bindings.useCount(try file.declAtLine("red", 1)));
+    try std.testing.expectEqual(@as(u32, 3), file.bindings.useCount(try file.declAtLine("Item", 2)));
 }
