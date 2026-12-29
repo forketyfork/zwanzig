@@ -93,6 +93,8 @@ Detects unused container-level `const`, `var`, and `fn` declarations that aren't
 
 When `unused-decl` is enabled and more than one file is analyzed, zwanzig also runs a project pass over all analyzed files. That pass reports public top-level declarations that are not referenced by any other analyzed file, while ignoring `build.zig`'s `build` entrypoint, package API roots discovered from `root_source_file` in analyzed or workspace `build.zig` files, and alias-style re-exports to avoid library facade noise. Declarations exposed through another used public declaration's type, signature, field, initializer surface, typed receiver method call, or result-location method call are treated as used.
 
+The project pass reads only the analyzed files. A file that `--exclude` or the `exclude` config key keeps out of the scan does not count as a user, so a public declaration that only excluded files use is reported.
+
 **Bad:**
 ```zig
 const unused_value = 42;  // Never used

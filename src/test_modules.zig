@@ -26,6 +26,9 @@ test {
     _ = @import("checkers/unreachable_code_checker.zig");
     _ = @import("cli/args.zig");
     _ = @import("cli/config_merge.zig");
+    _ = @import("cli/excludes.zig");
+    _ = @import("cli/registry.zig");
+    _ = @import("cli/rule_names.zig");
     _ = @import("cli/run.zig");
     _ = @import("compat.zig");
     _ = @import("config.zig");
@@ -45,6 +48,7 @@ test {
     _ = @import("formatters/sarif.zig");
     _ = @import("ir.zig");
     _ = @import("parse_failure.zig");
+    _ = @import("path_exclude.zig");
     _ = @import("sarif_uri.zig");
     _ = @import("project_unused_decl.zig");
     _ = @import("rules/identifier_style.zig");

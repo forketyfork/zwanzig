@@ -15,6 +15,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `stack-escape-engine` now reports a stack-backed value that the function stores where it outlives the call: through a pointer parameter (`out.* = &n;`, `self.p = &x;`), in a container-level `var`, or in a standard container that outlives the function (`list.append(gpa, &x)`, `map.put(key, &x)`). A store that is undone before the function returns, such as `self.top = &frame; defer self.top = null;`, is not reported, and neither is a store into a `threadlocal var`. (#202)
 - `stack-escape-engine` no longer reports a value copied out of a view of a local: `return view.len;` or `return view[0];` after `const view = buf[0..n];`, an element that is a struct of scalars declared in the file, or a field read through a pointer to a local, such as `return head.status;` after `const head = &response.head;`. (#202, #247)
+### Added
+
+- The `--exclude <pattern>` flag (repeatable) and the `exclude` key of the config file keep files and directories out of a directory scan, for example `zwanzig --exclude .tmp --exclude vendor .`. A name matches at any depth; a pattern with `/` is a path relative to the current directory (flag) or to the directory of the config file (key); `*`, `?` and `**` are supported. A path that you name is analyzed even when a pattern matches it. See "Exclude paths" in `docs/USAGE.md`. (#240)
+
+### Changed
+
+- A rule name that zwanzig does not know is now an error in `--do`, `--skip` and in `enabled_rules` and `disabled_rules` of the config file. Zwanzig prints the name, the nearest known name and the list of known names, and exits with status 1. Before, such a name was accepted: `--do todo-comment` ran no rule and reported `No issues found.` A config file that names a rule that does not exist, for example `empty-catch` instead of `empty-catch-engine`, now fails until you correct or remove the name. (#239)
+
+### Fixed
+
+- The log line `analyzing with N rule(s)` now gives the number of rules and checkers that run, not the number that exist. (#239)
 - `stack-escape-engine` now reports a function that returns a view of a local buffer made by the standard library, such as `var buf: [32]u8 = undefined; return try std.fmt.bufPrint(&buf, "{d}", .{n});`, also through a local, a struct literal or an alias such as `const fmt = std.fmt;`. The functions are `std.fmt.bufPrint`, `bufPrintZ` and `bufPrintSentinel`, `std.ascii.lowerString` and `upperString`, `std.fs.path.basename`, `extension` and `stem`, and `std.mem.sliceTo`, `span`, `trim`, `trimStart`, `trimEnd`, `asBytes`, `sliceAsBytes`, `bytesAsSlice` and `bytesAsValue`. A scalar read through the view, such as `text.len` or `text[0]`, is not reported. (#201)
 - A directory scan now skips `.zig-cache/`, the local cache of current Zig releases, and `zig-pkg/`, where Zig 0.16.0 and later put the fetched dependencies. Before, zwanzig analyzed the generated files and the code of the dependencies. A path that you name, such as `zwanzig zig-pkg/some-dependency`, is still analyzed. (#234)
 - `stack-escape-engine` no longer reports a field of a pointer from `f() catch continue` or `f() catch break`, such as `const node = get() catch continue; return &node.base;`. (PR #232)
