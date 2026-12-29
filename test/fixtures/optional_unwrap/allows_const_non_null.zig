@@ -1,3 +1,4 @@
+// EXPECT: none
 // Tests that optional initialized with a concrete value is safe to unwrap
 // The checker tracks that maybe was initialized with 42 (non-null)
 pub fn main() void {

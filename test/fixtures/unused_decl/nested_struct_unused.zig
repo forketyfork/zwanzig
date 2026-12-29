@@ -1,5 +1,5 @@
-// EXPECT: 4:11 warning unused-decl Declaration 'bar' is never used
-// EXPECT: 6:8 warning unused-decl Declaration 'baz' is never used
+// EXPECT: line=4 col=11 rule=unused-decl severity=warning message=Declaration 'bar' is never used
+// EXPECT: line=6 col=8 rule=unused-decl severity=warning message=Function 'baz' is never used
 const foo = struct {
     const bar = struct {};
 

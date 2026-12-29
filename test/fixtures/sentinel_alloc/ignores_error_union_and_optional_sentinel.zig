@@ -1,3 +1,4 @@
+// EXPECT: none
 const std = @import("std");
 
 const Err = error{Oops};

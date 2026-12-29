@@ -1,3 +1,4 @@
+// EXPECT: none
 pub fn Wrap(comptime T: type, comptime f: fn (*T) void) type {
     return struct {
         pub fn call(x: *T) void {
