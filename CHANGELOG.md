@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- An escape model with `captures_into: receiver` now reports only when the receiver outlives the function (it is reached through a parameter or a container-level variable) and the capture is not undone before the exit. A capture into a local receiver is no longer reported. Its `receiver_type` now also matches a receiver held through a pointer, a field, and an instance of a generic type, by the declared type as the source spells it (`sink: *Sink` is a `Sink`, `list: *std.ArrayList(T)` is a `std.ArrayList`). (#202)
+
+### Fixed
+
+- `stack-escape-engine` now reports a stack-backed value that the function stores where it outlives the call: through a pointer parameter (`out.* = &n;`, `self.p = &x;`), in a container-level `var`, or in a standard container that outlives the function (`list.append(gpa, &x)`, `map.put(key, &x)`). A store that is undone before the function returns, such as `self.top = &frame; defer self.top = null;`, is not reported, and neither is a store into a `threadlocal var`. (#202)
+- `stack-escape-engine` no longer reports a value copied out of a view of a local: `return view.len;` or `return view[0];` after `const view = buf[0..n];`, an element that is a struct of scalars declared in the file, or a field read through a pointer to a local, such as `return head.status;` after `const head = &response.head;`. (#202, #247)
 ### Added
 
 - The `--exclude <pattern>` flag (repeatable) and the `exclude` key of the config file keep files and directories out of a directory scan, for example `zwanzig --exclude .tmp --exclude vendor .`. A name matches at any depth; a pattern with `/` is a path relative to the current directory (flag) or to the directory of the config file (key); `*`, `?` and `**` are supported. A path that you name is analyzed even when a pattern matches it. See "Exclude paths" in `docs/USAGE.md`. (#240)
@@ -28,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `optional-unwrap` now reports an unwrap after `x = try f();` or `x = f() catch return;` when the file declares `f` with an optional under the error union, such as `fn f() !?T`. The assignment still counts as a guard when the return type of `f` is not known. (#243)
 - `optional-unwrap` now reports an unwrap of a field when the variable that holds the field is assigned again after the null check, such as `if (box.value == null) return; box = other; box.value.?`. This also holds for nested fields and for an assignment through a pointer or to an element, such as `box.* = other;`. (#244)
 - `optional-unwrap` no longer reports `x = x.? + 1` when a `const` flag or a `try` assignment guards it, or `self.value.?` right after `self.value = 5`. (#230)
+- `todo` no longer takes `//` or `/*` inside a string literal, a character literal, a multiline string literal or a quoted identifier for the start of a comment. Before, a string such as `"src/**"` made the rule report a later `"todo"` string, and `"// TODO"` was reported as a comment. `/* */` is no comment in Zig and is no longer searched. (#252)
+- A `// zwanzig-disable`, `// zwanzig-disable-next-line` or `// zwanzig-enable` text inside a string literal no longer suppresses or enables diagnostics. Only a real comment is a suppression directive. (#252)
 
 ## [0.19.0] - 2026-12-28
 
