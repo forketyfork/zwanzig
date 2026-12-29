@@ -1,3 +1,4 @@
+// EXPECT: none
 pub fn make(comptime T: type) type {
     return struct {
         pub fn middle() type {

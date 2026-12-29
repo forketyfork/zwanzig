@@ -1,3 +1,4 @@
+// EXPECT: none
 const std = @import("std");
 
 fn foo() void {

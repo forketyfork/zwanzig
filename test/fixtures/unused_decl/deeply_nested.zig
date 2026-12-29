@@ -1,5 +1,5 @@
-// EXPECT: 5:15 warning unused-decl Declaration 'unused_inner' is never used
-// EXPECT: 9:11 warning unused-decl Declaration 'unused_outer' is never used
+// EXPECT: line=5 col=15 rule=unused-decl severity=warning message=Declaration 'unused_inner' is never used
+// EXPECT: line=9 col=11 rule=unused-decl severity=warning message=Declaration 'unused_outer' is never used
 const outer = struct {
     const inner = struct {
         const unused_inner = 1;

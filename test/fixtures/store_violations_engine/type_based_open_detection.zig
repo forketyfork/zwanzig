@@ -11,4 +11,4 @@ fn useFileWithKnownOpen() !void {
     _ = file;
 }
 
-// EXPECT: resource leak
+// EXPECT: line=9 rule=store-violations-engine severity=error message=resource leak

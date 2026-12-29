@@ -36,6 +36,49 @@ The default Zig 0.16.0 shell validates the current frontend. It does not
 establish a competing formatting baseline; `just lint` checks formatting only
 when run in the Zig 0.15.2 compatibility shell.
 
+## Fixtures
+
+A fixture is a Zig file in `test/fixtures/<rule>/` that states, in comments, the
+diagnostics its rule must report on it. `test/fixture_tests.zig` runs every
+fixture of a directory against the rule or checker of that directory and
+reports all the failing fixtures of the set, not only the first one. Run them
+alone with `zig build test-fixtures`.
+
+Every fixture must say what it expects, one directive per line, on a line of
+its own:
+
+```
+// EXPECT: none
+// EXPECT: line=12 col=5 rule=todo severity=warning message=fix this bug
+// SKIP_FRONTEND: zig_0_17
+```
+
+- `// EXPECT: none`: the rule reports nothing. It occurs once and excludes any
+  other `EXPECT` line.
+- `// EXPECT: <fields>`: one expected diagnostic. The number of these lines
+  must equal the number of diagnostics, and each line must match a different
+  diagnostic. Fields are `key=value`, separated by spaces:
+  - `rule=<name>` is mandatory;
+  - `line=<n>` and `col=<n>` are 1-based, and `line` must exist in the file;
+  - `severity=` is `hint`, `warning` or `error`;
+  - `message=<text>` must be the last field: the text runs to the end of the
+    line, may contain spaces, and must be a substring of the diagnostic message.
+
+  A field that is left out is not compared, a key occurs at most once, and the
+  fields before `message=` can be in any order.
+- `// SKIP_FRONTEND: <frontend>`: do not run the fixture on this frontend
+  (`zig_0_15`, `zig_0_16` or `zig_0_17`). The fixture still needs an `EXPECT`
+  line.
+- `// CONFIG: <json>` (checker fixtures only, at most once): the configuration
+  to run the checker with, in the format of `.zwanzig.json`.
+
+The parser (`test/fixture_expectations.zig`) is strict on purpose: a fixture
+without an `EXPECT` line, or a comment that starts with `EXPECT` or
+`SKIP_FRONTEND` and does not match the grammar, fails the test with the file
+and the line. An expectation that the runner cannot read must not pass as an
+expectation of nothing. Give `line=` whenever the position is the point of the
+fixture; an expectation with only `rule=` matches any diagnostic of the rule.
+
 ## Checking a change on real code
 
 The fixtures show that a rule handles the cases its author thought of. To see

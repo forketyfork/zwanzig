@@ -1,3 +1,4 @@
+// EXPECT: none
 fn count(items: *[2]u32) usize {
     _ = items;
     return 0;
