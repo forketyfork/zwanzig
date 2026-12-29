@@ -27,6 +27,7 @@ test {
     _ = @import("cli/args.zig");
     _ = @import("cli/config_merge.zig");
     _ = @import("cli/run.zig");
+    _ = @import("comments.zig");
     _ = @import("compat.zig");
     _ = @import("config.zig");
     _ = @import("diagnostic.zig");

@@ -22,7 +22,7 @@ const mem = std.mem;  // Use the already imported std
 
 ### todo
 
-Finds TODO comments in line, doc (`///`, `//!`), and block (`/* */`) comments. Matching is case-insensitive (`TODO`, `todo`, etc.).
+Finds comments that start with `TODO`: line comments (`//`) and doc comments (`///`, `//!`). Matching is case-insensitive (`TODO`, `todo`, etc.). Text in a string literal, a character literal or a quoted identifier is not a comment, so `"// TODO"` is not reported. A comment inside commented-out code counts, as in `// run(); // TODO: restore`. The rule reads the text of the file, so it also works on a file that does not parse.
 
 **Example:**
 ```zig
