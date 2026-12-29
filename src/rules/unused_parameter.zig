@@ -1,19 +1,15 @@
 const std = @import("std");
-const ids = @import("../ids.zig");
 const Diagnostic = @import("../diagnostic.zig").Diagnostic;
 const Rule = @import("../rule.zig").Rule;
 const RuleError = @import("../rule.zig").RuleError;
 const Source = @import("../source.zig").Source;
-const VarResolver = @import("../engine/var_resolver.zig").VarResolver;
-const ast_walk = @import("../ast_walk.zig");
-
-const Ast = std.zig.Ast;
+const DeclId = @import("../bindings.zig").DeclId;
 
 /// Rule that detects unused function parameters.
 ///
 /// Parameters prefixed with '_' are ignored (explicitly unused).
-/// Parameters used only in type annotations (e.g., `comptime T: type` used in
-/// other parameter types or return type) are considered used.
+/// A use is any identifier that refers to the parameter: in the body, in the type of a later
+/// parameter, in the return type, or in a function or container nested in the body.
 pub const UnusedParameterRule = struct {
     pub const rule: Rule = .{
         .name = "unused-parameter",
@@ -27,63 +23,34 @@ pub const UnusedParameterRule = struct {
         diagnostics: *std.ArrayList(Diagnostic),
     ) RuleError!void {
         const tree = try src.ast();
+        const bindings = try src.bindings();
         const tags = tree.nodes.items(.tag);
-        const datas = tree.nodes.items(.data);
-        const token_tags = tree.tokens.items(.tag);
 
-        for (tags, 0..) |tag, i| {
-            if (tag != .fn_decl) continue;
+        var index: u32 = 0;
+        while (index < bindings.declCount()) : (index += 1) {
+            const id: DeclId = @enumFromInt(index);
+            const decl = bindings.decl(id);
+            // A function type and a prototype without a body have nothing that could use a parameter.
+            if (decl.kind != .param or tags[decl.node] != .fn_decl) continue;
+            if (bindings.useCount(id) != 0) continue;
 
-            const node_idx: u32 = @intCast(i);
-            const data = datas[node_idx].node_and_node;
-            const proto_node = @intFromEnum(data[0]);
-            const body_node = @intFromEnum(data[1]);
-            if (proto_node == 0 or proto_node >= tags.len) continue;
-            if (body_node == 0) continue;
+            const name = tree.tokenSlice(decl.name_token);
+            if (shouldSkipName(name)) continue;
 
-            var resolver = try VarResolver.init(allocator, tree, ids.astId(node_idx));
-            defer resolver.deinit();
+            const loc = try src.tokenLocation(decl.name_token);
+            const message = try std.fmt.allocPrint(allocator, "Unused parameter '{s}'", .{name});
+            defer allocator.free(message);
 
-            var buffer: [1]std.zig.Ast.Node.Index = undefined;
-            const proto = switch (tags[proto_node]) {
-                .fn_proto => tree.fnProto(@enumFromInt(proto_node)),
-                .fn_proto_simple => tree.fnProtoSimple(&buffer, @enumFromInt(proto_node)),
-                .fn_proto_one => tree.fnProtoOne(&buffer, @enumFromInt(proto_node)),
-                .fn_proto_multi => tree.fnProtoMulti(@enumFromInt(proto_node)),
-                else => continue,
-            };
-
-            var it = proto.iterate(tree);
-            while (it.next()) |param| {
-                const name_tok = param.name_token orelse continue;
-                if (name_tok >= token_tags.len or token_tags[name_tok] != .identifier) continue;
-
-                const name = tree.tokenSlice(name_tok);
-                if (shouldSkipName(name)) continue;
-
-                const var_id = ids.varId(name_tok);
-                if (isVarIdUsed(&resolver, var_id)) continue;
-
-                // Check if parameter is used in signature (other param types or return type)
-                if (isUsedInSignature(tree, proto, name)) continue;
-
-                if (try isCapturedByNestedFn(allocator, tree, body_node, name)) continue;
-
-                const loc = try src.tokenLocation(name_tok);
-                const message = try std.fmt.allocPrint(allocator, "Unused parameter '{s}'", .{name});
-                defer allocator.free(message);
-
-                const diag = try Diagnostic.initAtLocation(
-                    allocator,
-                    src.getFilePath(),
-                    rule.name,
-                    .warning,
-                    message,
-                    loc.line,
-                    loc.column,
-                );
-                try diagnostics.append(allocator, diag);
-            }
+            const diag = try Diagnostic.initAtLocation(
+                allocator,
+                src.getFilePath(),
+                rule.name,
+                .warning,
+                message,
+                loc.line,
+                loc.column,
+            );
+            try diagnostics.append(allocator, diag);
         }
     }
 
@@ -91,139 +58,5 @@ pub const UnusedParameterRule = struct {
         if (name.len == 0) return true;
         if (name[0] == '_') return true;
         return false;
-    }
-
-    fn isVarIdUsed(resolver: *const VarResolver, var_id: ids.VarId) bool {
-        var it = resolver.mappings.iterator();
-        while (it.next()) |entry| {
-            if (entry.value_ptr.* == var_id) return true;
-        }
-        return false;
-    }
-
-    /// Check if a parameter name is used in the function signature:
-    /// - In type annotations of other parameters
-    /// - In the return type
-    fn isUsedInSignature(tree: *const Ast, proto: Ast.full.FnProto, param_name: []const u8) bool {
-        // Check return type
-        const ret_node = @intFromEnum(proto.ast.return_type);
-        if (ret_node != 0 and containsIdentifier(tree, ret_node, param_name)) {
-            return true;
-        }
-
-        // Check all parameter type annotations
-        var it = proto.iterate(tree);
-        while (it.next()) |param| {
-            if (param.type_expr) |type_expr| {
-                const type_node = @intFromEnum(type_expr);
-                if (type_node != 0 and containsIdentifier(tree, type_node, param_name)) {
-                    return true;
-                }
-            }
-        }
-
-        return false;
-    }
-
-    /// A function declared inside the body (for example in a nested `struct`) can capture the
-    /// parameter, which `VarResolver` does not track. Only called for parameters that would
-    /// otherwise be reported, so the scans below stay off the common path.
-    ///
-    /// A nested function that declares the name itself (as a parameter or a local) shadows the
-    /// outer parameter for its whole extent, including the functions inside it. Declarations,
-    /// labels and field names are not references.
-    fn isCapturedByNestedFn(
-        allocator: std.mem.Allocator,
-        tree: *const Ast,
-        body_node: u32,
-        param_name: []const u8,
-    ) std.mem.Allocator.Error!bool {
-        const tags = tree.nodes.items(.tag);
-        const datas = tree.nodes.items(.data);
-        const body: Ast.Node.Index = @enumFromInt(body_node);
-        const body_first = tree.firstToken(body);
-        const body_last = tree.lastToken(body);
-
-        var extents: std.ArrayList(NestedFn) = .empty;
-        defer extents.deinit(allocator);
-        for (tags, 0..) |tag, i| {
-            if (tag != .fn_decl) continue;
-            const node: Ast.Node.Index = @enumFromInt(i);
-            const first = tree.firstToken(node);
-            if (first <= body_first or first > body_last) continue;
-
-            var buffer: [1]Ast.Node.Index = undefined;
-            const proto = tree.fullFnProto(&buffer, datas[i].node_and_node[0]) orelse continue;
-            const last = tree.lastToken(node);
-            try extents.append(allocator, .{
-                .first = first,
-                .last = last,
-                .shadows = declaresParam(tree, proto, param_name) or declaresLocal(tree, first, last, param_name),
-            });
-        }
-
-        for (extents.items) |nested| {
-            if (nested.shadows) continue;
-            var tok = nested.first;
-            while (tok <= nested.last) : (tok += 1) {
-                if (!isReference(tree, tok, param_name)) continue;
-                if (!isShadowed(extents.items, tok)) return true;
-            }
-        }
-        return false;
-    }
-
-    const NestedFn = struct {
-        first: Ast.TokenIndex,
-        last: Ast.TokenIndex,
-        shadows: bool,
-    };
-
-    fn isShadowed(extents: []const NestedFn, tok: Ast.TokenIndex) bool {
-        for (extents) |nested| {
-            if (nested.shadows and tok >= nested.first and tok <= nested.last) return true;
-        }
-        return false;
-    }
-
-    fn declaresParam(tree: *const Ast, proto: Ast.full.FnProto, name: []const u8) bool {
-        var it = proto.iterate(tree);
-        while (it.next()) |param| {
-            const name_tok = param.name_token orelse continue;
-            if (std.mem.eql(u8, tree.tokenSlice(name_tok), name)) return true;
-        }
-        return false;
-    }
-
-    fn declaresLocal(tree: *const Ast, first: Ast.TokenIndex, last: Ast.TokenIndex, name: []const u8) bool {
-        const token_tags = tree.tokens.items(.tag);
-        var tok = first;
-        while (tok < last) : (tok += 1) {
-            if (token_tags[tok] != .keyword_const and token_tags[tok] != .keyword_var) continue;
-            if (token_tags[tok + 1] == .identifier and std.mem.eql(u8, tree.tokenSlice(tok + 1), name)) return true;
-        }
-        return false;
-    }
-
-    /// Whether the token is an identifier expression spelled `name`: not a field name
-    /// (`x.name`), a declared name (`fn name`, `name: T`, `const name`) or a label use
-    /// (`break :name`).
-    fn isReference(tree: *const Ast, tok: Ast.TokenIndex, name: []const u8) bool {
-        const token_tags = tree.tokens.items(.tag);
-        if (token_tags[tok] != .identifier) return false;
-        if (!std.mem.eql(u8, tree.tokenSlice(tok), name)) return false;
-        if (tok > 0) {
-            switch (token_tags[tok - 1]) {
-                .period, .keyword_fn, .colon, .keyword_const, .keyword_var => return false,
-                else => {},
-            }
-        }
-        if (tok + 1 < token_tags.len and token_tags[tok + 1] == .colon) return false;
-        return true;
-    }
-
-    /// Recursively check if a node contains an identifier with the given name.
-    fn containsIdentifier(tree: *const Ast, node: u32, target_name: []const u8) bool {
-        return ast_walk.containsIdentifier(tree, node, target_name);
     }
 };

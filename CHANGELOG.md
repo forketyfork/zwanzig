@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `unused-parameter` no longer reports a parameter that is used as a range bound (`for (0..n)`), as the value of a `break`, as an array length (`[n]u8`), or in a field type or a parameter type of a container declared in the function, such as `T` in `return struct { items: [capacity]T };`. On the Zig 0.16.0 standard library the rule reported 727 parameters, all of them used. (#200)
+- `unused-parameter` now reports a parameter whose name appears in a nested function only as an enum value, or only where a capture of the same name is in scope. (#200)
 - `unused-decl` and `unused-parameter` no longer report a name that is used only as the sentinel, the alignment, the bit range or the address space of a pointer type, such as `page_size` in `[]align(page_size) u8`. (#200)
 - `shadowed-variable` now reports a shadowing declaration in the continue expression of a `while`, in a type written in a variable declaration or a function signature, in the tag type of a container, in an operand of `asm`, and the tag capture of a switch case (`|value, tag|`). It also treats `@"name"` and `name` as the same name. (#200)
 - `stack-escape-engine` no longer reports a field of a pointer from `f() catch continue` or `f() catch break`, such as `const node = get() catch continue; return &node.base;`. (PR #232)
