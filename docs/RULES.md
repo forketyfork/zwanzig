@@ -547,6 +547,24 @@ return opt == null or opt.? != expected;
 const value = if (opt != null) opt.? else 0;  // Safe: then branch guarded
 ```
 
+**Loop condition guard:**
+```zig
+while (node != null) {
+    visit(node.?);  // Safe: the condition holds at the start of each pass
+    node = node.?.next;
+}
+```
+
+The condition guards the body up to an assignment of the optional: an unwrap after `node = next();` in the body is reported. A condition with `and`, such as `while (node != null and budget > 0)`, guards in the same way; one with `or` does not.
+
+After a loop that runs while the optional is `null`, the optional is not `null`, provided that no `break` can leave the loop:
+```zig
+while (self.reply == null) {
+    try self.poll();
+}
+return self.reply.?;  // Safe: the loop ends only when reply is set
+```
+
 **Lazy initialization:**
 ```zig
 if (self.cached == null) {

@@ -6,6 +6,14 @@ const Cfg = @import("../../cfg.zig").Cfg;
 const CfgNode = @import("../../cfg.zig").CfgNode;
 const Constraint = @import("../constraints.zig").Constraint;
 
+pub const max_null_facts = 4;
+
+/// What a condition says about a variable when it has a given value.
+pub const NullFact = struct {
+    var_id: ids.VarId,
+    is_null: bool,
+};
+
 pub fn mixin(comptime _Engine: type) type {
     return struct {
         pub fn getAssertionScope(self: *_Engine, current_cfg: *const Cfg) ?*assertions.AssertionScope {
@@ -192,6 +200,62 @@ pub fn mixin(comptime _Engine: type) type {
             }
 
             return 0;
+        }
+
+        /// Collects what a condition says about null when it evaluates to `truth`: `a != null and
+        /// b != null` says that both are not null when it is true, and nothing when it is false.
+        /// Returns the number of facts written to `out`; facts that do not fit are left out.
+        pub fn collectNullFacts(
+            self: *_Engine,
+            cond_node: u32,
+            truth: bool,
+            current_cfg: *const Cfg,
+            out: *[max_null_facts]NullFact,
+        ) usize {
+            var count: usize = 0;
+            appendNullFacts(self, cond_node, truth, current_cfg, out, &count);
+            return count;
+        }
+
+        fn appendNullFacts(
+            self: *_Engine,
+            cond_node: u32,
+            truth: bool,
+            current_cfg: *const Cfg,
+            out: *[max_null_facts]NullFact,
+            count: *usize,
+        ) void {
+            const src = self.source orelse return;
+            const tree = src.ast() catch return;
+            const tags = tree.nodes.items(.tag);
+            const datas = tree.nodes.items(.data);
+
+            if (cond_node >= tags.len or count.* == out.len) return;
+
+            switch (tags[cond_node]) {
+                .grouped_expression => appendNullFacts(self, @intFromEnum(datas[cond_node].node_and_token[0]), truth, current_cfg, out, count),
+                .bool_not => appendNullFacts(self, @intFromEnum(datas[cond_node].node), !truth, current_cfg, out, count),
+                .bool_and, .bool_or => {
+                    // `and` is true, and `or` is false, only when both operands have that value.
+                    // For the other value only one of them is known to, and not which one.
+                    if ((tags[cond_node] == .bool_and) != truth) return;
+                    const lhs, const rhs = datas[cond_node].node_and_node;
+                    appendNullFacts(self, @intFromEnum(lhs), truth, current_cfg, out, count);
+                    appendNullFacts(self, @intFromEnum(rhs), truth, current_cfg, out, count);
+                },
+                .equal_equal, .bang_equal => {
+                    const lhs, const rhs = datas[cond_node].node_and_node;
+                    const lhs_is_null = _Engine.literals.isNullLiteral(self, @intFromEnum(lhs));
+                    const rhs_is_null = _Engine.literals.isNullLiteral(self, @intFromEnum(rhs));
+                    if (lhs_is_null == rhs_is_null) return;
+
+                    const var_node = @intFromEnum(if (lhs_is_null) rhs else lhs);
+                    const var_id = _Engine.var_resolution.resolveVarIdFromExpr(self, var_node, current_cfg) orelse return;
+                    out[count.*] = .{ .var_id = var_id, .is_null = (tags[cond_node] == .equal_equal) == truth };
+                    count.* += 1;
+                },
+                else => {},
+            }
         }
 
         /// Extract a nullability constraint from an assertion call.

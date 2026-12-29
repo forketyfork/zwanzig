@@ -10,6 +10,7 @@ const cached_artifacts_mod = @import("../../cached_artifacts.zig");
 const ast_walk = @import("../../ast_walk.zig");
 const call_utils = @import("../../analysis/call_utils.zig");
 const control_flow = @import("../../analysis/control_flow.zig");
+const branch_constraints_mod = @import("branch_constraints.zig");
 const Source = @import("../../source.zig").Source;
 const BuildMetadata = @import("../../build_metadata.zig").BuildMetadata;
 const assertions = @import("../../assertions.zig");
@@ -568,6 +569,10 @@ pub const AnalysisEngine = struct {
                         }
                         if (path_pruned) continue;
 
+                        if (cfg_node) |node| {
+                            try self.applyLoopCondition(node, edge.kind, &succ_state, current_cfg);
+                        }
+
                         // Determine if widening should be applied at this point.
                         // Widening triggers on loop-back edges into loop headers and on other join points
                         // when widening is enabled.
@@ -606,6 +611,34 @@ pub const AnalysisEngine = struct {
                     }
                 }
             },
+        }
+    }
+
+    /// Applies what the condition of a `while` says about null to the state on an edge from the
+    /// loop header: the first operand of the header is the condition where the code enters the
+    /// body, the second one where it leaves through the header. This replaces what the state knew
+    /// about the variable. That knowledge can be out of date, because a call in the body can
+    /// change a variable through a pointer, so a contradiction does not show an infeasible path.
+    fn applyLoopCondition(
+        self: *AnalysisEngine,
+        header: *const CfgNode,
+        edge_kind: EdgeKind,
+        state: *ProgramState,
+        current_cfg: *const Cfg,
+    ) EngineError!void {
+        if (header.ir_node.tag != .loop_header) return;
+        const truth = switch (edge_kind) {
+            .branch_true => true,
+            .loop_exit => false,
+            else => return,
+        };
+        const cond_node = (if (truth) header.ir_node.operand_node else header.ir_node.operand2_node) orelse return;
+
+        var facts: [branch_constraints_mod.max_null_facts]branch_constraints_mod.NullFact = undefined;
+        const count = branch_constraints.collectNullFacts(self, cond_node, truth, current_cfg, &facts);
+        for (facts[0..count]) |fact| {
+            try state.forgetVar(fact.var_id);
+            try state.addConstraint(Constraint.nullCheck(fact.var_id, fact.is_null));
         }
     }
 
