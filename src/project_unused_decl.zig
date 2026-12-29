@@ -199,13 +199,33 @@ pub fn analyze(
     const used = try collectProjectUsedDecls(allocator, files.items, &resolution, decls.items);
     defer allocator.free(used);
 
-    for (decls.items, 0..) |decl, decl_index| {
-        if (used[decl_index]) continue;
-        var source = Source.init(allocator, files.items[decl.file_index].path, files.items[decl.file_index].content);
-        defer source.deinit();
+    // The declarations are ordered by file, so that each file needs one line map.
+    var first: usize = 0;
+    while (first < decls.items.len) {
+        const file_index = decls.items[first].file_index;
+        var end = first;
+        while (end < decls.items.len and decls.items[end].file_index == file_index) end += 1;
+        try reportUnusedDecls(allocator, &files.items[file_index], decls.items[first..end], used[first..end], diagnostics);
+        first = end;
+    }
+}
+
+/// Reports the unused ones of the declarations of one file.
+fn reportUnusedDecls(
+    allocator: std.mem.Allocator,
+    file: *const FileInfo,
+    decls: []const DeclInfo,
+    used: []const bool,
+    diagnostics: *std.ArrayList(Diagnostic),
+) !void {
+    var source = Source.init(allocator, file.path, file.content);
+    defer source.deinit();
+
+    for (decls, used) |decl, is_used| {
+        if (is_used) continue;
         const range = try source.byteRangeToSourceRange(decl.byte_offset, decl.byte_offset + decl.name.len);
 
-        if (files.items[decl.file_index].suppressions.isSuppressed(range.start.line, rule_id)) continue;
+        if (file.suppressions.isSuppressed(range.start.line, rule_id)) continue;
 
         const message = try std.fmt.allocPrint(
             allocator,
@@ -214,14 +234,7 @@ pub fn analyze(
         );
         defer allocator.free(message);
 
-        var diag = try Diagnostic.init(
-            allocator,
-            files.items[decl.file_index].path,
-            rule_id,
-            .warning,
-            message,
-            range,
-        );
+        var diag = try Diagnostic.init(allocator, file.path, rule_id, .warning, message, range);
         errdefer diag.deinit(allocator);
         try diagnostics.append(allocator, diag);
     }
