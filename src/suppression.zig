@@ -1,4 +1,5 @@
 const std = @import("std");
+const line_comments = @import("line_comments.zig");
 
 const SuppressionError = error{
     OutOfMemory,
@@ -78,7 +79,7 @@ pub const SuppressionMap = struct {
     }
 };
 
-const DirectiveKind = enum {
+pub const DirectiveKind = enum {
     next_line,
     file_scope,
     enable,
@@ -93,6 +94,79 @@ const directives = [_]DirectiveInfo{
     .{ .prefix = "zwanzig-disable-next-line", .kind = .next_line },
     .{ .prefix = "zwanzig-disable", .kind = .file_scope },
     .{ .prefix = "zwanzig-enable", .kind = .enable },
+};
+
+const name_padding = " \t\r";
+
+/// A suppression comment.
+pub const Directive = struct {
+    kind: DirectiveKind,
+    /// 1-based line of the comment.
+    line: usize,
+    /// The text after the `:` of the comment, which lists the rules. Null for a comment
+    /// without `:`, which is about all rules.
+    rule_list: ?[]const u8,
+    /// Byte offset of `rule_list` in the content.
+    rule_list_start: usize,
+
+    pub fn ruleNames(self: Directive) RuleNameIterator {
+        return .{
+            .parts = std.mem.splitScalar(u8, self.rule_list orelse "", ','),
+            .list_start = self.rule_list_start,
+        };
+    }
+};
+
+pub const RuleName = struct {
+    name: []const u8,
+    /// Byte offset of the name in the content.
+    start: usize,
+};
+
+pub const RuleNameIterator = struct {
+    parts: std.mem.SplitIterator(u8, .scalar),
+    list_start: usize,
+
+    pub fn next(self: *RuleNameIterator) ?RuleName {
+        while (self.parts.next()) |part| {
+            const name = std.mem.trim(u8, part, name_padding);
+            if (name.len == 0) continue;
+            return .{
+                .name = name,
+                .start = self.list_start + (@intFromPtr(name.ptr) - @intFromPtr(self.parts.buffer.ptr)),
+            };
+        }
+        return null;
+    }
+};
+
+/// Iterates over the suppression comments of a file. Only a `//` comment that starts with
+/// a directive is one; text in a string literal is not.
+pub const DirectiveIterator = struct {
+    content: []const u8,
+    comments: line_comments.Iterator,
+
+    pub fn init(content: []const u8) DirectiveIterator {
+        return .{ .content = content, .comments = line_comments.Iterator.init(content) };
+    }
+
+    pub fn next(self: *DirectiveIterator) ?Directive {
+        while (self.comments.next()) |comment| {
+            const text = self.content[comment.text_start..comment.end];
+            const directive_text = std.mem.trimStart(u8, text, " \t");
+            const info = for (directives) |candidate| {
+                if (std.mem.startsWith(u8, directive_text, candidate.prefix)) break candidate;
+            } else continue;
+
+            const rest = directive_text[info.prefix.len..];
+            const rest_start = comment.end - rest.len;
+            if (rest.len > 0 and rest[0] == ':') {
+                return .{ .kind = info.kind, .line = comment.line, .rule_list = rest[1..], .rule_list_start = rest_start + 1 };
+            }
+            return .{ .kind = info.kind, .line = comment.line, .rule_list = null, .rule_list_start = rest_start };
+        }
+        return null;
+    }
 };
 
 const ActiveSuppressions = struct {
@@ -121,30 +195,13 @@ pub fn parseSuppressions(
     var active = ActiveSuppressions.init(allocator);
     defer active.deinit();
 
-    var line_number: usize = 1;
-    var i: usize = 0;
-
-    while (i < content.len) {
-        if (content[i] == '\n') {
-            line_number += 1;
-            i += 1;
-            continue;
+    var found = DirectiveIterator.init(content);
+    while (found.next()) |directive| {
+        if (directive.rule_list == null) {
+            try applyDirectiveAllRules(&map, &active, directive.kind, directive.line);
+        } else {
+            try applyDirectiveWithRules(&map, &active, directive);
         }
-
-        if (i + 1 < content.len and content[i] == '/' and content[i + 1] == '/') {
-            i += 2;
-
-            while (i < content.len and (content[i] == ' ' or content[i] == '\t')) {
-                i += 1;
-            }
-
-            if (try tryParseDirective(content, i, line_number, &map, &active)) |new_i| {
-                i = new_i;
-                continue;
-            }
-        }
-
-        i += 1;
     }
 
     if (active.all_rules_start) |start| {
@@ -160,41 +217,6 @@ pub fn parseSuppressions(
     }
 
     return map;
-}
-
-fn tryParseDirective(
-    content: []const u8,
-    start: usize,
-    directive_line: usize,
-    map: *SuppressionMap,
-    active: *ActiveSuppressions,
-) SuppressionError!?usize {
-    for (directives) |directive_info| {
-        const prefix = directive_info.prefix;
-        const kind = directive_info.kind;
-
-        if (start + prefix.len <= content.len and
-            std.mem.eql(u8, content[start .. start + prefix.len], prefix))
-        {
-            var pos = start + prefix.len;
-
-            var end_of_line = pos;
-            while (end_of_line < content.len and content[end_of_line] != '\n') {
-                end_of_line += 1;
-            }
-
-            if (pos < end_of_line and content[pos] == ':') {
-                pos += 1;
-                try applyDirectiveWithRules(map, active, kind, directive_line, content[pos..end_of_line]);
-            } else {
-                try applyDirectiveAllRules(map, active, kind, directive_line);
-            }
-
-            return end_of_line;
-        }
-    }
-
-    return null;
 }
 
 fn applyDirectiveAllRules(
@@ -235,16 +257,15 @@ fn applyDirectiveAllRules(
 fn applyDirectiveWithRules(
     map: *SuppressionMap,
     active: *ActiveSuppressions,
-    kind: DirectiveKind,
-    directive_line: usize,
-    rule_list_text: []const u8,
+    directive: Directive,
 ) SuppressionError!void {
+    const kind = directive.kind;
+    const directive_line = directive.line;
     const target_line = directive_line + 1;
 
-    var iter = std.mem.splitSequence(u8, rule_list_text, ",");
-    while (iter.next()) |part| {
-        const rule_id = std.mem.trim(u8, part, " \t");
-        if (rule_id.len == 0) continue;
+    var names = directive.ruleNames();
+    while (names.next()) |rule_name| {
+        const rule_id = rule_name.name;
 
         switch (kind) {
             .next_line => {
@@ -460,4 +481,70 @@ test "parseSuppressions: repeated rule-specific disable preserves first start" {
     try std.testing.expect(map.isSuppressed(4, "todo"));
     try std.testing.expect(!map.isSuppressed(5, "todo"));
     try std.testing.expect(!map.isSuppressed(6, "todo"));
+}
+
+test "parseSuppressions: a directive in a string literal is not a suppression" {
+    const allocator = std.testing.allocator;
+    const content =
+        \\const help = "// zwanzig-disable";
+        \\const example =
+        \\    \\// zwanzig-disable-next-line: todo
+        \\    \\const x = 1;
+        \\;
+        \\const y = 2;
+    ;
+
+    var map = try parseSuppressions(allocator, content);
+    defer map.deinit();
+
+    for (1..7) |line| {
+        try std.testing.expect(!map.isSuppressed(line, "todo"));
+    }
+}
+
+test "parseSuppressions: a file with CRLF line ends" {
+    const allocator = std.testing.allocator;
+    const content = "// zwanzig-disable-next-line: todo, unused-decl\r\nconst x = 1;\r\n";
+
+    var map = try parseSuppressions(allocator, content);
+    defer map.deinit();
+
+    try std.testing.expect(map.isSuppressed(2, "todo"));
+    try std.testing.expect(map.isSuppressed(2, "unused-decl"));
+}
+
+test "DirectiveIterator: gives the kind, the line and the place of each rule name" {
+    const content =
+        \\// zwanzig-disable-next-line:  empty-catch-engine ,todo,
+        \\const x = 1;
+        \\    // zwanzig-disable
+        \\// zwanzig-enable: unused-decl
+        \\// a comment about zwanzig-disable is not a directive
+    ;
+    var found = DirectiveIterator.init(content);
+
+    const first = found.next() orelse return error.TestExpectedDirective;
+    try std.testing.expectEqual(DirectiveKind.next_line, first.kind);
+    try std.testing.expectEqual(@as(usize, 1), first.line);
+    var names = first.ruleNames();
+    const empty_catch = names.next() orelse return error.TestExpectedRuleName;
+    try std.testing.expectEqualStrings("empty-catch-engine", empty_catch.name);
+    try std.testing.expectEqualStrings("empty-catch-engine", content[empty_catch.start..][0..empty_catch.name.len]);
+    const todo = names.next() orelse return error.TestExpectedRuleName;
+    try std.testing.expectEqualStrings("todo", todo.name);
+    try std.testing.expectEqualStrings("todo", content[todo.start..][0..todo.name.len]);
+    try std.testing.expectEqual(@as(?RuleName, null), names.next());
+
+    const second = found.next() orelse return error.TestExpectedDirective;
+    try std.testing.expectEqual(DirectiveKind.file_scope, second.kind);
+    try std.testing.expectEqual(@as(usize, 3), second.line);
+    try std.testing.expectEqual(@as(?[]const u8, null), second.rule_list);
+    var no_names = second.ruleNames();
+    try std.testing.expectEqual(@as(?RuleName, null), no_names.next());
+
+    const third = found.next() orelse return error.TestExpectedDirective;
+    try std.testing.expectEqual(DirectiveKind.enable, third.kind);
+    try std.testing.expectEqual(@as(usize, 4), third.line);
+
+    try std.testing.expectEqual(@as(?Directive, null), found.next());
 }

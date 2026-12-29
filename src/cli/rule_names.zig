@@ -15,9 +15,10 @@ pub const Origin = union(enum) {
     disabled_rules: []const u8,
 };
 
-/// The only place that decides whether a name selects a rule. A name that is accepted
+/// The only place that decides whether a name selects a rule, on the command line, in the
+/// config file and in a suppression comment. A name that is accepted
 /// without being a registered rule, such as the old name of a renamed rule, belongs here.
-fn isKnown(known: []const []const u8, name: []const u8) bool {
+pub fn isKnown(known: []const []const u8, name: []const u8) bool {
     for (known) |known_name| {
         if (std.mem.eql(u8, known_name, name)) return true;
     }

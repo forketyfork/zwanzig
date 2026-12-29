@@ -202,7 +202,7 @@ The analyzer supports multiple output formats via `Analyzer.OutputFormat`:
 
 - **Text format**: Human-readable output with one diagnostic per line
   ```
-  file.zig:10:5: error: [rule-name] Message
+  file.zig:10:5: error: [<rule>] Message
   ```
 
 - **JSON format**: Machine-readable structured output for tool integration
@@ -211,7 +211,7 @@ The analyzer supports multiple output formats via `Analyzer.OutputFormat`:
     "diagnostics": [
       {
         "file": "file.zig",
-        "rule": "rule-name",
+        "rule": "<rule>",
         "severity": "error",
         "message": "Message",
         "location": {

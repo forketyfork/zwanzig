@@ -6,6 +6,8 @@
 # - a flag that zwanzig does not know is a usage error, and so is a key of the config file
 #   that it does not know; an error in the config file names the file, the key and what
 #   the value must be;
+# - a suppression comment that names a rule that zwanzig does not know gives a diagnostic
+#   in every output format, and text in a string literal is not a suppression comment;
 # - `--exclude` and the `exclude` key of the config file keep files out of a directory
 #   scan, each relative to its own base directory, and an invalid pattern is a usage error.
 set -euo pipefail
@@ -201,6 +203,46 @@ expect_status 1 "the sample config file of the documentation"
 expect_in stdout.txt "Found 1 issue(s)"
 
 echo "CLI rejects unknown config keys and explains config errors."
+
+# A suppression comment that names an unknown rule is a diagnostic, not a usage error.
+cat > "$work_dir/s.zig" <<'ZIG'
+pub const help = "// zwanzig-disable";
+pub fn f() void {
+    // zwanzig-disable-next-line: todo-comment
+    // TODO x
+}
+// zwanzig-disable-next-line: no-such-rule, todo
+// TODO y
+ZIG
+
+run s.zig
+expect_status 1 "a suppression comment with an unknown rule"
+expect_in stdout.txt "Found 3 issue(s)"
+expect_in stdout.txt "s.zig:3:35: warning: [unknown-suppression] Suppression comment names the unknown rule 'todo-comment'; did you mean 'todo'?"
+expect_in stdout.txt "s.zig:4:5: hint: [todo] x"
+expect_in stdout.txt "s.zig:6:31: warning: [unknown-suppression] Suppression comment names the unknown rule 'no-such-rule'"
+expect_not_in stdout.txt "[todo] y"
+
+run --format json s.zig
+expect_status 1 "a suppression comment with an unknown rule, json"
+expect_in stdout.txt '"rule": "unknown-suppression"'
+expect_in stdout.txt '"total": 3'
+
+run --format sarif s.zig
+expect_status 1 "a suppression comment with an unknown rule, sarif"
+expect_in stdout.txt '"ruleId": "unknown-suppression"'
+expect_in stdout.txt '"id": "unknown-suppression"'
+
+run --skip unknown-suppression --skip todo s.zig
+expect_status 0 "--skip unknown-suppression"
+expect_in stdout.txt "No issues found."
+
+run --do unknown-suppresion s.zig
+expect_status 1 "--do with a mistyped unknown-suppression"
+expect_in stderr.txt "Error: unknown rule 'unknown-suppresion' in --do; did you mean 'unknown-suppression'?"
+rm "$work_dir/s.zig"
+
+echo "CLI reports suppression comments that name unknown rules."
 
 # Each file has one TODO comment, so the issue count is the number of analyzed files.
 rm "$work_dir/a.zig" "$work_dir/custom.json"

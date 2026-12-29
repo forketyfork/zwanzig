@@ -37,6 +37,7 @@ lint:
     fi
     shellcheck scripts/*.sh
     ./scripts/check-doc-versions.sh
+    ./scripts/check-doc-rule-names.sh
     ./scripts/check-test-roots.sh
     ./scripts/check-compat-apis.sh
 

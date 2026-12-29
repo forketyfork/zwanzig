@@ -15,6 +15,7 @@ const SentinelAllocRule = @import("../rules/sentinel_alloc.zig").SentinelAllocRu
 const UnusedParameterRule = @import("../rules/unused_parameter.zig").UnusedParameterRule;
 const ReturnLocalPointerRule = @import("../rules/return_local_pointer.zig").ReturnLocalPointerRule;
 const DeinitLifecycleRule = @import("../rules/deinit_lifecycle.zig").DeinitLifecycleRule;
+const UnknownSuppressionRule = @import("../rules/unknown_suppression.zig").UnknownSuppressionRule;
 const EmptyCatchEngineChecker = @import("../checkers/empty_catch_engine.zig").EmptyCatchEngineChecker;
 const OptionalUnwrapEngineChecker = @import("../checkers/optional_unwrap_engine.zig").OptionalUnwrapEngineChecker;
 const SwallowedErrorChecker = @import("../checkers/swallowed_error.zig").SwallowedErrorChecker;
@@ -40,6 +41,7 @@ const rules = [_]*const Rule{
     &UnusedParameterRule.rule,
     &ReturnLocalPointerRule.rule,
     &DeinitLifecycleRule.rule,
+    &UnknownSuppressionRule.rule,
 };
 
 const checkers = [_]*const Checker{

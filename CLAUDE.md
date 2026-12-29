@@ -44,7 +44,7 @@ project's sole canonical formatter: use `nix develop .#zig015 -c zig fmt src`. T
 default Zig 0.16.0 shell is used to build, test and validate the current embedded
 frontend; its formatter output is not authoritative.
 
-Any changes or additions to the existing rules/checkers must be documented.
+Any changes or additions to the existing rules/checkers must be documented. `just lint` runs `scripts/check-doc-rule-names.sh`: each rule needs a `### <name>` section in `docs/RULES.md` and an entry in the rule list of `README.md`, and the examples in the documentation can only name rules that exist.
 
 ## Changelog
 

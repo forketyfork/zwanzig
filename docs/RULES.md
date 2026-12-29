@@ -450,6 +450,21 @@ fn Wrapper(comptime T: type) type {
 }
 ```
 
+### unknown-suppression
+
+Reports a [suppression comment](SUPPRESSIONS.md) that names a rule that zwanzig does not know. Such a name suppresses nothing, so the comment does not do what its author expects: the name has a typing error, the rule was renamed, or the rule is from another zwanzig version. The rule checks `zwanzig-disable-next-line`, `zwanzig-disable` and `zwanzig-enable` comments. A comment without rule names is about all rules and is not checked.
+
+**Example:**
+```zig
+// zwanzig-disable-next-line: todo-comment
+// TODO: remove
+const limit = 10;
+```
+
+Produces a warning at the name: `Suppression comment names the unknown rule 'todo-comment'; did you mean 'todo'?`. The suggestion is the nearest known name; a name that is far from every known name gets none.
+
+The rule does not report a known name that suppresses no diagnostic.
+
 ## Checkers (Checker interface)
 
 ### unreachable-code-engine

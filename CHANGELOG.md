@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The `--exclude <pattern>` flag (repeatable) and the `exclude` key of the config file keep files and directories out of a directory scan, for example `zwanzig --exclude .tmp --exclude vendor .`. A name matches at any depth; a pattern with `/` is a path relative to the current directory (flag) or to the directory of the config file (key); `*`, `?` and `**` are supported. A path that you name is analyzed even when a pattern matches it. See "Exclude paths" in `docs/USAGE.md`. (#240)
 
+- The `unknown-suppression` rule reports a suppression comment that names a rule that zwanzig does not know, such as `// zwanzig-disable-next-line: empty-catch` for `empty-catch-engine`, with the nearest known name. Before, such a comment was accepted and suppressed nothing. The rule is on by default and gives a warning; turn it off with `--skip unknown-suppression` or `disabled_rules`. (#254)
+
 ### Changed
 
 - A rule name that zwanzig does not know is now an error in `--do`, `--skip` and in `enabled_rules` and `disabled_rules` of the config file. Zwanzig prints the name, the nearest known name and the list of known names, and exits with status 1. Before, such a name was accepted: `--do todo-comment` ran no rule and reported `No issues found.` A config file that names a rule that does not exist, for example `empty-catch` instead of `empty-catch-engine`, now fails until you correct or remove the name. (#239)
@@ -20,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Text in a string literal is no longer a suppression comment. Before, a string such as `"// zwanzig-disable"` or a line `\\// zwanzig-disable` of a multiline string turned the rules off for the rest of the file. (#254)
+- A suppression comment with rule names now works in a file with CRLF line ends. Before, the last name of the comment was not recognized. (#254)
 - An error in the config file now names the file, the key and what the value must be, for example `invalid config file .zwanzig.json: "enabled_rules" must be an array of strings` or `"resource_models[1].kind" must be "alloc", "free", "free_owned", "open" or "close"`. A JSON syntax error has the line and the column. Before, the message was `Invalid config file format` or `Invalid JSON in config file`. A config file that cannot be read, such as a directory, is no longer reported as invalid JSON. (#253)
 - An error about the value of a flag now names the flag and the value, for example `invalid value 'none' for --threads: expected a positive integer`. (#253)
 - The log line `analyzing with N rule(s)` now gives the number of rules and checkers that run, not the number that exist. (#239)
