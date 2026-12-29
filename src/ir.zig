@@ -56,9 +56,11 @@ pub const IrNode = struct {
     ast_node: ?u32,
     /// Source range for diagnostic reporting
     source_range: ?SourceRange,
-    /// Additional operand node for tags that need it (e.g., LHS of assign, RHS value)
+    /// Additional operand node for tags that need it (e.g., LHS of assign, condition of a branch
+    /// or of a `while` header)
     operand_node: ?u32,
-    /// Second operand for tags that need two (e.g., RHS of assign)
+    /// Second operand for tags that need two (e.g., RHS of assign). On a `while` header: the
+    /// condition again, when the loop has no `break` and so ends only when the condition is false.
     operand2_node: ?u32,
     /// Type information read from the syntax tree (when available)
     type_info: ?TypeInfo,

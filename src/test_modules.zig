@@ -5,8 +5,10 @@ test {
     _ = @import("analysis/call_resolver.zig");
     _ = @import("analysis/type_exprs.zig");
     _ = @import("analysis/control_flow.zig");
+    _ = @import("analysis/fn_results.zig");
     _ = @import("analyzer.zig");
     _ = @import("ast_walk.zig");
+    _ = @import("bindings.zig");
     _ = @import("build_metadata.zig");
     _ = @import("cache.zig");
     _ = @import("cached_artifacts.zig");
@@ -39,6 +41,7 @@ test {
     _ = @import("engine/dot.zig");
     _ = @import("engine/env.zig");
     _ = @import("engine/graph.zig");
+    _ = @import("engine/int_arith.zig");
     _ = @import("engine/state.zig");
     _ = @import("engine/store.zig");
     _ = @import("engine/summary.zig");

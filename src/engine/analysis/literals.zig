@@ -69,6 +69,9 @@ pub fn mixin(comptime _Engine: type) type {
                         }
                         end += 1;
                     }
+                    // A fraction makes it a float; `..` after the digits is a range operator.
+                    const has_fraction = end + 1 < tree.source.len and tree.source[end] == '.' and tree.source[end + 1] != '.';
+                    if (has_fraction) return null;
                     const num_str = tree.source[start..end];
                     // Remove underscores for parsing
                     var clean_buf: [64]u8 = undefined;

@@ -71,11 +71,52 @@ const tokens = try source.tokens();
 `src/ast_walk.zig` owns every traversal that is not specific to one rule. `walkChildren` lists the child edges of each node kind once; `walk` and the parent map are built on it. A rule that needs "which function, block or `if` contains this node" asks a parent map instead of walking the tree on its own.
 
 - `fillParentMap(tree, root, map)` records the parents below one root, without entering container declarations. Checkers use it to scan one function and nothing outside it.
-- `buildParentMap(allocator, tree)` covers the whole file, including declarations nested in containers and function bodies, and links container members to their container. The analysis engine, `TypeContext` and `sentinel-alloc` use it.
+- `buildParentMap(allocator, tree)` covers the whole file, including declarations nested in containers and function bodies, and links container members to their container. The analysis engine and `sentinel-alloc` use it.
 
 A node kind that `walkChildren` does not know is invisible to all of them, so a new syntax form is added there and nowhere else.
 
 A parent map says where a node is, not whether the code runs. Checkers that report on run-time behavior skip nodes for which `isInsideTypeOfOperand` is true, because `@TypeOf` does not evaluate its operand.
+
+#### Name bindings
+
+`Bindings` (`src/bindings.zig`) answers "which declaration does this identifier refer to" for a whole file. `Source.bindings()` builds it once, on the first request, and every rule and checker that runs on the file shares the result.
+
+It is one pass over the syntax tree with a scope chain. The pass records every declaration (container member, local, parameter, capture), the scope it belongs to, and, for each identifier expression, the declaration it resolves to. The scoping follows the language:
+
+- The members of a container, the file included, are visible in the whole container, before and after their declaration.
+- A local is visible from the end of its declaration to the end of its block. A destructuring declaration reads its value first and then declares its names.
+- A parameter is visible in the types of the later parameters, in the return type and in the body.
+- A capture (`if`, `while`, `for`, switch case, `catch`, `errdefer`) is visible in its branch; the payload of a `while` also in the continue expression.
+- A nested function or container sees the names of the scopes around it, so a use of an outer `comptime` parameter inside a returned `struct` resolves to that parameter.
+
+A rule asks instead of scanning:
+
+```zig
+const bindings = try src.bindings();
+
+// What does this identifier expression refer to?
+if (bindings.resolve(identifier_node)) |id| {
+    const decl = bindings.decl(id); // kind, name_token, node, scope
+}
+
+// Is a declaration referenced at all?
+if (bindings.useCount(id) == 0) { ... }
+
+// Which declaration of the same name does this one hide?
+if (bindings.outerDecl(id)) |hidden| { ... }
+```
+
+Declarations are numbered `0..declCount()`, so a rule that reports on declarations loops over them and filters by `Decl.kind`.
+
+Design decisions:
+
+- **One resolver for the file, not one per function.** A per-function resolver cannot see what a nested function captures and repeats the scan of the root declarations for every function. Every binder that a rule kept for itself knew a different subset of the language, and a new construct had to be taught to each of them.
+- **Syntactic.** A field access (`S.member`, `self.field`) is not a name lookup and is not resolved; neither is a name that comes from another file. An identifier with no declaration in the file, such as a primitive type, resolves to null.
+- **Complete traversal.** Expressions that the resolver has no scoping rule for are walked with `ast_walk.walkChildren`, so a node kind added there is covered here too.
+
+A new binding construct is taught to `Bindings` and to nothing else.
+
+`TypeContext`, `shadowed-variable` and `unused-parameter` resolve names through `Bindings`. Two binders of their own remain: `VarResolver` (`src/engine/var_resolver.zig`), which the analysis engine and `stack-escape-engine` build per function to get a `VarId`, and the usage scan of `unused-decl`. `VarResolver` does not follow the value of a `break`, a range bound, a type expression or a nested container, so code that needs those asks `Bindings`.
 
 #### Analyzer
 
@@ -759,6 +800,8 @@ The CFG builder supports `while` and `for` loops with back-edges:
 3. **Back-edges**: After the body completes (without terminating), a `loop_back` edge connects back to the header
 4. **Exit edge**: A `loop_exit` edge from the header leads to code after the loop
 5. **Termination handling**: If the body terminates (e.g., with return), no back-edge is created
+6. **Condition**: The header of a `while` holds the condition as its first operand. It holds it as the second operand too when the loop has no `break`, so that the loop ends only when the condition is false
+7. **`break` and `continue`**: The graph has no edge for them. The code after a `break` or `continue` is taken to run on, to the end of the body and back to the header
 
 **Example CFG for while loop:**
 ```
@@ -1057,7 +1100,7 @@ Expression type queries handle:
 - **Error values**: Returns error union type
 - **Identifiers**: Looks up declared type (including local error variables)
 
-An identifier resolves to the variable declaration that is visible at the reference: a container member anywhere in its container, a local from its name to the end of its block. Zig forbids shadowing, so there is at most one. A name bound by a parameter or a capture has no local type, and a same-named local of another function is never used. If initializers in one scope lead back to the declaration being resolved, such as the container-level `const a = b; const b = a;`, that declaration has no known type.
+An identifier resolves through the file's name bindings (see "Name bindings") to the variable declaration it refers to. A name bound by a function, a parameter or a capture has no local type, and a same-named local of another function is never used. If initializers in one scope lead back to the declaration being resolved, such as the container-level `const a = b; const b = a;`, that declaration has no known type.
 
 ### Source type API
 
@@ -1353,7 +1396,35 @@ The `ConstraintManager` tracks active constraints on a path. Operations: `addCon
 
 #### Assignments
 
-A constraint describes the value that a variable had when the condition ran. When the transfer function gives a variable a new value, it removes the constraints that mention the variable (`ProgramState.dropConstraintsOn`, `ProgramState.forgetVar`), so a later check or branch does not use a condition on the old value. This applies to an assignment and to each target of a destructuring assignment. The new value of a local is the literal that is assigned, `non_null` for `a orelse <exit>` such as `x = next() orelse return null;`, and `unknown` otherwise. A field has its own variable id; an element `a[i]` and a pointee `p.*` share the id of `a` and `p`, so a write to them voids what is known under that id. A declaration that runs again in a loop, a compound assignment such as `x += 1` and a call that changes a variable through a pointer do not void anything.
+A constraint describes the value that a variable had when the condition ran. When the transfer function gives a variable a new value, it removes the constraints that mention the variable (`ProgramState.dropConstraintsOn`, `ProgramState.forgetVar`), so a later check or branch does not use a condition on the old value. This applies to an assignment, to a compound assignment and to each target of a destructuring assignment. The new value of a local is the literal that is assigned, `non_null` for `a orelse <exit>` such as `x = next() orelse return null;`, and `unknown` otherwise. A field has its own variable id; an element `a[i]` and a pointee `p.*` share the id of `a` and `p`, so a write to them voids what is known under that id. A declaration that runs again in a loop and a call that changes a variable through a pointer do not void anything.
+
+#### Compound assignments
+
+A compound assignment such as `x -= 1` is an `expr` node of the IR, also as the continue expression of a `while`. The transfer function gives its target a new value (`src/engine/analysis/compound_assign.zig`):
+
+- A local variable gets the computed value when the engine knows the value of the variable and of the operand, and the declaration shows an integer type: a type annotation, an `@as` initializer or an integer literal. The operand is an integer literal or a local with a known integer value.
+- In all other cases the target loses its value, as in a plain assignment of a value that the engine does not evaluate. This holds for a field, an element and a pointee, for an operand that is not known, and for a variable whose type is an alias, because an alias can name a float.
+- A compound assignment that a loop repeats on a variable declared outside the loop gives `unknown`. Such a variable has a new value on each iteration, and the engine does not relate these values to the loop condition. Without this rule, a counter would give one more state per iteration until the state limit of the program point, and a check after a guard such as `while (i < arr.len)` would see values that the guard excludes. A variable that the loop body declares is computed, because each iteration starts it again.
+
+`src/engine/int_arith.zig` holds the arithmetic on `concrete_int` and `int_range` values. It follows the overflow rules of the operators:
+
+| Operators | Result that the type cannot hold |
+|---|---|
+| `+=` `-=` `*=` `/=` `%=` `>>=` `&=` `\|=` `^=` | Illegal behavior. The program does not go on with such a result, so the value keeps only the results that the type holds, and is `unknown` when there are none. When the width is not known, the value is the mathematical result. |
+| `+%=` `-%=` `*%=` `<<=` | The low bits. The width must be known. |
+| `+\|=` `-\|=` `*\|=` `<<\|=` | The nearest limit of the type. The width must be known. |
+
+The width is known for `u0` to `u64` and `i0` to `i64`. For `usize` and `isize` the result counts when it is the same for 16, 32 and 64 bits, so `i +%= 1` is computed and `i -%= 1` from 0 is not. Wider integers, C integer types and `comptime_int` have no known width. A result outside the range of `i64` is `unknown`, as are `|=` and `^=` on a range, `/=` and `%=` with an operand that can be negative or a divisor that can be zero, and a shift amount that reaches the width of the type.
+
+An assignment to a variable also voids what is known about its fields: `box = other` gives `box.value` and `box.inner.value` new values. The id of a field is a hash of the id of its base and the field name, so the engine cannot derive the fields from the id of the variable. It collects them from the syntax tree instead, once for each function (`var_resolution.fieldVarsOf`): every field access of the function is recorded under each variable that holds it.
+
+#### Loop conditions
+
+The condition of a `while` is true on the `branch_true` edge from the loop header into the body. It is false on the `loop_exit` edge, when the header holds the condition as its second operand (see [Loop CFG](#loop-cfg)). On these edges the engine applies what the condition says about `null` (`collectNullFacts`): `a != null and b != null` gives two facts when it is true and none when it is false, `a == null or b == null` the reverse, and `!` swaps the two cases.
+
+A fact replaces what the state knew about the variable, and never prunes the path. The state at the header can be out of date: a call in the body can change a variable through a pointer, and the engine does not follow that. The condition was evaluated last, so it wins.
+
+The engine does not use other loop conditions, such as `i < n`.
 
 #### ProgramState with constraints
 

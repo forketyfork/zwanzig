@@ -10,6 +10,8 @@ const cached_artifacts_mod = @import("../../cached_artifacts.zig");
 const ast_walk = @import("../../ast_walk.zig");
 const call_utils = @import("../../analysis/call_utils.zig");
 const control_flow = @import("../../analysis/control_flow.zig");
+const branch_constraints_mod = @import("branch_constraints.zig");
+const var_resolution_mod = @import("var_resolution.zig");
 const Source = @import("../../source.zig").Source;
 const BuildMetadata = @import("../../build_metadata.zig").BuildMetadata;
 const assertions = @import("../../assertions.zig");
@@ -73,6 +75,8 @@ pub const AnalysisEngine = struct {
     var_resolvers: std.AutoHashMap(AstNodeId, *VarResolver),
     /// Cache of assertion scopes per function
     assertion_scopes: std.AutoHashMap(AstNodeId, assertions.AssertionScope),
+    /// Cache of the fields that each function names, by the variable that holds them
+    field_vars: std.AutoHashMap(AstNodeId, var_resolution_mod.FieldVars),
     /// Count of inlined calls (for testing/debugging)
     inlined_call_count: u32,
     /// Cache of function summaries for interprocedural analysis
@@ -102,6 +106,7 @@ pub const AnalysisEngine = struct {
 
     pub const resource_calls = @import("resource_calls.zig").mixin(@This());
     pub const literals = @import("literals.zig").mixin(@This());
+    pub const compound_assign = @import("compound_assign.zig").mixin(@This());
     pub const var_resolution = @import("var_resolution.zig").mixin(@This());
     pub const ownership = @import("ownership.zig").mixin(@This());
     pub const payloads = @import("payloads.zig").mixin(@This());
@@ -133,6 +138,7 @@ pub const AnalysisEngine = struct {
             .function_names = std.StringHashMap(AstNodeId).init(allocator),
             .var_resolvers = std.AutoHashMap(AstNodeId, *VarResolver).init(allocator),
             .assertion_scopes = std.AutoHashMap(AstNodeId, assertions.AssertionScope).init(allocator),
+            .field_vars = std.AutoHashMap(AstNodeId, var_resolution_mod.FieldVars).init(allocator),
             .inlined_call_count = 0,
             .summary_cache = SummaryCache.init(allocator),
             .use_summaries = true,
@@ -177,6 +183,11 @@ pub const AnalysisEngine = struct {
             scope.deinit(self.allocator);
         }
         self.assertion_scopes.deinit();
+        var field_vars_iter = self.field_vars.valueIterator();
+        while (field_vars_iter.next()) |field_vars| {
+            field_vars.deinit(self.allocator);
+        }
+        self.field_vars.deinit();
         if (self.parent_map) |map| {
             self.allocator.free(map);
         }
@@ -568,6 +579,10 @@ pub const AnalysisEngine = struct {
                         }
                         if (path_pruned) continue;
 
+                        if (cfg_node) |node| {
+                            try self.applyLoopCondition(node, edge.kind, &succ_state, current_cfg);
+                        }
+
                         // Determine if widening should be applied at this point.
                         // Widening triggers on loop-back edges into loop headers and on other join points
                         // when widening is enabled.
@@ -606,6 +621,34 @@ pub const AnalysisEngine = struct {
                     }
                 }
             },
+        }
+    }
+
+    /// Applies what the condition of a `while` says about null to the state on an edge from the
+    /// loop header: the first operand of the header is the condition where the code enters the
+    /// body, the second one where it leaves through the header. This replaces what the state knew
+    /// about the variable. That knowledge can be out of date, because a call in the body can
+    /// change a variable through a pointer, so a contradiction does not show an infeasible path.
+    fn applyLoopCondition(
+        self: *AnalysisEngine,
+        header: *const CfgNode,
+        edge_kind: EdgeKind,
+        state: *ProgramState,
+        current_cfg: *const Cfg,
+    ) EngineError!void {
+        if (header.ir_node.tag != .loop_header) return;
+        const truth = switch (edge_kind) {
+            .branch_true => true,
+            .loop_exit => false,
+            else => return,
+        };
+        const cond_node = (if (truth) header.ir_node.operand_node else header.ir_node.operand2_node) orelse return;
+
+        var facts: [branch_constraints_mod.max_null_facts]branch_constraints_mod.NullFact = undefined;
+        const count = branch_constraints.collectNullFacts(self, cond_node, truth, current_cfg, &facts);
+        for (facts[0..count]) |fact| {
+            try state.forgetVar(fact.var_id);
+            try state.addConstraint(Constraint.nullCheck(fact.var_id, fact.is_null));
         }
     }
 
@@ -852,6 +895,7 @@ pub const AnalysisEngine = struct {
                         const leaves_on_null = if (ir_node.operand2_node) |rhs| self.isOrelseThatLeaves(rhs) else false;
                         try new_state.setVar(var_id, rhs_value orelse if (leaves_on_null) .non_null else .unknown);
                         new_state.dropConstraintsOn(var_id);
+                        try self.forgetFieldsOf(&new_state, var_id, current_cfg);
                         if (ir_node.operand2_node) |rhs_node| {
                             if (resource_calls.resolveResourceCall(self, rhs_node)) |call_info| {
                                 switch (call_info.kind) {
@@ -875,6 +919,7 @@ pub const AnalysisEngine = struct {
                             // assignment and a later read can change a field or an element, and the
                             // engine does not follow that.
                             try new_state.forgetVar(target_var);
+                            try self.forgetFieldsOf(&new_state, target_var, current_cfg);
                         }
                         try ownership.checkUseAfterFreeInExpr(self, &new_state, rhs_node, current_cfg);
                         try ownership.markEscapedInExpr(self, &new_state, rhs_node, current_cfg);
@@ -1060,6 +1105,7 @@ pub const AnalysisEngine = struct {
             .expr => {
                 if (ir_node.ast_node) |ast_node| {
                     try self.forgetDestructuredTargets(&new_state, ast_node, current_cfg);
+                    try compound_assign.applyCompoundAssign(self, &new_state, ast_node, current_cfg);
                     try ownership.checkUseAfterFreeInExpr(self, &new_state, ast_node, current_cfg);
                     ownership.trackEscapesInExpr(self, &new_state, ast_node, current_cfg);
                 }
@@ -1107,7 +1153,19 @@ pub const AnalysisEngine = struct {
                 var_resolution.resolveVarIdFromVarDecl(self, target_node)
             else
                 var_resolution.resolveAssignedVarId(self, target_node, current_cfg);
-            if (target_var) |var_id| try state.forgetVar(var_id);
+            if (target_var) |var_id| {
+                try state.forgetVar(var_id);
+                try self.forgetFieldsOf(state, var_id, current_cfg);
+            }
+        }
+    }
+
+    /// An assignment to a variable gives its fields new values too: `box = other` voids what the
+    /// state knows about `box.value` and `box.inner.value`.
+    fn forgetFieldsOf(self: *AnalysisEngine, state: *ProgramState, holder: ids.VarId, current_cfg: *const Cfg) EngineError!void {
+        const field_vars = (try var_resolution.fieldVarsOf(self, current_cfg)) orelse return;
+        for (field_vars.of(holder)) |field_var| {
+            try state.forgetVar(field_var);
         }
     }
 
@@ -2277,5 +2335,145 @@ test "AnalysisEngine widening regression test with real loop code" {
 
         // Analysis should complete successfully - widening prevents state explosion
         try testing.expect(graph.nodeCount() > 0);
+    }
+}
+
+const ReturnState = struct {
+    value: @import("../value.zig").AbstractValue,
+    constraint_count: usize,
+};
+
+/// Runs the engine on the first function of `code` and collects, for each state that reaches a
+/// `return`, the value of the variable `var_name` and the number of path conditions.
+fn collectReturnStates(allocator: std.mem.Allocator, code: [:0]const u8, var_name: []const u8, use_widening: bool) !std.ArrayList(ReturnState) {
+    var source = Source.init(allocator, "test.zig", code);
+    defer source.deinit();
+
+    const tree = try source.ast();
+    const fn_node = for (tree.nodes.items(.tag), 0..) |tag, i| {
+        if (tag == .fn_decl) break ids.astId(@intCast(i));
+    } else return error.TestFunctionNotFound;
+    const var_id = for (tree.tokens.items(.tag), 0..) |tag, i| {
+        if (tag == .identifier and std.mem.eql(u8, tree.tokenSlice(@intCast(i)), var_name)) break ids.varId(@intCast(i));
+    } else return error.TestVariableNotFound;
+
+    var builder = CfgBuilder.init(allocator);
+    var cfg = (try builder.buildFromFn(&source, fn_node)) orelse return error.TestCfgNotBuilt;
+    defer cfg.deinit();
+
+    var engine = AnalysisEngine.initWithSource(allocator, &cfg, &source);
+    defer engine.deinit();
+    engine.setUseWidening(use_widening);
+    try engine.run();
+
+    var states: std.ArrayList(ReturnState) = .empty;
+    errdefer states.deinit(allocator);
+    for (engine.getGraph().nodes.items) |*exploded_node| {
+        if (exploded_node.point.kind != .pre) continue;
+        const cfg_node = cfg.getNode(exploded_node.point.node_index) orelse continue;
+        if (cfg_node.ir_node.tag != .ret) continue;
+        try states.append(allocator, .{
+            .value = exploded_node.state.getVar(var_id) orelse return error.TestVariableNotTracked,
+            .constraint_count = exploded_node.state.constraintCount(),
+        });
+    }
+    return states;
+}
+
+test "AnalysisEngine compound assignment gives the variable the computed value" {
+    const allocator = std.testing.allocator;
+    var states = try collectReturnStates(allocator,
+        \\fn f() u8 {
+        \\    var x: u8 = 7;
+        \\    x -= 2;
+        \\    x *= 3;
+        \\    return x;
+        \\}
+    , "x", true);
+    defer states.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), states.items.len);
+    try std.testing.expectEqual(@as(?i64, 15), states.items[0].value.toConcreteInt());
+}
+
+test "AnalysisEngine compound assignment with an unknown operand forgets the value" {
+    const allocator = std.testing.allocator;
+    var states = try collectReturnStates(allocator,
+        \\fn f(step: u8) u8 {
+        \\    var x: u8 = 7;
+        \\    x -= step;
+        \\    return x;
+        \\}
+    , "x", true);
+    defer states.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), states.items.len);
+    try std.testing.expect(states.items[0].value.isUnknown());
+}
+
+test "AnalysisEngine compound assignment drops the path conditions on its target" {
+    const allocator = std.testing.allocator;
+    var states = try collectReturnStates(allocator,
+        \\fn f(a: bool, b: bool) bool {
+        \\    var ok: bool = a;
+        \\    if (ok) {
+        \\        ok &= b;
+        \\        return ok;
+        \\    }
+        \\    unreachable;
+        \\}
+    , "ok", true);
+    defer states.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), states.items.len);
+    try std.testing.expect(states.items[0].value.isUnknown());
+    try std.testing.expectEqual(@as(usize, 0), states.items[0].constraint_count);
+}
+
+test "AnalysisEngine does not follow a compound assignment that a loop repeats" {
+    const allocator = std.testing.allocator;
+    // Without widening, a value that grows on each iteration would give a new state each time.
+    for ([_]bool{ true, false }) |use_widening| {
+        var states = try collectReturnStates(allocator,
+            \\fn f(items: []const u8) usize {
+            \\    var count: usize = 0;
+            \\    var i: usize = 0;
+            \\    while (i < items.len) : (i += 1) {
+            \\        if (items[i] != 0) count += 1;
+            \\    }
+            \\    return count;
+            \\}
+        , "count", use_widening);
+        defer states.deinit(allocator);
+
+        try std.testing.expect(states.items.len > 0);
+        try std.testing.expect(states.items.len <= 8);
+        var saw_unknown = false;
+        for (states.items) |state| {
+            const value = state.value;
+            if (value.isUnknown()) saw_unknown = true;
+            try std.testing.expect(value.isUnknown() or value.toConcreteInt() == 0);
+        }
+        try std.testing.expect(saw_unknown);
+    }
+}
+
+test "AnalysisEngine follows a compound assignment on a variable that the loop body declares" {
+    const allocator = std.testing.allocator;
+    var states = try collectReturnStates(allocator,
+        \\fn f(items: []const u8) u8 {
+        \\    for (items) |item| {
+        \\        var x: u8 = 3;
+        \\        x -= 1;
+        \\        if (item == 0) return x;
+        \\    }
+        \\    unreachable;
+        \\}
+    , "x", false);
+    defer states.deinit(allocator);
+
+    try std.testing.expect(states.items.len > 0);
+    for (states.items) |state| {
+        try std.testing.expectEqual(@as(?i64, 2), state.value.toConcreteInt());
     }
 }
