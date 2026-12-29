@@ -704,6 +704,7 @@ Detects integer division/modulo expressions where the denominator can be zero on
 The checker is path-sensitive and tracks:
 - constant literals
 - variable assignments of literal/range-like values
+- compound assignments to a local integer variable, such as `x -= 1`, `x +%= 1` or `x <<= 2`, when the old value and the operand are known
 - branch constraints such as `x == 0`, `x != 0`, `x > 0`, `x <= -1`
 - mixed-path outcomes (reports "possible" when some paths are safe and some are unsafe)
 
@@ -723,6 +724,12 @@ fn badPathSensitive(x: i32) i32 {
     }
     return 0;
 }
+
+fn badCompound() u8 {
+    var x: u8 = 1;
+    x -= 1;
+    return 10 / x; // x is 0
+}
 ```
 
 **Good:**
@@ -734,6 +741,10 @@ fn goodGuarded(x: i32) i32 {
     return 0;
 }
 ```
+
+Limitations:
+- A compound assignment that a loop repeats, such as a counter with `count += 1`, gives a value that the checker does not know. The same holds for a compound assignment to a field, an element or a pointee, and for a variable whose type is an alias or is inferred from a call.
+- `+%=`, `-%=`, `*%=`, `<<=` and the saturating forms are computed only for `u0` to `u64`, `i0` to `i64`, and for `usize` and `isize` when the result does not depend on the target.
 
 ### empty-catch-engine
 
@@ -986,5 +997,6 @@ fn safeAccess() void {
 Limitations:
 - Does not track dynamic `slice.len` from runtime operations
 - No interprocedural bounds tracking
-- Handles basic `+`/`-` arithmetic on indices only
+- Handles basic `+`/`-` arithmetic in index expressions only
+- An index that changes through a compound assignment, such as `idx += 1`, is computed for a local integer variable with a known value. A compound assignment that a loop repeats gives an index that the checker does not know
 - Loop-derived index ranges may be too imprecise to report in all cases

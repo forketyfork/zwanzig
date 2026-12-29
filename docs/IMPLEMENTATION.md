@@ -1355,7 +1355,25 @@ The `ConstraintManager` tracks active constraints on a path. Operations: `addCon
 
 #### Assignments
 
-A constraint describes the value that a variable had when the condition ran. When the transfer function gives a variable a new value, it removes the constraints that mention the variable (`ProgramState.dropConstraintsOn`, `ProgramState.forgetVar`), so a later check or branch does not use a condition on the old value. This applies to an assignment and to each target of a destructuring assignment. The new value of a local is the literal that is assigned, `non_null` for `a orelse <exit>` such as `x = next() orelse return null;`, and `unknown` otherwise. A field has its own variable id; an element `a[i]` and a pointee `p.*` share the id of `a` and `p`, so a write to them voids what is known under that id. A declaration that runs again in a loop, a compound assignment such as `x += 1` and a call that changes a variable through a pointer do not void anything.
+A constraint describes the value that a variable had when the condition ran. When the transfer function gives a variable a new value, it removes the constraints that mention the variable (`ProgramState.dropConstraintsOn`, `ProgramState.forgetVar`), so a later check or branch does not use a condition on the old value. This applies to an assignment, to a compound assignment and to each target of a destructuring assignment. The new value of a local is the literal that is assigned, `non_null` for `a orelse <exit>` such as `x = next() orelse return null;`, and `unknown` otherwise. A field has its own variable id; an element `a[i]` and a pointee `p.*` share the id of `a` and `p`, so a write to them voids what is known under that id. A declaration that runs again in a loop and a call that changes a variable through a pointer do not void anything.
+
+#### Compound assignments
+
+A compound assignment such as `x -= 1` is an `expr` node of the IR, also as the continue expression of a `while`. The transfer function gives its target a new value (`src/engine/analysis/compound_assign.zig`):
+
+- A local variable gets the computed value when the engine knows the value of the variable and of the operand, and the declaration shows an integer type: a type annotation, an `@as` initializer or an integer literal. The operand is an integer literal or a local with a known integer value.
+- In all other cases the target loses its value, as in a plain assignment of a value that the engine does not evaluate. This holds for a field, an element and a pointee, for an operand that is not known, and for a variable whose type is an alias, because an alias can name a float.
+- A compound assignment that a loop repeats on a variable declared outside the loop gives `unknown`. Such a variable has a new value on each iteration, and the engine does not relate these values to the loop condition. Without this rule, a counter would give one more state per iteration until the state limit of the program point, and a check after a guard such as `while (i < arr.len)` would see values that the guard excludes. A variable that the loop body declares is computed, because each iteration starts it again.
+
+`src/engine/int_arith.zig` holds the arithmetic on `concrete_int` and `int_range` values. It follows the overflow rules of the operators:
+
+| Operators | Result that the type cannot hold |
+|---|---|
+| `+=` `-=` `*=` `/=` `%=` `>>=` `&=` `\|=` `^=` | Illegal behavior. The program does not go on with such a result, so the value keeps only the results that the type holds, and is `unknown` when there are none. When the width is not known, the value is the mathematical result. |
+| `+%=` `-%=` `*%=` `<<=` | The low bits. The width must be known. |
+| `+\|=` `-\|=` `*\|=` `<<\|=` | The nearest limit of the type. The width must be known. |
+
+The width is known for `u0` to `u64` and `i0` to `i64`. For `usize` and `isize` the result counts when it is the same for 16, 32 and 64 bits, so `i +%= 1` is computed and `i -%= 1` from 0 is not. Wider integers, C integer types and `comptime_int` have no known width. A result outside the range of `i64` is `unknown`, as are `|=` and `^=` on a range, `/=` and `%=` with an operand that can be negative or a divisor that can be zero, and a shift amount that reaches the width of the type.
 
 An assignment to a variable also voids what is known about its fields: `box = other` gives `box.value` and `box.inner.value` new values. The id of a field is a hash of the id of its base and the field name, so the engine cannot derive the fields from the id of the variable. It collects them from the syntax tree instead, once for each function (`var_resolution.fieldVarsOf`): every field access of the function is recorded under each variable that holds it.
 
