@@ -5,8 +5,10 @@ test {
     _ = @import("analysis/call_resolver.zig");
     _ = @import("analysis/type_exprs.zig");
     _ = @import("analysis/control_flow.zig");
+    _ = @import("analysis/fn_results.zig");
     _ = @import("analyzer.zig");
     _ = @import("ast_walk.zig");
+    _ = @import("bindings.zig");
     _ = @import("build_metadata.zig");
     _ = @import("cache.zig");
     _ = @import("cached_artifacts.zig");
@@ -26,7 +28,11 @@ test {
     _ = @import("checkers/unreachable_code_checker.zig");
     _ = @import("cli/args.zig");
     _ = @import("cli/config_merge.zig");
+    _ = @import("cli/excludes.zig");
+    _ = @import("cli/registry.zig");
+    _ = @import("cli/rule_names.zig");
     _ = @import("cli/run.zig");
+    _ = @import("comments.zig");
     _ = @import("compat.zig");
     _ = @import("config.zig");
     _ = @import("diagnostic.zig");
@@ -35,6 +41,7 @@ test {
     _ = @import("engine/dot.zig");
     _ = @import("engine/env.zig");
     _ = @import("engine/graph.zig");
+    _ = @import("engine/int_arith.zig");
     _ = @import("engine/state.zig");
     _ = @import("engine/store.zig");
     _ = @import("engine/summary.zig");
@@ -44,7 +51,9 @@ test {
     _ = @import("formatters/console.zig");
     _ = @import("formatters/sarif.zig");
     _ = @import("ir.zig");
+    _ = @import("name_suggestion.zig");
     _ = @import("parse_failure.zig");
+    _ = @import("path_exclude.zig");
     _ = @import("sarif_uri.zig");
     _ = @import("project_unused_decl.zig");
     _ = @import("rules/identifier_style.zig");

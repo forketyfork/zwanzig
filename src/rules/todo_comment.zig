@@ -3,10 +3,13 @@ const Rule = @import("../rule.zig").Rule;
 const RuleError = @import("../rule.zig").RuleError;
 const Diagnostic = @import("../rule.zig").Diagnostic;
 const Source = @import("../source.zig").Source;
+const comments = @import("../comments.zig");
+const Comment = comments.Comment;
+const CommentIterator = comments.CommentIterator;
 
 /// Rule that detects task-marker comments in Zig code.
 /// Task-marker comments indicate unfinished work that should be tracked.
-/// This rule scans line and block comments for task markers and reports
+/// This rule scans `//`, `///` and `//!` comments for task markers and reports
 /// each occurrence with its location.
 pub const TodoCommentRule = struct {
     pub const rule: Rule = Rule{
@@ -22,110 +25,48 @@ pub const TodoCommentRule = struct {
     ) RuleError!void {
         const content = src.getContent();
 
-        var line_number: usize = 1;
-        var line_start: usize = 0;
+        var iter = CommentIterator.init(content);
+        while (iter.next()) |comment| {
+            const marker = findTodoMarker(content, comment) orelse continue;
 
-        var i: usize = 0;
-        while (i < content.len) {
-            if (content[i] == '\n') {
-                line_start = i + 1;
-                line_number += 1;
-                i += 1;
-                continue;
-            }
-
-            if (i + 1 < content.len and content[i] == '/' and content[i + 1] == '/') {
-                const comment_start = i;
-                i += 2;
-
-                while (i < content.len and (content[i] == '/' or content[i] == '!')) {
-                    i += 1;
-                }
-
-                while (i < content.len and (content[i] == ' ' or content[i] == '\t')) {
-                    i += 1;
-                }
-
-                if (isTodoAt(content, i) and isTodoBoundary(content, i + 4)) {
-                    const todo_col = comment_start - line_start + 1;
-
-                    var comment_end = i;
-                    while (comment_end < content.len and content[comment_end] != '\n') {
-                        comment_end += 1;
-                    }
-
-                    const range = try src.byteRangeToSourceRange(comment_start, comment_end);
-                    const todo_text = extractTodoMessage(content[i..comment_end]);
-
-                    const diag = try Diagnostic.init(
-                        allocator,
-                        src.getFilePath(),
-                        "todo",
-                        .hint,
-                        todo_text,
-                        range,
-                    );
-                    try diagnostics.append(allocator, diag);
-
-                    _ = todo_col;
-                    i = comment_end;
-                    continue;
-                }
-            } else if (i + 1 < content.len and content[i] == '/' and content[i + 1] == '*') {
-                const start_index = i;
-                i += 2;
-
-                while (i < content.len and (content[i] == '*' or content[i] == '!')) {
-                    i += 1;
-                }
-
-                var comment_end = i;
-                while (comment_end + 1 < content.len) : (comment_end += 1) {
-                    if (content[comment_end] == '*' and content[comment_end + 1] == '/') break;
-                }
-
-                const scan_end = if (comment_end + 1 < content.len) comment_end else content.len;
-                var scan = i;
-                while (scan + 3 < scan_end) {
-                    if (isTodoAt(content, scan) and isTodoBoundary(content, scan + 4) and isTodoBoundaryBefore(content, scan)) {
-                        var message_end = scan;
-                        while (message_end < scan_end and content[message_end] != '\n') {
-                            message_end += 1;
-                        }
-
-                        const range = try src.byteRangeToSourceRange(scan, message_end);
-                        const todo_text = extractTodoMessage(content[scan..message_end]);
-
-                        const diag = try Diagnostic.init(
-                            allocator,
-                            src.getFilePath(),
-                            "todo",
-                            .hint,
-                            todo_text,
-                            range,
-                        );
-                        try diagnostics.append(allocator, diag);
-                        scan = message_end;
-                    } else {
-                        scan += 1;
-                    }
-                }
-
-                const advance_end = if (comment_end + 1 < content.len) comment_end + 2 else comment_end;
-                var advance = start_index;
-                while (advance < advance_end) : (advance += 1) {
-                    if (content[advance] == '\n') {
-                        line_start = advance + 1;
-                        line_number += 1;
-                    }
-                }
-
-                i = advance_end;
-                continue;
-            }
-
-            i += 1;
+            const range = try src.byteRangeToSourceRange(marker.comment_start, comment.end);
+            const diag = try Diagnostic.init(
+                allocator,
+                src.getFilePath(),
+                "todo",
+                .hint,
+                extractTodoMessage(content[marker.todo_start..comment.end]),
+                range,
+            );
+            try diagnostics.append(allocator, diag);
         }
+    }
+
+    const TodoMarker = struct {
+        /// Offset of the `//` that the task marker follows.
+        comment_start: usize,
+        todo_start: usize,
+    };
+
+    /// Finds the first task marker that opens the comment or a comment nested in it: commented
+    /// out code keeps its own trailing comment, and a marker there is still a task.
+    fn findTodoMarker(content: []const u8, comment: Comment) ?TodoMarker {
+        var search_from = comment.start;
+        while (std.mem.indexOfPos(u8, content[0..comment.end], search_from, "//")) |comment_start| {
+            var i = comment_start + 2;
+            while (i < comment.end and (content[i] == '/' or content[i] == '!')) {
+                i += 1;
+            }
+            while (i < comment.end and (content[i] == ' ' or content[i] == '\t')) {
+                i += 1;
+            }
+
+            if (isTodoAt(content[0..comment.end], i) and isTodoBoundary(content[0..comment.end], i + 4)) {
+                return .{ .comment_start = comment_start, .todo_start = i };
+            }
+            search_from = i;
+        }
+        return null;
     }
 
     fn isTodoAt(content: []const u8, pos: usize) bool {
@@ -139,12 +80,6 @@ pub const TodoCommentRule = struct {
     fn isTodoBoundary(content: []const u8, pos: usize) bool {
         if (pos >= content.len) return true;
         const c = content[pos];
-        return !std.ascii.isAlphanumeric(c) and c != '_';
-    }
-
-    fn isTodoBoundaryBefore(content: []const u8, pos: usize) bool {
-        if (pos == 0) return true;
-        const c = content[pos - 1];
         return !std.ascii.isAlphanumeric(c) and c != '_';
     }
 

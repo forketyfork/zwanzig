@@ -330,6 +330,12 @@ pub const VarResolver = struct {
                 }
             },
 
+            .@"break", .@"continue" => {
+                if (data[node].opt_token_and_opt_node[1].unwrap()) |operand| {
+                    try self.scanNode(@intFromEnum(operand));
+                }
+            },
+
             .field_access => {
                 try self.scanNode(@intFromEnum(data[node].node_and_token[0]));
             },

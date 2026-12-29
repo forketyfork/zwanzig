@@ -8,6 +8,7 @@ test:
     zig build test
     ./scripts/check-dependency-version.sh
     ./scripts/check-cli-warnings.sh
+    ./scripts/check-cli-usage.sh
 
 run:
     zig build run
@@ -36,6 +37,7 @@ lint:
     fi
     shellcheck scripts/*.sh
     ./scripts/check-doc-versions.sh
+    ./scripts/check-doc-rule-names.sh
     ./scripts/check-test-roots.sh
     ./scripts/check-compat-apis.sh
 

@@ -29,6 +29,12 @@ Or to disable specific rules:
 3. If no config file exists and no CLI flags are provided, the default blocklist applies (`sentinel-alloc`)
 4. If a config file exists but does not include `enabled_rules`/`disabled_rules`, all rules and checkers run
 
+## Rule names
+
+Each name in `enabled_rules`, `disabled_rules`, `--do` and `--skip` must be the name of a rule or checker of the zwanzig version that runs; [RULES.md](RULES.md) lists them. A name that zwanzig does not know is an error: zwanzig prints the name, the key or flag that has it, the nearest known name if there is one and the list of known names, and exits with status 1. It does not analyze any file.
+
+The config file is checked on every run, also when `--do` or `--skip` replaces its rule selection. A config file that is shared between zwanzig versions can therefore only name the rules that all of these versions know.
+
 ## Using a custom config file
 
 ```bash
@@ -59,9 +65,46 @@ Widening is on by default. Use `--use-widening` to force it on from the CLI (ove
 - `resource_models`: Array of custom resource model definitions (see below)
 - `escape_models`: Array of escape model definitions for `stack-escape-engine` (see below)
 - `escape_max_depth`: Max helper-call depth for stack escape tracking (positive integer, default: 3)
+- `exclude`: Array of patterns for files and directories that a directory scan skips (see below)
 - `enabled_rules` and `disabled_rules` are mutually exclusive - only one can be present
 
 Sample config: [docs/zwanzig.sample.json](zwanzig.sample.json)
+
+## Errors in the config file
+
+Zwanzig checks the whole config file before it analyzes a file. Each of these is an error: zwanzig prints the path of the config file and what is wrong, and exits with status 1.
+
+- **The file is not JSON.** The message has the line and the column where the parser stopped.
+- **A key that zwanzig does not know**, at the top level or in an entry of `resource_models` or `escape_models`. The message has the nearest known key, or the list of known keys.
+- **A value of the wrong type or out of range.** The message has the key, with the index of the entry for a list, and what the value must be.
+- **A file that `--config` names and that does not exist or cannot be read.** A missing `.zwanzig.json` in the current directory is not an error.
+
+```
+$ zwanzig src/
+Error: invalid config file .zwanzig.json: unknown key "enabled_rule"; did you mean "enabled_rules"?
+
+$ zwanzig --config ci/zwanzig.json src/
+Error: invalid config file ci/zwanzig.json: "resource_models[1].kind" must be "alloc", "free", "free_owned", "open" or "close"
+
+$ zwanzig src/
+Error: invalid JSON in config file .zwanzig.json: line 3, column 3: syntax error
+```
+
+An unknown key is an error and not a warning for the same reason as an unknown rule name: a mistyped key, such as `enabled_rule` or `excludes`, would otherwise change what a run analyzes while the run looks normal. A config file that is shared between zwanzig versions can therefore only have the keys that all of these versions know.
+
+## Exclude paths
+
+`exclude` keeps files and directories out of a directory scan:
+
+```json
+{
+  "exclude": [".tmp", "vendor", "src/generated/", "*.gen.zig"]
+}
+```
+
+A name without `/` matches at any depth. A pattern with `/` is a path relative to the directory of the config file, not to the current directory or the scanned path. The `--exclude` flag adds patterns to this list; its path patterns are relative to the current directory. A path that you name on the command line is analyzed even when a pattern matches it. An invalid pattern is an error.
+
+[USAGE.md](USAGE.md#exclude-paths) has the full pattern syntax.
 
 ## Custom resource models
 
@@ -136,8 +179,8 @@ Define escape/capture rules for `stack-escape-engine`.
       "captures_into": "return"
     },
     {
-      "method_name": "append",
-      "receiver_type": "std.ArrayList",
+      "method_name": "register",
+      "receiver_type": "Registry",
       "param_indices": [0],
       "captures_into": "receiver"
     }
@@ -150,7 +193,11 @@ Define escape/capture rules for `stack-escape-engine`.
 | Field | Description |
 |-------|-------------|
 | `fqn` | Fully-qualified name pattern (e.g., `"std.process.Child.init"`) |
-| `method_name` | Method name to match (e.g., `"append"`) |
-| `receiver_type` | Type of the receiver object (e.g., `"std.ArrayList"`) |
+| `method_name` | Method name to match (e.g., `"register"`) |
+| `receiver_type` | Type of the receiver object (e.g., `"Registry"`) |
 | `param_indices` | Indices of arguments that are captured (0-based) |
 | `captures_into` | Where the capture escapes: `return`, `receiver`, `global`, or `thread` |
+
+A `receiver` capture is reported only when the receiver outlives the function: it is reached through a parameter or a container-level variable. A capture into a local receiver is not reported. For such a receiver, `receiver_type` is compared with the declared type as the source spells it, without the pointer and without the arguments of a generic type: `sink: *Sink` and a field `sink: Sink` are a `Sink`, `list: *std.ArrayList(T)` is a `std.ArrayList`.
+
+The standard containers have built-in models (see `stack-escape-engine` in [RULES.md](RULES.md)). A configured model that matches a call takes precedence over them.

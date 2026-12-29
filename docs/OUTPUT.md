@@ -13,7 +13,7 @@ zwanzig src/
 Output example:
 ```
 Found 2 issue(s):
-src/main.zig:10:5: error: [empty-catch] Empty catch block detected
+src/main.zig:10:5: warning: [empty-catch-engine] Empty catch block detected
 src/utils.zig:23:1: warning: [unused-decl] Unused declaration: helper
 ```
 
@@ -29,8 +29,8 @@ Example:
   "diagnostics": [
     {
       "file": "src/main.zig",
-      "rule": "empty-catch",
-      "severity": "error",
+      "rule": "empty-catch-engine",
+      "severity": "warning",
       "message": "Empty catch block detected",
       "location": {
         "start": {"line": 10, "column": 5},

@@ -44,7 +44,7 @@ project's sole canonical formatter: use `nix develop .#zig015 -c zig fmt src`. T
 default Zig 0.16.0 shell is used to build, test and validate the current embedded
 frontend; its formatter output is not authoritative.
 
-Any changes or additions to the existing rules/checkers must be documented.
+Any changes or additions to the existing rules/checkers must be documented. `just lint` runs `scripts/check-doc-rule-names.sh`: each rule needs a `### <name>` section in `docs/RULES.md` and an entry in the rule list of `README.md`, and the examples in the documentation can only name rules that exist.
 
 ## Changelog
 
@@ -94,6 +94,7 @@ This project uses GitHub both as a code host, CI and issue tracker. Use the mana
 - **`Diagnostic`**: Issue report with file path, line/column, rule name, severity, and message. Diagnostics own their message strings; `Analyzer.deinit()` frees them.
 - **`TypeContext`** (`src/type_context.zig`): Unified interface for type queries on top of `DeclIndex`. Use `getDeclType()`, `classifyIdentifier()`, `isDeclFunction()`, etc.
 - **`DeclIndex`** (`src/types/decl_index.zig`): Index of a file's root declarations with the type information that the syntax tree gives (`TypeInfo`, `DeclInfo`). It does not run the compiler's semantic analysis; zwanzig has no resolved types.
+- **`Bindings`** (`src/bindings.zig`): The lexical name bindings of a file: every declaration (container member, local, parameter, capture), its scope, and the declaration each identifier expression refers to. Built once per file by `Source.bindings()` and shared by all rules and checkers. Use `resolve()`, `decl()`, `useCount()`, `outerDecl()` instead of scanning scopes in a rule.
 - **`AbstractValue`** (`src/engine/value.zig`): Lattice value for abstract interpretation. Supports `unknown`, `null_val`, `non_null`, `int_range`, `concrete_int`, and `concrete_bool`. The engine evaluates boolean and integer literals from const declarations.
 - **`Constraint`** (`src/engine/constraints.zig`): Path constraints for symbolic execution. Includes `int_compare`, `null_check`, `bool_check`, and `var_compare` for path-sensitive analysis.
 
@@ -106,6 +107,7 @@ See existing rules in `src/rules/` for patterns. For CFG-based checkers, see `sr
 
 ### CLI Flags
 - `--file <path>`: Specify a file or directory to analyze (repeatable)
+- `--exclude <pattern>`: Skip the matching files and directories inside a scanned directory (repeatable; adds to `exclude` of the config file)
 - `--do <rule>`: Run only specified rules (allowlist, repeatable)
 - `--skip <rule>`: Skip specified rules (blocklist, repeatable)
 - `--do` and `--skip` are mutually exclusive; rule and checker names share the same namespace
@@ -121,6 +123,8 @@ See existing rules in `src/rules/` for patterns. For CFG-based checkers, see `sr
 - `--dump-exploded-graph <dir>`: Dump exploded graph showing all (CFG node, state) pairs
 - `--dump-annotated-cfg <dir>`: Dump CFG with state annotations overlaid
 - `--dump-path-trace <dir>`: Dump path traces to violations
+- `--`: every following argument is a path
+- A flag that zwanzig does not know is a usage error. `Flag` in `src/cli/args.zig` is the flag set; a test in `src/cli/run.zig` checks the `--help` text against it
 
 See [docs/VISUALIZATION.md](docs/VISUALIZATION.md) for detailed visualization documentation.
 

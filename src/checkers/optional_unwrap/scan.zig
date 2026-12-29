@@ -101,7 +101,7 @@ pub fn scanForUnsafeUnwraps(
         };
 
         // Check if the variable is proven non-null at this point
-        if (!isProvenNonNull(engine, node_idx, unwrapped_node, cfg, fn_node)) {
+        if (!isProvenNonNull(engine, node_idx, unwrapped_node, cfg, cfgNodeHolds(cfg, node_idx, ast_node, tree))) {
             try diagnostics.reportUnsafeUnwrap(src, allocator, diagnostics_list, main_tokens[ast_node], token_starts);
             try reported.put(ast_node, {});
         }
@@ -179,14 +179,24 @@ fn findCfgNodeWithTrailingToken(
     return null;
 }
 
+/// True when the unwrap is a part of the statement of the CFG node.
+fn cfgNodeHolds(cfg: *const Cfg, cfg_node_idx: ids.CfgNodeId, unwrap_node: u32, tree: *const std.zig.Ast) bool {
+    const cfg_node = cfg.getNode(cfg_node_idx) orelse return false;
+    const stmt = cfg_node.ir_node.ast_node orelse return false;
+    const unwrap_token = tree.nodes.items(.main_token)[unwrap_node];
+    return tree.firstToken(@enumFromInt(stmt)) <= unwrap_token and unwrap_token <= tree.lastToken(@enumFromInt(stmt));
+}
+
+/// `unwrap_in_node` says that the CFG node is the statement that holds the unwrap. The unwrap
+/// then runs before the statement takes effect, as in `x = x.?.next`, so only the states before
+/// the node count. Otherwise the node is the statement before the unwrap, and every state counts.
 fn isProvenNonNull(
     engine: *AnalysisEngine,
     cfg_node_idx: ids.CfgNodeId,
     unwrapped_node: u32,
     cfg: *const Cfg,
-    fn_node: ids.AstNodeId,
+    unwrap_in_node: bool,
 ) bool {
-    _ = fn_node;
     // Get all states reaching this CFG node
     const graph = engine.getGraph();
 
@@ -200,6 +210,7 @@ fn isProvenNonNull(
     // Check all exploded nodes at this CFG location
     for (graph.nodes.items) |exploded_node| {
         if (exploded_node.point.node_index != cfg_node_idx) continue;
+        if (unwrap_in_node and exploded_node.point.kind != .pre) continue;
 
         found_states = true;
 

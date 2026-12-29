@@ -1,3 +1,4 @@
+const std = @import("std");
 const source_range = @import("source_range.zig");
 const graph = @import("../graph.zig");
 const ids = @import("../../ids.zig");
@@ -111,10 +112,19 @@ pub fn mixin(comptime _Builder: type) type {
             const tree = try source.ast();
             const range = try source_range.getSourceRange(source, ast_node);
 
-            const header_node = try cfg.addNode(IrNode.initFull(.loop_header, ast_node, range));
-            try cfg.addEdge(prev_node, header_node);
-
             const full_while = tree.fullWhile(@enumFromInt(ast_node)) orelse return .{ .last = null, .terminates = false };
+
+            var header_ir_node = IrNode.initFull(.loop_header, ast_node, range);
+            // The condition is true where the code enters the body. It is false where the code
+            // leaves through the header, which is the only way out when the loop has no `break`:
+            // the graph has no edge for a `break`, so with one the code after the loop can run
+            // while the condition is still true.
+            header_ir_node.operand_node = @intFromEnum(full_while.ast.cond_expr);
+            if (!hasBreakToken(tree, ast_node)) {
+                header_ir_node.operand2_node = @intFromEnum(full_while.ast.cond_expr);
+            }
+            const header_node = try cfg.addNode(header_ir_node);
+            try cfg.addEdge(prev_node, header_node);
 
             // Handle else expression if present - this executes when loop condition is false
             const else_ast = if (full_while.ast.else_expr.unwrap()) |e| @intFromEnum(e) else 0;
@@ -179,6 +189,13 @@ pub fn mixin(comptime _Builder: type) type {
             }
 
             return .{ .last = exit_node, .terminates = else_terminates };
+        }
+
+        /// True when the tokens of the node hold a `break`, whatever it leaves.
+        fn hasBreakToken(tree: *const std.zig.Ast, node: u32) bool {
+            const first = tree.firstToken(@enumFromInt(node));
+            const last = tree.lastToken(@enumFromInt(node));
+            return std.mem.indexOfScalar(std.zig.Token.Tag, tree.tokens.items(.tag)[first .. last + 1], .keyword_break) != null;
         }
 
         pub fn processFor(
