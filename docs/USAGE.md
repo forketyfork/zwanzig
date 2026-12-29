@@ -94,6 +94,45 @@ Without arguments, zwanzig scans the current directory for `.zig` files. In each
 
 All other directories are scanned, hidden ones too. A path that you name is always analyzed: `zwanzig zig-pkg/some-dependency` scans that dependency.
 
+### Exclude paths
+
+To keep other files out of a scan, such as vendored or generated code and work directories, give exclude patterns: `--exclude <pattern>` on the command line (repeatable) and the `exclude` key of the [config file](CONFIG.md). Both lists apply together.
+
+```bash
+zwanzig --exclude .tmp --exclude vendor .
+zwanzig --exclude 'src/generated/**' --exclude '*.gen.zig' src/
+```
+
+```json
+{
+  "exclude": [".tmp", "vendor", "src/generated/"]
+}
+```
+
+A pattern is matched against the files and directories that a scan finds. A directory that matches is not entered.
+
+| Pattern | Matches |
+|---|---|
+| `vendor` | A name without `/`: each file or directory with this name, at any depth. |
+| `src/generated` | A path with `/`: that file or directory only, relative to the base directory. |
+| `/vendor`, `./vendor` | A leading `/` or `./`: the name in the base directory only. |
+| `build/` | A trailing `/`: directories only. Without it, a pattern matches files and directories. |
+| `*.gen.zig`, `v?` | `*` is any run of characters and `?` is one character, inside one name. They do not match `/`. |
+| `test/**/data`, `**/data` | `**` as a whole path segment is any number of directories, also none. |
+| `vendor/**` | `**` at the end is all that is in the directory. `vendor` itself does not match. |
+
+The base directory of a path pattern is the current directory for `--exclude` and the directory of the config file for `exclude`. It is not the scanned path: `zwanzig --exclude src/generated src` and `zwanzig --exclude src/generated .` exclude the same directory. A path pattern never matches a file that is outside its base directory.
+
+More rules:
+
+- A path that you name is analyzed even when a pattern matches it, as with the ignored directories. A pattern that matches the named path or one of its parent directories does not apply inside that path: `zwanzig --exclude vendor vendor/zlib` and `zwanzig --exclude 'vendor/**' vendor/zlib` analyze all of `vendor/zlib`.
+- Matching is case-sensitive and compares the paths as they are written; it does not resolve symbolic links.
+- Write patterns with `/`. On Windows, `\` separates path segments too.
+- An invalid pattern is an error and zwanzig exits with status 1: an empty pattern or path segment, a `.` segment other than a leading `./`, `..`, `**` next to other characters (`a**`), `[` or `]`, a leading `!`, and, except on Windows, `\`. There are no character classes, no negated patterns and no escape character.
+- Zwanzig does not read `.gitignore` and does not skip hidden directories.
+
+An excluded file is not analyzed. The project pass of [`unused-decl`](RULES.md#unused-decl) sees only the analyzed files, so it reports a public declaration whose only users are in excluded files.
+
 ## Using as a dependency
 
 Add zwanzig to your project:
@@ -146,6 +185,14 @@ zwanzig --skip todo --skip unused-decl file.zig
 ```
 
 `--do` and `--skip` are mutually exclusive.
+
+A name that zwanzig does not know is a usage error: zwanzig prints the name, the nearest known name if there is one, and the list of known names, and exits with status 1.
+
+```
+$ zwanzig --do todo-comment src/
+Error: unknown rule 'todo-comment' in --do; did you mean 'todo'?
+Known rules: deinit-lifecycle, divide-by-zero-engine, ...
+```
 
 The default `sentinel-alloc` blocklist only applies when you don't pass a config file or `--do`/`--skip`. To enable it, provide a config file (even one without rule filters) or define your own allowlist/blocklist.
 

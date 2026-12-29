@@ -106,6 +106,7 @@ See existing rules in `src/rules/` for patterns. For CFG-based checkers, see `sr
 
 ### CLI Flags
 - `--file <path>`: Specify a file or directory to analyze (repeatable)
+- `--exclude <pattern>`: Skip the matching files and directories inside a scanned directory (repeatable; adds to `exclude` of the config file)
 - `--do <rule>`: Run only specified rules (allowlist, repeatable)
 - `--skip <rule>`: Skip specified rules (blocklist, repeatable)
 - `--do` and `--skip` are mutually exclusive; rule and checker names share the same namespace

@@ -57,6 +57,8 @@ pub const Config = struct {
     resource_models: []const ResourceModel = &.{},
     /// Custom escape models for stack escape detection
     escape_models: []const EscapeModel = &.{},
+    /// Exclude patterns for the directory scan, as written in the config file
+    exclude: []const []const u8 = &.{},
 
     pub fn deinit(self: *Config, allocator: std.mem.Allocator) void {
         switch (self.rule_filter) {
@@ -74,6 +76,8 @@ pub const Config = struct {
             },
             .none => {},
         }
+
+        freeStrings(allocator, self.exclude);
 
         // Free resource model strings
         for (self.resource_models) |model| {
@@ -319,75 +323,52 @@ pub fn parseConfig(allocator: std.mem.Allocator, content: []const u8) ConfigErro
         }
     }
 
-    if (enabled_rules) |rules_value| {
-        if (rules_value != .array) {
-            return ConfigError.InvalidConfigFormat;
-        }
-        const rules_array = rules_value.array;
+    const exclude: []const []const u8 = if (obj.get("exclude")) |value|
+        try parseStringArray(allocator, value)
+    else
+        &.{};
+    errdefer freeStrings(allocator, exclude);
 
-        var rule_names = try allocator.alloc([]const u8, rules_array.items.len);
-
-        for (rules_array.items, 0..) |item, i| {
-            if (item != .string) {
-                for (rule_names[0..i]) |name| {
-                    allocator.free(name);
-                }
-                allocator.free(rule_names);
-                return ConfigError.InvalidConfigFormat;
-            }
-            rule_names[i] = try allocator.dupe(u8, item.string);
-        }
-
-        return Config{
-            .rule_filter = .{ .allowlist = rule_names },
-            .max_worklist_steps = max_worklist_steps,
-            .max_states_per_point = max_states_per_point,
-            .use_widening = use_widening,
-            .escape_max_depth = escape_max_depth,
-            .resource_models = resource_models,
-            .escape_models = escape_models,
-        };
-    }
-
-    if (disabled_rules) |rules_value| {
-        if (rules_value != .array) {
-            return ConfigError.InvalidConfigFormat;
-        }
-        const rules_array = rules_value.array;
-
-        var rule_names = try allocator.alloc([]const u8, rules_array.items.len);
-
-        for (rules_array.items, 0..) |item, i| {
-            if (item != .string) {
-                for (rule_names[0..i]) |name| {
-                    allocator.free(name);
-                }
-                allocator.free(rule_names);
-                return ConfigError.InvalidConfigFormat;
-            }
-            rule_names[i] = try allocator.dupe(u8, item.string);
-        }
-
-        return Config{
-            .rule_filter = .{ .blocklist = rule_names },
-            .max_worklist_steps = max_worklist_steps,
-            .max_states_per_point = max_states_per_point,
-            .use_widening = use_widening,
-            .escape_max_depth = escape_max_depth,
-            .resource_models = resource_models,
-            .escape_models = escape_models,
-        };
-    }
+    const rule_filter: RuleFilter = if (enabled_rules) |value|
+        .{ .allowlist = try parseStringArray(allocator, value) }
+    else if (disabled_rules) |value|
+        .{ .blocklist = try parseStringArray(allocator, value) }
+    else
+        .none;
 
     return Config{
-        .rule_filter = .none,
+        .rule_filter = rule_filter,
         .max_worklist_steps = max_worklist_steps,
         .max_states_per_point = max_states_per_point,
         .use_widening = use_widening,
         .escape_max_depth = escape_max_depth,
         .resource_models = resource_models,
         .escape_models = escape_models,
+        .exclude = exclude,
     };
+}
+
+fn parseStringArray(allocator: std.mem.Allocator, value: std.json.Value) ConfigError![]const []const u8 {
+    if (value != .array) return ConfigError.InvalidConfigFormat;
+    const items = value.array.items;
+
+    const strings = try allocator.alloc([]const u8, items.len);
+    var filled: usize = 0;
+    errdefer {
+        for (strings[0..filled]) |string| allocator.free(string);
+        allocator.free(strings);
+    }
+    for (items) |item| {
+        if (item != .string) return ConfigError.InvalidConfigFormat;
+        strings[filled] = try allocator.dupe(u8, item.string);
+        filled += 1;
+    }
+    return strings;
+}
+
+pub fn freeStrings(allocator: std.mem.Allocator, strings: []const []const u8) void {
+    for (strings) |string| allocator.free(string);
+    allocator.free(strings);
 }
 
 fn parseEscapeModels(allocator: std.mem.Allocator, value: std.json.Value) ConfigError![]EscapeModel {
@@ -689,6 +670,37 @@ test "parseConfig: enabled_rules contains non-string" {
     ;
     const result = parseConfig(allocator, content);
     try std.testing.expectError(ConfigError.InvalidConfigFormat, result);
+}
+
+test "parseConfig: exclude keeps the patterns as written, next to a rule filter" {
+    const allocator = std.testing.allocator;
+    const content =
+        \\{
+        \\  "disabled_rules": ["todo"],
+        \\  "exclude": [".tmp", "vendor/", "src/generated/**"]
+        \\}
+    ;
+    var cfg = try parseConfig(allocator, content);
+    defer cfg.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 3), cfg.exclude.len);
+    try std.testing.expectEqualStrings(".tmp", cfg.exclude[0]);
+    try std.testing.expectEqualStrings("vendor/", cfg.exclude[1]);
+    try std.testing.expectEqualStrings("src/generated/**", cfg.exclude[2]);
+    try std.testing.expectEqual(@as(usize, 1), cfg.rule_filter.blocklist.len);
+}
+
+test "parseConfig: exclude must be an array of strings" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(ConfigError.InvalidConfigFormat, parseConfig(allocator,
+        \\{ "exclude": "vendor" }
+    ));
+    try std.testing.expectError(ConfigError.InvalidConfigFormat, parseConfig(allocator,
+        \\{ "exclude": ["vendor", 1] }
+    ));
+    try std.testing.expectError(ConfigError.InvalidConfigFormat, parseConfig(allocator,
+        \\{ "exclude": ["vendor"], "enabled_rules": [1] }
+    ));
 }
 
 test "loadConfig: file not found" {
