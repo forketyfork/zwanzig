@@ -94,6 +94,7 @@ This project uses GitHub both as a code host, CI and issue tracker. Use the mana
 - **`Diagnostic`**: Issue report with file path, line/column, rule name, severity, and message. Diagnostics own their message strings; `Analyzer.deinit()` frees them.
 - **`TypeContext`** (`src/type_context.zig`): Unified interface for type queries on top of `DeclIndex`. Use `getDeclType()`, `classifyIdentifier()`, `isDeclFunction()`, etc.
 - **`DeclIndex`** (`src/types/decl_index.zig`): Index of a file's root declarations with the type information that the syntax tree gives (`TypeInfo`, `DeclInfo`). It does not run the compiler's semantic analysis; zwanzig has no resolved types.
+- **`Bindings`** (`src/bindings.zig`): The lexical name bindings of a file: every declaration (container member, local, parameter, capture), its scope, and the declaration each identifier expression refers to. Built once per file by `Source.bindings()` and shared by all rules and checkers. Use `resolve()`, `decl()`, `useCount()`, `outerDecl()` instead of scanning scopes in a rule.
 - **`AbstractValue`** (`src/engine/value.zig`): Lattice value for abstract interpretation. Supports `unknown`, `null_val`, `non_null`, `int_range`, `concrete_int`, and `concrete_bool`. The engine evaluates boolean and integer literals from const declarations.
 - **`Constraint`** (`src/engine/constraints.zig`): Path constraints for symbolic execution. Includes `int_compare`, `null_check`, `bool_check`, and `var_compare` for path-sensitive analysis.
 

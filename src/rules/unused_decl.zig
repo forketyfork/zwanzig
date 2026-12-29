@@ -138,6 +138,7 @@ pub const UnusedDeclRule = struct {
             const decl_info = switch (tag) {
                 .simple_var_decl,
                 .aligned_var_decl,
+                .local_var_decl,
                 .global_var_decl,
                 => extractVarDecl(tree, @intCast(idx), token_starts, false, null, null),
                 .fn_decl,
@@ -192,6 +193,7 @@ pub const UnusedDeclRule = struct {
                         const decl_info = switch (member_tag) {
                             .simple_var_decl,
                             .aligned_var_decl,
+                            .local_var_decl,
                             .global_var_decl,
                             => extractVarDecl(
                                 tree,
@@ -763,7 +765,8 @@ pub const UnusedDeclRule = struct {
 
             try self.pushScope();
             if (full_while.payload_token) |tok| self.shadowIfToken(tok);
-            const body_used = try self.scanNode(@intFromEnum(full_while.ast.then_expr));
+            const cont_used = try self.scanOptionalNode(full_while.ast.cont_expr);
+            const body_used = cont_used or try self.scanNode(@intFromEnum(full_while.ast.then_expr));
             self.popScope();
             if (body_used) return true;
 

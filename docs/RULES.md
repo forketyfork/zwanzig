@@ -124,7 +124,10 @@ Detects function parameters that are never referenced.
 
 - Parameters starting with `_` are ignored (explicit opt-out)
 - A read anywhere in the body counts as a use, including the value or a target of a destructuring declaration (`const a, const b = .{ n, n + 1 };`, `p.a, p.b = .{ n, 2 };`)
-- A parameter that a function declared in the body captures (for example a comptime parameter used by a method of a returned `struct`) counts as used, unless that function declares a parameter of the same name
+- A use in a type counts: the type of a later parameter, the return type, an array length (`[n]u8`), a field type of a returned `struct`
+- A use as a range bound (`for (0..n)`) or as the value of a `break` counts
+- A parameter that a function or a container declared in the body captures (for example a comptime parameter used by a method of a returned `struct`) counts as used, unless the name refers to another declaration there, such as a parameter or a local of the same name
+- A field, a label or an enum value of the same name is not a use
 
 **Bad:**
 ```zig
@@ -222,6 +225,9 @@ Detects variable shadowing across scopes, including payloads (if/for/while/switc
 
 Notes:
 - Underscore-prefixed identifiers (e.g. `_x`, `_unused`) are ignored and may intentionally shadow.
+- Every name of a capture counts, also the tag of `|value, tag|`, and `@"name"` is the same name as `name`.
+- Declarations are found wherever a block or a container can stand: in a function body, in the continue expression of a `while`, in a type written in a variable declaration or a function signature, in the tag type of a container and in an operand of `asm`.
+- A container starts over: its members and the code inside them are not compared with the names around the container.
 
 **Bad:**
 ```zig

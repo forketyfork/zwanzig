@@ -8,6 +8,7 @@ test {
     _ = @import("analysis/fn_results.zig");
     _ = @import("analyzer.zig");
     _ = @import("ast_walk.zig");
+    _ = @import("bindings.zig");
     _ = @import("build_metadata.zig");
     _ = @import("cache.zig");
     _ = @import("cached_artifacts.zig");

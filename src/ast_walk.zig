@@ -280,6 +280,18 @@ pub fn walkChildren(
         },
         .ptr_type, .ptr_type_aligned, .ptr_type_sentinel, .ptr_type_bit_range => {
             const ptr_info = tree.fullPtrType(@enumFromInt(node)) orelse return;
+            inline for (.{
+                ptr_info.ast.sentinel,
+                ptr_info.ast.align_node,
+                ptr_info.ast.bit_range_start,
+                ptr_info.ast.bit_range_end,
+                ptr_info.ast.addrspace_node,
+            }) |maybe_child| {
+                if (maybe_child.unwrap()) |child| {
+                    try child_fn(tree, @intFromEnum(child), visitor);
+                    if (shouldStop(Visitor, visitor)) return;
+                }
+            }
             try child_fn(tree, @intFromEnum(ptr_info.ast.child_type), visitor);
             return;
         },
@@ -497,34 +509,6 @@ fn fillParentMapInternal(tree: *const Ast, node: u32, parent: u32, parent_map: [
     walkChildren(ParentFiller, tree, node, &filler, ParentFiller.visitChild) catch |err| switch (err) {};
 }
 
-pub fn containsIdentifier(tree: *const Ast, root: u32, target_name: []const u8) bool {
-    var finder = IdentifierFinder{
-        .target_name = target_name,
-    };
-    walk(IdentifierFinder, tree, root, &finder) catch return false;
-    return finder.found;
-}
-
-const IdentifierFinder = struct {
-    target_name: []const u8,
-    found: bool = false,
-    stop: bool = false,
-
-    pub fn visit(self: *IdentifierFinder, tree: *const Ast, node: u32, tag: Ast.Node.Tag) !void {
-        if (self.found) {
-            self.stop = true;
-            return;
-        }
-        if (tag != .identifier) return;
-        const token = tree.nodes.items(.main_token)[node];
-        const name = tree.tokenSlice(token);
-        if (std.mem.eql(u8, name, self.target_name)) {
-            self.found = true;
-            self.stop = true;
-        }
-    }
-};
-
 pub fn isBlockTag(tag: Ast.Node.Tag) bool {
     return switch (tag) {
         .block, .block_semicolon, .block_two, .block_two_semicolon => true,
@@ -645,6 +629,39 @@ test "fillParentMap records the children of plain and sentinel-terminated array 
         checked += 1;
     }
     try std.testing.expectEqual(@as(usize, 2), checked);
+}
+
+test "fillParentMap records the sentinel, alignment and bit range of pointer types" {
+    const allocator = std.testing.allocator;
+    const source: [:0]const u8 =
+        \\fn f() void {
+        \\    _ = [*:sentinel]u8;
+        \\    _ = *align(alignment) u8;
+        \\    _ = *align(alignment:offset:size) u8;
+        \\}
+    ;
+    var tree = try compat.parseAst(allocator, source);
+    defer tree.deinit(allocator);
+
+    const parent_map = try allocator.alloc(u32, tree.nodes.len);
+    defer allocator.free(parent_map);
+    @memset(parent_map, 0);
+    fillParentMap(&tree, @intFromEnum(tree.rootDecls()[0]), parent_map);
+
+    var checked: usize = 0;
+    for (tree.nodes.items(.tag), 0..) |tag, index| {
+        if (tag != .identifier) continue;
+        const name = tree.tokenSlice(tree.nodes.items(.main_token)[index]);
+        const is_part = for ([_][]const u8{ "sentinel", "alignment", "offset", "size" }) |part| {
+            if (std.mem.eql(u8, name, part)) break true;
+        } else false;
+        if (!is_part) continue;
+        const parent = parent_map[index];
+        try std.testing.expect(tree.fullPtrType(@enumFromInt(parent)) != null);
+        checked += 1;
+    }
+    // sentinel, alignment, alignment, offset, size
+    try std.testing.expectEqual(@as(usize, 5), checked);
 }
 
 test "buildParentMap gives every node of a function body a parent" {

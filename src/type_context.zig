@@ -1,7 +1,6 @@
 const std = @import("std");
 const Source = @import("source.zig").Source;
 const types_mod = @import("types.zig");
-const ast_walk = @import("ast_walk.zig");
 
 pub const TypeInfo = types_mod.TypeInfo;
 pub const DeclInfo = types_mod.DeclInfo;
@@ -24,20 +23,8 @@ pub const TypeContext = struct {
     /// This avoids repeated lookups for the same nodes.
     node_type_cache: std.AutoHashMap(u32, TypeInfo),
 
-    /// Variable declarations by name with the token range where each is visible.
-    /// Built on the first local lookup.
-    var_decl_scopes: ?std.StringHashMapUnmanaged(std.ArrayList(VarDeclScope)) = null,
-
     /// Innermost `getLocalVarType` call in progress; its frames live on the call stack.
     local_resolution: ?*const LocalResolution = null,
-
-    const VarDeclScope = struct {
-        node: u32,
-        /// First token where the declaration is visible.
-        start: u32,
-        /// Last token where the declaration is visible.
-        end: u32,
-    };
 
     const LocalResolution = struct {
         decl_node: u32,
@@ -54,11 +41,6 @@ pub const TypeContext = struct {
 
     pub fn deinit(self: *TypeContext) void {
         self.node_type_cache.deinit();
-        if (self.var_decl_scopes) |*scopes| {
-            var it = scopes.valueIterator();
-            while (it.next()) |list| list.deinit(self.allocator);
-            scopes.deinit(self.allocator);
-        }
     }
 
     // =========================================================================
@@ -530,7 +512,7 @@ pub const TypeContext = struct {
 
         const name = tree.tokenSlice(ident_token);
 
-        if (self.getLocalVarType(tree, name, ident_token)) |ti| {
+        if (self.getLocalVarType(tree, name, ident_node)) |ti| {
             return ti;
         }
 
@@ -541,11 +523,11 @@ pub const TypeContext = struct {
         return null;
     }
 
-    /// Resolve the type of the variable declaration named `name` that is visible at
-    /// `reference_token`, from its type annotation or initializer.
+    /// Resolve the type of the variable declaration that the identifier `ident_node`, spelled
+    /// `name`, refers to, from its type annotation or initializer.
     /// This handles cases like `var pool = MyPool{}` and `const err: anyerror = error.SomeError;`.
-    fn getLocalVarType(self: *TypeContext, tree: *const std.zig.Ast, name: []const u8, reference_token: u32) ?TypeInfo {
-        const decl_node = self.visibleVarDecl(tree, name, reference_token) orelse return null;
+    fn getLocalVarType(self: *TypeContext, tree: *const std.zig.Ast, name: []const u8, ident_node: u32) ?TypeInfo {
+        const decl_node = self.visibleVarDecl(ident_node) orelse return null;
 
         // Initializers in one scope can still lead back to the declaration being resolved, as in
         // the container-level `const a = b; const b = a;`. Such a declaration has no known type.
@@ -597,91 +579,16 @@ pub const TypeContext = struct {
         return null;
     }
 
-    /// The variable declaration named `name` whose scope contains `reference_token`.
-    /// Zig forbids shadowing, so valid code has at most one; for invalid code the innermost wins.
-    /// A name bound by a parameter or a capture has no visible variable declaration.
-    fn visibleVarDecl(self: *TypeContext, tree: *const std.zig.Ast, name: []const u8, reference_token: u32) ?u32 {
-        const scopes = self.varDeclScopes(tree).get(name) orelse return null;
-        var best: ?VarDeclScope = null;
-        for (scopes.items) |scope| {
-            if (scope.start > reference_token or reference_token > scope.end) continue;
-            if (best == null or scope.start > best.?.start) best = scope;
-        }
-        return if (best) |scope| scope.node else null;
-    }
-
-    fn varDeclScopes(self: *TypeContext, tree: *const std.zig.Ast) *const std.StringHashMapUnmanaged(std.ArrayList(VarDeclScope)) {
-        if (self.var_decl_scopes == null) {
-            self.var_decl_scopes = buildVarDeclScopes(self.allocator, tree) catch |err|
-                std.debug.panic("failed to index variable declarations: {s}", .{@errorName(err)});
-        }
-        return &self.var_decl_scopes.?;
-    }
-
-    /// A container member is visible in the whole container. A local is visible from its
-    /// name to the end of its block.
-    fn buildVarDeclScopes(allocator: std.mem.Allocator, tree: *const std.zig.Ast) !std.StringHashMapUnmanaged(std.ArrayList(VarDeclScope)) {
-        const tags = tree.nodes.items(.tag);
-        const token_tags = tree.tokens.items(.tag);
-
-        const parent_map = try ast_walk.buildParentMap(allocator, tree);
-        defer allocator.free(parent_map);
-
-        var scopes: std.StringHashMapUnmanaged(std.ArrayList(VarDeclScope)) = .empty;
-        errdefer {
-            var it = scopes.valueIterator();
-            while (it.next()) |list| list.deinit(allocator);
-            scopes.deinit(allocator);
-        }
-
-        for (tags, 0..) |tag, i| {
-            switch (tag) {
-                .simple_var_decl, .aligned_var_decl, .local_var_decl => {},
-                else => continue,
-            }
-            const node: u32 = @intCast(i);
-            const full_decl = tree.fullVarDecl(@enumFromInt(node)) orelse continue;
-            const name_token = full_decl.ast.mut_token + 1;
-            if (name_token >= token_tags.len or token_tags[name_token] != .identifier) continue;
-
-            const scope: VarDeclScope = switch (enclosingScope(tree, parent_map, node)) {
-                .container => |container| .{
-                    .node = node,
-                    .start = if (container == 0) 0 else tree.firstToken(@enumFromInt(container)),
-                    .end = if (container == 0) @intCast(token_tags.len - 1) else tree.lastToken(@enumFromInt(container)),
-                },
-                .block => |block| .{
-                    .node = node,
-                    .start = name_token,
-                    .end = tree.lastToken(@enumFromInt(block)),
-                },
-            };
-
-            const entry = try scopes.getOrPut(allocator, tree.tokenSlice(name_token));
-            if (!entry.found_existing) entry.value_ptr.* = .empty;
-            try entry.value_ptr.append(allocator, scope);
-        }
-        return scopes;
-    }
-
-    const EnclosingScope = union(enum) {
-        /// Container node, or 0 for the file.
-        container: u32,
-        block: u32,
-    };
-
-    fn enclosingScope(tree: *const std.zig.Ast, parent_map: []const u32, node: u32) EnclosingScope {
-        const tags = tree.nodes.items(.tag);
-        var current = parent_map[node];
-        while (current != 0) : (current = parent_map[current]) {
-            switch (tags[current]) {
-                .block, .block_semicolon, .block_two, .block_two_semicolon => return .{ .block = current },
-                else => {},
-            }
-            var buffer: [2]std.zig.Ast.Node.Index = undefined;
-            if (tree.fullContainerDecl(&buffer, @enumFromInt(current)) != null) return .{ .container = current };
-        }
-        return .{ .container = 0 };
+    /// The variable declaration that the identifier refers to. A name bound by a function, a
+    /// parameter or a capture has none.
+    fn visibleVarDecl(self: *TypeContext, ident_node: u32) ?u32 {
+        const bindings = self.source.bindings() catch |err|
+            std.debug.panic("failed to resolve the names of {s}: {s}", .{ self.source.getFilePath(), @errorName(err) });
+        const decl = bindings.decl(bindings.resolve(ident_node) orelse return null);
+        return switch (decl.kind) {
+            .container_var, .local_var => decl.node,
+            .container_fn, .param, .capture => null,
+        };
     }
 
     /// Check if an expression type is an error union.
