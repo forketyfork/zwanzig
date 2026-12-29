@@ -9,6 +9,7 @@ const CfgBuilder = cfg_mod.CfgBuilder;
 const cached_artifacts_mod = @import("../../cached_artifacts.zig");
 const ast_walk = @import("../../ast_walk.zig");
 const call_utils = @import("../../analysis/call_utils.zig");
+const control_flow = @import("../../analysis/control_flow.zig");
 const Source = @import("../../source.zig").Source;
 const BuildMetadata = @import("../../build_metadata.zig").BuildMetadata;
 const assertions = @import("../../assertions.zig");
@@ -848,7 +849,8 @@ pub const AnalysisEngine = struct {
                             literals.evaluateLiteral(self, rhs)
                         else
                             null;
-                        try new_state.setVar(var_id, rhs_value orelse .unknown);
+                        const leaves_on_null = if (ir_node.operand2_node) |rhs| self.isOrelseThatLeaves(rhs) else false;
+                        try new_state.setVar(var_id, rhs_value orelse if (leaves_on_null) .non_null else .unknown);
                         new_state.dropConstraintsOn(var_id);
                         if (ir_node.operand2_node) |rhs_node| {
                             if (resource_calls.resolveResourceCall(self, rhs_node)) |call_info| {
@@ -1075,6 +1077,22 @@ pub const AnalysisEngine = struct {
         }
 
         return new_state;
+    }
+
+    /// True for `a orelse <exit>`, as in `x = next() orelse return null;`: where the code goes on,
+    /// the value is not null.
+    fn isOrelseThatLeaves(self: *AnalysisEngine, value_node: u32) bool {
+        const src = self.source orelse return false;
+        const tree = src.ast() catch return false;
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        if (value_node >= tags.len) return false;
+
+        return switch (tags[value_node]) {
+            .grouped_expression => self.isOrelseThatLeaves(@intFromEnum(datas[value_node].node_and_token[0])),
+            .@"orelse" => control_flow.neverYieldsValue(tree, @intFromEnum(datas[value_node].node_and_node[1])),
+            else => false,
+        };
     }
 
     /// `a, b = value` gives each target a value that the engine does not evaluate.

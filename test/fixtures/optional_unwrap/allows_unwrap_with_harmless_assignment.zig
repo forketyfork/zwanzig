@@ -124,3 +124,22 @@ fn resetInBranchThatReturns(p: ?u8, stop: bool) u8 {
     }
     return x.?;
 }
+
+fn pick(value: u8) ?u8 {
+    return value;
+}
+
+fn orelseExitThenUnwrapInNestedBlock(p: ?u8, more: bool) ?u8 {
+    var x = p;
+    while (true) {
+        if (x == null) {
+            x = next() orelse return null;
+            continue;
+        }
+        x = next() orelse return null;
+        if (more) {
+            if (pick(x.?)) |other| x = other;
+            return x;
+        }
+    }
+}
