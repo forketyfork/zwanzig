@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `stack-escape-engine` now reports a function that returns a view of a local buffer made by the standard library, such as `var buf: [32]u8 = undefined; return try std.fmt.bufPrint(&buf, "{d}", .{n});`, also through a local, a struct literal or an alias such as `const fmt = std.fmt;`. The functions are `std.fmt.bufPrint`, `bufPrintZ` and `bufPrintSentinel`, `std.ascii.lowerString` and `upperString`, `std.fs.path.basename`, `extension` and `stem`, and `std.mem.sliceTo`, `span`, `trim`, `trimStart`, `trimEnd`, `asBytes`, `sliceAsBytes`, `bytesAsSlice` and `bytesAsValue`. A scalar read through the view, such as `text.len` or `text[0]`, is not reported. (#201)
 - `stack-escape-engine` no longer reports a field of a pointer from `f() catch continue` or `f() catch break`, such as `const node = get() catch continue; return &node.base;`. (PR #232)
 - `sentinel-alloc` now reports a local whose `catch` yields a plain slice from a labeled block, such as `dupeZ(u8, path) catch blk: { ...; break :blk fallback; }`, as it does for `catch fallback`. (PR #232)
 
