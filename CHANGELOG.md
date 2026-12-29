@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sentinel-alloc` now reports a local whose `catch` yields a plain slice from a labeled block, such as `dupeZ(u8, path) catch blk: { ...; break :blk fallback; }`, as it does for `catch fallback`. (PR #232)
 - `optional-unwrap` now reports an unwrap when the optional is assigned again after its null check, such as `try expect(x != null); x = next(); x.?` or `if (x == null) return; x = next(); x.?`. This holds for variables, fields and array elements, and for every kind of guard. An assignment of a value that cannot be `null`, such as `x = 5`, keeps the guard. (#230)
 - `optional-unwrap` no longer reports `x = x.? + 1` when a `const` flag or a `try` assignment guards it, or `self.value.?` right after `self.value = 5`. (#230)
+- `todo` no longer takes `//` or `/*` inside a string literal, a character literal, a multiline string literal or a quoted identifier for the start of a comment. Before, a string such as `"src/**"` made the rule report a later `"todo"` string, and `"// TODO"` was reported as a comment. `/* */` is no comment in Zig and is no longer searched. (#252)
+- A `// zwanzig-disable`, `// zwanzig-disable-next-line` or `// zwanzig-enable` text inside a string literal no longer suppresses or enables diagnostics. Only a real comment is a suppression directive. (#252)
 
 ## [0.19.0] - 2026-12-28
 
