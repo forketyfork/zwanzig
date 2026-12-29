@@ -1625,9 +1625,7 @@ pub const StackEscapeEngineChecker = struct {
             }
         }
 
-        if (isHeapAllocCall(ctx, call_info)) {
-            return .{ .kind = .heap, .token = treeMainToken(ctx.tree, call_node) };
-        }
+        if (originOfAllocation(ctx, state, call_info, depth)) |origin| return origin;
 
         if (depth > 0) {
             if (resolveHelperReturnParamIndex(ctx, call_info)) |param_index| {
@@ -2312,12 +2310,40 @@ pub const StackEscapeEngineChecker = struct {
             .slice, .slice_open, .slice_sentinel => return .slice,
             else => {},
         }
-        const init_type = declaredTypeOf(ctx, @intFromEnum(init_node), max_type_depth) orelse return .none;
+        const init_type = declaredTypeOf(ctx, @intFromEnum(init_node), max_type_depth) orelse
+            return allocationIndirection(ctx, @intFromEnum(init_node));
         return switch (typeShape(ctx, init_type, max_type_depth)) {
             .pointer => .pointer,
             .slice => .slice,
             .pointer_free, .other => .none,
         };
+    }
+
+    /// What `expr_node` yields when it is a call of an allocating method on an allocator, with
+    /// its error handled by `try` or by a `catch` that yields no value: `create` gives a pointer,
+    /// the other methods a slice.
+    fn allocationIndirection(ctx: *AnalysisContext, expr_node: u32) Indirection {
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        var node = expr_node;
+        while (node < tags.len) {
+            switch (tags[node]) {
+                .@"try" => node = @intFromEnum(datas[node].node),
+                .grouped_expression => node = @intFromEnum(datas[node].node_and_token[0]),
+                .@"catch" => {
+                    if (!control_flow.neverYieldsValue(tree, @intFromEnum(datas[node].node_and_node[1]))) return .none;
+                    node = @intFromEnum(datas[node].node_and_node[0]);
+                },
+                else => break,
+            }
+        }
+        const call_info = resolveCallInfo(ctx, node) orelse return .none;
+        if (!allocator_utils.isAllocatingMethod(call_info.method_name)) return .none;
+        const allocator_node = call_info.base_node orelse return .none;
+        if (allocatorMemory(ctx, allocator_node, max_type_depth) == null) return .none;
+        const makes_one = std.mem.eql(u8, call_info.method_name, "create") or std.mem.eql(u8, call_info.method_name, "alignedCreate");
+        return if (makes_one) .pointer else .slice;
     }
 
     const StorageAccess = enum { field, element };
@@ -3574,8 +3600,9 @@ pub const StackEscapeEngineChecker = struct {
         }
     }
 
-    fn isHeapAllocCall(ctx: *AnalysisContext, call_info: CallInfo) bool {
-        // Treat allocator-backed values as heap to avoid misclassifying them as stack origins.
+    /// Origin of the result of a call that allocates, or null when the call is not one.
+    fn originOfAllocation(ctx: *AnalysisContext, state: *const OriginState, call_info: CallInfo, depth: u32) ?Origin {
+        const heap: Origin = .{ .kind = .heap, .token = treeMainToken(ctx.tree, call_info.call_node) };
         if (ctx.config) |config| {
             var return_type_str: ?[]const u8 = null;
             if (ctx.type_ctx) |type_ctx| {
@@ -3584,26 +3611,132 @@ pub const StackEscapeEngineChecker = struct {
                 }
             }
             if (config.matchResourceModel(call_info.method_name, call_info.receiver_type, return_type_str, call_info.fqn)) |kind| {
-                if (kind == .alloc) return true;
+                if (kind == .alloc) return heap;
             }
         }
 
-        if (isAllocatorMethodCall(ctx, call_info)) return true;
-        if (isAllocPrintCall(ctx, call_info)) return true;
-
-        return false;
+        const allocator_node = if (allocator_utils.isAllocatingMethod(call_info.method_name))
+            call_info.base_node orelse return null
+        else if (std.mem.eql(u8, call_info.method_name, "allocPrint"))
+            call_utils.callParam(ctx.tree, call_info.call_node, 0) orelse return null
+        else
+            return null;
+        return switch (allocatorMemory(ctx, allocator_node, max_type_depth) orelse return null) {
+            .heap => heap,
+            .unknown => Origin.unknown(),
+            .buffer => |buffer_node| originOfExpr(ctx, state, buffer_node, depth),
+        };
     }
 
-    fn isAllocatorMethodCall(ctx: *AnalysisContext, call_info: CallInfo) bool {
-        const base_node = call_info.base_node orelse return false;
-        if (!isAllocator(ctx, base_node)) return false;
-        return allocator_utils.isAllocatingMethod(call_info.method_name);
+    const AllocatorMemory = union(enum) {
+        /// Memory that outlives the function.
+        heap,
+        /// Memory of an allocator that the function made; where it lies is not known.
+        unknown,
+        /// Memory of a `FixedBufferAllocator` that the function made over this buffer expression.
+        buffer: u32,
+    };
+
+    /// Where the memory that the allocator `expr_node` hands out lies, or null when `expr_node`
+    /// is not known to be an allocator. An allocator that the function receives or finds in
+    /// longer-lived storage hands out memory that outlives the function. One obtained with
+    /// `x.allocator()` from a variable of the function may hand out memory of the frame, as a
+    /// `FixedBufferAllocator` over a local buffer does, so it is never taken for heap memory,
+    /// whatever it is named.
+    fn allocatorMemory(ctx: *AnalysisContext, expr_node: u32, depth: u32) ?AllocatorMemory {
+        if (depth == 0) return null;
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        if (expr_node >= tags.len) return null;
+
+        switch (tags[expr_node]) {
+            .grouped_expression => {
+                const inner: u32 = @intFromEnum(tree.nodes.items(.data)[expr_node].node_and_token[0]);
+                return allocatorMemory(ctx, inner, depth - 1);
+            },
+            .identifier => {
+                if (declInit(ctx, expr_node)) |init_node| {
+                    if (allocatorMemory(ctx, init_node, depth - 1)) |memory| return memory;
+                }
+            },
+            .call, .call_comma, .call_one, .call_one_comma => {
+                if (allocatorProvider(ctx, expr_node)) |provider| return providerMemory(ctx, provider);
+            },
+            else => {},
+        }
+        return if (isAllocator(ctx, expr_node)) .heap else null;
     }
 
-    fn isAllocPrintCall(ctx: *AnalysisContext, call_info: CallInfo) bool {
-        if (!std.mem.eql(u8, call_info.method_name, "allocPrint")) return false;
-        const allocator_arg = call_utils.callParam(ctx.tree, call_info.call_node, 0) orelse return false;
-        return isAllocator(ctx, allocator_arg);
+    fn declInit(ctx: *AnalysisContext, ident_node: u32) ?u32 {
+        const decl_node = ctx.resolver.resolveDeclNode(ident_node) orelse return null;
+        const full = ctx.tree.fullVarDecl(@enumFromInt(decl_node)) orelse return null;
+        return @intFromEnum(full.ast.init_node.unwrap() orelse return null);
+    }
+
+    /// The `x` of `x.allocator()`, the call that the allocator implementations of `std.heap`
+    /// give out their `std.mem.Allocator` with. A method of that name which the file declares
+    /// with another return type does not count.
+    fn allocatorProvider(ctx: *AnalysisContext, call_node: u32) ?u32 {
+        const tree = ctx.tree;
+        var call_buf: [1]std.zig.Ast.Node.Index = undefined;
+        const call = tree.fullCall(&call_buf, @enumFromInt(call_node)) orelse return null;
+        if (call.ast.params.len != 0) return null;
+        const callee: u32 = @intFromEnum(call.ast.fn_expr);
+        if (tree.nodes.items(.tag)[callee] != .field_access) return null;
+        const provider, const method_token = tree.nodes.items(.data)[callee].node_and_token;
+        if (!std.mem.eql(u8, tree.tokenSlice(method_token), "allocator")) return null;
+        if (methodReturnType(ctx, call_node, max_type_depth)) |return_type| {
+            if (!isStdAllocatorType(ctx, pointeeOrSelf(ctx, return_type), max_type_depth)) return null;
+        }
+        return @intFromEnum(provider);
+    }
+
+    fn providerMemory(ctx: *AnalysisContext, provider_node: u32) AllocatorMemory {
+        const tree = ctx.tree;
+        const root = storageRoot(tree, provider_node) orelse return .unknown;
+        const var_id = ctx.resolver.resolve(root) orelse return .heap;
+        if (ctx.param_types.contains(var_id)) return .heap;
+        if (ctx.resolver.resolveDeclInfo(root)) |decl_info| {
+            if (decl_info.is_top_level) return .heap;
+        }
+        if (root == provider_node) {
+            if (fixedBufferOf(ctx, root)) |buffer_node| return .{ .buffer = buffer_node };
+        }
+        return .unknown;
+    }
+
+    /// The buffer argument when the local `ident_node` is declared as
+    /// `FixedBufferAllocator.init(buffer)`, also in the decl literal form `.init(buffer)` under
+    /// a type annotation.
+    fn fixedBufferOf(ctx: *AnalysisContext, ident_node: u32) ?u32 {
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        const decl_node = ctx.resolver.resolveDeclNode(ident_node) orelse return null;
+        const full = tree.fullVarDecl(@enumFromInt(decl_node)) orelse return null;
+        const init_node = full.ast.init_node.unwrap() orelse return null;
+        var call_buf: [1]std.zig.Ast.Node.Index = undefined;
+        const call = tree.fullCall(&call_buf, init_node) orelse return null;
+        if (call.ast.params.len != 1) return null;
+        const callee: u32 = @intFromEnum(call.ast.fn_expr);
+        const type_node: u32 = switch (tags[callee]) {
+            .field_access => blk: {
+                const base, const method_token = tree.nodes.items(.data)[callee].node_and_token;
+                if (!std.mem.eql(u8, tree.tokenSlice(method_token), "init")) return null;
+                break :blk @intFromEnum(base);
+            },
+            .enum_literal => blk: {
+                if (!std.mem.eql(u8, tree.tokenSlice(tree.nodes.items(.main_token)[callee]), "init")) return null;
+                break :blk @intFromEnum(full.ast.type_node.unwrap() orelse return null);
+            },
+            else => return null,
+        };
+        const name_token = switch (tags[type_node]) {
+            .identifier => tree.nodes.items(.main_token)[type_node],
+            .field_access => tree.nodes.items(.data)[type_node].node_and_token[1],
+            else => return null,
+        };
+        if (!std.mem.eql(u8, tree.tokenSlice(name_token), "FixedBufferAllocator")) return null;
+        return @intFromEnum(call.ast.params[0]);
     }
 
     /// An allocator by its name or by its declared type: a parameter, field or annotated local of

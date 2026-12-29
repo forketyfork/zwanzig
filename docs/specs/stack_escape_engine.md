@@ -73,6 +73,14 @@ Mark as heap if derived from:
 - allocator calls (recognized by config `resource_models` of kind `alloc`)
 - common allocator patterns (e.g., `allocator.alloc`, `allocator.dupe`, `std.fmt.allocPrint`)
 - `std.heap.*_allocator` values when used as allocators
+- allocators obtained with `x.allocator()` when `x` outlives the function: a
+  parameter, a field of one, or a global
+
+An allocator obtained with `x.allocator()` from a variable of the function is
+not a source of heap memory, because it may hand out memory of the frame. Its
+memory has the origin of the buffer when `x` is a `FixedBufferAllocator` made
+over a known buffer, and an unknown origin otherwise. The same holds for a
+local that holds such an allocator, whatever its name.
 
 ### Unknown
 Fallback when origin cannot be inferred. Unknown should not trigger diagnostics
@@ -115,7 +123,8 @@ type of each step decides; for a field whose type does not resolve, the
 variable's initializer does (a struct or array literal holds data by value, a
 pointer or slice does not). A declared type comes from a type annotation, a
 parameter, or the initializer: a method call on a container declared in the
-same file gives its return type, and `orelse`, `.?` and `try` unwrap it. When a
+same file gives its return type, and `orelse`, `.?` and `try` unwrap it. An
+allocating method of an allocator gives a pointer (`create`) or a slice. When a
 step goes through a pointer, the address takes the origin of the pointer
 itself, not of what was stored through it.
 
