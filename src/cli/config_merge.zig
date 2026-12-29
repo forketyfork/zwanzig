@@ -14,6 +14,9 @@ pub const MergedConfig = struct {
     resource_models: []const config.ResourceModel = &.{},
     escape_models: []const config.EscapeModel = &.{},
     escape_max_depth: ?u32 = null,
+    /// The `exclude` patterns of the config file, as written. The patterns of `--exclude`
+    /// stay in `CliArgs`: the two lists have different base directories.
+    config_exclude: []const []const u8 = &.{},
 };
 
 fn defaultRuleFilter(allocator: std.mem.Allocator) !RuleFilter {
@@ -23,75 +26,63 @@ fn defaultRuleFilter(allocator: std.mem.Allocator) !RuleFilter {
     return .{ .blocklist = rule_names };
 }
 
-pub fn mergeConfig(io_context: *compat.Context, allocator: std.mem.Allocator, cli_args: CliArgs) !MergedConfig {
-    const config_path = cli_args.config_path orelse ".zwanzig.json";
+pub const default_config_path = ".zwanzig.json";
 
-    var loaded_config = config.loadConfig(io_context, allocator, config_path) catch |err| {
-        if (err == config.ConfigError.FileNotFound and cli_args.config_path == null) {
-            const rule_filter = switch (cli_args.rule_filter) {
-                .none => try defaultRuleFilter(allocator),
-                else => cli_args.rule_filter,
-            };
-            return .{
-                .rule_filter = rule_filter,
-                .max_worklist_steps = cli_args.max_worklist_steps,
-                .max_states_per_point = cli_args.max_states_per_point,
-                .use_widening = cli_args.use_widening orelse true,
-                .escape_max_depth = null,
-            };
-        }
+pub fn configPath(cli_args: CliArgs) []const u8 {
+    return cli_args.config_path orelse default_config_path;
+}
+
+/// Loads the config file of the run. Returns null when the user did not name a config file
+/// and the default one does not exist.
+pub fn loadConfigFile(io_context: *compat.Context, allocator: std.mem.Allocator, cli_args: CliArgs) config.ConfigError!?config.Config {
+    return config.loadConfig(io_context, allocator, configPath(cli_args)) catch |err| {
+        if (err == config.ConfigError.FileNotFound and cli_args.config_path == null) return null;
         return err;
     };
-    const max_worklist_steps = cli_args.max_worklist_steps orelse loaded_config.max_worklist_steps;
-    const max_states_per_point = cli_args.max_states_per_point orelse loaded_config.max_states_per_point;
-    const use_widening = cli_args.use_widening orelse loaded_config.use_widening orelse true;
-    const resource_models = loaded_config.resource_models;
-    const escape_models = loaded_config.escape_models;
-    const escape_max_depth = loaded_config.escape_max_depth;
+}
 
-    switch (cli_args.rule_filter) {
-        .none => {
-            return .{
-                .rule_filter = loaded_config.rule_filter,
-                .max_worklist_steps = max_worklist_steps,
-                .max_states_per_point = max_states_per_point,
-                .use_widening = use_widening,
-                .resource_models = resource_models,
-                .escape_models = escape_models,
-                .escape_max_depth = escape_max_depth,
-            };
+/// Merges the command line with the loaded config file and takes ownership of the config.
+pub fn mergeLoadedConfig(allocator: std.mem.Allocator, cli_args: CliArgs, loaded: ?config.Config) std.mem.Allocator.Error!MergedConfig {
+    var loaded_config = loaded orelse {
+        const rule_filter = switch (cli_args.rule_filter) {
+            .none => try defaultRuleFilter(allocator),
+            else => cli_args.rule_filter,
+        };
+        return .{
+            .rule_filter = rule_filter,
+            .max_worklist_steps = cli_args.max_worklist_steps,
+            .max_states_per_point = cli_args.max_states_per_point,
+            .use_widening = cli_args.use_widening orelse true,
+            .escape_max_depth = null,
+        };
+    };
+
+    const rule_filter = switch (cli_args.rule_filter) {
+        .none => loaded_config.rule_filter,
+        .allowlist, .blocklist => blk: {
+            const config_filter = loaded_config.rule_filter;
+            loaded_config.rule_filter = .none;
+            var filter_only: config.Config = .{ .rule_filter = config_filter };
+            filter_only.deinit(allocator);
+            break :blk cli_args.rule_filter;
         },
-        .allowlist => {
-            // Free only the rule_filter part, keep resource_models
-            loaded_config.resource_models = &.{}; // Prevent deinit from freeing
-            loaded_config.escape_models = &.{}; // Prevent deinit from freeing
-            loaded_config.deinit(allocator);
-            return .{
-                .rule_filter = cli_args.rule_filter,
-                .max_worklist_steps = max_worklist_steps,
-                .max_states_per_point = max_states_per_point,
-                .use_widening = use_widening,
-                .resource_models = resource_models,
-                .escape_models = escape_models,
-                .escape_max_depth = escape_max_depth,
-            };
-        },
-        .blocklist => {
-            // Free only the rule_filter part, keep resource_models
-            loaded_config.resource_models = &.{}; // Prevent deinit from freeing
-            loaded_config.escape_models = &.{}; // Prevent deinit from freeing
-            loaded_config.deinit(allocator);
-            return .{
-                .rule_filter = cli_args.rule_filter,
-                .max_worklist_steps = max_worklist_steps,
-                .max_states_per_point = max_states_per_point,
-                .use_widening = use_widening,
-                .resource_models = resource_models,
-                .escape_models = escape_models,
-                .escape_max_depth = escape_max_depth,
-            };
-        },
-    }
+    };
+    return .{
+        .rule_filter = rule_filter,
+        .max_worklist_steps = cli_args.max_worklist_steps orelse loaded_config.max_worklist_steps,
+        .max_states_per_point = cli_args.max_states_per_point orelse loaded_config.max_states_per_point,
+        .use_widening = cli_args.use_widening orelse loaded_config.use_widening orelse true,
+        .resource_models = loaded_config.resource_models,
+        .escape_models = loaded_config.escape_models,
+        .escape_max_depth = loaded_config.escape_max_depth,
+        .config_exclude = loaded_config.exclude,
+    };
+}
+
+pub fn mergeConfig(io_context: *compat.Context, allocator: std.mem.Allocator, cli_args: CliArgs) !MergedConfig {
+    var loaded = try loadConfigFile(io_context, allocator, cli_args);
+    errdefer if (loaded) |*loaded_config| loaded_config.deinit(allocator);
+    return mergeLoadedConfig(allocator, cli_args, loaded);
 }
 
 pub fn freeMergedConfig(allocator: std.mem.Allocator, cli_args: CliArgs, merged: MergedConfig) void {
@@ -122,6 +113,8 @@ pub fn freeMergedConfig(allocator: std.mem.Allocator, cli_args: CliArgs, merged:
         },
         .none => {},
     }
+
+    config.freeStrings(allocator, merged.config_exclude);
 
     for (merged.resource_models) |model| {
         if (model.method_name) |name| allocator.free(name);
@@ -243,4 +236,49 @@ test "mergeConfig: uses config when no CLI filter" {
         },
         else => return error.UnexpectedFilterType,
     }
+}
+
+test "mergeConfig: the exclude patterns of the config stay when the CLI replaces the rule filter" {
+    const allocator = std.testing.allocator;
+    const io_context = compat.defaultContext();
+
+    var tmp_dir = compat.TestDir.init();
+    defer tmp_dir.cleanup();
+
+    var config_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const config_path = try std.fmt.bufPrint(&config_path_buf, "{s}/.zwanzig.json", .{tmp_dir.path()});
+    try tmp_dir.writeFile(".zwanzig.json",
+        \\{
+        \\  "enabled_rules": ["todo"],
+        \\  "exclude": [".tmp", "vendor/**"]
+        \\}
+    );
+
+    const cli_blocklist = [_][]const u8{"dupe-import"};
+    const cli_exclude = [_][]const u8{"third_party"};
+    const cli_args = CliArgs{
+        .paths = &.{},
+        .exclude = &cli_exclude,
+        .rule_filter = .{ .blocklist = &cli_blocklist },
+        .build_metadata = null,
+        .config_path = config_path,
+        .output_format = .text,
+        .use_cache = false,
+        .max_worklist_steps = null,
+        .max_states_per_point = null,
+        .use_widening = null,
+        .dump_cfg_dir = null,
+        .dump_exploded_graph_dir = null,
+        .dump_annotated_cfg_dir = null,
+        .dump_path_trace_dir = null,
+        .thread_count = 1,
+    };
+
+    const result = try mergeConfig(io_context, allocator, cli_args);
+    defer freeMergedConfig(allocator, cli_args, result);
+
+    try std.testing.expectEqual(@as(usize, 1), result.rule_filter.blocklist.len);
+    try std.testing.expectEqual(@as(usize, 2), result.config_exclude.len);
+    try std.testing.expectEqualStrings(".tmp", result.config_exclude[0]);
+    try std.testing.expectEqualStrings("vendor/**", result.config_exclude[1]);
 }

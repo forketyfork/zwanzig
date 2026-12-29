@@ -111,6 +111,26 @@ pub fn mixin(comptime _Engine: type) type {
             };
         }
 
+        /// The variable whose known value and path conditions an assignment to `target_node` voids.
+        /// `resolveVarIdFromExpr` gives an element and a pointee the id of their container, so a
+        /// write to `a[i]` or `p.*` voids what is known under the id of `a` or `p`. A write through
+        /// `.?`, as in `x.? = v` or `x.?.* = v`, gives null: it leaves `x` itself not null.
+        pub fn resolveAssignedVarId(self: *_Engine, target_node: u32, current_cfg: *const Cfg) ?ids.VarId {
+            const src = self.source orelse return null;
+            const tree = src.ast() catch return null;
+            const tags = tree.nodes.items(.tag);
+            const datas = tree.nodes.items(.data);
+
+            if (target_node >= tags.len) return null;
+            return switch (tags[target_node]) {
+                .identifier, .field_access => resolveVarIdFromExpr(self, target_node, current_cfg),
+                .grouped_expression => resolveAssignedVarId(self, @intFromEnum(datas[target_node].node_and_token[0]), current_cfg),
+                .array_access => resolveAssignedVarId(self, @intFromEnum(datas[target_node].node_and_node[0]), current_cfg),
+                .deref => resolveAssignedVarId(self, @intFromEnum(datas[target_node].node), current_cfg),
+                else => null,
+            };
+        }
+
         /// Hash a field name to a u32 using FNV-1a.
         pub fn hashFieldName(name: []const u8) u32 {
             const fnv_offset: u32 = 2166136261;

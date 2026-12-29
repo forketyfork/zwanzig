@@ -178,6 +178,11 @@ pub fn deleteTree(_: *Context, path: []const u8) !void {
     return std.fs.cwd().deleteTree(path);
 }
 
+/// The absolute path of the current directory. The caller frees it.
+pub fn currentPathAlloc(_: *Context, allocator: std.mem.Allocator) ![]u8 {
+    return std.process.getCwdAlloc(allocator);
+}
+
 pub fn stat(_: *Context, path: []const u8) !EntryKind {
     const result = try std.fs.cwd().statFile(path);
     return switch (result.kind) {

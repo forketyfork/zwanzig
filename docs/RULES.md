@@ -93,6 +93,8 @@ Detects unused container-level `const`, `var`, and `fn` declarations that aren't
 
 When `unused-decl` is enabled and more than one file is analyzed, zwanzig also runs a project pass over all analyzed files. That pass reports public top-level declarations that are not referenced by any other analyzed file, while ignoring `build.zig`'s `build` entrypoint, package API roots discovered from `root_source_file` in analyzed or workspace `build.zig` files, and alias-style re-exports to avoid library facade noise. Declarations exposed through another used public declaration's type, signature, field, initializer surface, typed receiver method call, or result-location method call are treated as used.
 
+The project pass reads only the analyzed files. A file that `--exclude` or the `exclude` config key keeps out of the scan does not count as a user, so a public declaration that only excluded files use is reported.
+
 **Bad:**
 ```zig
 const unused_value = 42;  // Never used
@@ -629,6 +631,32 @@ if (should_process) {
 }
 ```
 
+#### Assignments void a guard
+
+A guard holds for the value that the optional had when the check ran. An assignment to the optional between the guard and the unwrap voids the guard, also when the assignment is in a nested statement or later in the body of a loop around the unwrap:
+
+```zig
+try std.testing.expect(opt != null);
+opt = next();
+const value = opt.?;  // Reported: the check was about the old value
+```
+
+```zig
+if (self.value == null) return;
+while (more()) {
+    use(self.value.?);  // Reported: the next iteration unwraps the value assigned below
+    self.value = next();
+}
+```
+
+The guard stays when the assignment cannot bring a `null` to the unwrap:
+
+- the assigned value is a number, character, string or enum literal, or one of the values of the try-assign guard above (`try`, `orelse return`, a `catch` that never yields a value)
+- the assignment writes through the unwrap, as `opt.? = 5` or `opt.?.* = 5`
+- a `return` follows the assignment before the code reaches the unwrap, as in a handler that resets the optional and returns
+
+The checker does not follow an assignment to the base of a field: `box = other;` does not void a guard on `box.value`.
+
 ### divide-by-zero-engine
 
 Detects integer division/modulo expressions where the denominator can be zero on at least one reachable path.
@@ -781,6 +809,7 @@ Key patterns:
 - Stack array literals (e.g., `&.{ "open", owned_url }`) captured into a long-lived value
 - Values captured into detached threads without a guaranteed `join()`
 - Returning values that contain stack-backed references
+- Storing a stack-backed value where it outlives the call: through a pointer parameter (`out.* = &n;`, `self.p = &x;`), in a container-level `var`, or in a container that outlives the function (`list.append(gpa, &x)`)
 - Escape is reported if any path proves a stack-backed origin can reach a capture sink
 
 **Bad:**
@@ -806,12 +835,46 @@ fn openUrl(allocator: std.mem.Allocator, url: []const u8) !void {
 }
 ```
 
+**Bad:**
+```zig
+fn register(self: *Registry, gpa: std.mem.Allocator) !void {
+    var entry: Entry = .{};
+    self.current = &entry; // `self` keeps the pointer after `register` returns
+    try self.entries.append(gpa, &entry); // and so does the list
+}
+```
+
+**Good:**
+```zig
+fn visit(self: *Walker) void {
+    var frame: Frame = .{ .parent = self.top };
+    self.top = &frame;
+    defer self.top = frame.parent; // the pointer is gone before `visit` returns
+    self.walkChildren();
+}
+```
+
+A store is reported when its target outlives the function: storage under a parameter (a parameter cannot be assigned, so such a store goes through a pointer), a container-level variable, or a local `const` derived from one of them (`const self: *Self = @ptrCast(@alignCast(ctx));`). It is not reported when:
+- the target is a local, or is reached through a pointer to a local;
+- the stored value is gone again on every path to the exit: the target is assigned once more, or the container gives its elements up (`pop`, `remove`, `clear...`, `deinit`, ...). A `defer` that does so counts, an `errdefer` does not;
+- the declared type of the target holds no pointer (`self.count = view.len;`);
+- the target is a global and the function is the file's `pub fn main`, whose frame lives until the program ends;
+- the target is a `threadlocal var`. Every store of a frame address into one that was found in the standard libraries of Zig 0.16.0 and 0.17.1 and in eight other projects is the entry function of a thread publishing its own frame (`current = &self;`), which lives as long as the thread does; none is a bug. A plain container-level `var` is still reported.
+
+Known limits:
+- A store through a local `var` pointer, through a payload capture (`|*item|`) or through the result of a call (`map.getOrPut(key)`) is not reported: where these point is not known.
+- A local container that receives a stack-backed value is not followed; returning or storing that container later is not reported.
+- A function that blocks until the other side is done with the pointer (a rendezvous such as `future.awaiter = &num_completed;`) is reported, although the pointer is never used after the return.
+- A field read through a pointer or through an element of a slice (`head.status`, `items[i].name`) is a copy of the field. It has the origin that was stored into that field, not the origin of the pointer it is read through. When nothing was stored there and the pointer is not a `const` initialized with the address of a local, the field has no known origin, so a stack pointer it holds is missed.
+
 Built-in escape models:
 - `std.process.Child.init` captures `argv` into the returned `Child`
 - `std.Thread.spawn` captures its argument tuple into the spawned thread
+- The standard containers keep the values they are handed: `append`, `appendAssumeCapacity`, `appendBounded`, `insert`, `insertAssumeCapacity`, `insertBounded`, `add`, `push`, `pushBack...` and `pushFront...` of `std.ArrayList` (managed, unmanaged and aligned), `std.MultiArrayList`, `std.SegmentedList`, `std.PriorityQueue`, `std.PriorityDequeue` and `std.Deque` keep their last argument; `put`, `putNoClobber`, `putAssumeCapacity`, `putAssumeCapacityNoClobber`, `fetchPut` and `fetchPutAssumeCapacity` of the hash maps and array hash maps keep the key and the value. The receiver is recognized by its declared type (a parameter, a field, an annotated variable, also through an alias). Methods that copy elements out of a slice, such as `appendSlice`, keep nothing of the slice itself. The intrusive lists (`std.DoublyLinkedList`, `std.SinglyLinkedList`) have no model: linking a node that lives in the frame for the duration of a call is their normal use.
+- Standard library functions that return a view of an argument: the result points where that argument points. These are `std.fmt.bufPrint`, `bufPrintZ` and `bufPrintSentinel`, `std.ascii.lowerString` and `upperString`, `std.fs.path.basename`, `basenamePosix`, `basenameWindows`, `extension` and `stem`, and `std.mem.sliceTo`, `span`, `trim`, `trimStart`, `trimEnd`, `trimLeft`, `trimRight`, `asBytes`, `sliceAsBytes`, `bytesAsSlice` and `bytesAsValue`
 
 Config:
-- `escape_models`: custom escape/capture rules
+- `escape_models`: custom escape/capture rules. A model with `captures_into: receiver` reports under the same conditions as a built-in container model: the receiver must outlive the function, and the capture must not be undone before the exit
 - `escape_max_depth`: helper call depth for origin tracking (default: 3)
 - `resource_models` of kind `alloc` are used to treat allocator-backed values as heap
 
@@ -832,7 +895,10 @@ Notes:
 - Approximations: all elements of an array share one origin per field, so a write to `hs[0].ptr` is seen when `hs[1].ptr` is read, and does not replace what other writes stored. Field chains deeper than four fields share the origin of their four-field prefix. Writes through a second pointer to the same struct, such as `const p = &h; p.view = ...;`, are not seen through `h`. A union whose type is not declared in the same file is tracked like a struct, with one origin per field.
 - Taking an address through a local pointer or slice (`&item.field`, `&items[i]`) or a heap-backed local does not report the local itself; the address of a slice's own `len` or `ptr` does.
 - Whether a local is a pointer, a slice or a value comes from its declared type. Without an annotation, the type comes from the initializer: a struct or array literal, `@as(T, ...)`, `try` of a call, `catch` of a call whose handler yields no value (`catch unreachable`, `catch |err| return err`, `catch @panic(...)`, or a `switch` or `if` whose every branch is one of these), or a call to a function that the file declares. A handler that yields a value, as in `get() catch fallback`, takes part in peer type resolution, so the type stays unknown. That function can be a method of a typed value (`self.next()`), a function of a container type, also nested (`Connection.Plain.create(...)`), a function declared once at file scope (`makeBuffer()`), or a field type of the file's own struct (`b.graph.arena` with `const Build = @This();`). So `const pc = try Connection.Plain.create(gpa); return &pc.connection;` is not reported when `create` returns `!*Plain`. A local that holds the result of a call whose type is declared in another file, such as `const keys = slice.items(.key);`, is taken to be a slice or pointer for `&keys[i]`, because such calls rarely return arrays by value. This misses an array returned by value from another file, as in `const a = std.mem.zeroes([4]u8); return &a[0];`. The address of a field of such a local, `&s.field`, is still reported, because structs are often returned by value.
-- Known limit: a pointer from an allocator that the rule does not recognize is still taken as frame storage. For example, `const p = fba.allocator().create(T) catch unreachable; return &p.field;` is reported, because the allocator comes from a call (`std.Thread`'s Windows `spawn` does this over a `HeapAlloc` buffer).
+- The result of a view function has the origin of the viewed argument, so `var buf: [32]u8 = undefined; return try std.fmt.bufPrint(&buf, "{d}", .{n});` is reported, also through a local (`const text = try std.fmt.bufPrint(&buf, ...); return text;`), in a struct literal, as `text.ptr`, as a slice of it, or as a view of a view (`std.mem.trim(u8, text, " ")`). A view of a caller's buffer, of heap memory or of a literal is not reported, and neither is a copy (`gpa.dupe(u8, text)`, `std.mem.asBytes(&value).*`). The function is recognized as `std.<namespace>.<name>`, also through an alias of `std`, of the namespace or of the function (`const fmt = std.fmt;`, `const bufPrint = std.fmt.bufPrint;`), at file scope or in the function. A function of the same name in a namespace of the project does not count.
+- A read through a view copies what the viewed memory holds: `text.len`, `text[0]` and `std.mem.asBytes(&value)[0]` are scalars and are not reported. For `std.mem.trim(T, ...)`, `sliceTo` and `span`, an element is judged by its type (`T`, or the element type of the argument), like the element of any slice. `std.mem.bytesAsSlice(T, bytes)` and `bytesAsValue(T, bytes)` read bytes as a `T`; such a value is not tied to the buffer, so `header.size` and `headers[0]` are not reported, unless the type of the read is declared in the file as a pointer or slice. The address of a field or element reached through a view, such as `&header.size`, has the origin of the view.
+- Known limit: view functions that return an optional or an iterator (`std.fs.path.dirname`, `std.mem.cutPrefix`, `std.mem.splitScalar`, `std.mem.tokenizeAny`) are not modeled, and neither are view functions of other libraries; an `escape_models` entry with `captures_into: return` gives their result the origin of an argument, without the rules for reads above.
+- An allocator obtained with `x.allocator()` is judged by where `x` lives. When `x` is a parameter, a field of one (`self.arena.allocator()`) or a global, the memory is heap memory. When `x` is a variable of the function, the allocator may hand out memory of the frame, so its memory is never taken for heap memory: it has the origin of the buffer when `x` is declared as `FixedBufferAllocator.init(buffer)` (also `var fba: std.heap.FixedBufferAllocator = .init(buffer);`), and an unknown origin otherwise. So `var buf: [64]u8 = undefined; var fba = std.heap.FixedBufferAllocator.init(&buf); return fba.allocator().create(Node) catch unreachable;` is reported, and the same code over a buffer of the caller is not. This also holds when the allocator goes through a local (`const allocator = fba.allocator();`), whatever its name, and for `std.fmt.allocPrint(fba.allocator(), ...)`. In all these cases the result of `create` is a pointer and the result of the other allocating methods is a slice, so `const n = fba.allocator().create(Node) catch unreachable; return &n.base;` has the origin of `n` and not that of the frame. A method named `allocator` that the file declares with a return type other than `std.mem.Allocator` does not count.
 - Escapes are judged once the origins have converged, not while they are still being propagated.
 - `&T.decl`, where `T` holds a type, is the address of a container-level declaration and is not an escape. `T` counts as a type when the language says so: a `type` parameter, a constant declared `: type`, or a constant initialized with a type literal, a TitleCase builtin (`@TypeOf`, `@FieldType`, ...), a type-valued field of `@typeInfo(...)` (also unwrapped, as in `return_type.?`), another such constant (a file-scope one resolves when the file declares its name once), or an `if`/`switch` whose branches are all types or `@compileError`. Names are not used: `const Interface = Holder{ ... };` holds a value, so `&Interface.guid` is still reported. A constant whose initializer is none of these, such as a call to a function returning `type`, is treated as a value.
 

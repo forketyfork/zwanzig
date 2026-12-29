@@ -9,6 +9,8 @@ const TargetConfig = build_metadata.TargetConfig;
 
 pub const CliArgs = struct {
     paths: []const []const u8,
+    /// The values of `--exclude`, as written.
+    exclude: []const []const u8 = &.{},
     rule_filter: RuleFilter,
     build_metadata: ?BuildMetadata,
     config_path: ?[]const u8,
@@ -43,6 +45,9 @@ fn outputFormatFromString(s: []const u8) ?OutputFormat {
 pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) CliError!CliArgs {
     var paths: std.ArrayList([]const u8) = .empty;
     errdefer paths.deinit(allocator);
+
+    var exclude: std.ArrayList([]const u8) = .empty;
+    errdefer exclude.deinit(allocator);
 
     var do_rules: std.ArrayList([]const u8) = .empty;
     errdefer do_rules.deinit(allocator);
@@ -92,6 +97,12 @@ pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) CliErro
             }
             i += 1;
             try paths.append(allocator, args[i]);
+        } else if (std.mem.eql(u8, arg, "--exclude")) {
+            if (i + 1 >= args.len or std.mem.startsWith(u8, args[i + 1], "--")) {
+                return CliError.MissingFlagValue;
+            }
+            i += 1;
+            try exclude.append(allocator, args[i]);
         } else if (std.mem.eql(u8, arg, "--target")) {
             if (i + 1 >= args.len or std.mem.startsWith(u8, args[i + 1], "--")) {
                 return CliError.MissingFlagValue;
@@ -189,8 +200,12 @@ pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) CliErro
         build_meta = BuildMetadata.fromNative();
     }
 
+    const owned_exclude = try exclude.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_exclude);
+
     return CliArgs{
         .paths = try paths.toOwnedSlice(allocator),
+        .exclude = owned_exclude,
         .rule_filter = rule_filter,
         .build_metadata = build_meta,
         .config_path = config_path,
@@ -209,6 +224,7 @@ pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) CliErro
 
 pub fn freeCliArgs(allocator: std.mem.Allocator, cli_args: CliArgs) void {
     allocator.free(cli_args.paths);
+    allocator.free(cli_args.exclude);
     switch (cli_args.rule_filter) {
         .allowlist => |list| allocator.free(list),
         .blocklist => |list| allocator.free(list),
@@ -453,4 +469,24 @@ test "parseArgs: --config without value" {
     const result = parseArgs(allocator, &args);
 
     try std.testing.expectError(CliError.MissingFlagValue, result);
+}
+
+test "parseArgs: --exclude collects the patterns in order and leaves the paths" {
+    const allocator = std.testing.allocator;
+    const args = [_][]const u8{ "zwanzig", "--exclude", ".tmp", "src", "--exclude", "vendor/**", "tests" };
+    const result = try parseArgs(allocator, &args);
+    defer freeCliArgs(allocator, result);
+
+    try std.testing.expectEqual(@as(usize, 2), result.exclude.len);
+    try std.testing.expectEqualStrings(".tmp", result.exclude[0]);
+    try std.testing.expectEqualStrings("vendor/**", result.exclude[1]);
+    try std.testing.expectEqual(@as(usize, 2), result.paths.len);
+    try std.testing.expectEqualStrings("src", result.paths[0]);
+    try std.testing.expectEqualStrings("tests", result.paths[1]);
+}
+
+test "parseArgs: --exclude without value" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(CliError.MissingFlagValue, parseArgs(allocator, &.{ "zwanzig", "--exclude" }));
+    try std.testing.expectError(CliError.MissingFlagValue, parseArgs(allocator, &.{ "zwanzig", "--exclude", "--cache" }));
 }

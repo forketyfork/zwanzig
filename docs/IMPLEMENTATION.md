@@ -1023,7 +1023,7 @@ for (0..index.getDeclCount()) |i| {
 
 - The source must parse. A file with syntax errors, including syntax that the embedded Zig parser does not support, has no type information; AST and token rules still run on it.
 - The source does not have to compile. A file that the compiler rejects after parsing, for example because of an unused local or a builtin of another Zig release, has the same type information as any other file.
-- There are no resolved types: no cross-file lookup, no inference through calls, no compile-time evaluation.
+- There are no resolved types: no cross-file lookup, no inference through calls, no compile-time evaluation. [specs/resolved-types-spike.md](specs/resolved-types-spike.md) records why zwanzig does not take them from the compiler, and what a resolver on the syntax tree can reach.
 - `DeclIndex` covers root declarations; `TypeContext` adds locals and expressions.
 
 ### Integration with analysis
@@ -1390,7 +1390,11 @@ pub const Constraint = union(enum) {
 
 #### ConstraintManager
 
-The `ConstraintManager` tracks active constraints on a path. Operations: `addConstraint`, `isSatisfiable`, `refineValue`, `clone`.
+The `ConstraintManager` tracks active constraints on a path. Operations: `addConstraint`, `removeConstraintsOn`, `isSatisfiable`, `refineValue`, `clone`.
+
+#### Assignments
+
+A constraint describes the value that a variable had when the condition ran. When the transfer function gives a variable a new value, it removes the constraints that mention the variable (`ProgramState.dropConstraintsOn`, `ProgramState.forgetVar`), so a later check or branch does not use a condition on the old value. This applies to an assignment and to each target of a destructuring assignment. The new value of a local is the literal that is assigned, `non_null` for `a orelse <exit>` such as `x = next() orelse return null;`, and `unknown` otherwise. A field has its own variable id; an element `a[i]` and a pointee `p.*` share the id of `a` and `p`, so a write to them voids what is known under that id. A declaration that runs again in a loop, a compound assignment such as `x += 1` and a call that changes a variable through a pointer do not void anything.
 
 #### ProgramState with constraints
 
