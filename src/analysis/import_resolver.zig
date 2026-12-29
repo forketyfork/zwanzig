@@ -182,6 +182,9 @@ pub const ImportTargets = struct {
         aliases: std.StringHashMapUnmanaged(FileList) = .empty,
         public_members: std.StringHashMapUnmanaged(FileList) = .empty,
         field_accesses: std.AutoHashMapUnmanaged(u32, FileList) = .empty,
+        /// The variable declarations of every scope by name; null until the file
+        /// is first asked about an alias.
+        var_decls_by_name: ?std.StringHashMapUnmanaged(std.ArrayList(u32)) = null,
         /// Null until the file is first asked about its `usingnamespace` imports.
         usingnamespace_imports: ?[]const UsingnamespaceImport = null,
     };
@@ -384,27 +387,44 @@ pub const ImportTargets = struct {
         if (self.per_file[file_index].aliases.get(alias_name)) |cached| return cached;
 
         const tree = self.files[file_index].tree;
-        const tags = tree.nodes.items(.tag);
         var targets: std.ArrayList(u32) = .empty;
         defer targets.deinit(self.scratchAllocator());
 
-        for (tags, 0..) |tag, node_index| {
-            if (!isVarDeclTag(tag)) continue;
-            const full = tree.fullVarDecl(@enumFromInt(node_index)) orelse continue;
-            const name_token = full.ast.mut_token + 1;
-            if (name_token >= tree.tokens.len) continue;
-            if (tree.tokenTag(name_token) != .identifier) continue;
-
-            const name = normalizeIdentifier(tree.tokenSlice(name_token));
-            if (!std.mem.eql(u8, name, alias_name)) continue;
-
-            const init_node = full.ast.init_node.unwrap() orelse continue;
-            try self.addInitializerImportTargets(file_index, @intFromEnum(init_node), &targets);
+        const var_decls_by_name = try self.varDeclsByName(file_index);
+        if (var_decls_by_name.get(alias_name)) |var_decls| {
+            for (var_decls.items) |node_index| {
+                const full = tree.fullVarDecl(@enumFromInt(node_index)) orelse continue;
+                const init_node = full.ast.init_node.unwrap() orelse continue;
+                try self.addInitializerImportTargets(file_index, @intFromEnum(init_node), &targets);
+            }
         }
 
         const result = try self.intern(targets.items);
         try self.per_file[file_index].aliases.put(self.arena.allocator(), alias_name, result);
         return result;
+    }
+
+    fn varDeclsByName(self: *ImportTargets, file_index: usize) Error!*const std.StringHashMapUnmanaged(std.ArrayList(u32)) {
+        const per_file = &self.per_file[file_index];
+        if (per_file.var_decls_by_name == null) {
+            const tree = self.files[file_index].tree;
+            var by_name: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty;
+
+            for (tree.nodes.items(.tag), 0..) |tag, node_index| {
+                if (!isVarDeclTag(tag)) continue;
+                const full = tree.fullVarDecl(@enumFromInt(node_index)) orelse continue;
+                const name_token = full.ast.mut_token + 1;
+                if (name_token >= tree.tokens.len) continue;
+                if (tree.tokenTag(name_token) != .identifier) continue;
+
+                const name = normalizeIdentifier(tree.tokenSlice(name_token));
+                const entry = try by_name.getOrPut(self.arena.allocator(), name);
+                if (!entry.found_existing) entry.value_ptr.* = .empty;
+                try entry.value_ptr.append(self.arena.allocator(), @intCast(node_index));
+            }
+            per_file.var_decls_by_name = by_name;
+        }
+        return &per_file.var_decls_by_name.?;
     }
 
     /// An `@import` initializer counts directly; any other initializer counts
