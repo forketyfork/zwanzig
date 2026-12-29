@@ -102,6 +102,7 @@ pub const AnalysisEngine = struct {
 
     pub const resource_calls = @import("resource_calls.zig").mixin(@This());
     pub const literals = @import("literals.zig").mixin(@This());
+    pub const compound_assign = @import("compound_assign.zig").mixin(@This());
     pub const var_resolution = @import("var_resolution.zig").mixin(@This());
     pub const ownership = @import("ownership.zig").mixin(@This());
     pub const payloads = @import("payloads.zig").mixin(@This());
@@ -1060,6 +1061,7 @@ pub const AnalysisEngine = struct {
             .expr => {
                 if (ir_node.ast_node) |ast_node| {
                     try self.forgetDestructuredTargets(&new_state, ast_node, current_cfg);
+                    try compound_assign.applyCompoundAssign(self, &new_state, ast_node, current_cfg);
                     try ownership.checkUseAfterFreeInExpr(self, &new_state, ast_node, current_cfg);
                     ownership.trackEscapesInExpr(self, &new_state, ast_node, current_cfg);
                 }
@@ -2277,5 +2279,145 @@ test "AnalysisEngine widening regression test with real loop code" {
 
         // Analysis should complete successfully - widening prevents state explosion
         try testing.expect(graph.nodeCount() > 0);
+    }
+}
+
+const ReturnState = struct {
+    value: @import("../value.zig").AbstractValue,
+    constraint_count: usize,
+};
+
+/// Runs the engine on the first function of `code` and collects, for each state that reaches a
+/// `return`, the value of the variable `var_name` and the number of path conditions.
+fn collectReturnStates(allocator: std.mem.Allocator, code: [:0]const u8, var_name: []const u8, use_widening: bool) !std.ArrayList(ReturnState) {
+    var source = Source.init(allocator, "test.zig", code);
+    defer source.deinit();
+
+    const tree = try source.ast();
+    const fn_node = for (tree.nodes.items(.tag), 0..) |tag, i| {
+        if (tag == .fn_decl) break ids.astId(@intCast(i));
+    } else return error.TestFunctionNotFound;
+    const var_id = for (tree.tokens.items(.tag), 0..) |tag, i| {
+        if (tag == .identifier and std.mem.eql(u8, tree.tokenSlice(@intCast(i)), var_name)) break ids.varId(@intCast(i));
+    } else return error.TestVariableNotFound;
+
+    var builder = CfgBuilder.init(allocator);
+    var cfg = (try builder.buildFromFn(&source, fn_node)) orelse return error.TestCfgNotBuilt;
+    defer cfg.deinit();
+
+    var engine = AnalysisEngine.initWithSource(allocator, &cfg, &source);
+    defer engine.deinit();
+    engine.setUseWidening(use_widening);
+    try engine.run();
+
+    var states: std.ArrayList(ReturnState) = .empty;
+    errdefer states.deinit(allocator);
+    for (engine.getGraph().nodes.items) |*exploded_node| {
+        if (exploded_node.point.kind != .pre) continue;
+        const cfg_node = cfg.getNode(exploded_node.point.node_index) orelse continue;
+        if (cfg_node.ir_node.tag != .ret) continue;
+        try states.append(allocator, .{
+            .value = exploded_node.state.getVar(var_id) orelse return error.TestVariableNotTracked,
+            .constraint_count = exploded_node.state.constraintCount(),
+        });
+    }
+    return states;
+}
+
+test "AnalysisEngine compound assignment gives the variable the computed value" {
+    const allocator = std.testing.allocator;
+    var states = try collectReturnStates(allocator,
+        \\fn f() u8 {
+        \\    var x: u8 = 7;
+        \\    x -= 2;
+        \\    x *= 3;
+        \\    return x;
+        \\}
+    , "x", true);
+    defer states.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), states.items.len);
+    try std.testing.expectEqual(@as(?i64, 15), states.items[0].value.toConcreteInt());
+}
+
+test "AnalysisEngine compound assignment with an unknown operand forgets the value" {
+    const allocator = std.testing.allocator;
+    var states = try collectReturnStates(allocator,
+        \\fn f(step: u8) u8 {
+        \\    var x: u8 = 7;
+        \\    x -= step;
+        \\    return x;
+        \\}
+    , "x", true);
+    defer states.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), states.items.len);
+    try std.testing.expect(states.items[0].value.isUnknown());
+}
+
+test "AnalysisEngine compound assignment drops the path conditions on its target" {
+    const allocator = std.testing.allocator;
+    var states = try collectReturnStates(allocator,
+        \\fn f(a: bool, b: bool) bool {
+        \\    var ok: bool = a;
+        \\    if (ok) {
+        \\        ok &= b;
+        \\        return ok;
+        \\    }
+        \\    unreachable;
+        \\}
+    , "ok", true);
+    defer states.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), states.items.len);
+    try std.testing.expect(states.items[0].value.isUnknown());
+    try std.testing.expectEqual(@as(usize, 0), states.items[0].constraint_count);
+}
+
+test "AnalysisEngine does not follow a compound assignment that a loop repeats" {
+    const allocator = std.testing.allocator;
+    // Without widening, a value that grows on each iteration would give a new state each time.
+    for ([_]bool{ true, false }) |use_widening| {
+        var states = try collectReturnStates(allocator,
+            \\fn f(items: []const u8) usize {
+            \\    var count: usize = 0;
+            \\    var i: usize = 0;
+            \\    while (i < items.len) : (i += 1) {
+            \\        if (items[i] != 0) count += 1;
+            \\    }
+            \\    return count;
+            \\}
+        , "count", use_widening);
+        defer states.deinit(allocator);
+
+        try std.testing.expect(states.items.len > 0);
+        try std.testing.expect(states.items.len <= 8);
+        var saw_unknown = false;
+        for (states.items) |state| {
+            const value = state.value;
+            if (value.isUnknown()) saw_unknown = true;
+            try std.testing.expect(value.isUnknown() or value.toConcreteInt() == 0);
+        }
+        try std.testing.expect(saw_unknown);
+    }
+}
+
+test "AnalysisEngine follows a compound assignment on a variable that the loop body declares" {
+    const allocator = std.testing.allocator;
+    var states = try collectReturnStates(allocator,
+        \\fn f(items: []const u8) u8 {
+        \\    for (items) |item| {
+        \\        var x: u8 = 3;
+        \\        x -= 1;
+        \\        if (item == 0) return x;
+        \\    }
+        \\    unreachable;
+        \\}
+    , "x", false);
+    defer states.deinit(allocator);
+
+    try std.testing.expect(states.items.len > 0);
+    for (states.items) |state| {
+        try std.testing.expectEqual(@as(?i64, 2), state.value.toConcreteInt());
     }
 }
