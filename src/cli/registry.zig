@@ -1,4 +1,7 @@
+const std = @import("std");
 const analyzer_mod = @import("../analyzer.zig");
+const Checker = @import("../checker.zig").Checker;
+const Rule = @import("../rule.zig").Rule;
 const DupeImportRule = @import("../rules/dupe_import.zig").DupeImportRule;
 const TodoCommentRule = @import("../rules/todo_comment.zig").TodoCommentRule;
 const FileAsStructRule = @import("../rules/file_as_struct.zig").FileAsStructRule;
@@ -23,28 +26,55 @@ const SliceBoundsEngineChecker = @import("../checkers/slice_bounds_engine.zig").
 
 const Analyzer = analyzer_mod.Analyzer;
 
-pub fn registerDefaults(analyzer: *Analyzer) !void {
-    try analyzer.registerRule(&DupeImportRule.rule);
-    try analyzer.registerRule(&TodoCommentRule.rule);
-    try analyzer.registerRule(&FileAsStructRule.rule);
-    try analyzer.registerRule(&UnusedDeclRule.rule);
-    try analyzer.registerRule(&UnreachableCodeRule.rule);
-    try analyzer.registerRule(&EmptyDeferRule.rule);
-    try analyzer.registerRule(&EmptyErrdeferRule.rule);
-    try analyzer.registerRule(&ShadowedVariableRule.rule);
-    try analyzer.registerRule(&IdentifierStyleRule.rule);
-    try analyzer.registerRule(&SentinelAllocRule.rule);
-    try analyzer.registerRule(&UnusedParameterRule.rule);
-    try analyzer.registerRule(&ReturnLocalPointerRule.rule);
-    try analyzer.registerRule(&DeinitLifecycleRule.rule);
+const rules = [_]*const Rule{
+    &DupeImportRule.rule,
+    &TodoCommentRule.rule,
+    &FileAsStructRule.rule,
+    &UnusedDeclRule.rule,
+    &UnreachableCodeRule.rule,
+    &EmptyDeferRule.rule,
+    &EmptyErrdeferRule.rule,
+    &ShadowedVariableRule.rule,
+    &IdentifierStyleRule.rule,
+    &SentinelAllocRule.rule,
+    &UnusedParameterRule.rule,
+    &ReturnLocalPointerRule.rule,
+    &DeinitLifecycleRule.rule,
+};
 
-    // Engine-based checkers
-    try analyzer.registerChecker(&EmptyCatchEngineChecker.checker);
-    try analyzer.registerChecker(&OptionalUnwrapEngineChecker.checker);
-    try analyzer.registerChecker(&SwallowedErrorChecker.checker);
-    try analyzer.registerChecker(&UnreachableCodeChecker.checker);
-    try analyzer.registerChecker(&StoreViolationsEngineChecker.checker);
-    try analyzer.registerChecker(&StackEscapeEngineChecker.checker);
-    try analyzer.registerChecker(&DivideByZeroEngineChecker.checker);
-    try analyzer.registerChecker(&SliceBoundsEngineChecker.checker);
+const checkers = [_]*const Checker{
+    &EmptyCatchEngineChecker.checker,
+    &OptionalUnwrapEngineChecker.checker,
+    &SwallowedErrorChecker.checker,
+    &UnreachableCodeChecker.checker,
+    &StoreViolationsEngineChecker.checker,
+    &StackEscapeEngineChecker.checker,
+    &DivideByZeroEngineChecker.checker,
+    &SliceBoundsEngineChecker.checker,
+};
+
+/// The names that `--do`, `--skip`, `enabled_rules` and `disabled_rules` accept, in
+/// alphabetical order. Rules and checkers share this namespace.
+pub const known_names: [rules.len + checkers.len][]const u8 = blk: {
+    @setEvalBranchQuota(100_000);
+    var names: [rules.len + checkers.len][]const u8 = undefined;
+    for (rules, 0..) |rule, i| names[i] = rule.name;
+    for (checkers, rules.len..) |checker, i| names[i] = checker.name;
+    std.mem.sort([]const u8, &names, {}, nameLessThan);
+    break :blk names;
+};
+
+fn nameLessThan(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
+pub fn registerDefaults(analyzer: *Analyzer) !void {
+    for (rules) |rule| try analyzer.registerRule(rule);
+    for (checkers) |checker| try analyzer.registerChecker(checker);
+}
+
+test "known_names has no duplicate: rules and checkers share one namespace" {
+    for (known_names[1..], known_names[0 .. known_names.len - 1]) |name, previous| {
+        try std.testing.expect(std.mem.lessThan(u8, previous, name));
+    }
 }

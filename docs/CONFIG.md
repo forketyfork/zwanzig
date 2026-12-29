@@ -29,6 +29,12 @@ Or to disable specific rules:
 3. If no config file exists and no CLI flags are provided, the default blocklist applies (`sentinel-alloc`)
 4. If a config file exists but does not include `enabled_rules`/`disabled_rules`, all rules and checkers run
 
+## Rule names
+
+Each name in `enabled_rules`, `disabled_rules`, `--do` and `--skip` must be the name of a rule or checker of the zwanzig version that runs; [RULES.md](RULES.md) lists them. A name that zwanzig does not know is an error: zwanzig prints the name, the key or flag that has it, the nearest known name if there is one and the list of known names, and exits with status 1. It does not analyze any file.
+
+The config file is checked on every run, also when `--do` or `--skip` replaces its rule selection. A config file that is shared between zwanzig versions can therefore only name the rules that all of these versions know.
+
 ## Using a custom config file
 
 ```bash
@@ -59,9 +65,24 @@ Widening is on by default. Use `--use-widening` to force it on from the CLI (ove
 - `resource_models`: Array of custom resource model definitions (see below)
 - `escape_models`: Array of escape model definitions for `stack-escape-engine` (see below)
 - `escape_max_depth`: Max helper-call depth for stack escape tracking (positive integer, default: 3)
+- `exclude`: Array of patterns for files and directories that a directory scan skips (see below)
 - `enabled_rules` and `disabled_rules` are mutually exclusive - only one can be present
 
 Sample config: [docs/zwanzig.sample.json](zwanzig.sample.json)
+
+## Exclude paths
+
+`exclude` keeps files and directories out of a directory scan:
+
+```json
+{
+  "exclude": [".tmp", "vendor", "src/generated/", "*.gen.zig"]
+}
+```
+
+A name without `/` matches at any depth. A pattern with `/` is a path relative to the directory of the config file, not to the current directory or the scanned path. The `--exclude` flag adds patterns to this list; its path patterns are relative to the current directory. A path that you name on the command line is analyzed even when a pattern matches it. An invalid pattern is an error.
+
+[USAGE.md](USAGE.md#exclude-paths) has the full pattern syntax.
 
 ## Custom resource models
 
