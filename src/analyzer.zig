@@ -583,9 +583,16 @@ pub const Analyzer = struct {
         return self.diagnostics.items.len > 0;
     }
 
-    /// Get the total number of registered checkers and rules.
-    pub fn totalCheckerCount(self: *const Analyzer) usize {
-        return self.checker_manager.totalCount();
+    /// The number of registered checkers and rules that the rule filter lets run.
+    pub fn enabledCheckerCount(self: *const Analyzer) usize {
+        var count: usize = 0;
+        for (self.checker_manager.checkers.items) |chkr| {
+            if (self.isRuleEnabled(chkr.name)) count += 1;
+        }
+        for (self.checker_manager.adapted_rules.items) |rule| {
+            if (self.isRuleEnabled(rule.name)) count += 1;
+        }
+        return count;
     }
 };
 

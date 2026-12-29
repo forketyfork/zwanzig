@@ -23,75 +23,62 @@ fn defaultRuleFilter(allocator: std.mem.Allocator) !RuleFilter {
     return .{ .blocklist = rule_names };
 }
 
-pub fn mergeConfig(io_context: *compat.Context, allocator: std.mem.Allocator, cli_args: CliArgs) !MergedConfig {
-    const config_path = cli_args.config_path orelse ".zwanzig.json";
+pub const default_config_path = ".zwanzig.json";
 
-    var loaded_config = config.loadConfig(io_context, allocator, config_path) catch |err| {
-        if (err == config.ConfigError.FileNotFound and cli_args.config_path == null) {
-            const rule_filter = switch (cli_args.rule_filter) {
-                .none => try defaultRuleFilter(allocator),
-                else => cli_args.rule_filter,
-            };
-            return .{
-                .rule_filter = rule_filter,
-                .max_worklist_steps = cli_args.max_worklist_steps,
-                .max_states_per_point = cli_args.max_states_per_point,
-                .use_widening = cli_args.use_widening orelse true,
-                .escape_max_depth = null,
-            };
-        }
+pub fn configPath(cli_args: CliArgs) []const u8 {
+    return cli_args.config_path orelse default_config_path;
+}
+
+/// Loads the config file of the run. Returns null when the user did not name a config file
+/// and the default one does not exist.
+pub fn loadConfigFile(io_context: *compat.Context, allocator: std.mem.Allocator, cli_args: CliArgs) config.ConfigError!?config.Config {
+    return config.loadConfig(io_context, allocator, configPath(cli_args)) catch |err| {
+        if (err == config.ConfigError.FileNotFound and cli_args.config_path == null) return null;
         return err;
     };
-    const max_worklist_steps = cli_args.max_worklist_steps orelse loaded_config.max_worklist_steps;
-    const max_states_per_point = cli_args.max_states_per_point orelse loaded_config.max_states_per_point;
-    const use_widening = cli_args.use_widening orelse loaded_config.use_widening orelse true;
-    const resource_models = loaded_config.resource_models;
-    const escape_models = loaded_config.escape_models;
-    const escape_max_depth = loaded_config.escape_max_depth;
+}
 
-    switch (cli_args.rule_filter) {
-        .none => {
-            return .{
-                .rule_filter = loaded_config.rule_filter,
-                .max_worklist_steps = max_worklist_steps,
-                .max_states_per_point = max_states_per_point,
-                .use_widening = use_widening,
-                .resource_models = resource_models,
-                .escape_models = escape_models,
-                .escape_max_depth = escape_max_depth,
-            };
+/// Merges the command line with the loaded config file and takes ownership of the config.
+pub fn mergeLoadedConfig(allocator: std.mem.Allocator, cli_args: CliArgs, loaded: ?config.Config) std.mem.Allocator.Error!MergedConfig {
+    var loaded_config = loaded orelse {
+        const rule_filter = switch (cli_args.rule_filter) {
+            .none => try defaultRuleFilter(allocator),
+            else => cli_args.rule_filter,
+        };
+        return .{
+            .rule_filter = rule_filter,
+            .max_worklist_steps = cli_args.max_worklist_steps,
+            .max_states_per_point = cli_args.max_states_per_point,
+            .use_widening = cli_args.use_widening orelse true,
+            .escape_max_depth = null,
+        };
+    };
+
+    const rule_filter = switch (cli_args.rule_filter) {
+        .none => loaded_config.rule_filter,
+        .allowlist, .blocklist => blk: {
+            const config_filter = loaded_config.rule_filter;
+            loaded_config.rule_filter = .none;
+            var filter_only: config.Config = .{ .rule_filter = config_filter };
+            filter_only.deinit(allocator);
+            break :blk cli_args.rule_filter;
         },
-        .allowlist => {
-            // Free only the rule_filter part, keep resource_models
-            loaded_config.resource_models = &.{}; // Prevent deinit from freeing
-            loaded_config.escape_models = &.{}; // Prevent deinit from freeing
-            loaded_config.deinit(allocator);
-            return .{
-                .rule_filter = cli_args.rule_filter,
-                .max_worklist_steps = max_worklist_steps,
-                .max_states_per_point = max_states_per_point,
-                .use_widening = use_widening,
-                .resource_models = resource_models,
-                .escape_models = escape_models,
-                .escape_max_depth = escape_max_depth,
-            };
-        },
-        .blocklist => {
-            // Free only the rule_filter part, keep resource_models
-            loaded_config.resource_models = &.{}; // Prevent deinit from freeing
-            loaded_config.escape_models = &.{}; // Prevent deinit from freeing
-            loaded_config.deinit(allocator);
-            return .{
-                .rule_filter = cli_args.rule_filter,
-                .max_worklist_steps = max_worklist_steps,
-                .max_states_per_point = max_states_per_point,
-                .use_widening = use_widening,
-                .resource_models = resource_models,
-                .escape_models = escape_models,
-                .escape_max_depth = escape_max_depth,
-            };
-        },
-    }
+    };
+    return .{
+        .rule_filter = rule_filter,
+        .max_worklist_steps = cli_args.max_worklist_steps orelse loaded_config.max_worklist_steps,
+        .max_states_per_point = cli_args.max_states_per_point orelse loaded_config.max_states_per_point,
+        .use_widening = cli_args.use_widening orelse loaded_config.use_widening orelse true,
+        .resource_models = loaded_config.resource_models,
+        .escape_models = loaded_config.escape_models,
+        .escape_max_depth = loaded_config.escape_max_depth,
+    };
+}
+
+pub fn mergeConfig(io_context: *compat.Context, allocator: std.mem.Allocator, cli_args: CliArgs) !MergedConfig {
+    var loaded = try loadConfigFile(io_context, allocator, cli_args);
+    errdefer if (loaded) |*loaded_config| loaded_config.deinit(allocator);
+    return mergeLoadedConfig(allocator, cli_args, loaded);
 }
 
 pub fn freeMergedConfig(allocator: std.mem.Allocator, cli_args: CliArgs, merged: MergedConfig) void {

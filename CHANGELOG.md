@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A rule name that zwanzig does not know is now an error in `--do`, `--skip` and in `enabled_rules` and `disabled_rules` of the config file. Zwanzig prints the name, the nearest known name and the list of known names, and exits with status 1. Before, such a name was accepted: `--do todo-comment` ran no rule and reported `No issues found.` A config file that names a rule that does not exist, for example `empty-catch` instead of `empty-catch-engine`, now fails until you correct or remove the name. (#239)
+
 ### Fixed
 
+- The log line `analyzing with N rule(s)` now gives the number of rules and checkers that run, not the number that exist. (#239)
 - A directory scan now skips `.zig-cache/`, the local cache of current Zig releases, and `zig-pkg/`, where Zig 0.16.0 and later put the fetched dependencies. Before, zwanzig analyzed the generated files and the code of the dependencies. A path that you name, such as `zwanzig zig-pkg/some-dependency`, is still analyzed. (#234)
 - `stack-escape-engine` no longer reports a field of a pointer from `f() catch continue` or `f() catch break`, such as `const node = get() catch continue; return &node.base;`. (PR #232)
 - `sentinel-alloc` now reports a local whose `catch` yields a plain slice from a labeled block, such as `dupeZ(u8, path) catch blk: { ...; break :blk fallback; }`, as it does for `catch fallback`. (PR #232)
