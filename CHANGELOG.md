@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A directory scan now skips `.zig-cache/`, the local cache of current Zig releases, and `zig-pkg/`, where Zig 0.16.0 and later put the fetched dependencies. Before, zwanzig analyzed the generated files and the code of the dependencies. A path that you name, such as `zwanzig zig-pkg/some-dependency`, is still analyzed. (#234)
 - `stack-escape-engine` no longer reports a field of a pointer from `f() catch continue` or `f() catch break`, such as `const node = get() catch continue; return &node.base;`. (PR #232)
 - `stack-escape-engine` no longer reports the address of a field of memory from `x.allocator().create(T)`, such as `const n = fba.allocator().create(Node) catch unreachable; return &n.base;` with a `FixedBufferAllocator` over a buffer of the caller. It now reports memory from a `FixedBufferAllocator` over a local buffer that leaves the function, such as `var fba = std.heap.FixedBufferAllocator.init(&buf); return fba.allocator().create(Node) catch unreachable;`, also when the allocator is first stored in a local such as `const allocator = fba.allocator();`. (#203)
 - `sentinel-alloc` now reports a local whose `catch` yields a plain slice from a labeled block, such as `dupeZ(u8, path) catch blk: { ...; break :blk fallback; }`, as it does for `catch fallback`. (PR #232)
