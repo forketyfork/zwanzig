@@ -982,7 +982,7 @@ for (0..index.getDeclCount()) |i| {
 
 - The source must parse. A file with syntax errors, including syntax that the embedded Zig parser does not support, has no type information; AST and token rules still run on it.
 - The source does not have to compile. A file that the compiler rejects after parsing, for example because of an unused local or a builtin of another Zig release, has the same type information as any other file.
-- There are no resolved types: no cross-file lookup, no inference through calls, no compile-time evaluation.
+- There are no resolved types: no cross-file lookup, no inference through calls, no compile-time evaluation. [specs/resolved-types-spike.md](specs/resolved-types-spike.md) records why zwanzig does not take them from the compiler, and what a resolver on the syntax tree can reach.
 - `DeclIndex` covers root declarations; `TypeContext` adds locals and expressions.
 
 ### Integration with analysis
