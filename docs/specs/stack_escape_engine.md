@@ -73,6 +73,14 @@ Mark as heap if derived from:
 - allocator calls (recognized by config `resource_models` of kind `alloc`)
 - common allocator patterns (e.g., `allocator.alloc`, `allocator.dupe`, `std.fmt.allocPrint`)
 - `std.heap.*_allocator` values when used as allocators
+- allocators obtained with `x.allocator()` when `x` outlives the function: a
+  parameter, a field of one, or a global
+
+An allocator obtained with `x.allocator()` from a variable of the function is
+not a source of heap memory, because it may hand out memory of the frame. Its
+memory has the origin of the buffer when `x` is a `FixedBufferAllocator` made
+over a known buffer, and an unknown origin otherwise. The same holds for a
+local that holds such an allocator, whatever its name.
 
 ### Unknown
 Fallback when origin cannot be inferred. Unknown should not trigger diagnostics
@@ -115,17 +123,28 @@ type of each step decides; for a field whose type does not resolve, the
 variable's initializer does (a struct or array literal holds data by value, a
 pointer or slice does not). A declared type comes from a type annotation, a
 parameter, or the initializer: a method call on a container declared in the
-same file gives its return type, and `orelse`, `.?` and `try` unwrap it. When a
+same file gives its return type, and `orelse`, `.?` and `try` unwrap it. An
+allocating method of an allocator gives a pointer (`create`) or a slice. When a
 step goes through a pointer, the address takes the origin of the pointer
 itself, not of what was stored through it.
 
-A field read through a local that only refers to its data does not inherit the
-origin of that local, which tells where the data lives and not what a field
-holds. The `len` of a local initialized with a slice expression is a number,
-and so is an element of a local view of an array of scalars. A field read
-through a local `const` pointer initialized with an address
-(`const head = &response.head;`, then `head.status`) yields what the pointee
-holds at that field, joined with what was stored through the pointer.
+A field read through a local pointer (`head.status`) or through an element of
+a local slice (`items[i].name`) is a copy of the field. The origin of the
+pointer tells where the pointee lives, not what its fields hold, so the field
+does not inherit it. Its origin is what was stored into that field through the
+pointer, joined with what the pointee holds at that field when the pointer is
+a `const` whose initializer names the pointee: `&local`, also in the arms of an
+`if`, a `switch`, an `orelse` or a labeled block. A field that nothing was
+stored into has no known origin. This keeps `return p.slice_field` reported
+when the slice was assigned through `p` or when `p` is `&local` and
+`local.slice_field` holds a stack slice; it gives up a stack pointer held in a
+field of storage that the checker cannot name, such as the pointee of a
+pointer that a call returned. A local pointer is one whose declared type or
+initializer makes it a pointer, including a view (see the view functions
+below); a slice expression and the address of an array are views too, so
+`view.len` and an element of a view of scalars have no origin. A struct or
+union declared in the file whose fields all hold scalars holds no pointer
+either.
 
 Propagation should be depth-limited through helper calls (see below).
 
@@ -196,13 +215,18 @@ standard libraries of Zig 0.15.2, 0.16.0 and 0.17.1 contain:
 - **The program's entry point may fill globals.** A store into a global from
   the file's `pub fn main` is not reported: that frame lives until the program
   ends.
+- **A `threadlocal var` is not a sink.** Every store of a frame address into
+  one that the standard libraries of Zig 0.16.0 and 0.17.1 and eight other
+  projects contain is the entry function of a thread publishing its own frame
+  (`current = &self;` in `std.Io.Threaded` and in libxev's `ThreadPool`). That
+  frame lives as long as the thread and its thread-local storage; none of the
+  stores is a bug. A plain container-level `var` is still a sink.
 - **Intrusive lists have no model.** Linking a node that lives in the frame
   for the duration of a call is the normal use of `std.DoublyLinkedList` and
   `std.SinglyLinkedList`.
 
 Known limits: a function that blocks until the other side is done with the
-pointer is reported (a rendezvous such as `future.awaiter = &num_completed;`,
-or the entry function of a thread that stores its frame in a `threadlocal`).
+pointer is reported (a rendezvous such as `future.awaiter = &num_completed;`).
 A store that an `errdefer` undoes on the error exits and an assignment undoes
 on the normal exit is reported too.
 
@@ -267,6 +291,45 @@ For a receiver whose type the type context does not give (one held through a
 pointer, a field, an instance of a generic type), `receiver_type` is compared
 with the declared type as the source spells it, without the pointer and
 without the arguments of a generic type.
+
+- View functions, whose result points into an argument, with
+  `captures_into = return`:
+  - `std.fmt.bufPrint`, `bufPrintZ`, `bufPrintSentinel`, `std.ascii.lowerString`,
+    `upperString`: `param_indices = [0]`, the result is a slice of bytes
+  - `std.fs.path.basename`, `basenamePosix`, `basenameWindows`, `extension`,
+    `stem`: `param_indices = [0]`, a slice of bytes
+  - `std.mem.sliceTo`, `span`: `param_indices = [0]`, a slice of the argument's
+    elements
+  - `std.mem.trim`, `trimStart`, `trimEnd`, `trimLeft`, `trimRight`:
+    `param_indices = [1]`, a slice of the type in the first argument
+  - `std.mem.asBytes`: `param_indices = [0]`, a pointer to an array of bytes
+  - `std.mem.sliceAsBytes`: `param_indices = [0]`, a slice of bytes
+  - `std.mem.bytesAsSlice`, `bytesAsValue`: `param_indices = [1]`, a slice of,
+    or a pointer to, bytes read as the type in the first argument
+
+The list holds the names of all supported Zig releases, so some entries exist
+in only one of them.
+
+A view function is matched by the declaration its callee names, not by the text
+of the call: `std.<namespace>.<name>`, through any alias of `std`, of the
+namespace or of the function. A config model is matched first.
+
+Each view function carries the shape of its result, because the result type is
+declared in the standard library, where the syntactic type resolution cannot
+see it. The shape tells which reads through the result copy data that cannot
+point into the viewed memory: the length of a slice, a byte, an element whose
+type is made of scalars. A value that `bytesAsSlice` or `bytesAsValue` reads
+from bytes has no known origin, unless its declared type is a pointer or slice:
+then it keeps the origin of the view, as an element of any other slice does.
+The shape also gives the indirection of a local that holds a view, so the
+address of a field or element reached through it takes the origin of the view.
+
+A function belongs in the list when its result is the view itself. One that
+returns an optional or an iterator needs propagation through `orelse`, payload
+captures or method calls, which the origin of one argument does not give.
+
+Note: we keep this minimal initially; all other models should be defined via
+config.
 
 ## Config Schema (in .zwanzig.json)
 Add a new top-level field:

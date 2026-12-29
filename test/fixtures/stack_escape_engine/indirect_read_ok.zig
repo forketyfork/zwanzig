@@ -48,3 +48,43 @@ fn returnsElementThroughArrayPointer() u8 {
     const whole = &buf;
     return whole[1];
 }
+
+const Window = struct { min: u64, max: u64, count: u32 };
+
+const Windows = struct { accounts: Window, transfers: Window };
+
+const Kind = enum { accounts, transfers };
+
+// A pointer chosen among the fields of a local copy: what is read through it is a copy too.
+fn storesScalarsThroughChosenPointer(r: *Window, source: *const [2]Windows, kind: Kind, flag: bool) void {
+    const local = source[0];
+    const by_switch = switch (kind) {
+        .accounts => &local.accounts,
+        .transfers => &local.transfers,
+    };
+    r.min = by_switch.min;
+    const by_if = if (flag) &local.accounts else &local.transfers;
+    r.max = by_if.max;
+    const by_block = blk: {
+        if (flag) break :blk &local.accounts;
+        break :blk &local.transfers;
+    };
+    r.count = by_block.count;
+}
+
+fn returnsScalarThroughOptionalPointer(maybe: ?*const Window) std.builtin.Endian {
+    const local: Head = .{ .name = &.{}, .endian = .big };
+    _ = maybe;
+    const fallback: ?*const Head = null;
+    const head = fallback orelse &local;
+    return head.endian;
+}
+
+const Header = extern struct { size: u32, flags: u16, kind: u16 };
+
+// A struct whose fields are all scalars holds no pointer, so a copy of one has no origin.
+fn returnsStructOfScalars() Header {
+    var headers: [4]Header = undefined;
+    const view: []Header = headers[0..];
+    return view[0];
+}

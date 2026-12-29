@@ -39,8 +39,22 @@ fn returnsLocalSlice() []u8 {
     return view;
 }
 
+const Kind = enum { first, second };
+
+fn returnsSliceThroughChosenPointer(kind: Kind) []u8 {
+    var buf: [4]u8 = undefined;
+    const first: Head = .{ .name = buf[0..], .endian = .big };
+    const second: Head = .{ .name = buf[1..], .endian = .little };
+    const head = switch (kind) {
+        .first => &first,
+        .second => &second,
+    };
+    return head.name;
+}
+
 // EXPECT: line=11 rule=stack-escape-engine severity=error message=Stack-backed value escapes via store through a pointer
 // EXPECT: line=19 rule=stack-escape-engine severity=error message=Stack-backed value escapes via store through a pointer
 // EXPECT: line=26 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=33 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=39 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=52 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
