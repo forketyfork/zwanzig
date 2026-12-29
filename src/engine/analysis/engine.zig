@@ -9,6 +9,7 @@ const CfgBuilder = cfg_mod.CfgBuilder;
 const cached_artifacts_mod = @import("../../cached_artifacts.zig");
 const ast_walk = @import("../../ast_walk.zig");
 const call_utils = @import("../../analysis/call_utils.zig");
+const control_flow = @import("../../analysis/control_flow.zig");
 const Source = @import("../../source.zig").Source;
 const BuildMetadata = @import("../../build_metadata.zig").BuildMetadata;
 const assertions = @import("../../assertions.zig");
@@ -848,7 +849,9 @@ pub const AnalysisEngine = struct {
                             literals.evaluateLiteral(self, rhs)
                         else
                             null;
-                        try new_state.setVar(var_id, rhs_value orelse .unknown);
+                        const leaves_on_null = if (ir_node.operand2_node) |rhs| self.isOrelseThatLeaves(rhs) else false;
+                        try new_state.setVar(var_id, rhs_value orelse if (leaves_on_null) .non_null else .unknown);
+                        new_state.dropConstraintsOn(var_id);
                         if (ir_node.operand2_node) |rhs_node| {
                             if (resource_calls.resolveResourceCall(self, rhs_node)) |call_info| {
                                 switch (call_info.kind) {
@@ -867,6 +870,12 @@ pub const AnalysisEngine = struct {
                             try ownership.checkUseAfterFreeInExpr(self, &new_state, rhs_node, current_cfg);
                         }
                     } else if (ir_node.operand2_node) |rhs_node| {
+                        if (var_resolution.resolveAssignedVarId(self, lhs_node, current_cfg)) |target_var| {
+                            // The new value stays unknown, also for a literal: a call between the
+                            // assignment and a later read can change a field or an element, and the
+                            // engine does not follow that.
+                            try new_state.forgetVar(target_var);
+                        }
                         try ownership.checkUseAfterFreeInExpr(self, &new_state, rhs_node, current_cfg);
                         try ownership.markEscapedInExpr(self, &new_state, rhs_node, current_cfg);
                         try ownership.recordOwnershipFromFieldAssign(self, &new_state, lhs_node, rhs_node, current_cfg);
@@ -1050,6 +1059,7 @@ pub const AnalysisEngine = struct {
             },
             .expr => {
                 if (ir_node.ast_node) |ast_node| {
+                    try self.forgetDestructuredTargets(&new_state, ast_node, current_cfg);
                     try ownership.checkUseAfterFreeInExpr(self, &new_state, ast_node, current_cfg);
                     ownership.trackEscapesInExpr(self, &new_state, ast_node, current_cfg);
                 }
@@ -1067,6 +1077,38 @@ pub const AnalysisEngine = struct {
         }
 
         return new_state;
+    }
+
+    /// True for `a orelse <exit>`, as in `x = next() orelse return null;`: where the code goes on,
+    /// the value is not null.
+    fn isOrelseThatLeaves(self: *AnalysisEngine, value_node: u32) bool {
+        const src = self.source orelse return false;
+        const tree = src.ast() catch return false;
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        if (value_node >= tags.len) return false;
+
+        return switch (tags[value_node]) {
+            .grouped_expression => self.isOrelseThatLeaves(@intFromEnum(datas[value_node].node_and_token[0])),
+            .@"orelse" => control_flow.neverYieldsValue(tree, @intFromEnum(datas[value_node].node_and_node[1])),
+            else => false,
+        };
+    }
+
+    /// `a, b = value` gives each target a value that the engine does not evaluate.
+    fn forgetDestructuredTargets(self: *AnalysisEngine, state: *ProgramState, ast_node: u32, current_cfg: *const Cfg) EngineError!void {
+        const src = self.source orelse return;
+        const tree = src.ast() catch return;
+        if (ast_node >= tree.nodes.len or tree.nodes.items(.tag)[ast_node] != .assign_destructure) return;
+
+        for (tree.assignDestructure(@enumFromInt(ast_node)).ast.variables) |target| {
+            const target_node = @intFromEnum(target);
+            const target_var = if (tree.fullVarDecl(target) != null)
+                var_resolution.resolveVarIdFromVarDecl(self, target_node)
+            else
+                var_resolution.resolveAssignedVarId(self, target_node, current_cfg);
+            if (target_var) |var_id| try state.forgetVar(var_id);
+        }
     }
 
     const DeclErrorUnionInfo = struct {

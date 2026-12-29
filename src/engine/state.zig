@@ -400,6 +400,22 @@ pub const ProgramState = struct {
         }
     }
 
+    /// Forgets what the path conditions say about a variable. Call it when the variable gets a new
+    /// value: the conditions were about the old one.
+    pub fn dropConstraintsOn(self: *ProgramState, var_id: VarId) void {
+        self.constraints.removeConstraintsOn(var_id);
+        self.invalidateCache();
+    }
+
+    /// Forgets the value of a variable and what the path conditions say about it. Call it when
+    /// the variable gets a value that the engine does not know.
+    pub fn forgetVar(self: *ProgramState, var_id: VarId) !void {
+        if (self.env.get(var_id) != null) {
+            try self.setVar(var_id, .unknown);
+        }
+        self.dropConstraintsOn(var_id);
+    }
+
     /// Check if this state's constraints are satisfiable.
     pub fn isSatisfiable(self: *const ProgramState) bool {
         return self.constraints.isSatisfiable(&self.env);
@@ -648,6 +664,35 @@ test "ProgramState with constraints" {
     try state.addConstraint(Constraint.intCompare(ids.varId(1), .eq, 43));
     try testing.expectEqual(@as(usize, 2), state.constraintCount());
     try testing.expect(!state.isSatisfiable());
+}
+
+test "ProgramState forgetVar voids the value and the constraints of the variable only" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    var state = ProgramState.init(allocator);
+    defer state.deinit();
+
+    const assigned = ids.varId(1);
+    const other = ids.varId(2);
+    try state.setVar(assigned, .unknown);
+    try state.setVar(other, .unknown);
+    try state.addConstraint(Constraint.nullCheck(assigned, false));
+    try state.addConstraint(Constraint.nullCheck(other, false));
+    try testing.expect(state.getVar(assigned).?.isNonNull());
+    const hash_before = state.computeHash();
+
+    try state.forgetVar(assigned);
+
+    try testing.expect(state.getVar(assigned).?.isUnknown());
+    try testing.expect(!state.hasNonNullConstraint(assigned));
+    try testing.expect(state.getVar(other).?.isNonNull());
+    try testing.expect(state.hasNonNullConstraint(other));
+    try testing.expect(state.computeHash() != hash_before);
+
+    // The variable can be null again on this path.
+    try state.addConstraint(Constraint.nullCheck(assigned, true));
+    try testing.expect(state.isSatisfiable());
 }
 
 test "ProgramState clone includes constraints" {
