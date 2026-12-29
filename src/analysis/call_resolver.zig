@@ -271,6 +271,8 @@ pub const ProjectTypeCache = struct {
 
 pub const ProjectTypeResolver = struct {
     files: []const import_resolver.File,
+    /// Indexes the paths of `files` in the same order.
+    lookup: *const import_resolver.FileLookup,
     file_index: usize,
     cache: *ProjectTypeCache,
 
@@ -282,7 +284,7 @@ pub const ProjectTypeResolver = struct {
     }
 
     fn forFile(self: ProjectTypeResolver, file_index: usize) ProjectTypeResolver {
-        return .{ .files = self.files, .file_index = file_index, .cache = self.cache };
+        return .{ .files = self.files, .lookup = self.lookup, .file_index = file_index, .cache = self.cache };
     }
 
     fn perFile(self: ProjectTypeResolver) *ProjectTypeCache.PerFile {
@@ -392,20 +394,13 @@ pub const ProjectTypeResolver = struct {
         }
     }
 
-    pub fn varDeclInitializerReferencesExpectedTypeMethod(
-        self: ProjectTypeResolver,
-        full: std.zig.Ast.full.VarDecl,
-        decl_file_index: usize,
-        method_name: []const u8,
-    ) Error!bool {
-        const type_node = full.ast.type_node.unwrap() orelse return false;
-        const init_node = full.ast.init_node.unwrap() orelse return false;
-        // Cheap syntactic test first: most typed declarations never call `.method_name()`.
-        if (!self.initializerReferencesExpectedTypeMethod(@intFromEnum(init_node), method_name)) return false;
-
-        const expected_type = try self.resolveTypeNode(@intFromEnum(type_node)) orelse return false;
-        if (expected_type.file_index != decl_file_index) return false;
-        return expected_type.type_name == null;
+    /// The file in which a declaration such as `const list: List = .init(gpa);`
+    /// looks up `init`: the one whose root struct is the declared type.
+    pub fn resultTypeFile(self: ProjectTypeResolver, full: std.zig.Ast.full.VarDecl) Error!?usize {
+        const type_node = full.ast.type_node.unwrap() orelse return null;
+        const expected_type = try self.resolveTypeNode(@intFromEnum(type_node)) orelse return null;
+        if (expected_type.type_name != null) return null;
+        return expected_type.file_index;
     }
 
     fn resolveNameType(self: ProjectTypeResolver, name: []const u8, reference_node: usize) Error!?ResolvedType {
@@ -620,15 +615,6 @@ pub const ProjectTypeResolver = struct {
         };
     }
 
-    fn initializerReferencesExpectedTypeMethod(
-        self: ProjectTypeResolver,
-        node: usize,
-        method_name: []const u8,
-    ) bool {
-        const name = implicitResultMethodName(self.currentFile().tree, node) orelse return false;
-        return std.mem.eql(u8, name, method_name);
-    }
-
     fn resolveCallType(self: ProjectTypeResolver, node: u32) Error!?ResolvedType {
         const tree = self.currentFile().tree;
         const tags = tree.nodes.items(.tag);
@@ -656,7 +642,7 @@ pub const ProjectTypeResolver = struct {
     fn resolveBuiltinType(self: ProjectTypeResolver, node: u32) Error!?ResolvedType {
         const tree = self.currentFile().tree;
         if (import_resolver.importPathFromBuiltinCall(tree, node)) |import_path| {
-            if (import_resolver.resolveImportToFileIndex(self.files, self.currentFile().path, import_path)) |file_index| {
+            if (self.lookup.resolveImport(self.currentFile().path, import_path)) |file_index| {
                 return .{ .file_index = file_index };
             }
         }
@@ -995,9 +981,11 @@ test "project type resolver picks the nearest earlier binding whose type resolve
         files[index] = .{ .path = path, .tree = &trees[index] };
     }
 
+    var lookup = try import_resolver.FileLookup.init(allocator, &paths);
+    defer lookup.deinit();
     var cache = try ProjectTypeCache.init(allocator, files.len);
     defer cache.deinit();
-    const resolver = ProjectTypeResolver{ .files = &files, .file_index = 0, .cache = &cache };
+    const resolver = ProjectTypeResolver{ .files = &files, .lookup = &lookup, .file_index = 0, .cache = &cache };
 
     var receiver_files: std.ArrayList(?usize) = .empty;
     defer receiver_files.deinit(allocator);
