@@ -3,6 +3,7 @@ const compat = @import("../../compat.zig");
 const ast_walk = @import("../../ast_walk.zig");
 const call_utils = @import("../../analysis/call_utils.zig");
 const control_flow = @import("../../analysis/control_flow.zig");
+const fn_results = @import("../../analysis/fn_results.zig");
 const ids = @import("../../ids.zig");
 
 pub fn isGuardedByLazyInit(
@@ -103,7 +104,8 @@ fn assignsToVariable(
     switch (tags[node]) {
         .assign => {
             const lhs = @intFromEnum(datas[node].node_and_node[0]);
-            return sameVariable(tree, lhs, var_node);
+            const rhs = @intFromEnum(datas[node].node_and_node[1]);
+            return sameVariable(tree, lhs, var_node) and !removesOnlyTheError(tree, rhs);
         },
         .block, .block_semicolon => {
             const extra = datas[node].extra_range;
@@ -471,12 +473,37 @@ fn isTakenAsNonNull(tree: *const std.zig.Ast, value_node: u32) bool {
 
     return switch (tags[value_node]) {
         .@"orelse" => isOrelseWithEarlyExit(value_node, tags, datas),
-        // The statement after a `try` runs only on success
-        .@"try" => true,
-        // A `catch` that never yields a value works as `try`
-        .@"catch" => control_flow.neverYieldsValue(tree, @intFromEnum(datas[value_node].node_and_node[1])),
+        // The statement after a `try` runs only on success, and a `catch` that never yields a
+        // value works as `try`
+        .@"try", .@"catch" => leavesOnError(tree, value_node) and !removesOnlyTheError(tree, value_node),
         .number_literal, .char_literal, .string_literal, .multiline_string_literal, .enum_literal => true,
         .grouped_expression => isTakenAsNonNull(tree, @intFromEnum(datas[value_node].node_and_token[0])),
+        else => false,
+    };
+}
+
+/// True for `try a` and for `a catch <handler>` with a handler that never yields a value: the code
+/// goes on only with the value of `a`.
+fn leavesOnError(tree: *const std.zig.Ast, value_node: u32) bool {
+    return switch (tree.nodes.items(.tag)[value_node]) {
+        .@"try" => true,
+        .@"catch" => control_flow.neverYieldsValue(tree, @intFromEnum(tree.nodes.items(.data)[value_node].node_and_node[1])),
+        else => false,
+    };
+}
+
+/// True for `try f()` and `f() catch <exit>` when the file declares `f` with an optional under
+/// the error union, as `fn f() !?T`: the value that is left can be null.
+fn removesOnlyTheError(tree: *const std.zig.Ast, value_node: u32) bool {
+    const tags = tree.nodes.items(.tag);
+    const datas = tree.nodes.items(.data);
+    if (value_node >= tags.len) return false;
+
+    return switch (tags[value_node]) {
+        .grouped_expression => removesOnlyTheError(tree, @intFromEnum(datas[value_node].node_and_token[0])),
+        .@"try" => fn_results.callYieldsOptionalUnderError(tree, @intFromEnum(datas[value_node].node)),
+        .@"catch" => leavesOnError(tree, value_node) and
+            fn_results.callYieldsOptionalUnderError(tree, @intFromEnum(datas[value_node].node_and_node[0])),
         else => false,
     };
 }
@@ -550,7 +577,7 @@ fn isNonNullIdentifier(
                 const init_node = @intFromEnum(full.ast.init_node);
                 if (init_node != 0 and init_node < tags.len) {
                     if (tags[init_node] == .@"try") {
-                        return true;
+                        return !removesOnlyTheError(tree, init_node);
                     }
                     // Check for orelse with early exit
                     if (isOrelseWithEarlyExit(init_node, tags, datas)) {

@@ -573,6 +573,8 @@ if (self.cached == null) {
 return &self.cached.?;  // Safe: initialized above if null
 ```
 
+An initialization with `try` or `catch` of a function that returns an optional under an error union is not a guard; see the try-assign guard below.
+
 **Payload capture:**
 ```zig
 if (opt) |value| {
@@ -629,6 +631,16 @@ text = load() catch |err| {
 };
 use(text.?);  // Safe: only reached when load() succeeded
 ```
+
+`try` and such a `catch` remove only the error. When the file declares the called function with an optional under the error union, the assigned value can still be `null`, and the unwrap is reported:
+```zig
+fn find(key: u32) !?Entry { ... }
+
+entry = try find(key);
+use(entry.?);  // Reported: find() can return null
+```
+
+The checker matches the called function by name, among the functions of the same file. The assignment stays a guard when the function is declared in another file, when it is called through an imported namespace such as `other.find(key)`, or when the file declares several functions with that name and not all of them return an optional under an error union.
 
 **Labeled block invariant:**
 ```zig

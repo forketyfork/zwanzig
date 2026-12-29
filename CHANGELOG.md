@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sentinel-alloc` now reports a local whose `catch` yields a plain slice from a labeled block, such as `dupeZ(u8, path) catch blk: { ...; break :blk fallback; }`, as it does for `catch fallback`. (PR #232)
 - `optional-unwrap` now reports an unwrap when the optional is assigned again after its null check, such as `try expect(x != null); x = next(); x.?` or `if (x == null) return; x = next(); x.?`. This holds for variables, fields and array elements, and for every kind of guard. An assignment of a value that cannot be `null`, such as `x = 5`, keeps the guard. (#230)
 - `optional-unwrap` no longer reports an unwrap in the body of a loop whose condition is the null check, such as `while (x != null) { use(x.?); x = next(); }`, or after a loop without `break` that runs while the optional is `null`, such as `while (x == null) x = next();`. An unwrap after an assignment of the optional in the body is still reported. (#241)
+- `optional-unwrap` now reports an unwrap after `x = try f();` or `x = f() catch return;` when the file declares `f` with an optional under the error union, such as `fn f() !?T`. The assignment still counts as a guard when the return type of `f` is not known. (#243)
 - `optional-unwrap` no longer reports `x = x.? + 1` when a `const` flag or a `try` assignment guards it, or `self.value.?` right after `self.value = 5`. (#230)
 
 ## [0.19.0] - 2026-12-28
