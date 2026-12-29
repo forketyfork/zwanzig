@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A rule name that zwanzig does not know is now an error in `--do`, `--skip` and in `enabled_rules` and `disabled_rules` of the config file. Zwanzig prints the name, the nearest known name and the list of known names, and exits with status 1. Before, such a name was accepted: `--do todo-comment` ran no rule and reported `No issues found.` A config file that names a rule that does not exist, for example `empty-catch` instead of `empty-catch-engine`, now fails until you correct or remove the name. (#239)
+
 ### Fixed
 
+- The log line `analyzing with N rule(s)` now gives the number of rules and checkers that run, not the number that exist. (#239)
 - `stack-escape-engine` now reports a function that returns a view of a local buffer made by the standard library, such as `var buf: [32]u8 = undefined; return try std.fmt.bufPrint(&buf, "{d}", .{n});`, also through a local, a struct literal or an alias such as `const fmt = std.fmt;`. The functions are `std.fmt.bufPrint`, `bufPrintZ` and `bufPrintSentinel`, `std.ascii.lowerString` and `upperString`, `std.fs.path.basename`, `extension` and `stem`, and `std.mem.sliceTo`, `span`, `trim`, `trimStart`, `trimEnd`, `asBytes`, `sliceAsBytes`, `bytesAsSlice` and `bytesAsValue`. A scalar read through the view, such as `text.len` or `text[0]`, is not reported. (#201)
 - A directory scan now skips `.zig-cache/`, the local cache of current Zig releases, and `zig-pkg/`, where Zig 0.16.0 and later put the fetched dependencies. Before, zwanzig analyzed the generated files and the code of the dependencies. A path that you name, such as `zwanzig zig-pkg/some-dependency`, is still analyzed. (#234)
 - `stack-escape-engine` no longer reports a field of a pointer from `f() catch continue` or `f() catch break`, such as `const node = get() catch continue; return &node.base;`. (PR #232)

@@ -147,6 +147,14 @@ zwanzig --skip todo --skip unused-decl file.zig
 
 `--do` and `--skip` are mutually exclusive.
 
+A name that zwanzig does not know is a usage error: zwanzig prints the name, the nearest known name if there is one, and the list of known names, and exits with status 1.
+
+```
+$ zwanzig --do todo-comment src/
+Error: unknown rule 'todo-comment' in --do; did you mean 'todo'?
+Known rules: deinit-lifecycle, divide-by-zero-engine, ...
+```
+
 The default `sentinel-alloc` blocklist only applies when you don't pass a config file or `--do`/`--skip`. To enable it, provide a config file (even one without rule filters) or define your own allowlist/blocklist.
 
 For persistent settings, see [docs/CONFIG.md](CONFIG.md).

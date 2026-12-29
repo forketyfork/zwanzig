@@ -26,6 +26,8 @@ test {
     _ = @import("checkers/unreachable_code_checker.zig");
     _ = @import("cli/args.zig");
     _ = @import("cli/config_merge.zig");
+    _ = @import("cli/registry.zig");
+    _ = @import("cli/rule_names.zig");
     _ = @import("cli/run.zig");
     _ = @import("compat.zig");
     _ = @import("config.zig");
