@@ -1239,3 +1239,34 @@ test "project unused declarations analyze a file once when two paths name it" {
     try std.testing.expect(project.reports("alsoUnused"));
     try std.testing.expectEqual(@as(usize, 2), project.diagnostics.items.len);
 }
+
+test "project unused declarations follow usingnamespace imports that form a cycle" {
+    const allocator = std.testing.allocator;
+    var project = try GeneratedProject.init(allocator);
+    defer project.deinit();
+
+    try project.addFile("a.zig",
+        \\pub const d = @import("d.zig");
+        \\pub usingnamespace @import("b.zig");
+        \\
+    );
+    try project.addFile("b.zig", "pub usingnamespace @import(\"a.zig\");\n");
+    try project.addFile("c.zig",
+        \\pub fn read() u32 {
+        \\    return value;
+        \\}
+        \\usingnamespace @import("a.zig");
+        \\
+    );
+    try project.addFile("d.zig", "pub const value: u32 = 1;\npub const other: u32 = 2;\n");
+    try project.addFile("e.zig", "pub const unrelated: u32 = 3;\n");
+
+    try project.analyzeProject();
+
+    // c.zig sees the declarations of d.zig through a.zig; no file reaches e.zig.
+    try std.testing.expect(!project.reports("value"));
+    try std.testing.expect(project.reports("other"));
+    try std.testing.expect(project.reports("unrelated"));
+    try std.testing.expect(project.reports("read"));
+    try std.testing.expectEqual(@as(usize, 3), project.diagnostics.items.len);
+}
