@@ -22,7 +22,7 @@ const mem = std.mem;  // Use the already imported std
 
 ### todo
 
-Finds TODO comments in line, doc (`///`, `//!`), and block (`/* */`) comments. Matching is case-insensitive (`TODO`, `todo`, etc.).
+Finds comments that start with `TODO`: line comments (`//`) and doc comments (`///`, `//!`). Matching is case-insensitive (`TODO`, `todo`, etc.). Text in a string literal, a character literal or a quoted identifier is not a comment, so `"// TODO"` is not reported. A comment inside commented-out code counts, as in `// run(); // TODO: restore`. The rule reads the text of the file, so it also works on a file that does not parse.
 
 **Example:**
 ```zig
@@ -549,6 +549,24 @@ return opt == null or opt.? != expected;
 const value = if (opt != null) opt.? else 0;  // Safe: then branch guarded
 ```
 
+**Loop condition guard:**
+```zig
+while (node != null) {
+    visit(node.?);  // Safe: the condition holds at the start of each pass
+    node = node.?.next;
+}
+```
+
+The condition guards the body up to an assignment of the optional: an unwrap after `node = next();` in the body is reported. A condition with `and`, such as `while (node != null and budget > 0)`, guards in the same way; one with `or` does not.
+
+After a loop that runs while the optional is `null`, the optional is not `null`, provided that no `break` can leave the loop:
+```zig
+while (self.reply == null) {
+    try self.poll();
+}
+return self.reply.?;  // Safe: the loop ends only when reply is set
+```
+
 **Lazy initialization:**
 ```zig
 if (self.cached == null) {
@@ -556,6 +574,8 @@ if (self.cached == null) {
 }
 return &self.cached.?;  // Safe: initialized above if null
 ```
+
+An initialization with `try` or `catch` of a function that returns an optional under an error union is not a guard; see the try-assign guard below.
 
 **Payload capture:**
 ```zig
@@ -614,6 +634,16 @@ text = load() catch |err| {
 use(text.?);  // Safe: only reached when load() succeeded
 ```
 
+`try` and such a `catch` remove only the error. When the file declares the called function with an optional under the error union, the assigned value can still be `null`, and the unwrap is reported:
+```zig
+fn find(key: u32) !?Entry { ... }
+
+entry = try find(key);
+use(entry.?);  // Reported: find() can return null
+```
+
+The checker matches the called function by name, among the functions of the same file. The assignment stays a guard when the function is declared in another file, when it is called through an imported namespace such as `other.find(key)`, or when the file declares several functions with that name and not all of them return an optional under an error union.
+
 **Labeled block invariant:**
 ```zig
 const should_process = blk: {
@@ -649,7 +679,23 @@ The guard stays when the assignment cannot bring a `null` to the unwrap:
 - the assignment writes through the unwrap, as `opt.? = 5` or `opt.?.* = 5`
 - a `return` follows the assignment before the code reaches the unwrap, as in a handler that resets the optional and returns
 
-The checker does not follow an assignment to the base of a field: `box = other;` does not void a guard on `box.value`.
+An assignment to a variable also voids the guards on its fields, at any depth. This holds for an assignment through a pointer or to an element as well, such as `box.* = other;` or `boxes[i] = other;`:
+
+```zig
+if (box.value == null) return;
+box = other;
+use(box.value.?);  // Reported: the check was about the old box
+```
+
+An assignment to another field of the same variable, such as `box.count = 0;`, keeps the guard on `box.value`.
+
+A call does not void a guard. The checker does not know whether `reset(&box)` or `box.clear()` changes `box.value`: most calls between a null check and an unwrap leave the optional as it is, and to void the guard on each of them would report a lot of safe code. An unwrap after such a call is not reported:
+
+```zig
+if (box.value == null) return;
+box.clear();
+use(box.value.?);  // Not reported, also when clear() sets value to null
+```
 
 ### divide-by-zero-engine
 

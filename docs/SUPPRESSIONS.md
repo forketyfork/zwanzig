@@ -44,3 +44,5 @@ const unused3 = 3;  // Reported again
 | `// zwanzig-disable: rule1, rule2` | Suppress specific rules until end of file or `enable` |
 | `// zwanzig-enable` | Re-enable all rules |
 | `// zwanzig-enable: rule1, rule2` | Re-enable specific rules |
+
+Only a comment is a directive. The same text in a string literal, such as `"// zwanzig-disable"`, has no effect.
