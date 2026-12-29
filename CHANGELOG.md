@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The analysis engine now recognizes a variable in the value of a labeled `break`, in a range bound, in a type expression and in a nested container. `optional-unwrap` no longer reports `break :blk value.?;` after `if (value == null) return;`, and `divide-by-zero-engine` now reports `break :blk n / zero;` for a constant `zero`. (#200)
 - `unused-decl` now reports an unused declaration that has both a type and an alignment, such as `const buffer: [16]u8 align(16) = undefined;`. (#200)
 - `unused-decl` no longer reports a declaration that is used only in the continue expression of a `while`, such as `step` in `while (i < n) : (i += step) {}`. (#200)
 - `unused-parameter` no longer reports a parameter that is used as a range bound (`for (0..n)`), as the value of a `break`, as an array length (`[n]u8`), or in a field type or a parameter type of a container declared in the function, such as `T` in `return struct { items: [capacity]T };`. On the Zig 0.16.0 standard library the rule reported 727 parameters, all of them used. (#200)
