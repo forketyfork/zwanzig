@@ -1306,6 +1306,10 @@ pub const StackEscapeEngineChecker = struct {
             }
         }
 
+        if (stdViewCall(ctx, call_info.call_node)) |view| {
+            return .{ .param_indices = view.param_indices, .captures_into = .@"return", .is_thread_spawn = false };
+        }
+
         return null;
     }
 
@@ -1625,9 +1629,7 @@ pub const StackEscapeEngineChecker = struct {
             }
         }
 
-        if (isHeapAllocCall(ctx, call_info)) {
-            return .{ .kind = .heap, .token = treeMainToken(ctx.tree, call_node) };
-        }
+        if (originOfAllocation(ctx, state, call_info, depth)) |origin| return origin;
 
         if (depth > 0) {
             if (resolveHelperReturnParamIndex(ctx, call_info)) |param_index| {
@@ -1656,6 +1658,271 @@ pub const StackEscapeEngineChecker = struct {
             has_any = true;
         }
         return if (has_any) combined else Origin.unknown();
+    }
+
+    const ViewResult = enum {
+        /// `[]u8`, also with a sentinel.
+        byte_slice,
+        /// `*[N]u8`.
+        byte_array_pointer,
+        /// A slice of the type that the first argument names.
+        slice_of_type_arg,
+        /// A slice of the elements that the viewed argument has.
+        slice_of_arg_elements,
+        /// A slice over bytes read as the type that the first argument names.
+        bytes_as_slice,
+        /// A pointer to bytes read as one value of the type that the first argument names.
+        bytes_as_value,
+    };
+
+    /// A standard library function whose result points into the memory of the arguments at
+    /// `param_indices`, and what that result is. The result type is declared in the standard
+    /// library, where `declaredTypeOf` cannot see it, so `result` stands in for it.
+    const StdView = struct {
+        namespace: []const []const u8,
+        name: []const u8,
+        param_indices: []const u32,
+        result: ViewResult,
+    };
+
+    /// Holds the names of every supported Zig release: `trimLeft` and `trimRight` exist in
+    /// 0.15.2 only, `bufPrintZ` up to 0.16.0, `bufPrintSentinel` since 0.16.0. Only functions
+    /// that return the view itself are listed; one that returns an optional or an iterator
+    /// needs more than the origin of its argument.
+    const std_views = [_]StdView{
+        .{ .namespace = &.{"fmt"}, .name = "bufPrint", .param_indices = &.{0}, .result = .byte_slice },
+        .{ .namespace = &.{"fmt"}, .name = "bufPrintZ", .param_indices = &.{0}, .result = .byte_slice },
+        .{ .namespace = &.{"fmt"}, .name = "bufPrintSentinel", .param_indices = &.{0}, .result = .byte_slice },
+        .{ .namespace = &.{"ascii"}, .name = "lowerString", .param_indices = &.{0}, .result = .byte_slice },
+        .{ .namespace = &.{"ascii"}, .name = "upperString", .param_indices = &.{0}, .result = .byte_slice },
+        .{ .namespace = &.{ "fs", "path" }, .name = "basename", .param_indices = &.{0}, .result = .byte_slice },
+        .{ .namespace = &.{ "fs", "path" }, .name = "basenamePosix", .param_indices = &.{0}, .result = .byte_slice },
+        .{ .namespace = &.{ "fs", "path" }, .name = "basenameWindows", .param_indices = &.{0}, .result = .byte_slice },
+        .{ .namespace = &.{ "fs", "path" }, .name = "extension", .param_indices = &.{0}, .result = .byte_slice },
+        .{ .namespace = &.{ "fs", "path" }, .name = "stem", .param_indices = &.{0}, .result = .byte_slice },
+        .{ .namespace = &.{"mem"}, .name = "sliceTo", .param_indices = &.{0}, .result = .slice_of_arg_elements },
+        .{ .namespace = &.{"mem"}, .name = "span", .param_indices = &.{0}, .result = .slice_of_arg_elements },
+        .{ .namespace = &.{"mem"}, .name = "trim", .param_indices = &.{1}, .result = .slice_of_type_arg },
+        .{ .namespace = &.{"mem"}, .name = "trimStart", .param_indices = &.{1}, .result = .slice_of_type_arg },
+        .{ .namespace = &.{"mem"}, .name = "trimEnd", .param_indices = &.{1}, .result = .slice_of_type_arg },
+        .{ .namespace = &.{"mem"}, .name = "trimLeft", .param_indices = &.{1}, .result = .slice_of_type_arg },
+        .{ .namespace = &.{"mem"}, .name = "trimRight", .param_indices = &.{1}, .result = .slice_of_type_arg },
+        .{ .namespace = &.{"mem"}, .name = "asBytes", .param_indices = &.{0}, .result = .byte_array_pointer },
+        .{ .namespace = &.{"mem"}, .name = "sliceAsBytes", .param_indices = &.{0}, .result = .byte_slice },
+        .{ .namespace = &.{"mem"}, .name = "bytesAsSlice", .param_indices = &.{1}, .result = .bytes_as_slice },
+        .{ .namespace = &.{"mem"}, .name = "bytesAsValue", .param_indices = &.{1}, .result = .bytes_as_value },
+    };
+
+    fn stdViewCall(ctx: *AnalysisContext, call_node: u32) ?*const StdView {
+        const callee = getCallCalleeNode(ctx.tree, call_node) orelse return null;
+        return stdViewOfCallee(ctx, callee, max_type_depth);
+    }
+
+    /// The view function that `callee` names as `std.<namespace>.<name>`, also through an alias
+    /// of the function, of the namespace or of `std`. The name alone never decides: a project's
+    /// own `fmt.bufPrint` is not the standard library's.
+    fn stdViewOfCallee(ctx: *AnalysisContext, callee: u32, depth: u32) ?*const StdView {
+        if (depth == 0) return null;
+        const tree = ctx.tree;
+        switch (tree.nodes.items(.tag)[callee]) {
+            .identifier => {
+                const init_node = typeAliasInit(ctx, callee) orelse return null;
+                return stdViewOfCallee(ctx, init_node, depth - 1);
+            },
+            .field_access => {
+                const base, const name_token = tree.nodes.items(.data)[callee].node_and_token;
+                const name = tree.tokenSlice(name_token);
+                for (&std_views) |*view| {
+                    if (!std.mem.eql(u8, view.name, name)) continue;
+                    if (isStdNamespacePath(ctx, @intFromEnum(base), view.namespace, depth - 1)) return view;
+                }
+                return null;
+            },
+            else => return null,
+        }
+    }
+
+    /// `std.<path>`, such as `std.fs.path`, also through an alias of `std` or of a namespace on
+    /// the way.
+    fn isStdNamespacePath(ctx: *AnalysisContext, node: u32, path: []const []const u8, depth: u32) bool {
+        if (path.len == 0) return isStdImport(ctx, node, depth);
+        if (depth == 0) return false;
+        const tree = ctx.tree;
+        switch (tree.nodes.items(.tag)[node]) {
+            .identifier => {
+                const init_node = typeAliasInit(ctx, node) orelse return false;
+                return isStdNamespacePath(ctx, init_node, path, depth - 1);
+            },
+            .field_access => {
+                const base, const field_token = tree.nodes.items(.data)[node].node_and_token;
+                if (!std.mem.eql(u8, tree.tokenSlice(field_token), path[path.len - 1])) return false;
+                return isStdNamespacePath(ctx, @intFromEnum(base), path[0 .. path.len - 1], depth - 1);
+            },
+            else => return false,
+        }
+    }
+
+    const ViewElement = union(enum) {
+        byte,
+        /// The type expression of an element.
+        type_node: u32,
+        /// The type expression that the bytes of a buffer are read as. Such a value is whatever
+        /// the bytes hold, so nothing ties it to the memory it is read from.
+        reinterpreted: u32,
+        unresolved,
+    };
+
+    const ViewShape = union(enum) {
+        /// A slice, or a pointer to an array: it has a `len` and elements.
+        sequence: struct { indirection: Indirection, element: ViewElement },
+        /// A pointer to bytes read as one value of the type that the node names.
+        reinterpreted_value: u32,
+    };
+
+    /// The shape of `expr_node` when it is the result of a `std_views` function: the call, a
+    /// local initialized with it, or a slice of either.
+    fn viewShapeOf(ctx: *AnalysisContext, expr_node: u32, depth: u32) ?ViewShape {
+        if (depth == 0) return null;
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        if (expr_node >= tags.len) return null;
+
+        switch (tags[expr_node]) {
+            .identifier => {
+                const decl_node = ctx.resolver.resolveDeclNode(expr_node) orelse return null;
+                const full = tree.fullVarDecl(@enumFromInt(decl_node)) orelse return null;
+                if (full.ast.type_node != .none) return null;
+                const init_node = full.ast.init_node.unwrap() orelse return null;
+                return viewShapeOf(ctx, @intFromEnum(init_node), depth - 1);
+            },
+            .grouped_expression => return viewShapeOf(ctx, @intFromEnum(datas[expr_node].node_and_token[0]), depth - 1),
+            .@"try" => return viewShapeOf(ctx, @intFromEnum(datas[expr_node].node), depth - 1),
+            // A view is a slice or pointer already, so a handler that yields a value must
+            // coerce to the same elements: `bufPrint(&buf, ...) catch "?"` is still bytes.
+            .@"catch" => return viewShapeOf(ctx, @intFromEnum(datas[expr_node].node_and_node[0]), depth - 1),
+            .slice, .slice_open, .slice_sentinel => {
+                const slice = tree.fullSlice(@enumFromInt(expr_node)) orelse return null;
+                const sliced = viewShapeOf(ctx, @intFromEnum(slice.ast.sliced), depth - 1) orelse return null;
+                return switch (sliced) {
+                    .sequence => |sequence| .{ .sequence = .{ .indirection = .slice, .element = sequence.element } },
+                    .reinterpreted_value => null,
+                };
+            },
+            .call, .call_comma, .call_one, .call_one_comma => {
+                const view = stdViewCall(ctx, expr_node) orelse return null;
+                switch (view.result) {
+                    .byte_slice => return .{ .sequence = .{ .indirection = .slice, .element = .byte } },
+                    .byte_array_pointer => return .{ .sequence = .{ .indirection = .pointer, .element = .byte } },
+                    .slice_of_type_arg => {
+                        const type_arg = call_utils.callParam(tree, expr_node, 0) orelse return null;
+                        return .{ .sequence = .{ .indirection = .slice, .element = .{ .type_node = type_arg } } };
+                    },
+                    .slice_of_arg_elements => {
+                        const arg = call_utils.callParam(tree, expr_node, view.param_indices[0]) orelse return null;
+                        return .{ .sequence = .{ .indirection = .slice, .element = elementOfViewed(ctx, arg, depth - 1) } };
+                    },
+                    .bytes_as_slice => {
+                        const type_arg = call_utils.callParam(tree, expr_node, 0) orelse return null;
+                        return .{ .sequence = .{ .indirection = .slice, .element = .{ .reinterpreted = type_arg } } };
+                    },
+                    .bytes_as_value => return .{ .reinterpreted_value = call_utils.callParam(tree, expr_node, 0) orelse return null },
+                }
+            },
+            else => return null,
+        }
+    }
+
+    /// The element of the array, slice or pointer that `arg_node` hands to a view function,
+    /// as `&buf`, `buf[0..n]`, a typed pointer or another view.
+    fn elementOfViewed(ctx: *AnalysisContext, arg_node: u32, depth: u32) ViewElement {
+        if (depth == 0) return .unresolved;
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+
+        if (viewShapeOf(ctx, arg_node, depth - 1)) |shape| return switch (shape) {
+            .sequence => |sequence| sequence.element,
+            .reinterpreted_value => .unresolved,
+        };
+
+        var storage = arg_node;
+        while (true) {
+            switch (tags[storage]) {
+                .address_of => storage = @intFromEnum(datas[storage].node),
+                .grouped_expression => storage = @intFromEnum(datas[storage].node_and_token[0]),
+                .slice, .slice_open, .slice_sentinel => {
+                    const slice = tree.fullSlice(@enumFromInt(storage)) orelse return .unresolved;
+                    storage = @intFromEnum(slice.ast.sliced);
+                },
+                else => break,
+            }
+        }
+        const storage_type = declaredTypeOf(ctx, storage, depth - 1) orelse return .unresolved;
+        return .{ .type_node = elementType(ctx, storage_type) orelse return .unresolved };
+    }
+
+    /// The type of what a view yields when it is read through: an element of a sequence for
+    /// `access` = `.element`, the value behind a pointer to one for `.field`.
+    fn viewReadType(ctx: *AnalysisContext, view_node: u32, access: StorageAccess, depth: u32) ?u32 {
+        const shape = viewShapeOf(ctx, view_node, depth) orelse return null;
+        switch (shape) {
+            .sequence => |sequence| {
+                if (access != .element) return null;
+                return switch (sequence.element) {
+                    .type_node, .reinterpreted => |type_node| type_node,
+                    .byte, .unresolved => null,
+                };
+            },
+            .reinterpreted_value => |type_node| return if (access == .field) type_node else null,
+        }
+    }
+
+    /// True when `expr_node` reads through a view something that cannot point into the viewed
+    /// memory: the length, a byte, or a value that reinterpreted bytes hold, unless its declared
+    /// type is a pointer or slice. Elements of a declared type are left to `declaredTypeOf`.
+    fn isPointerFreeReadOfView(ctx: *AnalysisContext, expr_node: u32) bool {
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+
+        var node = expr_node;
+        while (true) {
+            switch (tags[node]) {
+                .field_access => {
+                    const base: u32 = @intFromEnum(datas[node].node_and_token[0]);
+                    if (viewShapeOf(ctx, base, max_type_depth)) |shape| return switch (shape) {
+                        // `len` and `ptr` are the slice's own fields: only a direct read of `len` counts.
+                        .sequence => node == expr_node and std.mem.eql(u8, tree.tokenSlice(datas[node].node_and_token[1]), "len"),
+                        .reinterpreted_value => !isIndirectRead(ctx, expr_node),
+                    };
+                    node = base;
+                },
+                .array_access => {
+                    const base: u32 = @intFromEnum(datas[node].node_and_node[0]);
+                    if (viewShapeOf(ctx, base, max_type_depth)) |shape| return switch (shape) {
+                        .sequence => |sequence| switch (sequence.element) {
+                            .byte => true,
+                            .reinterpreted => !isIndirectRead(ctx, expr_node),
+                            .type_node, .unresolved => false,
+                        },
+                        .reinterpreted_value => false,
+                    };
+                    node = base;
+                },
+                .grouped_expression => node = @intFromEnum(datas[node].node_and_token[0]),
+                else => return false,
+            }
+        }
+    }
+
+    /// True when the declared type of `expr_node` resolves to a pointer or slice.
+    fn isIndirectRead(ctx: *AnalysisContext, expr_node: u32) bool {
+        const read_type = declaredTypeOf(ctx, expr_node, max_type_depth) orelse return false;
+        return switch (typeShape(ctx, read_type, max_type_depth)) {
+            .pointer, .slice => true,
+            .pointer_free, .other => false,
+        };
     }
 
     /// Origin of the pointers a field read yields. Reading an array field copies the array,
@@ -2169,13 +2436,17 @@ pub const StackEscapeEngineChecker = struct {
                 return @intFromEnum(params[0]);
             },
             .field_access => {
-                const base_type = declaredTypeOf(ctx, @intFromEnum(datas[expr_node].node_and_token[0]), depth - 1) orelse return null;
+                const base: u32 = @intFromEnum(datas[expr_node].node_and_token[0]);
+                const base_type = declaredTypeOf(ctx, base, depth - 1) orelse
+                    viewReadType(ctx, base, .field, depth - 1) orelse return null;
                 const container = containerOfType(ctx, pointeeOrSelf(ctx, base_type), max_type_depth) orelse return null;
                 const field_name = identifierName(tree, datas[expr_node].node_and_token[1]) orelse return null;
                 return containerFieldType(tree, container, field_name);
             },
             .array_access => {
-                const base_type = declaredTypeOf(ctx, @intFromEnum(datas[expr_node].node_and_node[0]), depth - 1) orelse return null;
+                const base: u32 = @intFromEnum(datas[expr_node].node_and_node[0]);
+                const base_type = declaredTypeOf(ctx, base, depth - 1) orelse
+                    return viewReadType(ctx, base, .element, depth - 1);
                 return elementType(ctx, base_type);
             },
             else => return null,
@@ -2277,6 +2548,7 @@ pub const StackEscapeEngineChecker = struct {
         const datas = tree.nodes.items(.data);
         if (expr_node >= tags.len) return false;
 
+        if (isPointerFreeReadOfView(ctx, expr_node)) return true;
         if (tags[expr_node] == .field_access) {
             const field_name = tree.tokenSlice(datas[expr_node].node_and_token[1]);
             if (std.mem.eql(u8, field_name, "len")) {
@@ -2312,12 +2584,44 @@ pub const StackEscapeEngineChecker = struct {
             .slice, .slice_open, .slice_sentinel => return .slice,
             else => {},
         }
-        const init_type = declaredTypeOf(ctx, @intFromEnum(init_node), max_type_depth) orelse return .none;
+        if (viewShapeOf(ctx, @intFromEnum(init_node), max_type_depth)) |shape| return switch (shape) {
+            .sequence => |sequence| sequence.indirection,
+            .reinterpreted_value => .pointer,
+        };
+        const init_type = declaredTypeOf(ctx, @intFromEnum(init_node), max_type_depth) orelse
+            return allocationIndirection(ctx, @intFromEnum(init_node));
         return switch (typeShape(ctx, init_type, max_type_depth)) {
             .pointer => .pointer,
             .slice => .slice,
             .pointer_free, .other => .none,
         };
+    }
+
+    /// What `expr_node` yields when it is a call of an allocating method on an allocator, with
+    /// its error handled by `try` or by a `catch` that yields no value: `create` gives a pointer,
+    /// the other methods a slice.
+    fn allocationIndirection(ctx: *AnalysisContext, expr_node: u32) Indirection {
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        var node = expr_node;
+        while (node < tags.len) {
+            switch (tags[node]) {
+                .@"try" => node = @intFromEnum(datas[node].node),
+                .grouped_expression => node = @intFromEnum(datas[node].node_and_token[0]),
+                .@"catch" => {
+                    if (!control_flow.neverYieldsValue(tree, @intFromEnum(datas[node].node_and_node[1]))) return .none;
+                    node = @intFromEnum(datas[node].node_and_node[0]);
+                },
+                else => break,
+            }
+        }
+        const call_info = resolveCallInfo(ctx, node) orelse return .none;
+        if (!allocator_utils.isAllocatingMethod(call_info.method_name)) return .none;
+        const allocator_node = call_info.base_node orelse return .none;
+        if (allocatorMemory(ctx, allocator_node, max_type_depth) == null) return .none;
+        const makes_one = std.mem.eql(u8, call_info.method_name, "create") or std.mem.eql(u8, call_info.method_name, "alignedCreate");
+        return if (makes_one) .pointer else .slice;
     }
 
     const StorageAccess = enum { field, element };
@@ -3574,8 +3878,9 @@ pub const StackEscapeEngineChecker = struct {
         }
     }
 
-    fn isHeapAllocCall(ctx: *AnalysisContext, call_info: CallInfo) bool {
-        // Treat allocator-backed values as heap to avoid misclassifying them as stack origins.
+    /// Origin of the result of a call that allocates, or null when the call is not one.
+    fn originOfAllocation(ctx: *AnalysisContext, state: *const OriginState, call_info: CallInfo, depth: u32) ?Origin {
+        const heap: Origin = .{ .kind = .heap, .token = treeMainToken(ctx.tree, call_info.call_node) };
         if (ctx.config) |config| {
             var return_type_str: ?[]const u8 = null;
             if (ctx.type_ctx) |type_ctx| {
@@ -3584,26 +3889,132 @@ pub const StackEscapeEngineChecker = struct {
                 }
             }
             if (config.matchResourceModel(call_info.method_name, call_info.receiver_type, return_type_str, call_info.fqn)) |kind| {
-                if (kind == .alloc) return true;
+                if (kind == .alloc) return heap;
             }
         }
 
-        if (isAllocatorMethodCall(ctx, call_info)) return true;
-        if (isAllocPrintCall(ctx, call_info)) return true;
-
-        return false;
+        const allocator_node = if (allocator_utils.isAllocatingMethod(call_info.method_name))
+            call_info.base_node orelse return null
+        else if (std.mem.eql(u8, call_info.method_name, "allocPrint"))
+            call_utils.callParam(ctx.tree, call_info.call_node, 0) orelse return null
+        else
+            return null;
+        return switch (allocatorMemory(ctx, allocator_node, max_type_depth) orelse return null) {
+            .heap => heap,
+            .unknown => Origin.unknown(),
+            .buffer => |buffer_node| originOfExpr(ctx, state, buffer_node, depth),
+        };
     }
 
-    fn isAllocatorMethodCall(ctx: *AnalysisContext, call_info: CallInfo) bool {
-        const base_node = call_info.base_node orelse return false;
-        if (!isAllocator(ctx, base_node)) return false;
-        return allocator_utils.isAllocatingMethod(call_info.method_name);
+    const AllocatorMemory = union(enum) {
+        /// Memory that outlives the function.
+        heap,
+        /// Memory of an allocator that the function made; where it lies is not known.
+        unknown,
+        /// Memory of a `FixedBufferAllocator` that the function made over this buffer expression.
+        buffer: u32,
+    };
+
+    /// Where the memory that the allocator `expr_node` hands out lies, or null when `expr_node`
+    /// is not known to be an allocator. An allocator that the function receives or finds in
+    /// longer-lived storage hands out memory that outlives the function. One obtained with
+    /// `x.allocator()` from a variable of the function may hand out memory of the frame, as a
+    /// `FixedBufferAllocator` over a local buffer does, so it is never taken for heap memory,
+    /// whatever it is named.
+    fn allocatorMemory(ctx: *AnalysisContext, expr_node: u32, depth: u32) ?AllocatorMemory {
+        if (depth == 0) return null;
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        if (expr_node >= tags.len) return null;
+
+        switch (tags[expr_node]) {
+            .grouped_expression => {
+                const inner: u32 = @intFromEnum(tree.nodes.items(.data)[expr_node].node_and_token[0]);
+                return allocatorMemory(ctx, inner, depth - 1);
+            },
+            .identifier => {
+                if (declInit(ctx, expr_node)) |init_node| {
+                    if (allocatorMemory(ctx, init_node, depth - 1)) |memory| return memory;
+                }
+            },
+            .call, .call_comma, .call_one, .call_one_comma => {
+                if (allocatorProvider(ctx, expr_node)) |provider| return providerMemory(ctx, provider);
+            },
+            else => {},
+        }
+        return if (isAllocator(ctx, expr_node)) .heap else null;
     }
 
-    fn isAllocPrintCall(ctx: *AnalysisContext, call_info: CallInfo) bool {
-        if (!std.mem.eql(u8, call_info.method_name, "allocPrint")) return false;
-        const allocator_arg = call_utils.callParam(ctx.tree, call_info.call_node, 0) orelse return false;
-        return isAllocator(ctx, allocator_arg);
+    fn declInit(ctx: *AnalysisContext, ident_node: u32) ?u32 {
+        const decl_node = ctx.resolver.resolveDeclNode(ident_node) orelse return null;
+        const full = ctx.tree.fullVarDecl(@enumFromInt(decl_node)) orelse return null;
+        return @intFromEnum(full.ast.init_node.unwrap() orelse return null);
+    }
+
+    /// The `x` of `x.allocator()`, the call that the allocator implementations of `std.heap`
+    /// give out their `std.mem.Allocator` with. A method of that name which the file declares
+    /// with another return type does not count.
+    fn allocatorProvider(ctx: *AnalysisContext, call_node: u32) ?u32 {
+        const tree = ctx.tree;
+        var call_buf: [1]std.zig.Ast.Node.Index = undefined;
+        const call = tree.fullCall(&call_buf, @enumFromInt(call_node)) orelse return null;
+        if (call.ast.params.len != 0) return null;
+        const callee: u32 = @intFromEnum(call.ast.fn_expr);
+        if (tree.nodes.items(.tag)[callee] != .field_access) return null;
+        const provider, const method_token = tree.nodes.items(.data)[callee].node_and_token;
+        if (!std.mem.eql(u8, tree.tokenSlice(method_token), "allocator")) return null;
+        if (methodReturnType(ctx, call_node, max_type_depth)) |return_type| {
+            if (!isStdAllocatorType(ctx, pointeeOrSelf(ctx, return_type), max_type_depth)) return null;
+        }
+        return @intFromEnum(provider);
+    }
+
+    fn providerMemory(ctx: *AnalysisContext, provider_node: u32) AllocatorMemory {
+        const tree = ctx.tree;
+        const root = storageRoot(tree, provider_node) orelse return .unknown;
+        const var_id = ctx.resolver.resolve(root) orelse return .heap;
+        if (ctx.param_types.contains(var_id)) return .heap;
+        if (ctx.resolver.resolveDeclInfo(root)) |decl_info| {
+            if (decl_info.is_top_level) return .heap;
+        }
+        if (root == provider_node) {
+            if (fixedBufferOf(ctx, root)) |buffer_node| return .{ .buffer = buffer_node };
+        }
+        return .unknown;
+    }
+
+    /// The buffer argument when the local `ident_node` is declared as
+    /// `FixedBufferAllocator.init(buffer)`, also in the decl literal form `.init(buffer)` under
+    /// a type annotation.
+    fn fixedBufferOf(ctx: *AnalysisContext, ident_node: u32) ?u32 {
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        const decl_node = ctx.resolver.resolveDeclNode(ident_node) orelse return null;
+        const full = tree.fullVarDecl(@enumFromInt(decl_node)) orelse return null;
+        const init_node = full.ast.init_node.unwrap() orelse return null;
+        var call_buf: [1]std.zig.Ast.Node.Index = undefined;
+        const call = tree.fullCall(&call_buf, init_node) orelse return null;
+        if (call.ast.params.len != 1) return null;
+        const callee: u32 = @intFromEnum(call.ast.fn_expr);
+        const type_node: u32 = switch (tags[callee]) {
+            .field_access => blk: {
+                const base, const method_token = tree.nodes.items(.data)[callee].node_and_token;
+                if (!std.mem.eql(u8, tree.tokenSlice(method_token), "init")) return null;
+                break :blk @intFromEnum(base);
+            },
+            .enum_literal => blk: {
+                if (!std.mem.eql(u8, tree.tokenSlice(tree.nodes.items(.main_token)[callee]), "init")) return null;
+                break :blk @intFromEnum(full.ast.type_node.unwrap() orelse return null);
+            },
+            else => return null,
+        };
+        const name_token = switch (tags[type_node]) {
+            .identifier => tree.nodes.items(.main_token)[type_node],
+            .field_access => tree.nodes.items(.data)[type_node].node_and_token[1],
+            else => return null,
+        };
+        if (!std.mem.eql(u8, tree.tokenSlice(name_token), "FixedBufferAllocator")) return null;
+        return @intFromEnum(call.ast.params[0]);
     }
 
     /// An allocator by its name or by its declared type: a parameter, field or annotated local of

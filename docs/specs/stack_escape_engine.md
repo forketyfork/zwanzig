@@ -73,6 +73,14 @@ Mark as heap if derived from:
 - allocator calls (recognized by config `resource_models` of kind `alloc`)
 - common allocator patterns (e.g., `allocator.alloc`, `allocator.dupe`, `std.fmt.allocPrint`)
 - `std.heap.*_allocator` values when used as allocators
+- allocators obtained with `x.allocator()` when `x` outlives the function: a
+  parameter, a field of one, or a global
+
+An allocator obtained with `x.allocator()` from a variable of the function is
+not a source of heap memory, because it may hand out memory of the frame. Its
+memory has the origin of the buffer when `x` is a `FixedBufferAllocator` made
+over a known buffer, and an unknown origin otherwise. The same holds for a
+local that holds such an allocator, whatever its name.
 
 ### Unknown
 Fallback when origin cannot be inferred. Unknown should not trigger diagnostics
@@ -115,7 +123,8 @@ type of each step decides; for a field whose type does not resolve, the
 variable's initializer does (a struct or array literal holds data by value, a
 pointer or slice does not). A declared type comes from a type annotation, a
 parameter, or the initializer: a method call on a container declared in the
-same file gives its return type, and `orelse`, `.?` and `try` unwrap it. When a
+same file gives its return type, and `orelse`, `.?` and `try` unwrap it. An
+allocating method of an allocator gives a pointer (`create`) or a slice. When a
 step goes through a pointer, the address takes the origin of the pointer
 itself, not of what was stored through it.
 
@@ -178,6 +187,42 @@ Implementation note:
   - `param_indices = [0]`, `captures_into = return`
 - `std.Thread.spawn`:
   - `param_indices = [2]` (argument tuple), `captures_into = thread`
+
+- View functions, whose result points into an argument, with
+  `captures_into = return`:
+  - `std.fmt.bufPrint`, `bufPrintZ`, `bufPrintSentinel`, `std.ascii.lowerString`,
+    `upperString`: `param_indices = [0]`, the result is a slice of bytes
+  - `std.fs.path.basename`, `basenamePosix`, `basenameWindows`, `extension`,
+    `stem`: `param_indices = [0]`, a slice of bytes
+  - `std.mem.sliceTo`, `span`: `param_indices = [0]`, a slice of the argument's
+    elements
+  - `std.mem.trim`, `trimStart`, `trimEnd`, `trimLeft`, `trimRight`:
+    `param_indices = [1]`, a slice of the type in the first argument
+  - `std.mem.asBytes`: `param_indices = [0]`, a pointer to an array of bytes
+  - `std.mem.sliceAsBytes`: `param_indices = [0]`, a slice of bytes
+  - `std.mem.bytesAsSlice`, `bytesAsValue`: `param_indices = [1]`, a slice of,
+    or a pointer to, bytes read as the type in the first argument
+
+The list holds the names of all supported Zig releases, so some entries exist
+in only one of them.
+
+A view function is matched by the declaration its callee names, not by the text
+of the call: `std.<namespace>.<name>`, through any alias of `std`, of the
+namespace or of the function. A config model is matched first.
+
+Each view function carries the shape of its result, because the result type is
+declared in the standard library, where the syntactic type resolution cannot
+see it. The shape tells which reads through the result copy data that cannot
+point into the viewed memory: the length of a slice, a byte, an element whose
+type is made of scalars. A value that `bytesAsSlice` or `bytesAsValue` reads
+from bytes has no known origin, unless its declared type is a pointer or slice:
+then it keeps the origin of the view, as an element of any other slice does.
+The shape also gives the indirection of a local that holds a view, so the
+address of a field or element reached through it takes the origin of the view.
+
+A function belongs in the list when its result is the view itself. One that
+returns an optional or an iterator needs propagation through `orelse`, payload
+captures or method calls, which the origin of one argument does not give.
 
 Note: we keep this minimal initially; all other models should be defined via
 config.

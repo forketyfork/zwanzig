@@ -141,6 +141,17 @@ pub const Constraint = union(enum) {
         return .{ .literal_bool = .{ .value = value } };
     }
 
+    /// True when the constraint describes the value of the variable.
+    pub fn mentions(self: Constraint, var_id: VarId) bool {
+        return switch (self) {
+            .int_compare => |ic| ic.var_id == var_id,
+            .null_check => |nc| nc.var_id == var_id,
+            .var_compare => |vc| vc.var1_id == var_id or vc.var2_id == var_id,
+            .bool_check => |bc| bc.var_id == var_id,
+            .literal_bool => false,
+        };
+    }
+
     /// Get the negation of this constraint (for else branches).
     pub fn negate(self: Constraint) Constraint {
         return switch (self) {
@@ -234,10 +245,9 @@ pub const ConstraintManager = struct {
         self.per_var_constraints.deinit();
     }
 
-    /// Copies the constraint list and the per-variable lists as they are. Replaying
-    /// `addConstraint` would give the same result: `constraints` and `has_contradiction` change
-    /// only there, so the source is already deduplicated, within the limit, and its per-variable
-    /// lists match the list.
+    /// Copies the constraint list and the per-variable lists as they are. The source is already
+    /// deduplicated, within the limit, and its per-variable lists match the list: `addConstraint`
+    /// and `removeConstraintsOn` are the only functions that change them, and both keep that.
     pub fn clone(self: *const ConstraintManager) !ConstraintManager {
         var new_cm = ConstraintManager.init(self.allocator);
         errdefer new_cm.deinit();
@@ -267,6 +277,24 @@ pub const ConstraintManager = struct {
         }
         try self.updateContradictionState(constraint);
         try self.constraints.append(self.allocator, constraint);
+    }
+
+    /// Removes the constraints that mention the variable. A constraint describes the value that
+    /// the variable had when the condition ran, so it says nothing once the variable is assigned.
+    /// A contradiction that was found before stays: the path was already infeasible when it
+    /// reached the assignment.
+    pub fn removeConstraintsOn(self: *ConstraintManager, var_id: VarId) void {
+        var kept: usize = 0;
+        for (self.constraints.items) |constraint| {
+            if (constraint.mentions(var_id)) continue;
+            self.constraints.items[kept] = constraint;
+            kept += 1;
+        }
+        self.constraints.shrinkRetainingCapacity(kept);
+        if (self.per_var_constraints.fetchRemove(var_id)) |removed| {
+            var lists = removed.value;
+            lists.deinit(self.allocator);
+        }
     }
 
     /// Check if the current constraint set is satisfiable.
@@ -823,6 +851,38 @@ test "ConstraintManager contradictory constraints" {
     try cm.addConstraint(Constraint.intCompare(ids.varId(1), .eq, 42));
     try cm.addConstraint(Constraint.intCompare(ids.varId(1), .ne, 42));
 
+    try testing.expect(!cm.isSatisfiable(&env));
+}
+
+test "ConstraintManager removeConstraintsOn drops every constraint on the variable and no other" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    var cm = ConstraintManager.init(allocator);
+    defer cm.deinit();
+
+    var env = Environment.init(allocator);
+    defer env.deinit();
+
+    const assigned = ids.varId(1);
+    const other = ids.varId(2);
+    try cm.addConstraint(Constraint.nullCheck(assigned, false));
+    try cm.addConstraint(Constraint.intCompare(assigned, .gt, 3));
+    try cm.addConstraint(Constraint.boolCheck(assigned, true));
+    try cm.addConstraint(Constraint.varCompare(assigned, .lt, other));
+    try cm.addConstraint(Constraint.varCompare(other, .lt, assigned));
+    try cm.addConstraint(Constraint.nullCheck(other, false));
+
+    cm.removeConstraintsOn(assigned);
+
+    try testing.expectEqual(@as(usize, 1), cm.size());
+    try testing.expect(cm.constraints.items[0].eql(Constraint.nullCheck(other, false)));
+
+    // The opposite of a removed constraint does not contradict anything, the opposite of a kept one does.
+    try cm.addConstraint(Constraint.nullCheck(assigned, true));
+    try cm.addConstraint(Constraint.intCompare(assigned, .lt, 0));
+    try testing.expect(cm.isSatisfiable(&env));
+    try cm.addConstraint(Constraint.nullCheck(other, true));
     try testing.expect(!cm.isSatisfiable(&env));
 }
 
