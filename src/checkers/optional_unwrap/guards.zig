@@ -1373,7 +1373,8 @@ fn impliesNotNullWhen(proof: NullProof, cond_node: u32, truth: bool) bool {
 }
 
 /// Looks for an assignment that can give the unwrapped variable a new value between a null check
-/// and the unwrap. Such an assignment voids the check. An assignment of a value that the guards
+/// and the unwrap: one to the variable itself, or one to a variable that holds it, as `box = other`
+/// for `box.value`. Such an assignment voids the check. An assignment of a value that the guards
 /// take as not null does not, and neither does one that is followed by a `return` before the code
 /// reaches the unwrap, as in a handler that cleans up and returns.
 const Reassignment = struct {
@@ -1441,12 +1442,14 @@ const Reassignment = struct {
             switch (tag) {
                 .assign => {
                     const lhs, const rhs = tree.nodes.items(.data)[node].node_and_node;
-                    if (!sameVariable(tree, @intFromEnum(lhs), self.var_node)) return;
-                    if (isTakenAsNonNull(tree, @intFromEnum(rhs))) return;
+                    if (sameVariable(tree, @intFromEnum(lhs), self.var_node)) {
+                        if (isTakenAsNonNull(tree, @intFromEnum(rhs))) return;
+                    } else if (!holdsVariable(tree, @intFromEnum(lhs), self.var_node)) return;
                 },
                 .assign_destructure => {
                     for (tree.assignDestructure(@enumFromInt(node)).ast.variables) |target| {
                         if (sameVariable(tree, @intFromEnum(target), self.var_node)) break;
+                        if (holdsVariable(tree, @intFromEnum(target), self.var_node)) break;
                     } else return;
                 },
                 else => return,
@@ -1560,6 +1563,48 @@ fn isNullIdentifier(tree: *const std.zig.Ast, node: u32) bool {
     const token = main_tokens[node];
     const name = tree.tokenSlice(token);
     return std.mem.eql(u8, name, "null");
+}
+
+/// True when an assignment to `target` gives `var_node` a new value because `var_node` is a part
+/// of what is written: `box`, `box.*` and `box[i]` hold `box.value` and `box.inner.value`.
+fn holdsVariable(tree: *const std.zig.Ast, target: u32, var_node: u32) bool {
+    const tags = tree.nodes.items(.tag);
+    const datas = tree.nodes.items(.data);
+
+    // A write to the pointee or to an element of a variable changes a part of that variable.
+    var written = target;
+    while (true) {
+        written = switch (tags[written]) {
+            .grouped_expression => @intFromEnum(datas[written].node_and_token[0]),
+            .deref => @intFromEnum(datas[written].node),
+            .array_access => @intFromEnum(datas[written].node_and_node[0]),
+            else => break,
+        };
+    }
+
+    var holder = var_node;
+    while (true) {
+        holder = switch (tags[holder]) {
+            .field_access, .grouped_expression, .unwrap_optional => @intFromEnum(datas[holder].node_and_token[0]),
+            .deref => @intFromEnum(datas[holder].node),
+            .array_access => @intFromEnum(datas[holder].node_and_node[0]),
+            else => return false,
+        };
+        if (sameTokens(tree, written, holder)) return true;
+    }
+}
+
+fn sameTokens(tree: *const std.zig.Ast, node1: u32, node2: u32) bool {
+    const first1 = tree.firstToken(@enumFromInt(node1));
+    const first2 = tree.firstToken(@enumFromInt(node2));
+    const count = tree.lastToken(@enumFromInt(node1)) - first1 + 1;
+    if (count != tree.lastToken(@enumFromInt(node2)) - first2 + 1) return false;
+
+    for (0..count) |offset| {
+        const index: u32 = @intCast(offset);
+        if (!std.mem.eql(u8, tree.tokenSlice(first1 + index), tree.tokenSlice(first2 + index))) return false;
+    }
+    return true;
 }
 
 fn sameVariable(tree: *const std.zig.Ast, node1: u32, node2: u32) bool {

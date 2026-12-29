@@ -677,7 +677,23 @@ The guard stays when the assignment cannot bring a `null` to the unwrap:
 - the assignment writes through the unwrap, as `opt.? = 5` or `opt.?.* = 5`
 - a `return` follows the assignment before the code reaches the unwrap, as in a handler that resets the optional and returns
 
-The checker does not follow an assignment to the base of a field: `box = other;` does not void a guard on `box.value`.
+An assignment to a variable also voids the guards on its fields, at any depth. This holds for an assignment through a pointer or to an element as well, such as `box.* = other;` or `boxes[i] = other;`:
+
+```zig
+if (box.value == null) return;
+box = other;
+use(box.value.?);  // Reported: the check was about the old box
+```
+
+An assignment to another field of the same variable, such as `box.count = 0;`, keeps the guard on `box.value`.
+
+A call does not void a guard. The checker does not know whether `reset(&box)` or `box.clear()` changes `box.value`: most calls between a null check and an unwrap leave the optional as it is, and to void the guard on each of them would report a lot of safe code. An unwrap after such a call is not reported:
+
+```zig
+if (box.value == null) return;
+box.clear();
+use(box.value.?);  // Not reported, also when clear() sets value to null
+```
 
 ### divide-by-zero-engine
 
