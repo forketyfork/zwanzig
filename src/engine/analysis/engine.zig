@@ -10,6 +10,8 @@ const cached_artifacts_mod = @import("../../cached_artifacts.zig");
 const ast_walk = @import("../../ast_walk.zig");
 const call_utils = @import("../../analysis/call_utils.zig");
 const control_flow = @import("../../analysis/control_flow.zig");
+const branch_constraints_mod = @import("branch_constraints.zig");
+const var_resolution_mod = @import("var_resolution.zig");
 const Source = @import("../../source.zig").Source;
 const BuildMetadata = @import("../../build_metadata.zig").BuildMetadata;
 const assertions = @import("../../assertions.zig");
@@ -73,6 +75,8 @@ pub const AnalysisEngine = struct {
     var_resolvers: std.AutoHashMap(AstNodeId, *VarResolver),
     /// Cache of assertion scopes per function
     assertion_scopes: std.AutoHashMap(AstNodeId, assertions.AssertionScope),
+    /// Cache of the fields that each function names, by the variable that holds them
+    field_vars: std.AutoHashMap(AstNodeId, var_resolution_mod.FieldVars),
     /// Count of inlined calls (for testing/debugging)
     inlined_call_count: u32,
     /// Cache of function summaries for interprocedural analysis
@@ -133,6 +137,7 @@ pub const AnalysisEngine = struct {
             .function_names = std.StringHashMap(AstNodeId).init(allocator),
             .var_resolvers = std.AutoHashMap(AstNodeId, *VarResolver).init(allocator),
             .assertion_scopes = std.AutoHashMap(AstNodeId, assertions.AssertionScope).init(allocator),
+            .field_vars = std.AutoHashMap(AstNodeId, var_resolution_mod.FieldVars).init(allocator),
             .inlined_call_count = 0,
             .summary_cache = SummaryCache.init(allocator),
             .use_summaries = true,
@@ -177,6 +182,11 @@ pub const AnalysisEngine = struct {
             scope.deinit(self.allocator);
         }
         self.assertion_scopes.deinit();
+        var field_vars_iter = self.field_vars.valueIterator();
+        while (field_vars_iter.next()) |field_vars| {
+            field_vars.deinit(self.allocator);
+        }
+        self.field_vars.deinit();
         if (self.parent_map) |map| {
             self.allocator.free(map);
         }
@@ -568,6 +578,10 @@ pub const AnalysisEngine = struct {
                         }
                         if (path_pruned) continue;
 
+                        if (cfg_node) |node| {
+                            try self.applyLoopCondition(node, edge.kind, &succ_state, current_cfg);
+                        }
+
                         // Determine if widening should be applied at this point.
                         // Widening triggers on loop-back edges into loop headers and on other join points
                         // when widening is enabled.
@@ -606,6 +620,34 @@ pub const AnalysisEngine = struct {
                     }
                 }
             },
+        }
+    }
+
+    /// Applies what the condition of a `while` says about null to the state on an edge from the
+    /// loop header: the first operand of the header is the condition where the code enters the
+    /// body, the second one where it leaves through the header. This replaces what the state knew
+    /// about the variable. That knowledge can be out of date, because a call in the body can
+    /// change a variable through a pointer, so a contradiction does not show an infeasible path.
+    fn applyLoopCondition(
+        self: *AnalysisEngine,
+        header: *const CfgNode,
+        edge_kind: EdgeKind,
+        state: *ProgramState,
+        current_cfg: *const Cfg,
+    ) EngineError!void {
+        if (header.ir_node.tag != .loop_header) return;
+        const truth = switch (edge_kind) {
+            .branch_true => true,
+            .loop_exit => false,
+            else => return,
+        };
+        const cond_node = (if (truth) header.ir_node.operand_node else header.ir_node.operand2_node) orelse return;
+
+        var facts: [branch_constraints_mod.max_null_facts]branch_constraints_mod.NullFact = undefined;
+        const count = branch_constraints.collectNullFacts(self, cond_node, truth, current_cfg, &facts);
+        for (facts[0..count]) |fact| {
+            try state.forgetVar(fact.var_id);
+            try state.addConstraint(Constraint.nullCheck(fact.var_id, fact.is_null));
         }
     }
 
@@ -852,6 +894,7 @@ pub const AnalysisEngine = struct {
                         const leaves_on_null = if (ir_node.operand2_node) |rhs| self.isOrelseThatLeaves(rhs) else false;
                         try new_state.setVar(var_id, rhs_value orelse if (leaves_on_null) .non_null else .unknown);
                         new_state.dropConstraintsOn(var_id);
+                        try self.forgetFieldsOf(&new_state, var_id, current_cfg);
                         if (ir_node.operand2_node) |rhs_node| {
                             if (resource_calls.resolveResourceCall(self, rhs_node)) |call_info| {
                                 switch (call_info.kind) {
@@ -875,6 +918,7 @@ pub const AnalysisEngine = struct {
                             // assignment and a later read can change a field or an element, and the
                             // engine does not follow that.
                             try new_state.forgetVar(target_var);
+                            try self.forgetFieldsOf(&new_state, target_var, current_cfg);
                         }
                         try ownership.checkUseAfterFreeInExpr(self, &new_state, rhs_node, current_cfg);
                         try ownership.markEscapedInExpr(self, &new_state, rhs_node, current_cfg);
@@ -1107,7 +1151,19 @@ pub const AnalysisEngine = struct {
                 var_resolution.resolveVarIdFromVarDecl(self, target_node)
             else
                 var_resolution.resolveAssignedVarId(self, target_node, current_cfg);
-            if (target_var) |var_id| try state.forgetVar(var_id);
+            if (target_var) |var_id| {
+                try state.forgetVar(var_id);
+                try self.forgetFieldsOf(state, var_id, current_cfg);
+            }
+        }
+    }
+
+    /// An assignment to a variable gives its fields new values too: `box = other` voids what the
+    /// state knows about `box.value` and `box.inner.value`.
+    fn forgetFieldsOf(self: *AnalysisEngine, state: *ProgramState, holder: ids.VarId, current_cfg: *const Cfg) EngineError!void {
+        const field_vars = (try var_resolution.fieldVarsOf(self, current_cfg)) orelse return;
+        for (field_vars.of(holder)) |field_var| {
+            try state.forgetVar(field_var);
         }
     }
 

@@ -759,6 +759,8 @@ The CFG builder supports `while` and `for` loops with back-edges:
 3. **Back-edges**: After the body completes (without terminating), a `loop_back` edge connects back to the header
 4. **Exit edge**: A `loop_exit` edge from the header leads to code after the loop
 5. **Termination handling**: If the body terminates (e.g., with return), no back-edge is created
+6. **Condition**: The header of a `while` holds the condition as its first operand. It holds it as the second operand too when the loop has no `break`, so that the loop ends only when the condition is false
+7. **`break` and `continue`**: The graph has no edge for them. The code after a `break` or `continue` is taken to run on, to the end of the body and back to the header
 
 **Example CFG for while loop:**
 ```
@@ -1354,6 +1356,16 @@ The `ConstraintManager` tracks active constraints on a path. Operations: `addCon
 #### Assignments
 
 A constraint describes the value that a variable had when the condition ran. When the transfer function gives a variable a new value, it removes the constraints that mention the variable (`ProgramState.dropConstraintsOn`, `ProgramState.forgetVar`), so a later check or branch does not use a condition on the old value. This applies to an assignment and to each target of a destructuring assignment. The new value of a local is the literal that is assigned, `non_null` for `a orelse <exit>` such as `x = next() orelse return null;`, and `unknown` otherwise. A field has its own variable id; an element `a[i]` and a pointee `p.*` share the id of `a` and `p`, so a write to them voids what is known under that id. A declaration that runs again in a loop, a compound assignment such as `x += 1` and a call that changes a variable through a pointer do not void anything.
+
+An assignment to a variable also voids what is known about its fields: `box = other` gives `box.value` and `box.inner.value` new values. The id of a field is a hash of the id of its base and the field name, so the engine cannot derive the fields from the id of the variable. It collects them from the syntax tree instead, once for each function (`var_resolution.fieldVarsOf`): every field access of the function is recorded under each variable that holds it.
+
+#### Loop conditions
+
+The condition of a `while` is true on the `branch_true` edge from the loop header into the body. It is false on the `loop_exit` edge, when the header holds the condition as its second operand (see [Loop CFG](#loop-cfg)). On these edges the engine applies what the condition says about `null` (`collectNullFacts`): `a != null and b != null` gives two facts when it is true and none when it is false, `a == null or b == null` the reverse, and `!` swaps the two cases.
+
+A fact replaces what the state knew about the variable, and never prunes the path. The state at the header can be out of date: a call in the body can change a variable through a pointer, and the engine does not follow that. The condition was evaluated last, so it wins.
+
+The engine does not use other loop conditions, such as `i < n`.
 
 #### ProgramState with constraints
 
