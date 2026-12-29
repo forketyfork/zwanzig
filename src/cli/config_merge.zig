@@ -33,9 +33,14 @@ pub fn configPath(cli_args: CliArgs) []const u8 {
 }
 
 /// Loads the config file of the run. Returns null when the user did not name a config file
-/// and the default one does not exist.
-pub fn loadConfigFile(io_context: *compat.Context, allocator: std.mem.Allocator, cli_args: CliArgs) config.ConfigError!?config.Config {
-    return config.loadConfig(io_context, allocator, configPath(cli_args)) catch |err| {
+/// and the default one does not exist. On an error, `diagnostic` has the detail.
+pub fn loadConfigFile(
+    io_context: *compat.Context,
+    allocator: std.mem.Allocator,
+    cli_args: CliArgs,
+    diagnostic: *config.Diagnostic,
+) config.ConfigError!?config.Config {
+    return config.loadConfig(io_context, allocator, configPath(cli_args), diagnostic) catch |err| {
         if (err == config.ConfigError.FileNotFound and cli_args.config_path == null) return null;
         return err;
     };
@@ -79,8 +84,10 @@ pub fn mergeLoadedConfig(allocator: std.mem.Allocator, cli_args: CliArgs, loaded
     };
 }
 
-pub fn mergeConfig(io_context: *compat.Context, allocator: std.mem.Allocator, cli_args: CliArgs) !MergedConfig {
-    var loaded = try loadConfigFile(io_context, allocator, cli_args);
+fn mergeConfigForTest(io_context: *compat.Context, allocator: std.mem.Allocator, cli_args: CliArgs) !MergedConfig {
+    var diagnostic: config.Diagnostic = .{};
+    defer diagnostic.deinit(allocator);
+    var loaded = try loadConfigFile(io_context, allocator, cli_args, &diagnostic);
     errdefer if (loaded) |*loaded_config| loaded_config.deinit(allocator);
     return mergeLoadedConfig(allocator, cli_args, loaded);
 }
@@ -116,27 +123,8 @@ pub fn freeMergedConfig(allocator: std.mem.Allocator, cli_args: CliArgs, merged:
 
     config.freeStrings(allocator, merged.config_exclude);
 
-    for (merged.resource_models) |model| {
-        if (model.method_name) |name| allocator.free(name);
-        if (model.receiver_type) |ty| allocator.free(ty);
-        if (model.return_type) |ty| allocator.free(ty);
-        if (model.fqn) |name| allocator.free(name);
-    }
-    if (merged.resource_models.len > 0) {
-        allocator.free(merged.resource_models);
-    }
-
-    for (merged.escape_models) |model| {
-        if (model.fqn) |name| allocator.free(name);
-        if (model.method_name) |name| allocator.free(name);
-        if (model.receiver_type) |ty| allocator.free(ty);
-        if (model.param_indices.len > 0) {
-            allocator.free(model.param_indices);
-        }
-    }
-    if (merged.escape_models.len > 0) {
-        allocator.free(merged.escape_models);
-    }
+    config.freeResourceModels(allocator, merged.resource_models, merged.resource_models);
+    config.freeEscapeModels(allocator, merged.escape_models, merged.escape_models);
 }
 
 test "mergeConfig: CLI overrides config allowlist" {
@@ -177,7 +165,7 @@ test "mergeConfig: CLI overrides config allowlist" {
         .thread_count = 1,
     };
 
-    const result = try mergeConfig(io_context, allocator, cli_args);
+    const result = try mergeConfigForTest(io_context, allocator, cli_args);
     defer freeMergedConfig(allocator, cli_args, result);
 
     switch (result.rule_filter) {
@@ -226,7 +214,7 @@ test "mergeConfig: uses config when no CLI filter" {
         .thread_count = 1,
     };
 
-    const result = try mergeConfig(io_context, allocator, cli_args);
+    const result = try mergeConfigForTest(io_context, allocator, cli_args);
     defer freeMergedConfig(allocator, cli_args, result);
 
     switch (result.rule_filter) {
@@ -274,7 +262,7 @@ test "mergeConfig: the exclude patterns of the config stay when the CLI replaces
         .thread_count = 1,
     };
 
-    const result = try mergeConfig(io_context, allocator, cli_args);
+    const result = try mergeConfigForTest(io_context, allocator, cli_args);
     defer freeMergedConfig(allocator, cli_args, result);
 
     try std.testing.expectEqual(@as(usize, 1), result.rule_filter.blocklist.len);

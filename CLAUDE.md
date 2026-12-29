@@ -122,6 +122,8 @@ See existing rules in `src/rules/` for patterns. For CFG-based checkers, see `sr
 - `--dump-exploded-graph <dir>`: Dump exploded graph showing all (CFG node, state) pairs
 - `--dump-annotated-cfg <dir>`: Dump CFG with state annotations overlaid
 - `--dump-path-trace <dir>`: Dump path traces to violations
+- `--`: every following argument is a path
+- A flag that zwanzig does not know is a usage error. `Flag` in `src/cli/args.zig` is the flag set; a test in `src/cli/run.zig` checks the `--help` text against it
 
 See [docs/VISUALIZATION.md](docs/VISUALIZATION.md) for detailed visualization documentation.
 

@@ -1,6 +1,7 @@
 const std = @import("std");
 const compat = @import("compat.zig");
 const RuleFilter = @import("rule_filter.zig").RuleFilter;
+const name_suggestion = @import("name_suggestion.zig");
 
 /// Resource model kind matching store.zig ResourceKind
 pub const ResourceModelKind = enum {
@@ -29,6 +30,13 @@ pub const EscapeModel = struct {
     param_indices: []const u32 = &.{},
     /// Where the captured value escapes to
     captures_into: EscapeCapture,
+
+    pub fn deinit(self: EscapeModel, allocator: std.mem.Allocator) void {
+        if (self.fqn) |name| allocator.free(name);
+        if (self.method_name) |name| allocator.free(name);
+        if (self.receiver_type) |ty| allocator.free(ty);
+        allocator.free(self.param_indices);
+    }
 };
 
 /// A resource model defines how to match resource acquisition/release patterns.
@@ -43,6 +51,13 @@ pub const ResourceModel = struct {
     return_type: ?[]const u8 = null,
     /// Fully qualified function name (e.g., "mymodule.openResource")
     fqn: ?[]const u8 = null,
+
+    pub fn deinit(self: ResourceModel, allocator: std.mem.Allocator) void {
+        if (self.method_name) |name| allocator.free(name);
+        if (self.receiver_type) |ty| allocator.free(ty);
+        if (self.return_type) |ty| allocator.free(ty);
+        if (self.fqn) |name| allocator.free(name);
+    }
 };
 
 pub const Config = struct {
@@ -62,45 +77,12 @@ pub const Config = struct {
 
     pub fn deinit(self: *Config, allocator: std.mem.Allocator) void {
         switch (self.rule_filter) {
-            .allowlist => |list| {
-                for (list) |rule_name| {
-                    allocator.free(rule_name);
-                }
-                allocator.free(list);
-            },
-            .blocklist => |list| {
-                for (list) |rule_name| {
-                    allocator.free(rule_name);
-                }
-                allocator.free(list);
-            },
+            .allowlist, .blocklist => |list| freeStrings(allocator, list),
             .none => {},
         }
-
         freeStrings(allocator, self.exclude);
-
-        // Free resource model strings
-        for (self.resource_models) |model| {
-            if (model.method_name) |name| allocator.free(name);
-            if (model.receiver_type) |ty| allocator.free(ty);
-            if (model.return_type) |ty| allocator.free(ty);
-            if (model.fqn) |name| allocator.free(name);
-        }
-        if (self.resource_models.len > 0) {
-            allocator.free(self.resource_models);
-        }
-
-        for (self.escape_models) |model| {
-            if (model.fqn) |name| allocator.free(name);
-            if (model.method_name) |name| allocator.free(name);
-            if (model.receiver_type) |ty| allocator.free(ty);
-            if (model.param_indices.len > 0) {
-                allocator.free(model.param_indices);
-            }
-        }
-        if (self.escape_models.len > 0) {
-            allocator.free(self.escape_models);
-        }
+        freeResourceModels(allocator, self.resource_models, self.resource_models);
+        freeEscapeModels(allocator, self.escape_models, self.escape_models);
     }
 
     /// Match a call against resource models.
@@ -194,391 +176,368 @@ pub const Config = struct {
 
 pub const ConfigError = error{
     FileNotFound,
+    ReadFailed,
     InvalidJson,
     InvalidConfigFormat,
     OutOfMemory,
     MutuallyExclusiveFields,
 };
 
-pub fn loadConfig(io_context: *compat.Context, allocator: std.mem.Allocator, path: []const u8) ConfigError!Config {
-    const content = compat.readFileAlloc(io_context, allocator, path, 1024 * 1024) catch |err| {
-        return switch (err) {
-            error.FileNotFound => ConfigError.FileNotFound,
-            error.OutOfMemory => ConfigError.OutOfMemory,
-            else => ConfigError.InvalidJson,
-        };
+/// What a failed `loadConfig` or `parseConfig` is about.
+pub const Diagnostic = struct {
+    /// What is wrong with the config file, without its path. Empty for `FileNotFound` and
+    /// `OutOfMemory`, which need no detail.
+    message: []const u8 = "",
+
+    pub fn deinit(self: Diagnostic, allocator: std.mem.Allocator) void {
+        allocator.free(self.message);
+    }
+};
+
+/// Writes the message for a failed `loadConfig` of the file at `path`.
+pub fn writeError(writer: *std.Io.Writer, path: []const u8, err: ConfigError, diagnostic: Diagnostic) std.Io.Writer.Error!void {
+    switch (err) {
+        ConfigError.FileNotFound => try writer.print("Error: config file not found: {s}\n", .{path}),
+        ConfigError.ReadFailed => try writer.print("Error: cannot read config file {s}: {s}\n", .{ path, diagnostic.message }),
+        ConfigError.InvalidJson => try writer.print("Error: invalid JSON in config file {s}: {s}\n", .{ path, diagnostic.message }),
+        ConfigError.InvalidConfigFormat,
+        ConfigError.MutuallyExclusiveFields,
+        => try writer.print("Error: invalid config file {s}: {s}\n", .{ path, diagnostic.message }),
+        ConfigError.OutOfMemory => try writer.writeAll("Error: Out of memory\n"),
+    }
+}
+
+const max_config_bytes = 1024 * 1024;
+
+pub fn loadConfig(io_context: *compat.Context, allocator: std.mem.Allocator, path: []const u8, diagnostic: *Diagnostic) ConfigError!Config {
+    const content = compat.readFileAlloc(io_context, allocator, path, max_config_bytes) catch |err| {
+        switch (err) {
+            error.FileNotFound => return ConfigError.FileNotFound,
+            error.OutOfMemory => return ConfigError.OutOfMemory,
+            else => {
+                diagnostic.message = try allocator.dupe(u8, @errorName(err));
+                return ConfigError.ReadFailed;
+            },
+        }
     };
     defer allocator.free(content.ptr[0 .. content.len + 1]);
 
-    return parseConfig(allocator, content);
+    return parseConfig(allocator, content, diagnostic);
 }
 
-pub fn parseConfig(allocator: std.mem.Allocator, content: []const u8) ConfigError!Config {
-    const parsed = std.json.parseFromSlice(
-        std.json.Value,
-        allocator,
-        content,
-        .{},
-    ) catch |err| {
-        return switch (err) {
-            error.OutOfMemory => ConfigError.OutOfMemory,
-            else => ConfigError.InvalidJson,
+pub fn parseConfig(allocator: std.mem.Allocator, content: []const u8, diagnostic: *Diagnostic) ConfigError!Config {
+    var scanner = std.json.Scanner.initCompleteInput(allocator, content);
+    defer scanner.deinit();
+    var position: std.json.Diagnostics = .{};
+    scanner.enableDiagnostics(&position);
+
+    const parsed = std.json.parseFromTokenSource(std.json.Value, allocator, &scanner, .{}) catch |err| {
+        const problem = switch (err) {
+            error.OutOfMemory => return ConfigError.OutOfMemory,
+            error.SyntaxError => "syntax error",
+            error.UnexpectedEndOfInput => "unexpected end of input",
+            else => @errorName(err),
         };
+        diagnostic.message = try std.fmt.allocPrint(
+            allocator,
+            "line {d}, column {d}: {s}",
+            .{ position.getLine(), position.getColumn(), problem },
+        );
+        return ConfigError.InvalidJson;
     };
     defer parsed.deinit();
 
-    const root = parsed.value;
-    if (root != .object) {
+    var parser: Parser = .{ .allocator = allocator, .diagnostic = diagnostic };
+    return parser.config(parsed.value);
+}
+
+const top_level_keys = [_][]const u8{
+    "enabled_rules",
+    "disabled_rules",
+    "exclude",
+    "max_worklist_steps",
+    "max_states_per_point",
+    "use_widening",
+    "escape_max_depth",
+    "resource_models",
+    "escape_models",
+};
+
+const resource_model_keys = [_][]const u8{ "kind", "method_name", "receiver_type", "return_type", "fqn" };
+
+const escape_model_keys = [_][]const u8{ "fqn", "method_name", "receiver_type", "param_indices", "captures_into" };
+
+/// The place of a value in the config file, as the messages print it: `"exclude"`,
+/// `"exclude[1]"`, `"resource_models[1]"`, `"resource_models[1].kind"`.
+const KeyPath = struct {
+    key: []const u8,
+    index: ?usize = null,
+    field: ?[]const u8 = null,
+
+    fn at(self: KeyPath, index: usize) KeyPath {
+        return .{ .key = self.key, .index = index };
+    }
+
+    fn in(self: KeyPath, field: []const u8) KeyPath {
+        return .{ .key = self.key, .index = self.index, .field = field };
+    }
+
+    pub fn format(self: KeyPath, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("\"{s}", .{self.key});
+        if (self.index) |index| try writer.print("[{d}]", .{index});
+        if (self.field) |field| try writer.print(".{s}", .{field});
+        try writer.writeByte('"');
+    }
+};
+
+/// `"alloc", "free" or "close"` for the values of an enum that the config file names.
+fn quotedTags(comptime E: type) []const u8 {
+    comptime {
+        const names = std.meta.fieldNames(E);
+        var text: []const u8 = "";
+        for (names, 0..) |name, i| {
+            if (i > 0) text = text ++ (if (i + 1 == names.len) " or " else ", ");
+            text = text ++ "\"" ++ name ++ "\"";
+        }
+        return text;
+    }
+}
+
+/// Turns the JSON value of a config file into a `Config`. Every failure leaves the reason in
+/// `diagnostic`.
+const Parser = struct {
+    allocator: std.mem.Allocator,
+    diagnostic: *Diagnostic,
+
+    fn fail(self: *Parser, comptime fmt: []const u8, args: anytype) ConfigError {
+        self.diagnostic.message = std.fmt.allocPrint(self.allocator, fmt, args) catch return ConfigError.OutOfMemory;
         return ConfigError.InvalidConfigFormat;
     }
 
-    const obj = root.object;
+    fn config(self: *Parser, root: std.json.Value) ConfigError!Config {
+        if (root != .object) return self.fail("the top level must be an object", .{});
+        const obj = root.object;
+        try self.rejectUnknownKeys(obj, &top_level_keys, null);
 
-    const enabled_rules = obj.get("enabled_rules");
-    const disabled_rules = obj.get("disabled_rules");
-    const max_worklist_steps_value = obj.get("max_worklist_steps");
-    const max_states_per_point_value = obj.get("max_states_per_point");
-    const use_widening_value = obj.get("use_widening");
-    const escape_max_depth_value = obj.get("escape_max_depth");
+        const enabled_rules = obj.get("enabled_rules");
+        const disabled_rules = obj.get("disabled_rules");
+        if (enabled_rules != null and disabled_rules != null) {
+            self.diagnostic.message = try self.allocator.dupe(u8, "\"enabled_rules\" and \"disabled_rules\" are mutually exclusive");
+            return ConfigError.MutuallyExclusiveFields;
+        }
 
-    if (enabled_rules != null and disabled_rules != null) {
-        return ConfigError.MutuallyExclusiveFields;
+        var result: Config = .{ .rule_filter = .none };
+        errdefer result.deinit(self.allocator);
+
+        if (obj.get("max_worklist_steps")) |value| {
+            result.max_worklist_steps = try self.positiveInteger(usize, value, .{ .key = "max_worklist_steps" });
+        }
+        if (obj.get("max_states_per_point")) |value| {
+            result.max_states_per_point = try self.positiveInteger(u32, value, .{ .key = "max_states_per_point" });
+        }
+        if (obj.get("escape_max_depth")) |value| {
+            result.escape_max_depth = try self.positiveInteger(u32, value, .{ .key = "escape_max_depth" });
+        }
+        if (obj.get("use_widening")) |value| {
+            if (value != .bool) return self.fail("\"use_widening\" must be true or false", .{});
+            result.use_widening = value.bool;
+        }
+        if (obj.get("resource_models")) |value| {
+            result.resource_models = try self.resourceModels(value, .{ .key = "resource_models" });
+        }
+        if (obj.get("escape_models")) |value| {
+            result.escape_models = try self.escapeModels(value, .{ .key = "escape_models" });
+        }
+        if (obj.get("exclude")) |value| {
+            result.exclude = try self.stringArray(value, .{ .key = "exclude" });
+        }
+        if (enabled_rules) |value| {
+            result.rule_filter = .{ .allowlist = try self.stringArray(value, .{ .key = "enabled_rules" }) };
+        } else if (disabled_rules) |value| {
+            result.rule_filter = .{ .blocklist = try self.stringArray(value, .{ .key = "disabled_rules" }) };
+        }
+        return result;
     }
 
-    var max_worklist_steps: ?usize = null;
-    if (max_worklist_steps_value) |value| {
-        if (value != .integer) {
+    /// A key that zwanzig does not know is an error: a mistyped key would otherwise change
+    /// what a run analyzes without a message.
+    fn rejectUnknownKeys(self: *Parser, obj: std.json.ObjectMap, known: []const []const u8, parent: ?KeyPath) ConfigError!void {
+        var entries = obj.iterator();
+        while (entries.next()) |entry| {
+            const key = entry.key_ptr.*;
+            const is_known = for (known) |known_key| {
+                if (std.mem.eql(u8, known_key, key)) break true;
+            } else false;
+            if (is_known) continue;
+
+            var message: std.Io.Writer.Allocating = .init(self.allocator);
+            defer message.deinit();
+            self.writeUnknownKey(&message.writer, key, known, parent) catch return ConfigError.OutOfMemory;
+            self.diagnostic.message = try message.toOwnedSlice();
             return ConfigError.InvalidConfigFormat;
         }
-        if (value.integer <= 0) {
-            return ConfigError.InvalidConfigFormat;
-        }
-        max_worklist_steps = std.math.cast(usize, value.integer) orelse return ConfigError.InvalidConfigFormat;
     }
 
-    var max_states_per_point: ?u32 = null;
-    if (max_states_per_point_value) |value| {
-        if (value != .integer) {
-            return ConfigError.InvalidConfigFormat;
+    fn writeUnknownKey(_: *Parser, writer: *std.Io.Writer, key: []const u8, known: []const []const u8, parent: ?KeyPath) std.Io.Writer.Error!void {
+        try writer.print("unknown key \"{s}\"", .{key});
+        if (parent) |path| try writer.print(" in {f}", .{path});
+        if (name_suggestion.closest(known, key)) |suggestion| {
+            try writer.print("; did you mean \"{s}\"?", .{suggestion});
+            return;
         }
-        if (value.integer <= 0) {
-            return ConfigError.InvalidConfigFormat;
-        }
-        max_states_per_point = std.math.cast(u32, value.integer) orelse return ConfigError.InvalidConfigFormat;
-    }
-
-    var use_widening: ?bool = null;
-    if (use_widening_value) |value| {
-        if (value != .bool) {
-            return ConfigError.InvalidConfigFormat;
-        }
-        use_widening = value.bool;
-    }
-
-    var escape_max_depth: ?u32 = null;
-    if (escape_max_depth_value) |value| {
-        if (value != .integer) {
-            return ConfigError.InvalidConfigFormat;
-        }
-        if (value.integer <= 0) {
-            return ConfigError.InvalidConfigFormat;
-        }
-        escape_max_depth = std.math.cast(u32, value.integer) orelse return ConfigError.InvalidConfigFormat;
-    }
-
-    // Parse resource_models first so all return paths can include it
-    const resource_models_value = obj.get("resource_models");
-    var resource_models: []ResourceModel = &.{};
-    if (resource_models_value) |rm_value| {
-        resource_models = try parseResourceModels(allocator, rm_value);
-    }
-    errdefer {
-        for (resource_models) |model| {
-            if (model.method_name) |name| allocator.free(name);
-            if (model.receiver_type) |ty| allocator.free(ty);
-            if (model.return_type) |ty| allocator.free(ty);
-            if (model.fqn) |name| allocator.free(name);
-        }
-        if (resource_models.len > 0) {
-            allocator.free(resource_models);
+        try writer.writeAll("; the known keys are ");
+        for (known, 0..) |known_key, i| {
+            if (i > 0) try writer.writeAll(", ");
+            try writer.print("\"{s}\"", .{known_key});
         }
     }
 
-    const escape_models_value = obj.get("escape_models");
-    var escape_models: []EscapeModel = &.{};
-    if (escape_models_value) |em_value| {
-        escape_models = try parseEscapeModels(allocator, em_value);
+    fn positiveInteger(self: *Parser, comptime T: type, value: std.json.Value, path: KeyPath) ConfigError!T {
+        if (value != .integer or value.integer <= 0) return self.fail("{f} must be a positive integer", .{path});
+        return std.math.cast(T, value.integer) orelse
+            self.fail("{f} must be at most {d}", .{ path, std.math.maxInt(T) });
     }
-    errdefer {
-        for (escape_models) |model| {
-            if (model.fqn) |name| allocator.free(name);
-            if (model.method_name) |name| allocator.free(name);
-            if (model.receiver_type) |ty| allocator.free(ty);
-            if (model.param_indices.len > 0) {
-                allocator.free(model.param_indices);
-            }
+
+    fn string(self: *Parser, value: std.json.Value, path: KeyPath) ConfigError![]const u8 {
+        if (value != .string) return self.fail("{f} must be a string", .{path});
+        return self.allocator.dupe(u8, value.string);
+    }
+
+    fn optionalString(self: *Parser, obj: std.json.ObjectMap, parent: KeyPath, field: []const u8) ConfigError!?[]const u8 {
+        const value = obj.get(field) orelse return null;
+        return try self.string(value, parent.in(field));
+    }
+
+    fn stringArray(self: *Parser, value: std.json.Value, path: KeyPath) ConfigError![]const []const u8 {
+        if (value != .array) return self.fail("{f} must be an array of strings", .{path});
+        const items = value.array.items;
+
+        const strings = try self.allocator.alloc([]const u8, items.len);
+        var filled: usize = 0;
+        errdefer {
+            for (strings[0..filled]) |item| self.allocator.free(item);
+            self.allocator.free(strings);
         }
-        if (escape_models.len > 0) {
-            allocator.free(escape_models);
+        for (items, 0..) |item, i| {
+            strings[filled] = try self.string(item, path.at(i));
+            filled += 1;
         }
+        return strings;
     }
 
-    const exclude: []const []const u8 = if (obj.get("exclude")) |value|
-        try parseStringArray(allocator, value)
-    else
-        &.{};
-    errdefer freeStrings(allocator, exclude);
-
-    const rule_filter: RuleFilter = if (enabled_rules) |value|
-        .{ .allowlist = try parseStringArray(allocator, value) }
-    else if (disabled_rules) |value|
-        .{ .blocklist = try parseStringArray(allocator, value) }
-    else
-        .none;
-
-    return Config{
-        .rule_filter = rule_filter,
-        .max_worklist_steps = max_worklist_steps,
-        .max_states_per_point = max_states_per_point,
-        .use_widening = use_widening,
-        .escape_max_depth = escape_max_depth,
-        .resource_models = resource_models,
-        .escape_models = escape_models,
-        .exclude = exclude,
-    };
-}
-
-fn parseStringArray(allocator: std.mem.Allocator, value: std.json.Value) ConfigError![]const []const u8 {
-    if (value != .array) return ConfigError.InvalidConfigFormat;
-    const items = value.array.items;
-
-    const strings = try allocator.alloc([]const u8, items.len);
-    var filled: usize = 0;
-    errdefer {
-        for (strings[0..filled]) |string| allocator.free(string);
-        allocator.free(strings);
+    fn enumTag(self: *Parser, comptime E: type, obj: std.json.ObjectMap, parent: KeyPath, field: []const u8) ConfigError!E {
+        const expected = comptime quotedTags(E);
+        const value = obj.get(field) orelse
+            return self.fail("{f} is required; it must be " ++ expected, .{parent.in(field)});
+        if (value == .string) {
+            if (std.meta.stringToEnum(E, value.string)) |tag| return tag;
+        }
+        return self.fail("{f} must be " ++ expected, .{parent.in(field)});
     }
-    for (items) |item| {
-        if (item != .string) return ConfigError.InvalidConfigFormat;
-        strings[filled] = try allocator.dupe(u8, item.string);
-        filled += 1;
+
+    fn resourceModels(self: *Parser, value: std.json.Value, path: KeyPath) ConfigError![]const ResourceModel {
+        if (value != .array) return self.fail("{f} must be an array of objects", .{path});
+        const items = value.array.items;
+
+        const models = try self.allocator.alloc(ResourceModel, items.len);
+        var filled: usize = 0;
+        errdefer freeResourceModels(self.allocator, models[0..filled], models);
+        for (items, 0..) |item, i| {
+            models[filled] = try self.resourceModel(item, path.at(i));
+            filled += 1;
+        }
+        return models;
     }
-    return strings;
-}
+
+    fn resourceModel(self: *Parser, value: std.json.Value, path: KeyPath) ConfigError!ResourceModel {
+        if (value != .object) return self.fail("{f} must be an object", .{path});
+        const obj = value.object;
+        try self.rejectUnknownKeys(obj, &resource_model_keys, path);
+
+        var model: ResourceModel = .{ .kind = try self.enumTag(ResourceModelKind, obj, path, "kind") };
+        errdefer model.deinit(self.allocator);
+        model.method_name = try self.optionalString(obj, path, "method_name");
+        model.receiver_type = try self.optionalString(obj, path, "receiver_type");
+        model.return_type = try self.optionalString(obj, path, "return_type");
+        model.fqn = try self.optionalString(obj, path, "fqn");
+        return model;
+    }
+
+    fn escapeModels(self: *Parser, value: std.json.Value, path: KeyPath) ConfigError![]const EscapeModel {
+        if (value != .array) return self.fail("{f} must be an array of objects", .{path});
+        const items = value.array.items;
+
+        const models = try self.allocator.alloc(EscapeModel, items.len);
+        var filled: usize = 0;
+        errdefer freeEscapeModels(self.allocator, models[0..filled], models);
+        for (items, 0..) |item, i| {
+            models[filled] = try self.escapeModel(item, path.at(i));
+            filled += 1;
+        }
+        return models;
+    }
+
+    fn escapeModel(self: *Parser, value: std.json.Value, path: KeyPath) ConfigError!EscapeModel {
+        if (value != .object) return self.fail("{f} must be an object", .{path});
+        const obj = value.object;
+        try self.rejectUnknownKeys(obj, &escape_model_keys, path);
+
+        var model: EscapeModel = .{ .captures_into = try self.enumTag(EscapeCapture, obj, path, "captures_into") };
+        errdefer model.deinit(self.allocator);
+        model.param_indices = try self.paramIndices(obj, path.in("param_indices"));
+        model.fqn = try self.optionalString(obj, path, "fqn");
+        model.method_name = try self.optionalString(obj, path, "method_name");
+        model.receiver_type = try self.optionalString(obj, path, "receiver_type");
+
+        if (model.fqn == null and model.method_name == null and model.receiver_type == null) {
+            return self.fail("{f} needs \"fqn\", \"method_name\" or \"receiver_type\" to say which calls it matches", .{path});
+        }
+        return model;
+    }
+
+    fn paramIndices(self: *Parser, obj: std.json.ObjectMap, path: KeyPath) ConfigError![]const u32 {
+        const expected = "{f} must be a non-empty array of non-negative integers";
+        const value = obj.get("param_indices") orelse return self.fail("{f} is required", .{path});
+        if (value != .array or value.array.items.len == 0) return self.fail(expected, .{path});
+        const items = value.array.items;
+
+        const indices = try self.allocator.alloc(u32, items.len);
+        errdefer self.allocator.free(indices);
+        for (items, indices) |item, *index| {
+            if (item != .integer) return self.fail(expected, .{path});
+            index.* = std.math.cast(u32, item.integer) orelse return self.fail(expected, .{path});
+        }
+        return indices;
+    }
+};
 
 pub fn freeStrings(allocator: std.mem.Allocator, strings: []const []const u8) void {
     for (strings) |string| allocator.free(string);
     allocator.free(strings);
 }
 
-fn parseEscapeModels(allocator: std.mem.Allocator, value: std.json.Value) ConfigError![]EscapeModel {
-    if (value != .array) {
-        return ConfigError.InvalidConfigFormat;
-    }
-    const array = value.array;
-
-    if (array.items.len == 0) {
-        return &.{};
-    }
-
-    var models = try allocator.alloc(EscapeModel, array.items.len);
-    var valid_count: usize = 0;
-
-    errdefer {
-        for (models[0..valid_count]) |model| {
-            if (model.fqn) |name| allocator.free(name);
-            if (model.method_name) |name| allocator.free(name);
-            if (model.receiver_type) |ty| allocator.free(ty);
-            if (model.param_indices.len > 0) {
-                allocator.free(model.param_indices);
-            }
-        }
-        allocator.free(models);
-    }
-
-    for (array.items) |item| {
-        if (item != .object) {
-            return ConfigError.InvalidConfigFormat;
-        }
-
-        const model_obj = item.object;
-
-        const captures_value = model_obj.get("captures_into") orelse return ConfigError.InvalidConfigFormat;
-        if (captures_value != .string) return ConfigError.InvalidConfigFormat;
-        const captures_str = captures_value.string;
-        const captures_into: EscapeCapture = if (std.mem.eql(u8, captures_str, "return"))
-            .@"return"
-        else if (std.mem.eql(u8, captures_str, "receiver"))
-            .receiver
-        else if (std.mem.eql(u8, captures_str, "global"))
-            .global
-        else if (std.mem.eql(u8, captures_str, "thread"))
-            .thread
-        else
-            return ConfigError.InvalidConfigFormat;
-
-        const param_value = model_obj.get("param_indices") orelse return ConfigError.InvalidConfigFormat;
-        if (param_value != .array) return ConfigError.InvalidConfigFormat;
-        const param_array = param_value.array;
-        if (param_array.items.len == 0) return ConfigError.InvalidConfigFormat;
-
-        var indices = try allocator.alloc(u32, param_array.items.len);
-        errdefer allocator.free(indices);
-        for (param_array.items, 0..) |param_item, i| {
-            if (param_item != .integer) {
-                allocator.free(indices);
-                return ConfigError.InvalidConfigFormat;
-            }
-            if (param_item.integer < 0) {
-                allocator.free(indices);
-                return ConfigError.InvalidConfigFormat;
-            }
-            indices[i] = std.math.cast(u32, param_item.integer) orelse {
-                allocator.free(indices);
-                return ConfigError.InvalidConfigFormat;
-            };
-        }
-
-        var model = EscapeModel{
-            .param_indices = indices,
-            .captures_into = captures_into,
-        };
-
-        if (model_obj.get("fqn")) |v| {
-            if (v != .string) {
-                allocator.free(indices);
-                return ConfigError.InvalidConfigFormat;
-            }
-            model.fqn = try allocator.dupe(u8, v.string);
-        }
-
-        if (model_obj.get("method_name")) |v| {
-            if (v != .string) {
-                if (model.fqn) |name| allocator.free(name);
-                allocator.free(indices);
-                return ConfigError.InvalidConfigFormat;
-            }
-            model.method_name = try allocator.dupe(u8, v.string);
-        }
-
-        if (model_obj.get("receiver_type")) |v| {
-            if (v != .string) {
-                if (model.fqn) |name| allocator.free(name);
-                if (model.method_name) |name| allocator.free(name);
-                allocator.free(indices);
-                return ConfigError.InvalidConfigFormat;
-            }
-            model.receiver_type = try allocator.dupe(u8, v.string);
-        }
-
-        const has_match = model.fqn != null or model.method_name != null or model.receiver_type != null;
-        if (!has_match) {
-            if (model.fqn) |name| allocator.free(name);
-            if (model.method_name) |name| allocator.free(name);
-            if (model.receiver_type) |ty| allocator.free(ty);
-            allocator.free(indices);
-            return ConfigError.InvalidConfigFormat;
-        }
-
-        models[valid_count] = model;
-        valid_count += 1;
-    }
-
-    return models;
+/// Frees `models` and the strings of its entries. `storage` is the allocation that holds
+/// them; it is longer than `models` only while a list is being filled.
+pub fn freeResourceModels(allocator: std.mem.Allocator, models: []const ResourceModel, storage: []const ResourceModel) void {
+    for (models) |model| model.deinit(allocator);
+    allocator.free(storage);
 }
 
-fn parseResourceModels(allocator: std.mem.Allocator, value: std.json.Value) ConfigError![]ResourceModel {
-    if (value != .array) {
-        return ConfigError.InvalidConfigFormat;
-    }
-    const array = value.array;
+pub fn freeEscapeModels(allocator: std.mem.Allocator, models: []const EscapeModel, storage: []const EscapeModel) void {
+    for (models) |model| model.deinit(allocator);
+    allocator.free(storage);
+}
 
-    if (array.items.len == 0) {
-        return &.{};
-    }
-
-    var models = try allocator.alloc(ResourceModel, array.items.len);
-    var valid_count: usize = 0;
-
-    errdefer {
-        // Free any successfully parsed models on error
-        for (models[0..valid_count]) |model| {
-            if (model.method_name) |name| allocator.free(name);
-            if (model.receiver_type) |ty| allocator.free(ty);
-            if (model.return_type) |ty| allocator.free(ty);
-            if (model.fqn) |name| allocator.free(name);
-        }
-        allocator.free(models);
-    }
-
-    for (array.items) |item| {
-        if (item != .object) {
-            return ConfigError.InvalidConfigFormat;
-        }
-
-        const model_obj = item.object;
-        const kind_value = model_obj.get("kind") orelse return ConfigError.InvalidConfigFormat;
-        if (kind_value != .string) return ConfigError.InvalidConfigFormat;
-
-        const kind_str = kind_value.string;
-        const kind: ResourceModelKind = if (std.mem.eql(u8, kind_str, "alloc"))
-            .alloc
-        else if (std.mem.eql(u8, kind_str, "free"))
-            .free
-        else if (std.mem.eql(u8, kind_str, "free_owned"))
-            .free_owned
-        else if (std.mem.eql(u8, kind_str, "open"))
-            .open
-        else if (std.mem.eql(u8, kind_str, "close"))
-            .close
-        else
-            return ConfigError.InvalidConfigFormat;
-
-        var model = ResourceModel{ .kind = kind };
-
-        if (model_obj.get("method_name")) |v| {
-            if (v != .string) return ConfigError.InvalidConfigFormat;
-            model.method_name = try allocator.dupe(u8, v.string);
-        }
-
-        if (model_obj.get("receiver_type")) |v| {
-            if (v != .string) {
-                if (model.method_name) |name| allocator.free(name);
-                return ConfigError.InvalidConfigFormat;
-            }
-            model.receiver_type = try allocator.dupe(u8, v.string);
-        }
-
-        if (model_obj.get("return_type")) |v| {
-            if (v != .string) {
-                if (model.method_name) |name| allocator.free(name);
-                if (model.receiver_type) |ty| allocator.free(ty);
-                return ConfigError.InvalidConfigFormat;
-            }
-            model.return_type = try allocator.dupe(u8, v.string);
-        }
-
-        if (model_obj.get("fqn")) |v| {
-            if (v != .string) {
-                if (model.method_name) |name| allocator.free(name);
-                if (model.receiver_type) |ty| allocator.free(ty);
-                if (model.return_type) |ty| allocator.free(ty);
-                return ConfigError.InvalidConfigFormat;
-            }
-            model.fqn = try allocator.dupe(u8, v.string);
-        }
-
-        models[valid_count] = model;
-        valid_count += 1;
-    }
-
-    return models;
+fn parseForTest(content: []const u8) ConfigError!Config {
+    var diagnostic: Diagnostic = .{};
+    defer diagnostic.deinit(std.testing.allocator);
+    return parseConfig(std.testing.allocator, content, &diagnostic);
 }
 
 test "parseConfig: empty config" {
     const allocator = std.testing.allocator;
     const content = "{}";
-    var config = try parseConfig(allocator, content);
+    var config = try parseForTest(content);
     defer config.deinit(allocator);
 
     try std.testing.expectEqual(RuleFilter.none, config.rule_filter);
@@ -591,7 +550,7 @@ test "parseConfig: enabled_rules" {
         \\  "enabled_rules": ["empty-catch", "dupe-import"]
         \\}
     ;
-    var config = try parseConfig(allocator, content);
+    var config = try parseForTest(content);
     defer config.deinit(allocator);
 
     switch (config.rule_filter) {
@@ -611,7 +570,7 @@ test "parseConfig: disabled_rules" {
         \\  "disabled_rules": ["todo", "unused-decl"]
         \\}
     ;
-    var config = try parseConfig(allocator, content);
+    var config = try parseForTest(content);
     defer config.deinit(allocator);
 
     switch (config.rule_filter) {
@@ -625,50 +584,45 @@ test "parseConfig: disabled_rules" {
 }
 
 test "parseConfig: mutual exclusion" {
-    const allocator = std.testing.allocator;
     const content =
         \\{
         \\  "enabled_rules": ["empty-catch"],
         \\  "disabled_rules": ["todo"]
         \\}
     ;
-    const result = parseConfig(allocator, content);
+    const result = parseForTest(content);
     try std.testing.expectError(ConfigError.MutuallyExclusiveFields, result);
 }
 
 test "parseConfig: invalid JSON" {
-    const allocator = std.testing.allocator;
     const content = "{invalid json}";
-    const result = parseConfig(allocator, content);
+    const result = parseForTest(content);
     try std.testing.expectError(ConfigError.InvalidJson, result);
 }
 
 test "parseConfig: not an object" {
-    const allocator = std.testing.allocator;
     const content = "[]";
-    const result = parseConfig(allocator, content);
+    const result = parseForTest(content);
     try std.testing.expectError(ConfigError.InvalidConfigFormat, result);
 }
 
 test "parseConfig: enabled_rules not an array" {
-    const allocator = std.testing.allocator;
     const content =
         \\{
         \\  "enabled_rules": "empty-catch"
         \\}
     ;
-    const result = parseConfig(allocator, content);
+    const result = parseForTest(content);
     try std.testing.expectError(ConfigError.InvalidConfigFormat, result);
 }
 
 test "parseConfig: enabled_rules contains non-string" {
-    const allocator = std.testing.allocator;
     const content =
         \\{
         \\  "enabled_rules": ["empty-catch", 42]
         \\}
     ;
-    const result = parseConfig(allocator, content);
+    const result = parseForTest(content);
     try std.testing.expectError(ConfigError.InvalidConfigFormat, result);
 }
 
@@ -680,7 +634,7 @@ test "parseConfig: exclude keeps the patterns as written, next to a rule filter"
         \\  "exclude": [".tmp", "vendor/", "src/generated/**"]
         \\}
     ;
-    var cfg = try parseConfig(allocator, content);
+    var cfg = try parseForTest(content);
     defer cfg.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 3), cfg.exclude.len);
@@ -691,21 +645,22 @@ test "parseConfig: exclude keeps the patterns as written, next to a rule filter"
 }
 
 test "parseConfig: exclude must be an array of strings" {
-    const allocator = std.testing.allocator;
-    try std.testing.expectError(ConfigError.InvalidConfigFormat, parseConfig(allocator,
+    try expectInvalid("\"exclude\" must be an array of strings",
         \\{ "exclude": "vendor" }
-    ));
-    try std.testing.expectError(ConfigError.InvalidConfigFormat, parseConfig(allocator,
+    );
+    try expectInvalid("\"exclude[1]\" must be a string",
         \\{ "exclude": ["vendor", 1] }
-    ));
-    try std.testing.expectError(ConfigError.InvalidConfigFormat, parseConfig(allocator,
+    );
+    try expectInvalid("\"enabled_rules[0]\" must be a string",
         \\{ "exclude": ["vendor"], "enabled_rules": [1] }
-    ));
+    );
 }
 
 test "loadConfig: file not found" {
     const allocator = std.testing.allocator;
-    const result = loadConfig(compat.defaultContext(), allocator, "nonexistent.json");
+    var diagnostic: Diagnostic = .{};
+    defer diagnostic.deinit(allocator);
+    const result = loadConfig(compat.defaultContext(), allocator, "nonexistent.json", &diagnostic);
     try std.testing.expectError(ConfigError.FileNotFound, result);
 }
 
@@ -719,7 +674,7 @@ test "parseConfig: resource_models" {
         \\  ]
         \\}
     ;
-    var config = try parseConfig(allocator, content);
+    var config = try parseForTest(content);
     defer config.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 2), config.resource_models.len);
@@ -746,7 +701,7 @@ test "parseConfig: resource_models with fqn" {
         \\  ]
         \\}
     ;
-    var config = try parseConfig(allocator, content);
+    var config = try parseForTest(content);
     defer config.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 1), config.resource_models.len);
@@ -763,7 +718,7 @@ test "parseConfig: resource_models free_owned" {
         \\  ]
         \\}
     ;
-    var config = try parseConfig(allocator, content);
+    var config = try parseForTest(content);
     defer config.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 1), config.resource_models.len);
@@ -782,7 +737,7 @@ test "parseConfig: escape_models" {
         \\  ]
         \\}
     ;
-    var config = try parseConfig(allocator, content);
+    var config = try parseForTest(content);
     defer config.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 2), config.escape_models.len);
@@ -799,7 +754,6 @@ test "parseConfig: escape_models" {
 }
 
 test "parseConfig: resource_models invalid kind" {
-    const allocator = std.testing.allocator;
     const content =
         \\{
         \\  "resource_models": [
@@ -807,7 +761,7 @@ test "parseConfig: resource_models invalid kind" {
         \\  ]
         \\}
     ;
-    const result = parseConfig(allocator, content);
+    const result = parseForTest(content);
     try std.testing.expectError(ConfigError.InvalidConfigFormat, result);
 }
 
@@ -869,4 +823,165 @@ test "Config.matchResourceModel with return_type" {
     // No match - different return type
     const no_rt_match = cfg.matchResourceModel("customAcquire", null, "OtherType", null);
     try std.testing.expect(no_rt_match == null);
+}
+
+fn expectConfigError(expected_error: ConfigError, expected_message: []const u8, content: []const u8) !void {
+    const allocator = std.testing.allocator;
+    var diagnostic: Diagnostic = .{};
+    defer diagnostic.deinit(allocator);
+    try std.testing.expectError(expected_error, parseConfig(allocator, content, &diagnostic));
+    try std.testing.expectEqualStrings(expected_message, diagnostic.message);
+}
+
+fn expectInvalid(expected_message: []const u8, content: []const u8) !void {
+    try expectConfigError(ConfigError.InvalidConfigFormat, expected_message, content);
+}
+
+test "parseConfig: an unknown top-level key is an error with the closest key" {
+    try expectInvalid("unknown key \"enabled_rule\"; did you mean \"enabled_rules\"?",
+        \\{"enabled_rule": ["dupe-import"], "excludes": 1}
+    );
+    try expectInvalid("unknown key \"excludes\"; did you mean \"exclude\"?",
+        \\{"enabled_rules": ["dupe-import"], "excludes": ["vendor"]}
+    );
+    try expectInvalid("unknown key \"rules\"; the known keys are \"enabled_rules\", \"disabled_rules\", \"exclude\", " ++
+        "\"max_worklist_steps\", \"max_states_per_point\", \"use_widening\", \"escape_max_depth\", " ++
+        "\"resource_models\", \"escape_models\"",
+        \\{"rules": {}}
+    );
+}
+
+test "parseConfig: an unknown key of a model is an error that names the entry" {
+    try expectInvalid("unknown key \"methodName\" in \"resource_models[1]\"; did you mean \"method_name\"?",
+        \\{"resource_models": [
+        \\  {"kind": "open", "method_name": "acquire"},
+        \\  {"kind": "close", "methodName": "release"}
+        \\]}
+    );
+    try expectInvalid("unknown key \"return_type\" in \"escape_models[0]\"; the known keys are \"fqn\", \"method_name\", " ++
+        "\"receiver_type\", \"param_indices\", \"captures_into\"",
+        \\{"escape_models": [
+        \\  {"fqn": "a.b", "param_indices": [0], "captures_into": "return", "return_type": "T"}
+        \\]}
+    );
+}
+
+test "parseConfig: a value of the wrong type names the key and what it must be" {
+    try expectInvalid("the top level must be an object", "[]");
+    try expectInvalid("\"enabled_rules\" must be an array of strings",
+        \\{"enabled_rules": "dupe-import"}
+    );
+    try expectInvalid("\"disabled_rules[1]\" must be a string",
+        \\{"disabled_rules": ["dupe-import", 42]}
+    );
+    try expectInvalid("\"exclude\" must be an array of strings",
+        \\{"exclude": {"vendor": true}}
+    );
+    try expectInvalid("\"max_worklist_steps\" must be a positive integer",
+        \\{"max_worklist_steps": "200000"}
+    );
+    try expectInvalid("\"max_states_per_point\" must be a positive integer",
+        \\{"max_states_per_point": 0}
+    );
+    try expectInvalid("\"escape_max_depth\" must be at most 4294967295",
+        \\{"escape_max_depth": 4294967296}
+    );
+    try expectInvalid("\"use_widening\" must be true or false",
+        \\{"use_widening": "yes"}
+    );
+}
+
+test "parseConfig: errors in resource_models name the entry and the field" {
+    try expectInvalid("\"resource_models\" must be an array of objects",
+        \\{"resource_models": {"kind": "open"}}
+    );
+    try expectInvalid("\"resource_models[0]\" must be an object",
+        \\{"resource_models": ["open"]}
+    );
+    try expectInvalid("\"resource_models[0].kind\" is required; it must be \"alloc\", \"free\", \"free_owned\", \"open\" or \"close\"",
+        \\{"resource_models": [{"method_name": "acquire"}]}
+    );
+    try expectInvalid("\"resource_models[1].kind\" must be \"alloc\", \"free\", \"free_owned\", \"open\" or \"close\"",
+        \\{"resource_models": [{"kind": "open"}, {"kind": "release"}]}
+    );
+    try expectInvalid("\"resource_models[0].receiver_type\" must be a string",
+        \\{"resource_models": [{"kind": "open", "method_name": "acquire", "receiver_type": 1, "fqn": "a.b"}]}
+    );
+}
+
+test "parseConfig: errors in escape_models name the entry and the field" {
+    try expectInvalid("\"escape_models[0].captures_into\" must be \"return\", \"receiver\", \"global\" or \"thread\"",
+        \\{"escape_models": [{"fqn": "a.b", "param_indices": [0], "captures_into": "heap"}]}
+    );
+    try expectInvalid("\"escape_models[0].param_indices\" is required",
+        \\{"escape_models": [{"fqn": "a.b", "captures_into": "return"}]}
+    );
+    try expectInvalid("\"escape_models[0].param_indices\" must be a non-empty array of non-negative integers",
+        \\{"escape_models": [{"fqn": "a.b", "param_indices": [0, -1], "captures_into": "return"}]}
+    );
+    try expectInvalid("\"escape_models[0].param_indices\" must be a non-empty array of non-negative integers",
+        \\{"escape_models": [{"fqn": "a.b", "param_indices": [], "captures_into": "return"}]}
+    );
+    try expectInvalid("\"escape_models[1].method_name\" must be a string",
+        \\{"escape_models": [
+        \\  {"fqn": "a.b", "param_indices": [0], "captures_into": "return"},
+        \\  {"fqn": "a.c", "method_name": 7, "param_indices": [0], "captures_into": "return"}
+        \\]}
+    );
+    try expectInvalid("\"escape_models[0]\" needs \"fqn\", \"method_name\" or \"receiver_type\" to say which calls it matches",
+        \\{"escape_models": [{"param_indices": [0], "captures_into": "return"}]}
+    );
+}
+
+test "parseConfig: a JSON syntax error has the line and the column" {
+    try expectConfigError(ConfigError.InvalidJson, "line 3, column 3: syntax error",
+        \\{
+        \\  "enabled_rules": ["dupe-import"],
+        \\  exclude: []
+        \\}
+    );
+    try expectConfigError(ConfigError.InvalidJson, "line 1, column 34: unexpected end of input",
+        \\{"enabled_rules": ["dupe-import"]
+    );
+}
+
+test "parseConfig: enabled_rules with disabled_rules says that they are mutually exclusive" {
+    try expectConfigError(ConfigError.MutuallyExclusiveFields, "\"enabled_rules\" and \"disabled_rules\" are mutually exclusive",
+        \\{"enabled_rules": ["dupe-import"], "disabled_rules": []}
+    );
+}
+
+test "parseConfig: empty lists are valid" {
+    var cfg = try parseForTest(
+        \\{"disabled_rules": [], "exclude": [], "resource_models": [], "escape_models": []}
+    );
+    defer cfg.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 0), cfg.rule_filter.blocklist.len);
+    try std.testing.expectEqual(@as(usize, 0), cfg.resource_models.len);
+    try std.testing.expectEqual(@as(usize, 0), cfg.escape_models.len);
+}
+
+fn expectErrorMessage(expected: []const u8, path: []const u8, err: ConfigError, message: []const u8) !void {
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    try writeError(&output.writer, path, err, .{ .message = message });
+    try std.testing.expectEqualStrings(expected, output.written());
+}
+
+test "writeError: names the config file" {
+    try expectErrorMessage(
+        "Error: invalid config file .zwanzig.json: \"enabled_rules\" must be an array of strings\n",
+        ".zwanzig.json",
+        ConfigError.InvalidConfigFormat,
+        "\"enabled_rules\" must be an array of strings",
+    );
+    try expectErrorMessage(
+        "Error: invalid JSON in config file ci/zwanzig.json: line 3, column 3: syntax error\n",
+        "ci/zwanzig.json",
+        ConfigError.InvalidJson,
+        "line 3, column 3: syntax error",
+    );
+    try expectErrorMessage("Error: config file not found: custom.json\n", "custom.json", ConfigError.FileNotFound, "");
+    try expectErrorMessage("Error: cannot read config file conf: IsDir\n", "conf", ConfigError.ReadFailed, "IsDir");
 }

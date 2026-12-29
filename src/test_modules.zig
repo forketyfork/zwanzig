@@ -47,6 +47,7 @@ test {
     _ = @import("formatters/console.zig");
     _ = @import("formatters/sarif.zig");
     _ = @import("ir.zig");
+    _ = @import("name_suggestion.zig");
     _ = @import("parse_failure.zig");
     _ = @import("path_exclude.zig");
     _ = @import("sarif_uri.zig");

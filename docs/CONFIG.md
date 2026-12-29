@@ -70,6 +70,28 @@ Widening is on by default. Use `--use-widening` to force it on from the CLI (ove
 
 Sample config: [docs/zwanzig.sample.json](zwanzig.sample.json)
 
+## Errors in the config file
+
+Zwanzig checks the whole config file before it analyzes a file. Each of these is an error: zwanzig prints the path of the config file and what is wrong, and exits with status 1.
+
+- **The file is not JSON.** The message has the line and the column where the parser stopped.
+- **A key that zwanzig does not know**, at the top level or in an entry of `resource_models` or `escape_models`. The message has the nearest known key, or the list of known keys.
+- **A value of the wrong type or out of range.** The message has the key, with the index of the entry for a list, and what the value must be.
+- **A file that `--config` names and that does not exist or cannot be read.** A missing `.zwanzig.json` in the current directory is not an error.
+
+```
+$ zwanzig src/
+Error: invalid config file .zwanzig.json: unknown key "enabled_rule"; did you mean "enabled_rules"?
+
+$ zwanzig --config ci/zwanzig.json src/
+Error: invalid config file ci/zwanzig.json: "resource_models[1].kind" must be "alloc", "free", "free_owned", "open" or "close"
+
+$ zwanzig src/
+Error: invalid JSON in config file .zwanzig.json: line 3, column 3: syntax error
+```
+
+An unknown key is an error and not a warning for the same reason as an unknown rule name: a mistyped key, such as `enabled_rule` or `excludes`, would otherwise change what a run analyzes while the run looks normal. A config file that is shared between zwanzig versions can therefore only have the keys that all of these versions know.
+
 ## Exclude paths
 
 `exclude` keeps files and directories out of a directory scan:
