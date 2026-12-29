@@ -30,6 +30,7 @@ test {
     _ = @import("cli/registry.zig");
     _ = @import("cli/rule_names.zig");
     _ = @import("cli/run.zig");
+    _ = @import("comments.zig");
     _ = @import("compat.zig");
     _ = @import("config.zig");
     _ = @import("diagnostic.zig");
@@ -47,7 +48,6 @@ test {
     _ = @import("formatters/console.zig");
     _ = @import("formatters/sarif.zig");
     _ = @import("ir.zig");
-    _ = @import("line_comments.zig");
     _ = @import("name_suggestion.zig");
     _ = @import("parse_failure.zig");
     _ = @import("path_exclude.zig");

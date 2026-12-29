@@ -45,7 +45,7 @@ const unused3 = 3;  // Reported again
 | `// zwanzig-enable` | Re-enable all rules |
 | `// zwanzig-enable: <rule>, <rule>` | Re-enable specific rules |
 
-A suppression comment is a `//` comment that starts with the directive. Text in a string literal, a doc comment (`///`, `//!`) or the middle of a comment is not a suppression comment.
+A suppression comment is a `//` comment that starts with the directive; a doc comment (`/// zwanzig-disable`) counts too. The same text in a string literal, such as `"// zwanzig-disable"`, or in the middle of a comment has no effect. The directive is a whole word: `// zwanzig-disabled` is an ordinary comment.
 
 ## Rule names
 
