@@ -299,6 +299,11 @@ pub const ProjectTypeResolver = struct {
         const tags = self.currentFile().tree.nodes.items(.tag);
         if (node >= tags.len) return null;
 
+        // Most expressions that the pass asks about are identifiers. One costs a
+        // few memoized lookups, so a memo entry per identifier node would only
+        // add memory.
+        if (tags[node] == .identifier) return self.computeExprType(node);
+
         const key: u32 = @intCast(node);
         if (self.perFile().expr_types.get(key)) |cached| return cached;
         const resolved = try self.computeExprType(node);
@@ -350,6 +355,8 @@ pub const ProjectTypeResolver = struct {
     pub fn resolveTypeNode(self: ProjectTypeResolver, node: usize) Error!?ResolvedType {
         const tags = self.currentFile().tree.nodes.items(.tag);
         if (node >= tags.len) return null;
+
+        if (tags[node] == .identifier) return self.computeTypeNode(node);
 
         const key: u32 = @intCast(node);
         if (self.perFile().type_node_types.get(key)) |cached| return cached;
