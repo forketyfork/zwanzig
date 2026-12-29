@@ -14,6 +14,9 @@ pub const MergedConfig = struct {
     resource_models: []const config.ResourceModel = &.{},
     escape_models: []const config.EscapeModel = &.{},
     escape_max_depth: ?u32 = null,
+    /// The `exclude` patterns of the config file, as written. The patterns of `--exclude`
+    /// stay in `CliArgs`: the two lists have different base directories.
+    config_exclude: []const []const u8 = &.{},
 };
 
 fn defaultRuleFilter(allocator: std.mem.Allocator) !RuleFilter {
@@ -72,6 +75,7 @@ pub fn mergeLoadedConfig(allocator: std.mem.Allocator, cli_args: CliArgs, loaded
         .resource_models = loaded_config.resource_models,
         .escape_models = loaded_config.escape_models,
         .escape_max_depth = loaded_config.escape_max_depth,
+        .config_exclude = loaded_config.exclude,
     };
 }
 
@@ -109,6 +113,8 @@ pub fn freeMergedConfig(allocator: std.mem.Allocator, cli_args: CliArgs, merged:
         },
         .none => {},
     }
+
+    config.freeStrings(allocator, merged.config_exclude);
 
     for (merged.resource_models) |model| {
         if (model.method_name) |name| allocator.free(name);
@@ -230,4 +236,49 @@ test "mergeConfig: uses config when no CLI filter" {
         },
         else => return error.UnexpectedFilterType,
     }
+}
+
+test "mergeConfig: the exclude patterns of the config stay when the CLI replaces the rule filter" {
+    const allocator = std.testing.allocator;
+    const io_context = compat.defaultContext();
+
+    var tmp_dir = compat.TestDir.init();
+    defer tmp_dir.cleanup();
+
+    var config_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const config_path = try std.fmt.bufPrint(&config_path_buf, "{s}/.zwanzig.json", .{tmp_dir.path()});
+    try tmp_dir.writeFile(".zwanzig.json",
+        \\{
+        \\  "enabled_rules": ["todo"],
+        \\  "exclude": [".tmp", "vendor/**"]
+        \\}
+    );
+
+    const cli_blocklist = [_][]const u8{"dupe-import"};
+    const cli_exclude = [_][]const u8{"third_party"};
+    const cli_args = CliArgs{
+        .paths = &.{},
+        .exclude = &cli_exclude,
+        .rule_filter = .{ .blocklist = &cli_blocklist },
+        .build_metadata = null,
+        .config_path = config_path,
+        .output_format = .text,
+        .use_cache = false,
+        .max_worklist_steps = null,
+        .max_states_per_point = null,
+        .use_widening = null,
+        .dump_cfg_dir = null,
+        .dump_exploded_graph_dir = null,
+        .dump_annotated_cfg_dir = null,
+        .dump_path_trace_dir = null,
+        .thread_count = 1,
+    };
+
+    const result = try mergeConfig(io_context, allocator, cli_args);
+    defer freeMergedConfig(allocator, cli_args, result);
+
+    try std.testing.expectEqual(@as(usize, 1), result.rule_filter.blocklist.len);
+    try std.testing.expectEqual(@as(usize, 2), result.config_exclude.len);
+    try std.testing.expectEqualStrings(".tmp", result.config_exclude[0]);
+    try std.testing.expectEqualStrings("vendor/**", result.config_exclude[1]);
 }

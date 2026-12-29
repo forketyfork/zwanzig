@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The `--exclude <pattern>` flag (repeatable) and the `exclude` key of the config file keep files and directories out of a directory scan, for example `zwanzig --exclude .tmp --exclude vendor .`. A name matches at any depth; a pattern with `/` is a path relative to the current directory (flag) or to the directory of the config file (key); `*`, `?` and `**` are supported. A path that you name is analyzed even when a pattern matches it. See "Exclude paths" in `docs/USAGE.md`. (#240)
+
 ### Changed
 
 - A rule name that zwanzig does not know is now an error in `--do`, `--skip` and in `enabled_rules` and `disabled_rules` of the config file. Zwanzig prints the name, the nearest known name and the list of known names, and exits with status 1. Before, such a name was accepted: `--do todo-comment` ran no rule and reported `No issues found.` A config file that names a rule that does not exist, for example `empty-catch` instead of `empty-catch-engine`, now fails until you correct or remove the name. (#239)
