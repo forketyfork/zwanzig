@@ -116,7 +116,7 @@ Design decisions:
 
 A new binding construct is taught to `Bindings` and to nothing else.
 
-`TypeContext`, `shadowed-variable` and `unused-parameter` resolve names through `Bindings`. Two binders of their own remain: `VarResolver` (`src/engine/var_resolver.zig`), which the analysis engine and `stack-escape-engine` build per function to get a `VarId`, and the usage scan of `unused-decl`. `VarResolver` does not follow the value of a `break`, a range bound, a type expression or a nested container, so code that needs those asks `Bindings`.
+`TypeContext`, `shadowed-variable`, `unused-parameter` and the analysis engine resolve names through `Bindings`; the engine's `VarId` of a variable is the name token of its declaration. Two binders of their own remain: `VarResolver` (`src/engine/var_resolver.zig`), which `stack-escape-engine` builds per function, and the usage scan of `unused-decl`. `VarResolver` does not follow the value of a `break`, a range bound, a type expression or a nested container, so code that needs those asks `Bindings`.
 
 #### Analyzer
 

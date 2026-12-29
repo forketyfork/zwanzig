@@ -26,12 +26,10 @@ pub fn mixin(comptime _Engine: type) type {
             const token = main_tokens[identifier_node];
             if (token >= token_tags.len or token_tags[token] != .identifier) return null;
 
-            if (current_cfg.fn_ast_node) |fn_node| {
-                if (getOrBuildVarResolver(self, fn_node)) |resolver| {
-                    if (resolver.resolve(identifier_node)) |var_id| {
-                        return var_id;
-                    }
-                }
+            _ = current_cfg;
+            const bindings = src.bindings() catch return null;
+            if (bindings.resolve(identifier_node)) |id| {
+                return ids.varId(bindings.decl(id).name_token);
             }
 
             return ids.varId(token);
@@ -44,18 +42,20 @@ pub fn mixin(comptime _Engine: type) type {
 
             if (identifier_node >= tags.len or tags[identifier_node] != .identifier) return null;
 
-            if (current_cfg.fn_ast_node) |fn_node| {
-                if (getOrBuildVarResolver(self, fn_node)) |resolver| {
-                    return resolver.resolveDeclInfo(identifier_node);
-                }
-            }
-
-            return null;
+            _ = current_cfg;
+            const bindings = src.bindings() catch return null;
+            const id = bindings.resolve(identifier_node) orelse return null;
+            const decl = bindings.decl(id);
+            return switch (decl.kind) {
+                .container_var, .local_var => .{ .decl_node = decl.node, .is_top_level = bindings.isRootVar(id) },
+                .container_fn, .param, .capture => null,
+            };
         }
 
         /// Resolve a variable ID from an expression node.
         /// This handles identifiers, grouped expressions, unwrap operations, etc.
-        /// Uses the VarResolver when available to correctly handle variable shadowing.
+        /// An identifier resolves through the bindings of the file, so a shadowed name gets the
+        /// `VarId` of the declaration it refers to.
         pub fn resolveVarIdFromExpr(self: *_Engine, expr_node: u32, current_cfg: *const Cfg) ?ids.VarId {
             const src = self.source orelse return null;
             const tree = src.ast() catch return null;
@@ -153,25 +153,6 @@ pub fn mixin(comptime _Engine: type) type {
             hash *%= fnv_prime;
 
             return ids.varId(hash);
-        }
-
-        pub fn getOrBuildVarResolver(self: *_Engine, fn_node: ids.AstNodeId) ?*VarResolver {
-            if (self.var_resolvers.get(fn_node)) |resolver| return resolver;
-            const src = self.source orelse return null;
-            const tree = src.ast() catch return null;
-
-            const resolver_ptr = self.allocator.create(VarResolver) catch return null;
-            resolver_ptr.* = VarResolver.init(self.allocator, tree, fn_node) catch {
-                self.allocator.destroy(resolver_ptr);
-                return null;
-            };
-
-            self.var_resolvers.put(fn_node, resolver_ptr) catch {
-                resolver_ptr.deinit();
-                self.allocator.destroy(resolver_ptr);
-                return null;
-            };
-            return resolver_ptr;
         }
 
         pub fn resolveVarDeclInitNode(self: *_Engine, var_decl_node: u32) ?u32 {
