@@ -7,27 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
-
-- An escape model with `captures_into: receiver` now reports only when the receiver outlives the function (it is reached through a parameter or a container-level variable) and the capture is not undone before the exit. A capture into a local receiver is no longer reported. Its `receiver_type` now also matches a receiver held through a pointer, a field, and an instance of a generic type, by the declared type as the source spells it (`sink: *Sink` is a `Sink`, `list: *std.ArrayList(T)` is a `std.ArrayList`). (#202)
-
-### Fixed
-
-- `stack-escape-engine` now reports a stack-backed value that the function stores where it outlives the call: through a pointer parameter (`out.* = &n;`, `self.p = &x;`), in a container-level `var`, or in a standard container that outlives the function (`list.append(gpa, &x)`, `map.put(key, &x)`). A store that is undone before the function returns, such as `self.top = &frame; defer self.top = null;`, is not reported, and neither is a store into a `threadlocal var`. (#202)
-- `stack-escape-engine` no longer reports a value copied out of a view of a local: `return view.len;` or `return view[0];` after `const view = buf[0..n];`, an element that is a struct of scalars declared in the file, or a field read through a pointer to a local, such as `return head.status;` after `const head = &response.head;`. (#202, #247)
 ### Added
 
 - The `--exclude <pattern>` flag (repeatable) and the `exclude` key of the config file keep files and directories out of a directory scan, for example `zwanzig --exclude .tmp --exclude vendor .`. A name matches at any depth; a pattern with `/` is a path relative to the current directory (flag) or to the directory of the config file (key); `*`, `?` and `**` are supported. A path that you name is analyzed even when a pattern matches it. See "Exclude paths" in `docs/USAGE.md`. (#240)
 
 ### Changed
 
+- An escape model with `captures_into: receiver` now reports only when the receiver outlives the function (it is reached through a parameter or a container-level variable) and the capture is not undone before the exit. A capture into a local receiver is no longer reported. Its `receiver_type` now also matches a receiver held through a pointer, a field, and an instance of a generic type, by the declared type as the source spells it (`sink: *Sink` is a `Sink`, `list: *std.ArrayList(T)` is a `std.ArrayList`). (#202)
 - A rule name that zwanzig does not know is now an error in `--do`, `--skip` and in `enabled_rules` and `disabled_rules` of the config file. Zwanzig prints the name, the nearest known name and the list of known names, and exits with status 1. Before, such a name was accepted: `--do todo-comment` ran no rule and reported `No issues found.` A config file that names a rule that does not exist, for example `empty-catch` instead of `empty-catch-engine`, now fails until you correct or remove the name. (#239)
-
 - A command line flag that zwanzig does not know is now a usage error. Zwanzig prints the flag and the nearest known flag, exits with status 1 and analyzes no file. Before, such a flag had no effect: `zwanzig --exclud vendor .` analyzed `vendor`, and `--do=todo` ran every rule. Every argument that starts with `-` is now a flag, so a command line with a mistyped flag, a `--flag=value` form or a path such as `-generated.zig` now fails; write such a path after the new `--` argument, which makes every following argument a path. (#253)
 - A key that zwanzig does not know is now an error in the config file, at the top level and in the entries of `resource_models` and `escape_models`. Zwanzig prints the key and the nearest known key and exits with status 1. Before, such a key had no effect: a config file with `enabled_rule` or `excludes` ran every rule on every file. A config file with a mistyped or unsupported key now fails until you correct or remove the key. (#253)
 
 ### Fixed
 
+- `stack-escape-engine` now reports a stack-backed value that the function stores where it outlives the call: through a pointer parameter (`out.* = &n;`, `self.p = &x;`), in a container-level `var`, or in a standard container that outlives the function (`list.append(gpa, &x)`, `map.put(key, &x)`). A store that is undone before the function returns, such as `self.top = &frame; defer self.top = null;`, is not reported, and neither is a store into a `threadlocal var`. (#202)
+- `stack-escape-engine` no longer reports a value copied out of a view of a local: `return view.len;` or `return view[0];` after `const view = buf[0..n];`, an element that is a struct of scalars declared in the file, or a field read through a pointer to a local, such as `return head.status;` after `const head = &response.head;`. (#202, #247)
 - An error in the config file now names the file, the key and what the value must be, for example `invalid config file .zwanzig.json: "enabled_rules" must be an array of strings` or `"resource_models[1].kind" must be "alloc", "free", "free_owned", "open" or "close"`. A JSON syntax error has the line and the column. Before, the message was `Invalid config file format` or `Invalid JSON in config file`. A config file that cannot be read, such as a directory, is no longer reported as invalid JSON. (#253)
 - An error about the value of a flag now names the flag and the value, for example `invalid value 'none' for --threads: expected a positive integer`. (#253)
 - The log line `analyzing with N rule(s)` now gives the number of rules and checkers that run, not the number that exist. (#239)
