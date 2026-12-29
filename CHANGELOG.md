@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The analysis engine now recognizes a variable in the value of a labeled `break`, in a range bound, in a type expression and in a nested container. `optional-unwrap` no longer reports `break :blk value.?;` after `if (value == null) return;`, and `divide-by-zero-engine` now reports `break :blk n / zero;` for a constant `zero`. (#200)
 - `unused-decl` now reports an unused declaration that has both a type and an alignment, such as `const buffer: [16]u8 align(16) = undefined;`. (#200)
 - `unused-decl` no longer reports a declaration that is used only in the continue expression of a `while`, such as `step` in `while (i < n) : (i += step) {}`. (#200)
 - `unused-parameter` no longer reports a parameter that is used as a range bound (`for (0..n)`), as the value of a `break`, as an array length (`[n]u8`), or in a field type or a parameter type of a container declared in the function, such as `T` in `return struct { items: [capacity]T };`. On the Zig 0.16.0 standard library the rule reported 727 parameters, all of them used. (#200)
@@ -58,6 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `optional-unwrap` no longer reports `x = x.? + 1` when a `const` flag or a `try` assignment guards it, or `self.value.?` right after `self.value = 5`. (#230)
 - `todo` no longer takes `//` or `/*` inside a string literal, a character literal, a multiline string literal or a quoted identifier for the start of a comment. Before, a string such as `"src/**"` made the rule report a later `"todo"` string, and `"// TODO"` was reported as a comment. `/* */` is no comment in Zig and is no longer searched. (#252)
 - A `// zwanzig-disable`, `// zwanzig-disable-next-line` or `// zwanzig-enable` text inside a string literal no longer suppresses or enables diagnostics. Only a real comment is a suppression directive. (#252)
+- The project-wide pass of `unused-decl` no longer takes minutes and gigabytes of memory on a large set of files. Its time now grows in proportion to the analyzed code, not with the number of declarations times the number of files: on 6,700 files it takes about 2.5 seconds, where it took more than 3 minutes. The reported diagnostics are the same. (#235)
+- The project-wide pass of `unused-decl` no longer crashes when files import each other in a cycle with `pub usingnamespace @import(...)`. (#235)
 
 ## [0.19.0] - 2026-12-28
 

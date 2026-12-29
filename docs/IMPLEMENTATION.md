@@ -116,7 +116,7 @@ Design decisions:
 
 A new binding construct is taught to `Bindings` and to nothing else.
 
-`TypeContext`, `shadowed-variable` and `unused-parameter` resolve names through `Bindings`. Two binders of their own remain: `VarResolver` (`src/engine/var_resolver.zig`), which the analysis engine and `stack-escape-engine` build per function to get a `VarId`, and the usage scan of `unused-decl`. `VarResolver` does not follow the value of a `break`, a range bound, a type expression or a nested container, so code that needs those asks `Bindings`.
+`TypeContext`, `shadowed-variable`, `unused-parameter` and the analysis engine resolve names through `Bindings`; the engine's `VarId` of a variable is the name token of its declaration. Two binders of their own remain: `VarResolver` (`src/engine/var_resolver.zig`), which `stack-escape-engine` builds per function, and the usage scan of `unused-decl`. `VarResolver` does not follow the value of a `break`, a range bound, a type expression or a nested container, so code that needs those asks `Bindings`.
 
 #### Analyzer
 
@@ -530,13 +530,21 @@ The rule:
 
 ### Project-wide unused-decl pass
 
-The project pass (`src/project_unused_decl.zig`) asks, for each public declaration and each other analyzed file, whether the file references it. To keep the pass about linear in the size of the analyzed code, its reference checks never re-scan a file per declaration or re-resolve an expression per question:
+The project pass (`src/project_unused_decl.zig`) reports each public root declaration that no analyzed code references. A file that a `build.zig` names as a root source file, and each file that such a file re-exports, is public API, so its declarations are not candidates.
 
-- Each file is indexed once by name: identifier nodes, field-access nodes, and typed declarations by the method their initializer calls on the result location type. A declaration looks up only the nodes that carry its name.
-- `ImportTargets` (`src/analysis/import_resolver.zig`) resolves an expression to the whole set of files it may refer to, memoized per import string, alias, public member and field-access node. Testing the left side of `root.a.b` against every file at each level grew as `files^depth`.
+The pass must stay about linear in the size of the analyzed code, in time and in memory. A project of some thousand files has tens of thousands of candidate declarations, so nothing in the pass may run per (declaration, file) pair or compare a path with every file:
+
+- `ReferenceScanner` reads each file once. For each identifier, field access and typed declaration with an implicit result method (`const list: List = .init(gpa);`) it marks the declarations that the node may name. `DeclTable` finds these by file and name.
+- `FileLookup` (`src/analysis/import_resolver.zig`) finds the files that a path or an import string may name with hash lookups: by the path as given, by its normal form, and by the file stem for a package name.
+- `ImportTargets` (`src/analysis/import_resolver.zig`) resolves an expression to the list of files it may refer to, memoized per import string, alias, public member and field-access node. Equal lists share one copy; a set with one bit per file for each answer made the memory grow with files times nodes. Testing the left side of `root.a.b` against every file at each level grew as `files^depth`.
 - `ProjectTypeCache` (`src/analysis/call_resolver.zig`) memoizes the type of each expression, type node, binding and named declaration that `ProjectTypeResolver` resolves. The nearest earlier binding of a name comes from a per-file list sorted by position, so a reference resolves only the bindings it needs instead of every earlier binding with the same name.
+- A declaration that becomes used goes to a worklist, and its public surface is scanned once for the declarations of its file that it names.
 
-Memoization does not change results: each memoized value depends only on its file and on the node or name it is keyed by. New lookups in the pass should follow the same rule: resolve once per key, and look nodes up by name instead of scanning files per declaration.
+Memoization does not change results: each memoized value depends only on its file and on the node or name it is keyed by. New lookups in the pass should follow the same rule: resolve once per key, and find files and declarations by key instead of by a loop over all of them.
+
+The pass keeps the source and the syntax tree of every analyzed file until it ends, because a reference in one file resolves through the declarations of others. Its peak memory is therefore several times the size of the sources (about 6.5 times on a corpus of 6,700 files).
+
+To measure the pass, run a `ReleaseFast` build with `--do unused-decl` on file sets of several sizes, for example the standard library plus checkouts of large Zig projects, and compare the time and the peak memory per megabyte of source. `scripts/corpus-diff.sh` shows whether a change keeps the diagnostics.
 
 The conservative approach avoids false positives by ignoring `pub` declarations (may be used externally), underscore-prefixed names (explicit opt-out), and special names like `main` and `panic` (entry points).
 
