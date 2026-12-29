@@ -966,6 +966,14 @@ pub const StackEscapeEngineChecker = struct {
                 &reported,
                 .report,
             );
+            try checkStoreSinks(
+                allocator,
+                ctx,
+                .{ .cfg = cfg, .succs = succs.items, .cfg_node = node.index },
+                &in_state,
+                diagnostics,
+                &reported,
+            );
         }
     }
 
@@ -1158,7 +1166,8 @@ pub const StackEscapeEngineChecker = struct {
         const call_info = resolveCallInfo(ctx, call_node) orelse return;
         const match = resolveEscapeMatch(ctx, call_info) orelse return;
 
-        if (match.captures_into == .@"return") {
+        // A capture into the receiver is judged by `checkReceiverEscape`, which needs the CFG.
+        if (match.captures_into == .@"return" or match.captures_into == .receiver) {
             return;
         }
 
@@ -1238,7 +1247,17 @@ pub const StackEscapeEngineChecker = struct {
         if (capture_node >= main_tokens.len) return;
         const capture_token = main_tokens[capture_node];
         if (capture_token >= token_tags.len) return;
+        try emitEscapeAtToken(allocator, ctx, capture_token, origin_token, captureDescription(capture_kind), diagnostics);
+    }
 
+    fn emitEscapeAtToken(
+        allocator: std.mem.Allocator,
+        ctx: *AnalysisContext,
+        capture_token: u32,
+        origin_token: u32,
+        capture_desc: []const u8,
+        diagnostics: *std.ArrayList(Diagnostic),
+    ) CheckerError!void {
         const capture_loc = ctx.src.tokenLocation(capture_token) catch |err| {
             log.warn("failed to map capture location: {}", .{err});
             return;
@@ -1255,7 +1274,6 @@ pub const StackEscapeEngineChecker = struct {
         origin_col = origin_loc.column;
         related_range = checker_mod.SourceRange.fromSingleLocation(origin_loc);
 
-        const capture_desc = captureDescription(capture_kind);
         const message = try std.fmt.allocPrint(
             allocator,
             "Stack-backed value escapes via {s}, origin at {d}:{d}.",
@@ -1391,7 +1409,7 @@ pub const StackEscapeEngineChecker = struct {
                 return originOfStorage(ctx, state, @intFromEnum(slice.ast.sliced), depth);
             },
             .array_access => {
-                if (isPointerFreeRead(ctx, expr_node)) return Origin.unknown();
+                if (isPointerFreeRead(ctx, expr_node) or isScalarElementOfLocalView(ctx, expr_node)) return Origin.unknown();
                 const pair = datas[expr_node].node_and_node;
                 return originOfExpr(ctx, state, @intFromEnum(pair[0]), depth);
             },
@@ -1662,6 +1680,7 @@ pub const StackEscapeEngineChecker = struct {
     /// so the field's own storage is not part of the result; see `originOfStorage`.
     fn originFromFieldAccess(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) Origin {
         if (isPointerFreeRead(ctx, expr_node)) return Origin.unknown();
+        if (originOfIndirectRead(ctx, state, expr_node)) |origin| return origin;
         if (readPath(ctx, expr_node)) |path| return state.valueAt(path);
         const base_node = @intFromEnum(ctx.tree.nodes.items(.data)[expr_node].node_and_token[0]);
         return originOfExpr(ctx, state, base_node, depth);
@@ -1855,7 +1874,7 @@ pub const StackEscapeEngineChecker = struct {
             },
             .identifier, .field_access => {
                 const source = readPath(ctx, expr_node) orelse return appendOrigin(allocator, ctx, state, expr_node, rel, out);
-                if (!state.tracksVar(source.var_id) or isPointerFreeRead(ctx, expr_node)) {
+                if (!state.tracksVar(source.var_id) or isPointerFreeRead(ctx, expr_node) or originOfIndirectRead(ctx, state, expr_node) != null) {
                     return appendOrigin(allocator, ctx, state, expr_node, rel, out);
                 }
                 try out.append(allocator, .{ .rel = rel, .origin = state.effective(source) });
@@ -3387,6 +3406,749 @@ pub const StackEscapeEngineChecker = struct {
         return finder.found;
     }
 
+    // ---------------------------------------------------------------------------------------
+    // Store sinks: a stack-backed value written to storage that outlives the analyzed function.
+    // ---------------------------------------------------------------------------------------
+
+    /// Storage that still exists after the analyzed function returns.
+    const OutlivingStorage = enum {
+        /// Memory that the caller reaches too: the pointee of a parameter.
+        pointer,
+        /// A container-level variable.
+        global,
+    };
+
+    fn storageDescription(storage: OutlivingStorage) []const u8 {
+        return switch (storage) {
+            .pointer => "store through a pointer",
+            .global => captureDescription(.global),
+        };
+    }
+
+    /// The CFG node of a store, with what is needed to follow the paths from it to the exit.
+    const StoreSite = struct {
+        cfg: *const Cfg,
+        succs: []std.ArrayList(EdgeRef),
+        cfg_node: ids.CfgNodeId,
+    };
+
+    /// What a store wrote to.
+    const StoreTarget = struct {
+        kind: enum {
+            /// `node` is the left side of an assignment.
+            assignment,
+            /// `node` is the receiver of a call that keeps its argument.
+            receiver,
+        },
+        node: u32,
+        /// The fields below `node` that hold the stored value, when that is a part of what an
+        /// assignment wrote: `done` for `record.* = .{ .done = &local };`.
+        fields: []const []const u8 = &.{},
+    };
+
+    fn checkStoreSinks(
+        allocator: std.mem.Allocator,
+        ctx: *AnalysisContext,
+        site: StoreSite,
+        state: *const OriginState,
+        diagnostics: *std.ArrayList(Diagnostic),
+        reported: *std.AutoHashMap(u64, void),
+    ) CheckerError!void {
+        const node = site.cfg.getNode(site.cfg_node) orelse return;
+        const ast_node = node.ir_node.ast_node orelse return;
+        switch (node.ir_node.tag) {
+            .assign => try checkAssignEscape(allocator, ctx, site, ast_node, state, diagnostics, reported),
+            .call => try checkReceiverEscape(allocator, ctx, site, ast_node, state, diagnostics, reported),
+            .try_expr, .catch_expr => {
+                const call_node = unwrapCallNode(ctx.tree, ast_node) orelse return;
+                try checkReceiverEscape(allocator, ctx, site, call_node, state, diagnostics, reported);
+            },
+            else => {},
+        }
+    }
+
+    /// Reports `target = value;` when `value` is stack-backed and `target` outlives the function.
+    fn checkAssignEscape(
+        allocator: std.mem.Allocator,
+        ctx: *AnalysisContext,
+        site: StoreSite,
+        assign_node: u32,
+        state: *const OriginState,
+        diagnostics: *std.ArrayList(Diagnostic),
+        reported: *std.AutoHashMap(u64, void),
+    ) CheckerError!void {
+        const tree = ctx.tree;
+        if (tree.nodes.items(.tag)[assign_node] != .assign) return;
+        const pair = tree.nodes.items(.data)[assign_node].node_and_node;
+        const lhs_node: u32 = @intFromEnum(pair[0]);
+        const rhs_node: u32 = @intFromEnum(pair[1]);
+
+        var value: std.ArrayList(FieldOrigin) = .empty;
+        defer value.deinit(allocator);
+        try collectValue(allocator, ctx, state, rhs_node, .{}, &value);
+
+        var storage: ?OutlivingStorage = null;
+        for (value.items) |part| {
+            if (part.origin.kind != .stack) continue;
+            if (storage == null) {
+                storage = outlivingStorage(ctx, lhs_node, max_type_depth) orelse return;
+                if (storage == .global and isInProgramEntry(tree, assign_node)) return;
+                // The origin of a scalar read from a stack-backed slice whose type does not
+                // resolve is that of the slice; the declared type of the target tells that no
+                // pointer is stored.
+                if (declaredTypeOf(ctx, lhs_node, max_type_depth)) |type_node| {
+                    if (typeShape(ctx, type_node, max_type_depth) == .pointer_free) return;
+                }
+            }
+
+            var fields_buf: [max_path_depth][]const u8 = undefined;
+            const target: StoreTarget = .{
+                .kind = .assignment,
+                .node = lhs_node,
+                .fields = fieldChainNames(ctx, part.rel, &fields_buf),
+            };
+            if (try isUndoneBeforeExit(allocator, ctx, site, assign_node, target)) continue;
+
+            const origin_token = part.origin.token orelse treeMainToken(tree, rhs_node);
+            const report_key = reportKey(assign_node, origin_token);
+            if (reported.contains(report_key)) continue;
+            try reported.put(report_key, {});
+            try emitEscapeAtToken(
+                allocator,
+                ctx,
+                tree.firstToken(@enumFromInt(assign_node)),
+                origin_token,
+                storageDescription(storage.?),
+                diagnostics,
+            );
+        }
+    }
+
+    /// The names of the fields of `chain`, up to the first one that stands for something else
+    /// than a named field. A shorter chain names storage that holds the one meant.
+    fn fieldChainNames(ctx: *AnalysisContext, chain: FieldChain, buf: *[max_path_depth][]const u8) []const []const u8 {
+        var len: usize = 0;
+        for (chain.names[0..chain.len]) |id| {
+            var iter = ctx.field_names.ids.iterator();
+            buf[len] = while (iter.next()) |entry| {
+                if (entry.value_ptr.* == id) break entry.key_ptr.*;
+            } else break;
+            len += 1;
+        }
+        return buf[0..len];
+    }
+
+    /// Reports `receiver.method(value)` when the method keeps `value` in the receiver, `value` is
+    /// stack-backed and the receiver outlives the function. The method is one of an escape model
+    /// that captures into the receiver, or of a standard container.
+    fn checkReceiverEscape(
+        allocator: std.mem.Allocator,
+        ctx: *AnalysisContext,
+        site: StoreSite,
+        call_node: u32,
+        state: *const OriginState,
+        diagnostics: *std.ArrayList(Diagnostic),
+        reported: *std.AutoHashMap(u64, void),
+    ) CheckerError!void {
+        var call_info = resolveCallInfo(ctx, call_node) orelse return;
+        if (ctx.config != null and call_info.receiver_type == null) {
+            call_info.receiver_type = declaredReceiverTypeName(ctx, call_info);
+        }
+        var std_indices: [2]u32 = undefined;
+        const param_indices: []const u32 = if (resolveEscapeMatch(ctx, call_info)) |match| blk: {
+            if (match.captures_into != .receiver) return;
+            break :blk match.param_indices;
+        } else stdContainerStoredParams(ctx, call_info, &std_indices) orelse return;
+
+        // A model that matches a call without a receiver expression names no storage to judge.
+        if (call_info.base_node) |base_node| {
+            const storage = outlivingStorage(ctx, base_node, max_type_depth) orelse return;
+            if (storage == .global and isInProgramEntry(ctx.tree, call_node)) return;
+        }
+
+        var undone: ?bool = null;
+        for (param_indices) |param_index| {
+            const param_node = call_utils.callParam(ctx.tree, call_info.call_node, @intCast(param_index)) orelse continue;
+            const origin = originOfExpr(ctx, state, param_node, ctx.helper_depth);
+            if (origin.kind != .stack) continue;
+
+            if (undone == null) {
+                undone = if (call_info.base_node) |base_node|
+                    try isUndoneBeforeExit(allocator, ctx, site, call_node, .{ .kind = .receiver, .node = base_node })
+                else
+                    false;
+            }
+            if (undone == true) return;
+
+            const origin_token = origin.token orelse treeMainToken(ctx.tree, param_node);
+            const report_key = reportKey(call_node, origin_token);
+            if (reported.contains(report_key)) continue;
+            try reported.put(report_key, {});
+            try emitStackEscapeDiagnostic(allocator, ctx, call_node, origin_token, .receiver, diagnostics);
+        }
+    }
+
+    /// The name of the receiver's declared type as the source spells it, for a receiver whose
+    /// type the type context does not give: one held through a pointer (`sink: *Sink` is a
+    /// `Sink`), a field, or an instance of a generic type (`std.ArrayList(T)` is a
+    /// `std.ArrayList`). Receivers that outlive the function are mostly of these kinds.
+    fn declaredReceiverTypeName(ctx: *AnalysisContext, call_info: CallInfo) ?[]const u8 {
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        const base_node = call_info.base_node orelse return null;
+        const type_node = declaredTypeOf(ctx, base_node, max_type_depth) orelse return null;
+        var name_node = pointeeOrSelf(ctx, type_node);
+        if (call_utils.isCallNode(tags[name_node])) {
+            var call_buf: [1]std.zig.Ast.Node.Index = undefined;
+            const call = tree.fullCall(&call_buf, @enumFromInt(name_node)) orelse return null;
+            name_node = @intFromEnum(call.ast.fn_expr);
+        }
+        if (storageRoot(tree, name_node) == null) return null;
+        const last_token = tree.lastToken(@enumFromInt(name_node));
+        const token_starts = tree.tokens.items(.start);
+        const start = token_starts[tree.firstToken(@enumFromInt(name_node))];
+        const end = token_starts[last_token] + tree.tokenSlice(last_token).len;
+        return tree.source[start..end];
+    }
+
+    /// The origin of a field read through a local that only refers to its data, or null when
+    /// `expr_node` is not such a read. The origin of such a local tells where the data lives,
+    /// not what a field holds, so the field does not inherit it:
+    /// - The `len` of a local initialized with a slice expression is a number.
+    /// - A field read through a local `const` pointer that is initialized with an address
+    ///   (`const head = &response.head;` and then `head.status`) yields what the pointee holds
+    ///   at that field, joined with what was stored through the pointer.
+    fn originOfIndirectRead(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32) ?Origin {
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        if (tags[expr_node] == .field_access) {
+            const base_node: u32 = @intFromEnum(datas[expr_node].node_and_token[0]);
+            const is_len = std.mem.eql(u8, tree.tokenSlice(datas[expr_node].node_and_token[1]), "len");
+            if (is_len and tags[base_node] == .identifier and localViewOperand(ctx, base_node, .slice) != null) return Origin.unknown();
+        }
+        const path = readPath(ctx, expr_node) orelse return null;
+        if (path.fields.len == 0) return null;
+
+        var root = expr_node;
+        while (true) {
+            switch (tags[root]) {
+                .identifier => break,
+                .field_access, .grouped_expression => root = @intFromEnum(datas[root].node_and_token[0]),
+                .array_access => root = @intFromEnum(datas[root].node_and_node[0]),
+                .deref => root = @intFromEnum(datas[root].node),
+                else => return null,
+            }
+        }
+        const decl_info = ctx.resolver.resolveDeclInfo(root) orelse return null;
+        if (decl_info.is_top_level) return null;
+        const full = tree.fullVarDecl(@enumFromInt(decl_info.decl_node)) orelse return null;
+        if (tree.tokenTag(full.ast.mut_token) != .keyword_const) return null;
+        const init_node: u32 = @intFromEnum(full.ast.init_node.unwrap() orelse return null);
+        if (tags[init_node] != .address_of) return null;
+
+        var origin = Origin.unknown();
+        var len = path.fields.len;
+        while (len > 0) : (len -= 1) {
+            if (state.origins.get(path.prefix(len))) |stored| {
+                origin = stored;
+                break;
+            }
+        }
+        var iter = state.origins.iterator();
+        while (iter.next()) |entry| {
+            if (entry.key_ptr.fields.len > path.fields.len and entry.key_ptr.isWithin(path)) {
+                origin = mergeOrigin(origin, entry.value_ptr.*);
+            }
+        }
+        if (readPath(ctx, @intFromEnum(datas[init_node].node))) |pointee| {
+            if (state.tracksVar(pointee.var_id)) {
+                origin = mergeOrigin(origin, state.valueAt(pointee.concat(path.fields).path));
+            }
+        }
+        return origin;
+    }
+
+    const LocalView = enum { slice, address };
+
+    /// The operand of the slice expression or of the `&` that initializes the local
+    /// `ident_node`, when the local is declared without a type.
+    fn localViewOperand(ctx: *AnalysisContext, ident_node: u32, view: LocalView) ?u32 {
+        const tree = ctx.tree;
+        const decl_info = ctx.resolver.resolveDeclInfo(ident_node) orelse return null;
+        if (decl_info.is_top_level) return null;
+        const full = tree.fullVarDecl(@enumFromInt(decl_info.decl_node)) orelse return null;
+        if (full.ast.type_node != .none) return null;
+        const init_node: u32 = @intFromEnum(full.ast.init_node.unwrap() orelse return null);
+        switch (tree.nodes.items(.tag)[init_node]) {
+            .slice, .slice_open, .slice_sentinel => {
+                if (view != .slice) return null;
+                const slice = tree.fullSlice(@enumFromInt(init_node)) orelse return null;
+                return @intFromEnum(slice.ast.sliced);
+            },
+            .address_of => {
+                if (view != .address) return null;
+                return @intFromEnum(tree.nodes.items(.data)[init_node].node);
+            },
+            else => return null,
+        }
+    }
+
+    /// True when `expr_node` reads an element of a local that is a slice of, or a pointer to,
+    /// an array whose declared element type is made of scalars: `s[0]` after
+    /// `var buf: [8]u8 = undefined; const s = buf[0..4];`. The read copies a scalar, whatever
+    /// the origin of the slice.
+    fn isScalarElementOfLocalView(ctx: *AnalysisContext, expr_node: u32) bool {
+        const tree = ctx.tree;
+        const base_node: u32 = @intFromEnum(tree.nodes.items(.data)[expr_node].node_and_node[0]);
+        if (tree.nodes.items(.tag)[base_node] != .identifier) return false;
+        const operand = localViewOperand(ctx, base_node, .slice) orelse
+            localViewOperand(ctx, base_node, .address) orelse return false;
+        const operand_type = declaredTypeOf(ctx, operand, max_type_depth) orelse return false;
+        const element_type = elementType(ctx, operand_type) orelse return false;
+        return typeShape(ctx, element_type, max_type_depth) == .pointer_free;
+    }
+
+    /// Where the storage that `expr_node` names lives, when that is outside the frame of the
+    /// analyzed function: under a parameter, under a container-level variable, or under a local
+    /// `const` that is derived from one of the two. Null for anything else, also for storage whose
+    /// lifetime is not known: a local `var` (it may point anywhere by the time of the store), a
+    /// payload capture, the result of a call.
+    ///
+    /// A parameter cannot be assigned, so a store under one always goes through a pointer to
+    /// memory that the caller reaches as well.
+    fn outlivingStorage(ctx: *AnalysisContext, expr_node: u32, depth: u32) ?OutlivingStorage {
+        if (depth == 0) return null;
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        if (expr_node >= tags.len) return null;
+
+        switch (tags[expr_node]) {
+            .identifier => {
+                const var_id = ctx.resolver.resolve(expr_node) orelse
+                    return if (namesContainerDecl(ctx, expr_node)) .global else null;
+                const decl_info = ctx.resolver.resolveDeclInfo(expr_node) orelse {
+                    // A binding without a declaration is a parameter or a payload capture. Only
+                    // the name of a parameter is followed by its type.
+                    return if (tree.tokenTag(ids.varIndex(var_id) + 1) == .colon) .pointer else null;
+                };
+                if (decl_info.is_top_level) return .global;
+                const full = tree.fullVarDecl(@enumFromInt(decl_info.decl_node)) orelse return null;
+                if (tree.tokenTag(full.ast.mut_token) != .keyword_const) return null;
+                const init_node = full.ast.init_node.unwrap() orelse return null;
+                return outlivingStorage(ctx, @intFromEnum(init_node), depth - 1);
+            },
+            .field_access => {
+                const base_node: u32 = @intFromEnum(datas[expr_node].node_and_token[0]);
+                // `Type.name` is a container-level declaration.
+                if (isTypeValued(ctx, base_node, max_type_depth)) return .global;
+                return outlivingStorage(ctx, base_node, depth - 1);
+            },
+            .grouped_expression, .unwrap_optional => return outlivingStorage(ctx, @intFromEnum(datas[expr_node].node_and_token[0]), depth - 1),
+            .array_access => return outlivingStorage(ctx, @intFromEnum(datas[expr_node].node_and_node[0]), depth - 1),
+            .deref, .address_of => return outlivingStorage(ctx, @intFromEnum(datas[expr_node].node), depth - 1),
+            .slice, .slice_open, .slice_sentinel => {
+                const slice = tree.fullSlice(@enumFromInt(expr_node)) orelse return null;
+                return outlivingStorage(ctx, @intFromEnum(slice.ast.sliced), depth - 1);
+            },
+            .@"orelse" => {
+                const lhs, const rhs = datas[expr_node].node_and_node;
+                if (!control_flow.neverYieldsValue(tree, @intFromEnum(rhs))) return null;
+                return outlivingStorage(ctx, @intFromEnum(lhs), depth - 1);
+            },
+            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                // These keep the address, or derive one in the same object.
+                const name = type_exprs.builtinCallName(tree, expr_node) orelse return null;
+                const address_keeping = [_][]const u8{ "@ptrCast", "@alignCast", "@constCast", "@volatileCast", "@as", "@fieldParentPtr" };
+                for (address_keeping) |candidate| {
+                    if (!std.mem.eql(u8, name, candidate)) continue;
+                    var buf: [2]std.zig.Ast.Node.Index = undefined;
+                    const params = tree.builtinCallParams(&buf, @enumFromInt(expr_node)) orelse return null;
+                    if (params.len == 0) return null;
+                    return outlivingStorage(ctx, @intFromEnum(params[params.len - 1]), depth - 1);
+                }
+                return null;
+            },
+            else => return null,
+        }
+    }
+
+    /// True when `node` lies in the file's `pub fn main`. The frame of the program's entry point
+    /// lives until the program ends, so a global may keep a pointer into it.
+    fn isInProgramEntry(tree: *const std.zig.Ast, node: u32) bool {
+        const token = tree.firstToken(@enumFromInt(node));
+        for (tree.rootDecls()) |decl| {
+            if (tree.nodes.items(.tag)[@intFromEnum(decl)] != .fn_decl) continue;
+            if (token < tree.firstToken(decl) or token > tree.lastToken(decl)) continue;
+            var buf: [1]std.zig.Ast.Node.Index = undefined;
+            const proto = tree.fullFnProto(&buf, decl) orelse return false;
+            if (proto.visib_token == null) return false;
+            const name = identifierName(tree, proto.name_token orelse return false) orelse return false;
+            return std.mem.eql(u8, name, "main");
+        }
+        return false;
+    }
+
+    /// True when `ident_node`, which the resolver does not know, names a declaration of a
+    /// container around it. The resolver covers the function's own bindings and the file's root
+    /// declarations; a name it leaves out is taken for a container-level one only when such a
+    /// declaration is found.
+    fn namesContainerDecl(ctx: *AnalysisContext, ident_node: u32) bool {
+        const tree = ctx.tree;
+        const token = tree.nodes.items(.main_token)[ident_node];
+        const name = identifierName(tree, token) orelse return false;
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            if (i == 0 or !isContainerTag(tag)) continue;
+            if (token < tree.firstToken(@enumFromInt(i)) or token > tree.lastToken(@enumFromInt(i))) continue;
+            var buf: [2]std.zig.Ast.Node.Index = undefined;
+            const members = containerMembers(tree, @intCast(i), &buf) orelse continue;
+            for (members) |member| {
+                const full = tree.fullVarDecl(member) orelse continue;
+                const member_name = identifierName(tree, full.ast.mut_token + 1) orelse continue;
+                if (std.mem.eql(u8, member_name, name)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// True when the stored value is gone again on every path from the store to the exit of the
+    /// function: the target is assigned once more, or the receiver gives its elements up. This
+    /// is the scoped registration pattern (`self.current = &frame; defer self.current = null;`),
+    /// which leaves no dangling pointer behind.
+    ///
+    /// A `defer` whose body undoes the store counts at the `defer` statement, and on every path
+    /// when it is registered before the store in a block that contains the store. An `errdefer`
+    /// does not count: it runs on error exits only.
+    fn isUndoneBeforeExit(
+        allocator: std.mem.Allocator,
+        ctx: *AnalysisContext,
+        site: StoreSite,
+        store_node: u32,
+        target: StoreTarget,
+    ) !bool {
+        var undo_nodes: std.ArrayList(ids.CfgNodeId) = .empty;
+        defer undo_nodes.deinit(allocator);
+
+        for (site.cfg.nodes.items) |node| {
+            if (node.index == site.cfg_node) continue;
+            const ast_node = node.ir_node.ast_node orelse continue;
+            if (ast_node == store_node) continue;
+            switch (node.ir_node.tag) {
+                .assign, .call, .try_expr, .catch_expr => {
+                    if (undoesStore(ctx.tree, ast_node, target)) try undo_nodes.append(allocator, node.index);
+                },
+                .defer_stmt => {
+                    if (!deferUndoesStore(ctx.tree, ast_node, target)) continue;
+                    if (deferCoversNode(ctx.tree, ast_node, store_node)) return true;
+                    try undo_nodes.append(allocator, node.index);
+                },
+                else => {},
+            }
+        }
+        if (undo_nodes.items.len == 0) return false;
+        // When the storing statement itself fails, nothing is stored on its error edge.
+        return !isExitReachableWithoutAnyNode(allocator, site.cfg, site.succs, site.cfg_node, undo_nodes.items, site.cfg_node);
+    }
+
+    /// True when the statement `stmt_node` replaces what an assignment stored, or removes
+    /// elements from the receiver of a capturing call.
+    fn undoesStore(tree: *const std.zig.Ast, stmt_node: u32, target: StoreTarget) bool {
+        const tags = tree.nodes.items(.tag);
+        if (stmt_node >= tags.len) return false;
+        const assigned: ?[2]u32 = if (tags[stmt_node] == .assign) blk: {
+            const lhs, const rhs = tree.nodes.items(.data)[stmt_node].node_and_node;
+            break :blk .{ @intFromEnum(lhs), @intFromEnum(rhs) };
+        } else null;
+
+        switch (target.kind) {
+            .assignment => {
+                const pair = assigned orelse return false;
+                return coversStorage(tree, pair[0], target.node, target.fields);
+            },
+            .receiver => {
+                if (assigned) |pair| {
+                    // `self.list = .empty;` and `self.list.items.len = 0;` drop the elements,
+                    // `_ = self.list.pop();` is a removal whose result is discarded.
+                    if (coversStorage(tree, pair[0], target.node, &.{}) or coversStorage(tree, target.node, pair[0], &.{})) return true;
+                    return isRemovalCall(tree, unwrapCallNode(tree, pair[1]) orelse return false, target.node);
+                }
+                return isRemovalCall(tree, unwrapCallNode(tree, stmt_node) orelse return false, target.node);
+            },
+        }
+    }
+
+    /// Prefixes of the names of methods that take elements out of a container.
+    const removal_method_prefixes = [_][]const u8{
+        "pop",
+        "remove",
+        "swapRemove",
+        "orderedRemove",
+        "fetchRemove",
+        "fetchSwapRemove",
+        "fetchOrderedRemove",
+        "clear",
+        "shrink",
+        "resize",
+        "deinit",
+    };
+
+    fn isRemovalCall(tree: *const std.zig.Ast, call_node: u32, receiver_node: u32) bool {
+        var call_buf: [1]std.zig.Ast.Node.Index = undefined;
+        const call = tree.fullCall(&call_buf, @enumFromInt(call_node)) orelse return false;
+        const callee: u32 = @intFromEnum(call.ast.fn_expr);
+        if (tree.nodes.items(.tag)[callee] != .field_access) return false;
+        const base, const name_token = tree.nodes.items(.data)[callee].node_and_token;
+        const base_node: u32 = @intFromEnum(base);
+        if (!coversStorage(tree, base_node, receiver_node, &.{}) or !coversStorage(tree, receiver_node, base_node, &.{})) return false;
+        const name = tree.tokenSlice(name_token);
+        for (removal_method_prefixes) |prefix| {
+            if (std.mem.startsWith(u8, name, prefix)) return true;
+        }
+        return false;
+    }
+
+    /// True when the body of `defer_node` undoes the store somewhere, also under a condition:
+    /// `defer switch (mode) { .expand => argv[0] = saved, .keep => {} };` restores what a store
+    /// under the same condition wrote, and the two conditions are not compared.
+    fn deferUndoesStore(tree: *const std.zig.Ast, defer_node: u32, target: StoreTarget) bool {
+        const tags = tree.nodes.items(.tag);
+        if (tags[defer_node] != .@"defer") return false;
+        const body: u32 = @intFromEnum(tree.nodes.items(.data)[defer_node].node);
+        // A `break` out of a labeled body can skip the statement.
+        if (isLabeledBlock(tree, body)) return false;
+
+        const first = tree.firstToken(@enumFromInt(body));
+        const last = tree.lastToken(@enumFromInt(body));
+        for (tags, 0..) |tag, i| {
+            if (tag != .assign and !call_utils.isCallNode(tag)) continue;
+            const token = tree.firstToken(@enumFromInt(i));
+            if (token < first or token > last) continue;
+            if (undoesStore(tree, @intCast(i), target)) return true;
+        }
+        return false;
+    }
+
+    /// True when `defer_node` is registered before `node`, in a block that contains `node`: its
+    /// body then runs on every exit from that block after `node`.
+    fn deferCoversNode(tree: *const std.zig.Ast, defer_node: u32, node: u32) bool {
+        const defer_token = tree.firstToken(@enumFromInt(defer_node));
+        const node_token = tree.firstToken(@enumFromInt(node));
+        if (defer_token > node_token) return false;
+
+        var block_end: ?u32 = null;
+        var block_span: u32 = std.math.maxInt(u32);
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            switch (tag) {
+                .block, .block_semicolon, .block_two, .block_two_semicolon => {},
+                else => continue,
+            }
+            const start = tree.firstToken(@enumFromInt(i));
+            const end = tree.lastToken(@enumFromInt(i));
+            if (defer_token < start or defer_token > end) continue;
+            if (end - start < block_span) {
+                block_span = end - start;
+                block_end = end;
+            }
+        }
+        return node_token < (block_end orelse return false);
+    }
+
+    /// The spelling of an lvalue, token by token, followed by the fields below it. Dereferences
+    /// are left out: field access dereferences a pointer implicitly, so `p.*.f` and `p.f` name
+    /// one storage.
+    const LvalueSpelling = struct {
+        tree: *const std.zig.Ast,
+        token: u32,
+        last_token: u32,
+        fields: []const []const u8 = &.{},
+        field_pos: usize = 0,
+        at_field_name: bool = false,
+
+        fn init(tree: *const std.zig.Ast, node: u32, fields: []const []const u8) LvalueSpelling {
+            return .{
+                .tree = tree,
+                .token = tree.firstToken(@enumFromInt(node)),
+                .last_token = tree.lastToken(@enumFromInt(node)),
+                .fields = fields,
+            };
+        }
+
+        fn next(self: *LvalueSpelling) ?[]const u8 {
+            while (self.token <= self.last_token) {
+                const token = self.token;
+                self.token += 1;
+                if (self.tree.tokenTag(token) == .period_asterisk) continue;
+                return self.tree.tokenSlice(token);
+            }
+            if (self.field_pos == self.fields.len) return null;
+            if (!self.at_field_name) {
+                self.at_field_name = true;
+                return ".";
+            }
+            self.at_field_name = false;
+            self.field_pos += 1;
+            return self.fields[self.field_pos - 1];
+        }
+    };
+
+    /// True when the lvalue `outer` names the storage of `inner_fields` below the lvalue `inner`,
+    /// or storage that holds it: `self.inner` and `self.*` hold `self.inner.ptr`.
+    fn coversStorage(tree: *const std.zig.Ast, outer: u32, inner: u32, inner_fields: []const []const u8) bool {
+        var outer_spelling = LvalueSpelling.init(tree, outer, &.{});
+        var inner_spelling = LvalueSpelling.init(tree, inner, inner_fields);
+        while (outer_spelling.next()) |outer_part| {
+            const inner_part = inner_spelling.next() orelse return false;
+            if (!std.mem.eql(u8, outer_part, inner_part)) return false;
+        }
+        const rest = inner_spelling.next() orelse return true;
+        return std.mem.eql(u8, rest, ".") or std.mem.eql(u8, rest, "[");
+    }
+
+    // Built-in models of the standard containers that keep the values handed to them.
+
+    const StdContainer = enum {
+        /// Keeps the last argument of a storing method.
+        sequence,
+        /// Keeps the last two arguments of a storing method: the key and the value.
+        map,
+    };
+
+    const StdContainerName = struct {
+        /// The namespace of `std` that declares the name, or null for `std` itself.
+        namespace: ?[]const u8 = null,
+        name: []const u8,
+        kind: StdContainer,
+    };
+
+    /// The names cover the standard libraries of Zig 0.15.2, 0.16.0 and 0.17.1. The managed and
+    /// the unmanaged variant of a container differ in the allocator argument only, which comes
+    /// before the stored values.
+    const std_containers = [_]StdContainerName{
+        .{ .name = "ArrayList", .kind = .sequence },
+        .{ .name = "ArrayListUnmanaged", .kind = .sequence },
+        .{ .name = "ArrayListAligned", .kind = .sequence },
+        .{ .name = "ArrayListAlignedUnmanaged", .kind = .sequence },
+        .{ .namespace = "array_list", .name = "Managed", .kind = .sequence },
+        .{ .namespace = "array_list", .name = "AlignedManaged", .kind = .sequence },
+        .{ .namespace = "array_list", .name = "Aligned", .kind = .sequence },
+        .{ .name = "MultiArrayList", .kind = .sequence },
+        .{ .name = "SegmentedList", .kind = .sequence },
+        .{ .name = "PriorityQueue", .kind = .sequence },
+        .{ .name = "PriorityDequeue", .kind = .sequence },
+        .{ .name = "Deque", .kind = .sequence },
+        .{ .name = "HashMap", .kind = .map },
+        .{ .name = "HashMapUnmanaged", .kind = .map },
+        .{ .name = "AutoHashMap", .kind = .map },
+        .{ .name = "AutoHashMapUnmanaged", .kind = .map },
+        .{ .name = "StringHashMap", .kind = .map },
+        .{ .name = "StringHashMapUnmanaged", .kind = .map },
+        .{ .name = "ArrayHashMap", .kind = .map },
+        .{ .name = "ArrayHashMapUnmanaged", .kind = .map },
+        .{ .name = "AutoArrayHashMap", .kind = .map },
+        .{ .name = "AutoArrayHashMapUnmanaged", .kind = .map },
+        .{ .name = "StringArrayHashMap", .kind = .map },
+        .{ .name = "StringArrayHashMapUnmanaged", .kind = .map },
+        .{ .namespace = "array_hash_map", .name = "Auto", .kind = .map },
+        .{ .namespace = "array_hash_map", .name = "String", .kind = .map },
+        .{ .namespace = "array_hash_map", .name = "Custom", .kind = .map },
+    };
+
+    /// Methods that copy elements out of a slice (`appendSlice`) are left out: the slice itself
+    /// is not kept.
+    const sequence_store_methods = [_][]const u8{
+        "append",
+        "appendAssumeCapacity",
+        "appendBounded",
+        "insert",
+        "insertAssumeCapacity",
+        "insertBounded",
+        "add",
+        "push",
+        "pushBack",
+        "pushBackAssumeCapacity",
+        "pushBackBounded",
+        "pushFront",
+        "pushFrontAssumeCapacity",
+        "pushFrontBounded",
+    };
+
+    const map_store_methods = [_][]const u8{
+        "put",
+        "putNoClobber",
+        "putAssumeCapacity",
+        "putAssumeCapacityNoClobber",
+        "fetchPut",
+        "fetchPutAssumeCapacity",
+    };
+
+    /// The indices of the arguments that a method of a standard container keeps, written to
+    /// `buf`. Null when the declared type of the receiver is not a standard container or the
+    /// method does not store its arguments.
+    fn stdContainerStoredParams(ctx: *AnalysisContext, call_info: CallInfo, buf: *[2]u32) ?[]const u32 {
+        const base_node = call_info.base_node orelse return null;
+        // The method name is the cheaper test, and most calls fail it.
+        const kind: StdContainer = for ([_]StdContainer{ .sequence, .map }) |candidate| {
+            const methods: []const []const u8 = switch (candidate) {
+                .sequence => &sequence_store_methods,
+                .map => &map_store_methods,
+            };
+            for (methods) |method| {
+                if (std.mem.eql(u8, call_info.method_name, method)) break;
+            } else continue;
+            break candidate;
+        } else return null;
+        const type_node = declaredTypeOf(ctx, base_node, max_type_depth) orelse return null;
+        if (stdContainerKind(ctx, type_node) != kind) return null;
+        const stored: usize = switch (kind) {
+            .sequence => 1,
+            .map => 2,
+        };
+        if (call_info.param_count < stored) return null;
+        for (0..stored) |i| {
+            buf[i] = @intCast(call_info.param_count - stored + i);
+        }
+        return buf[0..stored];
+    }
+
+    /// The kind of standard container that a type expression instantiates, such as
+    /// `*std.ArrayList(T)`, also through aliases of the type or of the container function.
+    fn stdContainerKind(ctx: *AnalysisContext, type_node: u32) ?StdContainer {
+        const tree = ctx.tree;
+        const tags = tree.nodes.items(.tag);
+        var node = pointeeOrSelf(ctx, type_node);
+        var called = false;
+        var depth = max_type_depth;
+        while (depth > 0) : (depth -= 1) {
+            switch (tags[node]) {
+                .identifier => node = typeAliasInit(ctx, node) orelse return null,
+                .call, .call_comma, .call_one, .call_one_comma => {
+                    if (called) return null;
+                    called = true;
+                    var call_buf: [1]std.zig.Ast.Node.Index = undefined;
+                    const call = tree.fullCall(&call_buf, @enumFromInt(node)) orelse return null;
+                    node = @intFromEnum(call.ast.fn_expr);
+                },
+                .field_access => {
+                    if (!called) return null;
+                    const base, const name_token = tree.nodes.items(.data)[node].node_and_token;
+                    const name = tree.tokenSlice(name_token);
+                    for (std_containers) |container| {
+                        if (!std.mem.eql(u8, name, container.name)) continue;
+                        const in_std = if (container.namespace) |namespace|
+                            isStdNamespace(ctx, @intFromEnum(base), namespace, depth)
+                        else
+                            isStdImport(ctx, @intFromEnum(base), depth);
+                        if (in_std) return container.kind;
+                    }
+                    return null;
+                },
+                else => return null,
+            }
+        }
+        return null;
+    }
+
     fn treeMainToken(tree: *const std.zig.Ast, node: u32) u32 {
         const main_tokens = tree.nodes.items(.main_token);
         if (node >= main_tokens.len) return 0;
@@ -3527,7 +4289,7 @@ pub const StackEscapeEngineChecker = struct {
                 const succ_idx: usize = @intCast(ids.cfgIndex(succ.to));
                 if (blocked[succ_idx]) continue;
                 if (skip_try_error_from) |skip_node| {
-                    if (current == skip_node and succ.kind == .try_error) continue;
+                    if (current == skip_node and (succ.kind == .try_error or succ.kind == .catch_error)) continue;
                 }
                 if (visited[succ_idx]) continue;
                 visited[succ_idx] = true;
