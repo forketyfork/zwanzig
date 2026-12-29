@@ -10,8 +10,14 @@ pub const FileDiscoveryError = error{
     FileNotFound,
 };
 
+/// Directory names that the walk does not enter: build output, the local cache of Zig
+/// (`.zig-cache`, and `zig-cache` in old releases), the dependencies that Zig 0.16 and later
+/// fetch into the project (`zig-pkg`), and the directories of the zigmod and gyro package
+/// managers. A path that the user names is a walk root and is never matched against this list.
 const ignored_dirs = [_][]const u8{
     "zig-cache",
+    ".zig-cache",
+    "zig-pkg",
     "zig-out",
     ".zigmod",
     ".gyro",
@@ -167,12 +173,15 @@ test "isZigFile" {
 
 test "shouldIgnoreDir" {
     try std.testing.expect(shouldIgnoreDir("zig-cache"));
+    try std.testing.expect(shouldIgnoreDir(".zig-cache"));
+    try std.testing.expect(shouldIgnoreDir("zig-pkg"));
     try std.testing.expect(shouldIgnoreDir("zig-out"));
     try std.testing.expect(shouldIgnoreDir(".zigmod"));
     try std.testing.expect(shouldIgnoreDir(".gyro"));
     try std.testing.expect(!shouldIgnoreDir("src"));
     try std.testing.expect(!shouldIgnoreDir("zig-cache-extra"));
     try std.testing.expect(!shouldIgnoreDir("notzig-cache"));
+    try std.testing.expect(!shouldIgnoreDir(".zig-pkg"));
 }
 
 test "discoverFiles: explicit files" {
@@ -229,4 +238,104 @@ test "discoverFiles: non-zig files filtered" {
     for (files) |f| {
         try std.testing.expect(std.mem.endsWith(u8, f, ".zig"));
     }
+}
+
+const TestTree = struct {
+    dir: compat.TestDir,
+
+    fn init(comptime files: []const []const u8) !TestTree {
+        var tree: TestTree = .{ .dir = compat.TestDir.init() };
+        errdefer tree.dir.cleanup();
+        const allocator = std.testing.allocator;
+        const io_context = compat.defaultContext();
+        for (files) |file| {
+            const full_path = try std.fs.path.join(allocator, &.{ tree.dir.path(), file });
+            defer allocator.free(full_path);
+            const parent = std.fs.path.dirname(full_path) orelse return error.TestUnexpectedResult;
+            try compat.makePath(io_context, parent);
+            try compat.writeFile(io_context, full_path, "");
+        }
+        return tree;
+    }
+
+    fn deinit(self: *TestTree) void {
+        self.dir.cleanup();
+    }
+
+    /// Discovers the files under `sub_path` of the tree and compares them, as paths relative to
+    /// the tree root, with `expected`. The order of a directory walk is not defined, so both
+    /// sides are sorted.
+    fn expectDiscovered(self: *const TestTree, sub_path: []const u8, comptime expected: []const []const u8) !void {
+        const allocator = std.testing.allocator;
+        const start = try std.fs.path.join(allocator, &.{ self.dir.path(), sub_path });
+        defer allocator.free(start);
+
+        const files = try discoverFiles(compat.defaultContext(), allocator, &.{start});
+        defer freeDiscoveredFiles(allocator, files);
+
+        var actual: std.ArrayList([]const u8) = .empty;
+        defer actual.deinit(allocator);
+        for (files) |file| {
+            try actual.append(allocator, file[self.dir.path().len + 1 ..]);
+        }
+        std.mem.sort([]const u8, actual.items, {}, lessThan);
+
+        var sorted_expected = expected[0..expected.len].*;
+        std.mem.sort([]const u8, &sorted_expected, {}, lessThan);
+
+        try std.testing.expectEqual(sorted_expected.len, actual.items.len);
+        for (sorted_expected, actual.items) |want, got| {
+            try std.testing.expectEqualStrings(want, got);
+        }
+    }
+
+    fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+        return std.mem.lessThan(u8, a, b);
+    }
+};
+
+const tree_with_build_dirs = [_][]const u8{
+    "build.zig",
+    "src/main.zig",
+    "src/nested/util.zig",
+    "src/notes.txt",
+    "zig-cache/o/abc/old_options.zig",
+    ".zig-cache/o/abc/options.zig",
+    ".zig-cache/tmp/scratch.zig",
+    "zig-out/gen/generated.zig",
+    "zig-pkg/dep-1.0.0/src/root.zig",
+    "zig-pkg/dep-1.0.0/build.zig",
+    ".zigmod/deps/dep.zig",
+    ".gyro/dep/dep.zig",
+    "src/zig-pkg/vendored.zig",
+    "src/.zig-cache/o/nested_options.zig",
+    "zig-pkg-notes/kept.zig",
+};
+
+test "discoverFiles: skips build, cache and package directories at any depth" {
+    var tree = try TestTree.init(&tree_with_build_dirs);
+    defer tree.deinit();
+
+    try tree.expectDiscovered("", &.{
+        "build.zig",
+        "src/main.zig",
+        "src/nested/util.zig",
+        "zig-pkg-notes/kept.zig",
+    });
+}
+
+test "discoverFiles: a directly named ignored directory is analyzed" {
+    var tree = try TestTree.init(&tree_with_build_dirs);
+    defer tree.deinit();
+
+    try tree.expectDiscovered("zig-pkg", &.{
+        "zig-pkg/dep-1.0.0/src/root.zig",
+        "zig-pkg/dep-1.0.0/build.zig",
+    });
+    try tree.expectDiscovered("zig-pkg/dep-1.0.0/src", &.{"zig-pkg/dep-1.0.0/src/root.zig"});
+    try tree.expectDiscovered(".zig-cache", &.{
+        ".zig-cache/o/abc/options.zig",
+        ".zig-cache/tmp/scratch.zig",
+    });
+    try tree.expectDiscovered("zig-cache", &.{"zig-cache/o/abc/old_options.zig"});
 }

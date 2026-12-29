@@ -85,12 +85,14 @@ zwanzig --file src --file tests
 
 ### File discovery
 
-Without arguments, zwanzig scans the current directory for `.zig` files. It skips:
+Without arguments, zwanzig scans the current directory for `.zig` files. In each directory that it scans, at any depth, it skips the subdirectories with these names:
 
-- `zig-cache/`
-- `zig-out/`
-- `.zigmod/`
-- `.gyro/`
+- `.zig-cache/` and `zig-cache/`: the local cache of Zig
+- `zig-out/`: the build output
+- `zig-pkg/`: the dependencies that Zig 0.16.0 and later fetch into the project
+- `.zigmod/` and `.gyro/`: the directories of the zigmod and gyro package managers
+
+All other directories are scanned, hidden ones too. A path that you name is always analyzed: `zwanzig zig-pkg/some-dependency` scans that dependency.
 
 ## Using as a dependency
 
