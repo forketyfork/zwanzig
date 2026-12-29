@@ -59,6 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `optional-unwrap` no longer reports `x = x.? + 1` when a `const` flag or a `try` assignment guards it, or `self.value.?` right after `self.value = 5`. (#230)
 - `todo` no longer takes `//` or `/*` inside a string literal, a character literal, a multiline string literal or a quoted identifier for the start of a comment. Before, a string such as `"src/**"` made the rule report a later `"todo"` string, and `"// TODO"` was reported as a comment. `/* */` is no comment in Zig and is no longer searched. (#252)
 - A `// zwanzig-disable`, `// zwanzig-disable-next-line` or `// zwanzig-enable` text inside a string literal no longer suppresses or enables diagnostics. Only a real comment is a suppression directive. (#252)
+- The project-wide pass of `unused-decl` no longer takes minutes and gigabytes of memory on a large set of files. Its time now grows in proportion to the analyzed code, not with the number of declarations times the number of files: on 6,700 files it takes about 2.5 seconds, where it took more than 3 minutes. The reported diagnostics are the same. (#235)
+- The project-wide pass of `unused-decl` no longer crashes when files import each other in a cycle with `pub usingnamespace @import(...)`. (#235)
 
 ## [0.19.0] - 2026-12-28
 
