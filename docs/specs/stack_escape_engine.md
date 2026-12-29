@@ -128,6 +128,24 @@ allocating method of an allocator gives a pointer (`create`) or a slice. When a
 step goes through a pointer, the address takes the origin of the pointer
 itself, not of what was stored through it.
 
+A field read through a local pointer (`head.status`) or through an element of
+a local slice (`items[i].name`) is a copy of the field. The origin of the
+pointer tells where the pointee lives, not what its fields hold, so the field
+does not inherit it. Its origin is what was stored into that field through the
+pointer, joined with what the pointee holds at that field when the pointer is
+a `const` whose initializer names the pointee: `&local`, also in the arms of an
+`if`, a `switch`, an `orelse` or a labeled block. A field that nothing was
+stored into has no known origin. This keeps `return p.slice_field` reported
+when the slice was assigned through `p` or when `p` is `&local` and
+`local.slice_field` holds a stack slice; it gives up a stack pointer held in a
+field of storage that the checker cannot name, such as the pointee of a
+pointer that a call returned. A local pointer is one whose declared type or
+initializer makes it a pointer, including a view (see the view functions
+below); a slice expression and the address of an array are views too, so
+`view.len` and an element of a view of scalars have no origin. A struct or
+union declared in the file whose fields all hold scalars holds no pointer
+either.
+
 Propagation should be depth-limited through helper calls (see below).
 
 ## Escape Sinks and Models
@@ -144,9 +162,73 @@ Each escape model specifies:
 
 Capture semantics:
 - `return`: argument is stored in the returned value
-- `receiver`: argument is stored in the receiver (like `list.append`)
+- `receiver`: argument is stored in the receiver (like `list.append`);
+  reported when the receiver outlives the function (see Store Sinks)
 - `global`: argument is stored in global/static storage
 - `thread`: argument is captured by an async/thread and may outlive scope
+
+## Store Sinks
+A stack-backed value escapes when the function stores it where it outlives the
+call. There are two forms of store:
+- an assignment `target = value;`
+- a call `receiver.method(value)` whose method keeps `value` in the receiver: a
+  model with `captures_into = receiver`, or a method of a standard container
+
+The target or receiver outlives the function when it is:
+- storage under a parameter. A parameter cannot be assigned, so a store under
+  one always goes through a pointer to memory that the caller reaches too.
+  This holds for a pointer to a caller's local that serves as scratch space as
+  well: the caller is left with a pointer into a dead frame.
+- a container-level variable, of the file or of a container around the
+  function (`Type.name` included)
+- a local `const` derived from one of these by field access, indexing, `&`,
+  `.?`, `orelse` with a handler that yields no value, or an address-keeping
+  builtin (`@ptrCast`, `@alignCast`, `@fieldParentPtr`, ...)
+
+Everything else is taken not to outlive the function, because its lifetime is
+not known: a local held by value, a local `var` (it may point anywhere by the
+time of the store), a payload capture, the result of a call. A capture into a
+local receiver is not propagated into that receiver either.
+
+These decisions keep the reports precise. They come from the stores that the
+standard libraries of Zig 0.15.2, 0.16.0 and 0.17.1 contain:
+- **Scoped registration is not an escape.** A store is not reported when the
+  stored value is gone again on every path from the store to the exit: the
+  same target, or storage that holds it, is assigned once more, or the receiver
+  gives its elements up (a method whose name starts with `pop`, `remove`,
+  `swapRemove`, `orderedRemove`, `fetchRemove`, `clear`, `shrink`, `resize` or
+  `deinit`, or an assignment to the receiver or a part of it). Targets are
+  compared by their spelling. A `defer` that undoes the store counts at the
+  `defer` statement, and on every path when it is registered before the store
+  in a block that contains the store. Its body may undo the store under a
+  condition (`defer switch (mode) { .expand => argv[0] = saved, ... };`): the
+  condition is not compared with that of the store. An `errdefer` does not
+  count, and neither does the error edge of the storing statement itself, on
+  which nothing is stored.
+- **Parts are judged apart.** `record.* = .{ .done = &local };` followed by
+  `record.done = &record.flag;` leaves nothing behind: each stack-backed field
+  of the stored value must survive on its own.
+- **A value is not a pointer.** A local array or struct copied through an
+  out-parameter is a copy. When the declared type of the target is made of
+  scalars, nothing is reported, whatever the origin of the right side.
+- **Static and heap data are safe**, as for returned values.
+- **The program's entry point may fill globals.** A store into a global from
+  the file's `pub fn main` is not reported: that frame lives until the program
+  ends.
+- **A `threadlocal var` is not a sink.** Every store of a frame address into
+  one that the standard libraries of Zig 0.16.0 and 0.17.1 and eight other
+  projects contain is the entry function of a thread publishing its own frame
+  (`current = &self;` in `std.Io.Threaded` and in libxev's `ThreadPool`). That
+  frame lives as long as the thread and its thread-local storage; none of the
+  stores is a bug. A plain container-level `var` is still a sink.
+- **Intrusive lists have no model.** Linking a node that lives in the frame
+  for the duration of a call is the normal use of `std.DoublyLinkedList` and
+  `std.SinglyLinkedList`.
+
+Known limits: a function that blocks until the other side is done with the
+pointer is reported (a rendezvous such as `future.awaiter = &num_completed;`).
+A store that an `errdefer` undoes on the error exits and an assignment undoes
+on the normal exit is reported too.
 
 ## Thread Heuristics
 `captures_into = thread` is an escape unless the analysis can prove that
@@ -187,6 +269,28 @@ Implementation note:
   - `param_indices = [0]`, `captures_into = return`
 - `std.Thread.spawn`:
   - `param_indices = [2]` (argument tuple), `captures_into = thread`
+
+- The standard containers, with `captures_into = receiver`. The receiver is
+  recognized by its declared type, also through an alias; the names cover the
+  standard libraries of Zig 0.15.2, 0.16.0 and 0.17.1. The managed and the
+  unmanaged variant of a container differ only in the allocator argument,
+  which comes before the stored values, so the models count from the end:
+  - `std.ArrayList` and its managed, unmanaged and aligned variants,
+    `std.MultiArrayList`, `std.SegmentedList`, `std.PriorityQueue`,
+    `std.PriorityDequeue`, `std.Deque`: the last argument of `append`,
+    `appendAssumeCapacity`, `appendBounded`, `insert`, `insertAssumeCapacity`,
+    `insertBounded`, `add`, `push`, `pushBack...`, `pushFront...`
+  - the hash maps and array hash maps: the last two arguments (key and value)
+    of `put`, `putNoClobber`, `putAssumeCapacity`,
+    `putAssumeCapacityNoClobber`, `fetchPut`, `fetchPutAssumeCapacity`
+  - Methods that copy elements out of a slice (`appendSlice`, `pushSlice`)
+    keep nothing of the slice itself and have no model.
+
+A configured model that matches a call takes precedence over a built-in one.
+For a receiver whose type the type context does not give (one held through a
+pointer, a field, an instance of a generic type), `receiver_type` is compared
+with the declared type as the source spells it, without the pointer and
+without the arguments of a generic type.
 
 - View functions, whose result points into an argument, with
   `captures_into = return`:
@@ -238,8 +342,8 @@ Add a new top-level field:
     "captures_into": "return"
   },
   {
-    "method_name": "append",
-    "receiver_type": "std.ArrayList",
+    "method_name": "register",
+    "receiver_type": "Registry",
     "param_indices": [0],
     "captures_into": "receiver"
   }
@@ -258,6 +362,10 @@ Single diagnostic with two locations:
 
 Suggested message:
 "Stack-backed value escapes via <capture>, origin at <line:col>."
+
+`<capture>` is `return value`, `receiver`, `global`, `thread` or, for an
+assignment under a parameter, `store through a pointer`. An assignment is
+reported at the start of its target.
 
 Implementation requires extending `Diagnostic` to carry an optional secondary
 location, and updating formatters (text/json/sarif) accordingly. SARIF should
