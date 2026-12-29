@@ -119,6 +119,7 @@ fn localArrayElementFieldAddress() *u8 {
 // EXPECT: line=49 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=56 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=63 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
+// EXPECT: line=68 rule=stack-escape-engine severity=error message=Stack-backed value escapes via store through a pointer
 // EXPECT: line=69 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=75 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=82 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
