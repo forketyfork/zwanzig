@@ -351,10 +351,15 @@ const Parser = struct {
         if (obj.get("exclude")) |value| {
             result.exclude = try self.stringArray(value, .{ .key = "exclude" });
         }
+        // The list goes into a local first: a union initializer writes the tag before it
+        // evaluates the payload, so a failing `try` inside it would leave `result` with the
+        // tag of a list that does not exist, for the `errdefer` above to free.
         if (enabled_rules) |value| {
-            result.rule_filter = .{ .allowlist = try self.stringArray(value, .{ .key = "enabled_rules" }) };
+            const rules = try self.stringArray(value, .{ .key = "enabled_rules" });
+            result.rule_filter = .{ .allowlist = rules };
         } else if (disabled_rules) |value| {
-            result.rule_filter = .{ .blocklist = try self.stringArray(value, .{ .key = "disabled_rules" }) };
+            const rules = try self.stringArray(value, .{ .key = "disabled_rules" });
+            result.rule_filter = .{ .blocklist = rules };
         }
         return result;
     }
