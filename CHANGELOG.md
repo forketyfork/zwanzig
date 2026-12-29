@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `shadowed-variable` now reports a shadowing declaration in the continue expression of a `while`, in a type written in a variable declaration or a function signature, in the tag type of a container, in an operand of `asm`, and the tag capture of a switch case (`|value, tag|`). It also treats `@"name"` and `name` as the same name. (#200)
 - `stack-escape-engine` no longer reports a field of a pointer from `f() catch continue` or `f() catch break`, such as `const node = get() catch continue; return &node.base;`. (PR #232)
 - `sentinel-alloc` now reports a local whose `catch` yields a plain slice from a labeled block, such as `dupeZ(u8, path) catch blk: { ...; break :blk fallback; }`, as it does for `catch fallback`. (PR #232)
 

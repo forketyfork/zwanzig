@@ -28,6 +28,14 @@ pub const ShadowedVariableRule = struct {
         byte_offset: usize,
     };
 
+    /// `@"name"` and `name` are the same identifier.
+    fn unquoted(name: []const u8) []const u8 {
+        if (name.len >= 3 and std.mem.startsWith(u8, name, "@\"") and name[name.len - 1] == '"') {
+            return name[2 .. name.len - 1];
+        }
+        return name;
+    }
+
     fn check(src: *Source, allocator: std.mem.Allocator, diagnostics: *std.ArrayList(Diagnostic)) RuleError!void {
         const tree = try src.ast();
 
@@ -79,7 +87,7 @@ pub const ShadowedVariableRule = struct {
             // Check all scopes except the current one
             for (self.scope_stack.items[0 .. self.scope_stack.items.len - 1]) |scope| {
                 for (scope.items) |info| {
-                    if (std.mem.eql(u8, info.name, name)) {
+                    if (std.mem.eql(u8, unquoted(info.name), unquoted(name))) {
                         return info;
                     }
                 }
@@ -181,6 +189,10 @@ pub const ShadowedVariableRule = struct {
                 .tagged_union_two,
                 .tagged_union_two_trailing,
                 => try self.scanContainer(node),
+                .@"asm" => {
+                    const full = self.tree.asmFull(@enumFromInt(node));
+                    for (full.ast.items) |item| try self.scanNode(@intFromEnum(item));
+                },
                 else => try self.scanChildren(node),
             }
         }
@@ -225,19 +237,29 @@ pub const ShadowedVariableRule = struct {
                 else => return,
             };
 
-            // Only process parameters for actual function declarations, not function type expressions
-            if (!create_scope) return;
-
-            try self.pushScope();
+            // The parameter names of a function type expression hide nothing, but the types of
+            // any signature can hold declarations.
+            if (create_scope) try self.pushScope();
 
             const token_starts = self.tree.tokens.items(.start);
             var it = proto.iterate(self.tree);
             while (it.next()) |param| {
+                if (param.type_expr) |type_expr| try self.scanNode(@intFromEnum(type_expr));
+                if (!create_scope) continue;
                 if (param.name_token) |name_tok| {
                     const name = self.tree.tokenSlice(name_tok);
                     const byte_offset = token_starts[name_tok];
                     try self.checkAndAddName(name, byte_offset);
                 }
+            }
+            inline for (.{
+                proto.ast.return_type,
+                proto.ast.align_expr,
+                proto.ast.addrspace_expr,
+                proto.ast.section_expr,
+                proto.ast.callconv_expr,
+            }) |part| {
+                if (part.unwrap()) |part_node| try self.scanNode(@intFromEnum(part_node));
             }
         }
 
@@ -246,9 +268,15 @@ pub const ShadowedVariableRule = struct {
             const token_tags = self.tree.tokens.items(.tag);
             const token_starts = self.tree.tokens.items(.start);
 
-            // Scan the init expression first
-            if (full.ast.init_node.unwrap()) |init_node| {
-                try self.scanNode(@intFromEnum(init_node));
+            // Scan the parts of the declaration before its name comes into scope
+            inline for (.{
+                full.ast.type_node,
+                full.ast.align_node,
+                full.ast.addrspace_node,
+                full.ast.section_node,
+                full.ast.init_node,
+            }) |part| {
+                if (part.unwrap()) |part_node| try self.scanNode(@intFromEnum(part_node));
             }
 
             // Get the variable name
@@ -342,6 +370,9 @@ pub const ShadowedVariableRule = struct {
             try self.pushScope();
             if (full_while.payload_token) |tok| {
                 try self.addPayloadName(tok);
+            }
+            if (full_while.ast.cont_expr.unwrap()) |cont_node| {
+                try self.scanNode(@intFromEnum(cont_node));
             }
             try self.scanNode(@intFromEnum(full_while.ast.then_expr));
             self.popScope();
@@ -460,6 +491,12 @@ pub const ShadowedVariableRule = struct {
                 else => return,
             };
 
+            // The tag type of `enum(T)` or `union(enum(T))` belongs to the code around the container.
+            var arg_buf: [2]std.zig.Ast.Node.Index = undefined;
+            if (self.tree.fullContainerDecl(&arg_buf, @enumFromInt(node))) |container| {
+                if (container.ast.arg.unwrap()) |arg| try self.scanNode(@intFromEnum(arg));
+            }
+
             // Containers have their own isolated scope - save and replace the scope stack
             const saved_stack = self.scope_stack;
             self.scope_stack = .empty;
@@ -479,23 +516,9 @@ pub const ShadowedVariableRule = struct {
             }
         }
 
+        /// A switch case can capture a payload and a tag: `|value, tag|`.
         fn addPayloadName(self: *ShadowScanner, token: u32) RuleError!void {
-            const token_tags = self.tree.tokens.items(.tag);
-            const token_starts = self.tree.tokens.items(.start);
-
-            if (token >= token_tags.len) return;
-
-            var tok = token;
-            // Skip pipe if present
-            if (token_tags[tok] == .pipe) tok += 1;
-            // Skip asterisk if present (for pointer payloads)
-            if (tok < token_tags.len and token_tags[tok] == .asterisk) tok += 1;
-
-            if (tok < token_tags.len and token_tags[tok] == .identifier) {
-                const name = self.tree.tokenSlice(tok);
-                const byte_offset = token_starts[tok];
-                try self.checkAndAddName(name, byte_offset);
-            }
+            try self.addForPayloads(token);
         }
 
         fn addForPayloads(self: *ShadowScanner, token: u32) RuleError!void {

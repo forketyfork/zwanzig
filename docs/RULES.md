@@ -220,6 +220,9 @@ Detects variable shadowing across scopes, including payloads (if/for/while/switc
 
 Notes:
 - Underscore-prefixed identifiers (e.g. `_x`, `_unused`) are ignored and may intentionally shadow.
+- Every name of a capture counts, also the tag of `|value, tag|`, and `@"name"` is the same name as `name`.
+- Declarations are found wherever a block or a container can stand: in a function body, in the continue expression of a `while`, in a type written in a variable declaration or a function signature, in the tag type of a container and in an operand of `asm`.
+- A container starts over: its members and the code inside them are not compared with the names around the container.
 
 **Bad:**
 ```zig
