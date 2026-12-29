@@ -623,6 +623,32 @@ if (should_process) {
 }
 ```
 
+#### Assignments void a guard
+
+A guard holds for the value that the optional had when the check ran. An assignment to the optional between the guard and the unwrap voids the guard, also when the assignment is in a nested statement or later in the body of a loop around the unwrap:
+
+```zig
+try std.testing.expect(opt != null);
+opt = next();
+const value = opt.?;  // Reported: the check was about the old value
+```
+
+```zig
+if (self.value == null) return;
+while (more()) {
+    use(self.value.?);  // Reported: the next iteration unwraps the value assigned below
+    self.value = next();
+}
+```
+
+The guard stays when the assignment cannot bring a `null` to the unwrap:
+
+- the assigned value is a number, character, string or enum literal, or one of the values of the try-assign guard above (`try`, `orelse return`, a `catch` that never yields a value)
+- the assignment writes through the unwrap, as `opt.? = 5` or `opt.?.* = 5`
+- a `return` follows the assignment before the code reaches the unwrap, as in a handler that resets the optional and returns
+
+The checker does not follow an assignment to the base of a field: `box = other;` does not void a guard on `box.value`.
+
 ### divide-by-zero-engine
 
 Detects integer division/modulo expressions where the denominator can be zero on at least one reachable path.
