@@ -2,6 +2,7 @@ const std = @import("std");
 const compat = @import("compat.zig");
 const diagnostic = @import("diagnostic.zig");
 const types_mod = @import("types.zig");
+const bindings_mod = @import("bindings.zig");
 const log = std.log.scoped(.source);
 
 pub const Location = diagnostic.Location;
@@ -10,6 +11,7 @@ pub const LocationMapper = diagnostic.LocationMapper;
 pub const DeclIndex = types_mod.DeclIndex;
 pub const TypeInfo = types_mod.TypeInfo;
 pub const DeclInfo = types_mod.DeclInfo;
+pub const Bindings = bindings_mod.Bindings;
 
 pub const Source = struct {
     allocator: std.mem.Allocator,
@@ -20,6 +22,7 @@ pub const Source = struct {
     cached_location_mapper: ?LocationMapper = null,
     cached_decl_index: ?DeclIndex = null,
     decl_index_load_attempted: bool = false,
+    cached_bindings: ?Bindings = null,
 
     pub fn init(allocator: std.mem.Allocator, file_path: []const u8, content: [:0]const u8) Source {
         return Source{
@@ -43,6 +46,9 @@ pub const Source = struct {
         if (self.cached_decl_index) |*decl_index| {
             decl_index.deinit();
         }
+        if (self.cached_bindings) |*cached| {
+            cached.deinit();
+        }
     }
 
     pub fn getContent(self: *const Source) []const u8 {
@@ -64,6 +70,16 @@ pub const Source = struct {
             self.cached_ast = parsed;
         }
         return &self.cached_ast.?;
+    }
+
+    /// The name bindings of the file: what each identifier refers to. They are built on the
+    /// first call and shared by every rule and checker that runs on this source.
+    pub fn bindings(self: *Source) std.mem.Allocator.Error!*const Bindings {
+        if (self.cached_bindings == null) {
+            const tree = try self.ast();
+            self.cached_bindings = try Bindings.init(self.allocator, tree);
+        }
+        return &self.cached_bindings.?;
     }
 
     pub fn locationMapper(self: *Source) !*const LocationMapper {
@@ -227,6 +243,24 @@ test "Source AST caching" {
     try testing.expect(ast1 == ast2);
     try testing.expect(ast1.nodes.len == ast2.nodes.len);
     try testing.expect(ast1.tokens.len == ast2.tokens.len);
+}
+
+test "Source builds the name bindings once" {
+    const testing = std.testing;
+
+    const code: [:0]const u8 =
+        \\const limit = 4;
+        \\fn f() u32 {
+        \\    return limit;
+        \\}
+    ;
+    var source = Source.init(testing.allocator, "test.zig", code);
+    defer source.deinit();
+
+    const first = try source.bindings();
+    const second = try source.bindings();
+    try testing.expect(first == second);
+    try testing.expectEqual(@as(u32, 2), first.declCount());
 }
 
 test "Source AST parsing valid code" {

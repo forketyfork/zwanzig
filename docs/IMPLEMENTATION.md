@@ -77,6 +77,45 @@ A node kind that `walkChildren` does not know is invisible to all of them, so a 
 
 A parent map says where a node is, not whether the code runs. Checkers that report on run-time behavior skip nodes for which `isInsideTypeOfOperand` is true, because `@TypeOf` does not evaluate its operand.
 
+#### Name bindings
+
+`Bindings` (`src/bindings.zig`) answers "which declaration does this identifier refer to" for a whole file. `Source.bindings()` builds it once, on the first request, and every rule and checker that runs on the file shares the result.
+
+It is one pass over the syntax tree with a scope chain. The pass records every declaration (container member, local, parameter, capture), the scope it belongs to, and, for each identifier expression, the declaration it resolves to. The scoping follows the language:
+
+- The members of a container, the file included, are visible in the whole container, before and after their declaration.
+- A local is visible from the end of its declaration to the end of its block. A destructuring declaration reads its value first and then declares its names.
+- A parameter is visible in the types of the later parameters, in the return type and in the body.
+- A capture (`if`, `while`, `for`, switch case, `catch`, `errdefer`) is visible in its branch; the payload of a `while` also in the continue expression.
+- A nested function or container sees the names of the scopes around it, so a use of an outer `comptime` parameter inside a returned `struct` resolves to that parameter.
+
+A rule asks instead of scanning:
+
+```zig
+const bindings = try src.bindings();
+
+// What does this identifier expression refer to?
+if (bindings.resolve(identifier_node)) |id| {
+    const decl = bindings.decl(id); // kind, name_token, node, scope
+}
+
+// Is a declaration referenced at all?
+if (bindings.useCount(id) == 0) { ... }
+
+// Which declaration of the same name does this one hide?
+if (bindings.outerDecl(id)) |hidden| { ... }
+```
+
+Declarations are numbered `0..declCount()`, so a rule that reports on declarations loops over them and filters by `Decl.kind`.
+
+Design decisions:
+
+- **One resolver for the file, not one per function.** A per-function resolver cannot see what a nested function captures and repeats the scan of the root declarations for every function. Every binder that a rule kept for itself knew a different subset of the language, and a new construct had to be taught to each of them.
+- **Syntactic.** A field access (`S.member`, `self.field`) is not a name lookup and is not resolved; neither is a name that comes from another file. An identifier with no declaration in the file, such as a primitive type, resolves to null.
+- **Complete traversal.** Expressions that the resolver has no scoping rule for are walked with `ast_walk.walkChildren`, so a node kind added there is covered here too.
+
+A new binding construct is taught to `Bindings` and to nothing else.
+
 #### Analyzer
 
 The `Analyzer` (`src/analyzer.zig`) coordinates the analysis process:
