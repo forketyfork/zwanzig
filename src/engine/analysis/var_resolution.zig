@@ -1,9 +1,89 @@
+const std = @import("std");
+const ast_walk = @import("../../ast_walk.zig");
 const ids = @import("../../ids.zig");
 const Cfg = @import("../../cfg.zig").Cfg;
 const VarResolver = @import("../var_resolver.zig").VarResolver;
 
+/// The variable ids of the fields that a function names, under the id of each variable that holds
+/// them: `box.inner.value` puts the ids of `box.inner` and `box.inner.value` under `box`, and the
+/// id of `box.inner.value` under `box.inner`. The id of a field is a hash of the id of its base
+/// and its name, so this is the only way from a variable to its fields.
+pub const FieldVars = struct {
+    by_holder: std.AutoHashMapUnmanaged(ids.VarId, std.ArrayList(ids.VarId)) = .empty,
+
+    pub fn deinit(self: *FieldVars, allocator: std.mem.Allocator) void {
+        var lists = self.by_holder.valueIterator();
+        while (lists.next()) |list| list.deinit(allocator);
+        self.by_holder.deinit(allocator);
+    }
+
+    pub fn of(self: *const FieldVars, holder: ids.VarId) []const ids.VarId {
+        const list = self.by_holder.getPtr(holder) orelse return &.{};
+        return list.items;
+    }
+
+    fn add(self: *FieldVars, allocator: std.mem.Allocator, holder: ids.VarId, field_var: ids.VarId) !void {
+        const entry = try self.by_holder.getOrPut(allocator, holder);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        if (std.mem.indexOfScalar(ids.VarId, entry.value_ptr.items, field_var) != null) return;
+        try entry.value_ptr.append(allocator, field_var);
+    }
+};
+
+/// The expression whose field `node` is, looking through the forms that `resolveVarIdFromExpr`
+/// gives the id of their operand: `box` for `box.value`, `box.*.value` and `box[i].value`.
+fn holderOf(tree: *const std.zig.Ast, node: u32) ?u32 {
+    const tags = tree.nodes.items(.tag);
+    const datas = tree.nodes.items(.data);
+
+    var current = node;
+    while (true) {
+        current = switch (tags[current]) {
+            .field_access => return @intFromEnum(datas[current].node_and_token[0]),
+            .grouped_expression, .unwrap_optional => @intFromEnum(datas[current].node_and_token[0]),
+            .deref, .address_of, .@"try" => @intFromEnum(datas[current].node),
+            .array_access => @intFromEnum(datas[current].node_and_node[0]),
+            else => return null,
+        };
+    }
+}
+
 pub fn mixin(comptime _Engine: type) type {
     return struct {
+        /// The fields that the function of `current_cfg` names, by the variable that holds them.
+        /// Null when the engine has no source or the graph is not that of a function.
+        pub fn fieldVarsOf(self: *_Engine, current_cfg: *const Cfg) error{OutOfMemory}!?*const FieldVars {
+            const fn_node = current_cfg.fn_ast_node orelse return null;
+            if (self.field_vars.getPtr(fn_node)) |field_vars| return field_vars;
+            const src = self.source orelse return null;
+            const tree = src.ast() catch return null;
+
+            const Collector = struct {
+                engine: *_Engine,
+                cfg: *const Cfg,
+                field_vars: FieldVars = .{},
+                stop: bool = false,
+
+                pub fn visit(collector: *@This(), walked_tree: *const std.zig.Ast, node: u32, tag: std.zig.Ast.Node.Tag) error{OutOfMemory}!void {
+                    if (tag != .field_access) return;
+                    const field_var = resolveVarIdFromExpr(collector.engine, node, collector.cfg) orelse return;
+
+                    var holder_node = holderOf(walked_tree, node);
+                    while (holder_node) |holder| : (holder_node = holderOf(walked_tree, holder)) {
+                        const holder_var = resolveVarIdFromExpr(collector.engine, holder, collector.cfg) orelse continue;
+                        if (holder_var == field_var) continue;
+                        try collector.field_vars.add(collector.engine.allocator, holder_var, field_var);
+                    }
+                }
+            };
+
+            var collector: Collector = .{ .engine = self, .cfg = current_cfg };
+            errdefer collector.field_vars.deinit(self.allocator);
+            try ast_walk.walk(Collector, tree, ids.astIndex(fn_node), &collector);
+            try self.field_vars.put(fn_node, collector.field_vars);
+            return self.field_vars.getPtr(fn_node);
+        }
+
         pub fn resolveVarIdFromVarDecl(self: *_Engine, var_decl_node: u32) ?ids.VarId {
             const src = self.source orelse return null;
             const tree = src.ast() catch return null;

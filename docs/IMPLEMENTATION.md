@@ -243,7 +243,7 @@ The analyzer supports multiple output formats via `Analyzer.OutputFormat`:
 
 - **Text format**: Human-readable output with one diagnostic per line
   ```
-  file.zig:10:5: error: [rule-name] Message
+  file.zig:10:5: error: [<rule>] Message
   ```
 
 - **JSON format**: Machine-readable structured output for tool integration
@@ -252,7 +252,7 @@ The analyzer supports multiple output formats via `Analyzer.OutputFormat`:
     "diagnostics": [
       {
         "file": "file.zig",
-        "rule": "rule-name",
+        "rule": "<rule>",
         "severity": "error",
         "message": "Message",
         "location": {
@@ -800,6 +800,8 @@ The CFG builder supports `while` and `for` loops with back-edges:
 3. **Back-edges**: After the body completes (without terminating), a `loop_back` edge connects back to the header
 4. **Exit edge**: A `loop_exit` edge from the header leads to code after the loop
 5. **Termination handling**: If the body terminates (e.g., with return), no back-edge is created
+6. **Condition**: The header of a `while` holds the condition as its first operand. It holds it as the second operand too when the loop has no `break`, so that the loop ends only when the condition is false
+7. **`break` and `continue`**: The graph has no edge for them. The code after a `break` or `continue` is taken to run on, to the end of the body and back to the header
 
 **Example CFG for while loop:**
 ```
@@ -1413,6 +1415,16 @@ A compound assignment such as `x -= 1` is an `expr` node of the IR, also as the 
 | `+\|=` `-\|=` `*\|=` `<<\|=` | The nearest limit of the type. The width must be known. |
 
 The width is known for `u0` to `u64` and `i0` to `i64`. For `usize` and `isize` the result counts when it is the same for 16, 32 and 64 bits, so `i +%= 1` is computed and `i -%= 1` from 0 is not. Wider integers, C integer types and `comptime_int` have no known width. A result outside the range of `i64` is `unknown`, as are `|=` and `^=` on a range, `/=` and `%=` with an operand that can be negative or a divisor that can be zero, and a shift amount that reaches the width of the type.
+
+An assignment to a variable also voids what is known about its fields: `box = other` gives `box.value` and `box.inner.value` new values. The id of a field is a hash of the id of its base and the field name, so the engine cannot derive the fields from the id of the variable. It collects them from the syntax tree instead, once for each function (`var_resolution.fieldVarsOf`): every field access of the function is recorded under each variable that holds it.
+
+#### Loop conditions
+
+The condition of a `while` is true on the `branch_true` edge from the loop header into the body. It is false on the `loop_exit` edge, when the header holds the condition as its second operand (see [Loop CFG](#loop-cfg)). On these edges the engine applies what the condition says about `null` (`collectNullFacts`): `a != null and b != null` gives two facts when it is true and none when it is false, `a == null or b == null` the reverse, and `!` swaps the two cases.
+
+A fact replaces what the state knew about the variable, and never prunes the path. The state at the header can be out of date: a call in the body can change a variable through a pointer, and the engine does not follow that. The condition was evaluated last, so it wins.
+
+The engine does not use other loop conditions, such as `i < n`.
 
 #### ProgramState with constraints
 
