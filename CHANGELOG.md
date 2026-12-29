@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `unused-decl` no longer reports a declaration that is used only in the continue expression of a `while`, such as `step` in `while (i < n) : (i += step) {}`. (#200)
 - `unused-parameter` no longer reports a parameter that is used as a range bound (`for (0..n)`), as the value of a `break`, as an array length (`[n]u8`), or in a field type or a parameter type of a container declared in the function, such as `T` in `return struct { items: [capacity]T };`. On the Zig 0.16.0 standard library the rule reported 727 parameters, all of them used. (#200)
 - `unused-parameter` now reports a parameter whose name appears in a nested function only as an enum value, or only where a capture of the same name is in scope. (#200)
 - `unused-decl` and `unused-parameter` no longer report a name that is used only as the sentinel, the alignment, the bit range or the address space of a pointer type, such as `page_size` in `[]align(page_size) u8`. (#200)
