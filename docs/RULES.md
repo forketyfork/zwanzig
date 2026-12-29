@@ -775,6 +775,7 @@ Key patterns:
 - Stack array literals (e.g., `&.{ "open", owned_url }`) captured into a long-lived value
 - Values captured into detached threads without a guaranteed `join()`
 - Returning values that contain stack-backed references
+- Storing a stack-backed value where it outlives the call: through a pointer parameter (`out.* = &n;`, `self.p = &x;`), in a container-level `var`, or in a container that outlives the function (`list.append(gpa, &x)`)
 - Escape is reported if any path proves a stack-backed origin can reach a capture sink
 
 **Bad:**
@@ -800,12 +801,43 @@ fn openUrl(allocator: std.mem.Allocator, url: []const u8) !void {
 }
 ```
 
+**Bad:**
+```zig
+fn register(self: *Registry, gpa: std.mem.Allocator) !void {
+    var entry: Entry = .{};
+    self.current = &entry; // `self` keeps the pointer after `register` returns
+    try self.entries.append(gpa, &entry); // and so does the list
+}
+```
+
+**Good:**
+```zig
+fn visit(self: *Walker) void {
+    var frame: Frame = .{ .parent = self.top };
+    self.top = &frame;
+    defer self.top = frame.parent; // the pointer is gone before `visit` returns
+    self.walkChildren();
+}
+```
+
+A store is reported when its target outlives the function: storage under a parameter (a parameter cannot be assigned, so such a store goes through a pointer), a container-level variable, or a local `const` derived from one of them (`const self: *Self = @ptrCast(@alignCast(ctx));`). It is not reported when:
+- the target is a local, or is reached through a pointer to a local;
+- the stored value is gone again on every path to the exit: the target is assigned once more, or the container gives its elements up (`pop`, `remove`, `clear...`, `deinit`, ...). A `defer` that does so counts, an `errdefer` does not;
+- the declared type of the target holds no pointer (`self.count = view.len;`);
+- the target is a global and the function is the file's `pub fn main`, whose frame lives until the program ends.
+
+Known limits:
+- A store through a local `var` pointer, through a payload capture (`|*item|`) or through the result of a call (`map.getOrPut(key)`) is not reported: where these point is not known.
+- A local container that receives a stack-backed value is not followed; returning or storing that container later is not reported.
+- A function that blocks until the other side is done with the pointer (a rendezvous, or the entry function of a thread that stores its frame in a `threadlocal`) is reported, although the pointer is never used after the return.
+
 Built-in escape models:
 - `std.process.Child.init` captures `argv` into the returned `Child`
 - `std.Thread.spawn` captures its argument tuple into the spawned thread
+- The standard containers keep the values they are handed: `append`, `appendAssumeCapacity`, `appendBounded`, `insert`, `insertAssumeCapacity`, `insertBounded`, `add`, `push`, `pushBack...` and `pushFront...` of `std.ArrayList` (managed, unmanaged and aligned), `std.MultiArrayList`, `std.SegmentedList`, `std.PriorityQueue`, `std.PriorityDequeue` and `std.Deque` keep their last argument; `put`, `putNoClobber`, `putAssumeCapacity`, `putAssumeCapacityNoClobber`, `fetchPut` and `fetchPutAssumeCapacity` of the hash maps and array hash maps keep the key and the value. The receiver is recognized by its declared type (a parameter, a field, an annotated variable, also through an alias). Methods that copy elements out of a slice, such as `appendSlice`, keep nothing of the slice itself. The intrusive lists (`std.DoublyLinkedList`, `std.SinglyLinkedList`) have no model: linking a node that lives in the frame for the duration of a call is their normal use.
 
 Config:
-- `escape_models`: custom escape/capture rules
+- `escape_models`: custom escape/capture rules. A model with `captures_into: receiver` reports under the same conditions as a built-in container model: the receiver must outlive the function, and the capture must not be undone before the exit
 - `escape_max_depth`: helper call depth for origin tracking (default: 3)
 - `resource_models` of kind `alloc` are used to treat allocator-backed values as heap
 

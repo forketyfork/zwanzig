@@ -7,8 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- An escape model with `captures_into: receiver` now reports only when the receiver outlives the function (it is reached through a parameter or a container-level variable) and the capture is not undone before the exit. A capture into a local receiver is no longer reported. Its `receiver_type` now also matches a receiver held through a pointer, a field, and an instance of a generic type, by the declared type as the source spells it (`sink: *Sink` is a `Sink`, `list: *std.ArrayList(T)` is a `std.ArrayList`). (#202)
+
 ### Fixed
 
+- `stack-escape-engine` now reports a stack-backed value that the function stores where it outlives the call: through a pointer parameter (`out.* = &n;`, `self.p = &x;`), in a container-level `var`, or in a standard container that outlives the function (`list.append(gpa, &x)`, `map.put(key, &x)`). A store that is undone before the function returns, such as `self.top = &frame; defer self.top = null;`, is not reported. (#202)
+- `stack-escape-engine` no longer reports a scalar read from a view of a local, such as `return view.len;` or `return view[0];` after `const view = buf[0..n];`, or a field read through a pointer to a local, such as `return head.status;` after `const head = &response.head;`. (#202)
 - `stack-escape-engine` no longer reports a field of a pointer from `f() catch continue` or `f() catch break`, such as `const node = get() catch continue; return &node.base;`. (PR #232)
 - `sentinel-alloc` now reports a local whose `catch` yields a plain slice from a labeled block, such as `dupeZ(u8, path) catch blk: { ...; break :blk fallback; }`, as it does for `catch fallback`. (PR #232)
 

@@ -136,8 +136,8 @@ Define escape/capture rules for `stack-escape-engine`.
       "captures_into": "return"
     },
     {
-      "method_name": "append",
-      "receiver_type": "std.ArrayList",
+      "method_name": "register",
+      "receiver_type": "Registry",
       "param_indices": [0],
       "captures_into": "receiver"
     }
@@ -150,7 +150,11 @@ Define escape/capture rules for `stack-escape-engine`.
 | Field | Description |
 |-------|-------------|
 | `fqn` | Fully-qualified name pattern (e.g., `"std.process.Child.init"`) |
-| `method_name` | Method name to match (e.g., `"append"`) |
-| `receiver_type` | Type of the receiver object (e.g., `"std.ArrayList"`) |
+| `method_name` | Method name to match (e.g., `"register"`) |
+| `receiver_type` | Type of the receiver object (e.g., `"Registry"`) |
 | `param_indices` | Indices of arguments that are captured (0-based) |
 | `captures_into` | Where the capture escapes: `return`, `receiver`, `global`, or `thread` |
+
+A `receiver` capture is reported only when the receiver outlives the function: it is reached through a parameter or a container-level variable. A capture into a local receiver is not reported. For such a receiver, `receiver_type` is compared with the declared type as the source spells it, without the pointer and without the arguments of a generic type: `sink: *Sink` and a field `sink: Sink` are a `Sink`, `list: *std.ArrayList(T)` is a `std.ArrayList`.
+
+The standard containers have built-in models (see `stack-escape-engine` in [RULES.md](RULES.md)). A configured model that matches a call takes precedence over them.
