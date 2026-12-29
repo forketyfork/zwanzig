@@ -8,6 +8,7 @@ test:
     zig build test
     ./scripts/check-dependency-version.sh
     ./scripts/check-cli-warnings.sh
+    ./scripts/check-cli-usage.sh
 
 run:
     zig build run

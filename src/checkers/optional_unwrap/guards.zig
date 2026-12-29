@@ -35,19 +35,21 @@ pub fn isGuardedByLazyInit(
     const block = block_node orelse return false;
 
     // Scan the block for lazy init pattern
-    return scanBlockForLazyInit(tree, block, unwrap_node, unwrapped_var, tags, datas, main_tokens, token_starts);
+    const reassignment: Reassignment = .{ .tree = tree, .var_node = unwrapped_var, .unwrap_node = unwrap_node, .parent_map = parent_map };
+    return scanBlockForLazyInit(reassignment, block, tags, datas, main_tokens, token_starts);
 }
 
 fn scanBlockForLazyInit(
-    tree: *const std.zig.Ast,
+    reassignment: Reassignment,
     block: u32,
-    unwrap_node: u32,
-    unwrapped_var: u32,
     tags: []const std.zig.Ast.Node.Tag,
     datas: []const std.zig.Ast.Node.Data,
     main_tokens: []const u32,
     token_starts: []const u32,
 ) bool {
+    const tree = reassignment.tree;
+    const unwrap_node = reassignment.unwrap_node;
+    const unwrapped_var = reassignment.var_node;
     if (block >= tags.len) return false;
 
     // Get position of the unwrap node
@@ -59,7 +61,7 @@ fn scanBlockForLazyInit(
     const stmt_count = ast_walk.getBlockStatements(tree, block, &stmts_buf) orelse return false;
 
     // Look for an if statement before the unwrap that initializes the variable
-    for (stmts_buf[0..stmt_count]) |stmt| {
+    for (stmts_buf[0..stmt_count], 0..) |stmt, index| {
         if (stmt >= tags.len) continue;
         if (stmt >= main_tokens.len) continue;
 
@@ -79,7 +81,9 @@ fn scanBlockForLazyInit(
 
         // Check if the then branch assigns to the variable
         const then_expr = @intFromEnum(full.ast.then_expr);
-        if (assignsToVariable(tree, then_expr, unwrapped_var, tags, datas)) {
+        if (assignsToVariable(tree, then_expr, unwrapped_var, tags, datas) and
+            !reassignment.inStatements(stmts_buf[index + 1 .. stmt_count]))
+        {
             return true;
         }
     }
@@ -195,7 +199,8 @@ pub fn isGuardedBySwitchNullCase(
 
     const block = block_node orelse return false;
 
-    return scanBlockForSwitchNullCase(tree, block, unwrap_node, unwrapped_var, tags, datas, main_tokens, token_starts);
+    const reassignment: Reassignment = .{ .tree = tree, .var_node = unwrapped_var, .unwrap_node = unwrap_node, .parent_map = parent_map };
+    return scanBlockForSwitchNullCase(reassignment, block, tags, datas, main_tokens, token_starts);
 }
 
 fn scanBlockForEarlyExit(
@@ -219,7 +224,7 @@ fn scanBlockForEarlyExit(
     const stmt_count = ast_walk.getBlockStatements(tree, block, &stmts_buf) orelse return false;
 
     // Look for an if statement before the unwrap that exits on null
-    for (stmts_buf[0..stmt_count]) |stmt| {
+    for (stmts_buf[0..stmt_count], 0..) |stmt, index| {
         if (stmt >= tags.len) continue;
         if (stmt >= main_tokens.len) continue;
 
@@ -242,7 +247,9 @@ fn scanBlockForEarlyExit(
 
         // Check if the then branch is an early exit (continue, break, return)
         const then_expr = @intFromEnum(full.ast.then_expr);
-        if (isEarlyExitExpr(tree, then_expr, tags, datas)) {
+        if (isEarlyExitExpr(tree, then_expr, tags, datas) and
+            !proof.reassignment().inStatements(stmts_buf[index + 1 .. stmt_count]))
+        {
             return true;
         }
     }
@@ -251,15 +258,16 @@ fn scanBlockForEarlyExit(
 }
 
 fn scanBlockForSwitchNullCase(
-    tree: *const std.zig.Ast,
+    reassignment: Reassignment,
     block: u32,
-    unwrap_node: u32,
-    unwrapped_var: u32,
     tags: []const std.zig.Ast.Node.Tag,
     datas: []const std.zig.Ast.Node.Data,
     main_tokens: []const u32,
     token_starts: []const u32,
 ) bool {
+    const tree = reassignment.tree;
+    const unwrap_node = reassignment.unwrap_node;
+    const unwrapped_var = reassignment.var_node;
     if (block >= tags.len) return false;
 
     if (unwrap_node >= main_tokens.len) return false;
@@ -268,7 +276,7 @@ fn scanBlockForSwitchNullCase(
     var stmts_buf: [ast_walk.max_block_statements]u32 = undefined;
     const stmt_count = ast_walk.getBlockStatements(tree, block, &stmts_buf) orelse return false;
 
-    for (stmts_buf[0..stmt_count]) |stmt| {
+    for (stmts_buf[0..stmt_count], 0..) |stmt, index| {
         if (stmt >= tags.len) continue;
         if (stmt >= main_tokens.len) continue;
 
@@ -281,7 +289,9 @@ fn scanBlockForSwitchNullCase(
         const cond = @intFromEnum(full_switch.ast.condition);
         if (!sameVariable(tree, cond, unwrapped_var)) continue;
 
-        if (switchHasNullCaseEarlyExit(tree, stmt, tags, datas)) {
+        if (switchHasNullCaseEarlyExit(tree, stmt, tags, datas) and
+            !reassignment.inStatements(stmts_buf[index + 1 .. stmt_count]))
+        {
             return true;
         }
     }
@@ -405,72 +415,70 @@ pub fn isGuardedByPriorAssignment(
 
     const block = block_node orelse return false;
 
-    return scanBlockForPriorAssignment(tree, block, unwrap_node, unwrapped_var, tags, datas, main_tokens, token_starts);
+    const reassignment: Reassignment = .{ .tree = tree, .var_node = unwrapped_var, .unwrap_node = unwrap_node, .parent_map = parent_map };
+    return scanBlockForPriorAssignment(reassignment, block, tags, datas, main_tokens, token_starts);
 }
 
 fn scanBlockForPriorAssignment(
-    tree: *const std.zig.Ast,
+    reassignment: Reassignment,
     block: u32,
-    unwrap_node: u32,
-    unwrapped_var: u32,
     tags: []const std.zig.Ast.Node.Tag,
     datas: []const std.zig.Ast.Node.Data,
     main_tokens: []const u32,
     token_starts: []const u32,
 ) bool {
+    const tree = reassignment.tree;
+    const unwrap_node = reassignment.unwrap_node;
     if (block >= tags.len) return false;
 
-    // Get position of the unwrap node
     if (unwrap_node >= main_tokens.len) return false;
-    const unwrap_pos = token_starts[main_tokens[unwrap_node]];
+    const unwrap_token = main_tokens[unwrap_node];
 
     // Get statements from the block
     var stmts_buf: [ast_walk.max_block_statements]u32 = undefined;
     const stmt_count = ast_walk.getBlockStatements(tree, block, &stmts_buf) orelse return false;
 
-    // Look for an assignment statement before the unwrap
-    // Start from the statement closest to the unwrap and work backwards
+    // Only the last assignment that ends before the unwrap decides, so start from the statement
+    // closest to the unwrap and work backwards. A statement that holds the unwrap, as
+    // `x = x.? + 1`, assigns after it.
     var i: usize = stmt_count;
     while (i > 0) {
         i -= 1;
         const stmt = stmts_buf[i];
         if (stmt >= tags.len) continue;
-        if (stmt >= main_tokens.len) continue;
+        if (tree.lastToken(@enumFromInt(stmt)) >= unwrap_token) continue;
+        if (tags[stmt] != .assign) continue;
+
+        const lhs = @intFromEnum(datas[stmt].node_and_node[0]);
+        const rhs = @intFromEnum(datas[stmt].node_and_node[1]);
+        if (!sameVariable(tree, lhs, reassignment.var_node)) continue;
 
         const stmt_pos = token_starts[main_tokens[stmt]];
-
-        // Only look at statements before the unwrap
-        if (stmt_pos >= unwrap_pos) continue;
-
-        // Check if this is an assignment to the variable
-        if (tags[stmt] == .assign) {
-            const lhs = @intFromEnum(datas[stmt].node_and_node[0]);
-            const rhs = @intFromEnum(datas[stmt].node_and_node[1]);
-
-            if (sameVariable(tree, lhs, unwrapped_var)) {
-                // Check if RHS is an orelse with early exit
-                if (isOrelseWithEarlyExit(rhs, tags, datas)) {
-                    return true;
-                }
-                // Check if RHS is a try expression - try only succeeds with non-null value
-                if (rhs < tags.len and tags[rhs] == .@"try") {
-                    return true;
-                }
-                // A `catch` that never yields a value works as `try`: the next statement runs only on success
-                if (rhs < tags.len and tags[rhs] == .@"catch" and
-                    control_flow.neverYieldsValue(tree, @intFromEnum(datas[rhs].node_and_node[1])))
-                {
-                    return true;
-                }
-                // Check if RHS is an identifier that was assigned via `try` earlier
-                if (isNonNullIdentifier(tree, rhs, block, stmt_pos, tags, datas, main_tokens, token_starts)) {
-                    return true;
-                }
-            }
-        }
+        const assigns_non_null = isTakenAsNonNull(tree, rhs) or
+            // The RHS is an identifier that was initialized via `try` or `orelse` with an exit
+            isNonNullIdentifier(tree, rhs, block, stmt_pos, tags, datas, main_tokens, token_starts);
+        return assigns_non_null and !reassignment.inStatements(stmts_buf[i + 1 .. stmt_count]);
     }
 
     return false;
+}
+
+/// True for a value that the guards take as not null when it is assigned to an optional.
+fn isTakenAsNonNull(tree: *const std.zig.Ast, value_node: u32) bool {
+    const tags = tree.nodes.items(.tag);
+    const datas = tree.nodes.items(.data);
+    if (value_node >= tags.len) return false;
+
+    return switch (tags[value_node]) {
+        .@"orelse" => isOrelseWithEarlyExit(value_node, tags, datas),
+        // The statement after a `try` runs only on success
+        .@"try" => true,
+        // A `catch` that never yields a value works as `try`
+        .@"catch" => control_flow.neverYieldsValue(tree, @intFromEnum(datas[value_node].node_and_node[1])),
+        .number_literal, .char_literal, .string_literal, .multiline_string_literal, .enum_literal => true,
+        .grouped_expression => isTakenAsNonNull(tree, @intFromEnum(datas[value_node].node_and_token[0])),
+        else => false,
+    };
 }
 
 fn isOrelseWithEarlyExit(
@@ -602,13 +610,13 @@ pub fn isGuardedByMethodCallWithCatch(
     const block = block_node orelse return false;
 
     // Scan for method calls with catch before the unwrap
-    return scanBlockForMethodCallWithCatch(tree, block, unwrap_node, field_name, tags, datas, main_tokens, token_starts, fn_node);
+    const reassignment: Reassignment = .{ .tree = tree, .var_node = unwrapped_var, .unwrap_node = unwrap_node, .parent_map = parent_map };
+    return scanBlockForMethodCallWithCatch(reassignment, block, field_name, tags, datas, main_tokens, token_starts, fn_node);
 }
 
 fn scanBlockForMethodCallWithCatch(
-    tree: *const std.zig.Ast,
+    reassignment: Reassignment,
     block: u32,
-    unwrap_node: u32,
     field_name: []const u8,
     tags: []const std.zig.Ast.Node.Tag,
     datas: []const std.zig.Ast.Node.Data,
@@ -616,6 +624,8 @@ fn scanBlockForMethodCallWithCatch(
     token_starts: []const u32,
     fn_node: ids.AstNodeId,
 ) bool {
+    const tree = reassignment.tree;
+    const unwrap_node = reassignment.unwrap_node;
     if (block >= tags.len) return false;
 
     // Get position of the unwrap node
@@ -627,7 +637,7 @@ fn scanBlockForMethodCallWithCatch(
     const stmt_count = ast_walk.getBlockStatements(tree, block, &stmts_buf) orelse return false;
 
     // Look for catch expressions before the unwrap
-    for (stmts_buf[0..stmt_count]) |stmt| {
+    for (stmts_buf[0..stmt_count], 0..) |stmt, index| {
         if (stmt >= tags.len) continue;
         if (stmt >= main_tokens.len) continue;
 
@@ -653,7 +663,9 @@ fn scanBlockForMethodCallWithCatch(
         const method_name = getMethodNameFromCall(tree, operand, tags, datas) orelse continue;
 
         // Use interprocedural analysis to check if the method assigns to the field
-        if (methodAssignsToField(tree, method_name, field_name, fn_node)) {
+        if (methodAssignsToField(tree, method_name, field_name, fn_node) and
+            !reassignment.inStatements(stmts_buf[index + 1 .. stmt_count]))
+        {
             return true;
         }
     }
@@ -896,7 +908,8 @@ pub fn isGuardedByLabeledBlockInvariant(
         if (stmt_pos >= if_pos) break;
 
         if (isGuardFlagAssignment(tree, stmt, cond_name, unwrapped_var, tags, datas, main_tokens)) {
-            return true;
+            const reassignment: Reassignment = .{ .tree = tree, .var_node = unwrapped_var, .unwrap_node = unwrap_node, .parent_map = parent_map };
+            return !reassignment.inStatements(stmts_buf[idx + 1 .. stmt_count]);
         }
     }
 
@@ -1222,7 +1235,7 @@ pub fn isGuardedByShortCircuit(
             @intFromEnum(datas[parent].node_and_node[1]) == node)
         {
             const left = @intFromEnum(datas[parent].node_and_node[0]);
-            if (impliesNotNullWhen(proof, left, tags[parent] == .bool_and)) {
+            if (impliesNotNullWhen(proof, left, tags[parent] == .bool_and) and !proof.reassignment().inNode(node)) {
                 return true;
             }
         }
@@ -1233,8 +1246,9 @@ pub fn isGuardedByShortCircuit(
             const cond = @intFromEnum(full_if.ast.cond_expr);
 
             // If the unwrap is in the then branch, condition should check non-null
-            if (isInSubtree(tree, @intFromEnum(full_if.ast.then_expr), unwrap_node)) {
-                if (impliesNotNullWhen(proof, cond, true)) {
+            const then_node = @intFromEnum(full_if.ast.then_expr);
+            if (isInSubtree(tree, then_node, unwrap_node)) {
+                if (impliesNotNullWhen(proof, cond, true) and !proof.reassignment().inNode(then_node)) {
                     return true;
                 }
             }
@@ -1242,7 +1256,7 @@ pub fn isGuardedByShortCircuit(
             // If the unwrap is in the else branch, condition should check null
             if (full_if.ast.else_expr.unwrap()) |else_node| {
                 if (isInSubtree(tree, @intFromEnum(else_node), unwrap_node)) {
-                    if (impliesNotNullWhen(proof, cond, false)) {
+                    if (impliesNotNullWhen(proof, cond, false) and !proof.reassignment().inNode(@intFromEnum(else_node))) {
                         return true;
                     }
                 }
@@ -1294,6 +1308,10 @@ const NullProof = struct {
     flag_budget: *u32,
 
     const flag_expansions = 32;
+
+    fn reassignment(self: NullProof) Reassignment {
+        return .{ .tree = self.tree, .var_node = self.var_node, .unwrap_node = self.unwrap_node, .parent_map = self.parent_map };
+    }
 };
 
 /// True when `cond_node` evaluating to `truth` means that the unwrapped variable is not null.
@@ -1327,29 +1345,117 @@ fn impliesNotNullWhen(proof: NullProof, cond_node: u32, truth: bool) bool {
     };
 }
 
-/// Finds an assignment to the variable that runs before `before_pos`, at any depth of a statement.
-const AssignmentFinder = struct {
+/// Looks for an assignment that can give the unwrapped variable a new value between a null check
+/// and the unwrap. Such an assignment voids the check. An assignment of a value that the guards
+/// take as not null does not, and neither does one that is followed by a `return` before the code
+/// reaches the unwrap, as in a handler that cleans up and returns.
+const Reassignment = struct {
+    tree: *const std.zig.Ast,
     var_node: u32,
-    before_pos: u32,
-    found: bool = false,
-    stop: bool = false,
+    unwrap_node: u32,
+    parent_map: []const u32,
 
-    pub fn visit(self: *AssignmentFinder, tree: *const std.zig.Ast, node: u32, tag: std.zig.Ast.Node.Tag) error{}!void {
-        if (tree.tokens.items(.start)[tree.nodes.items(.main_token)[node]] >= self.before_pos) return;
-        switch (tag) {
-            .assign => {
-                const lhs = @intFromEnum(tree.nodes.items(.data)[node].node_and_node[0]);
-                self.found = sameVariable(tree, lhs, self.var_node);
-            },
-            .assign_destructure => {
-                for (tree.assignDestructure(@enumFromInt(node)).ast.variables) |target| {
-                    if (sameVariable(tree, @intFromEnum(target), self.var_node)) self.found = true;
-                }
-            },
-            else => {},
+    /// For the statements that follow the check in its block.
+    fn inStatements(self: Reassignment, stmts: []const u32) bool {
+        for (stmts) |stmt| {
+            if (self.inNode(stmt)) return true;
         }
-        self.stop = self.found;
+        return false;
     }
+
+    /// For code that runs after the check: a statement, a branch or an operand.
+    fn inNode(self: Reassignment, root: u32) bool {
+        const tree = self.tree;
+        const unwrap_token = tree.nodes.items(.main_token)[self.unwrap_node];
+        if (tree.firstToken(@enumFromInt(root)) > unwrap_token) return false;
+
+        var finder: Finder = .{ .var_node = self.var_node, .unwrap_token = unwrap_token, .parent_map = self.parent_map, .root = root };
+        if (tree.lastToken(@enumFromInt(root)) >= unwrap_token) {
+            if (self.outermostLoopUpTo(root)) |loop| {
+                finder.loop_first_token = tree.firstToken(@enumFromInt(loop));
+                finder.loop_last_token = tree.lastToken(@enumFromInt(loop));
+            }
+        }
+        ast_walk.walk(Finder, tree, root, &finder) catch |err| switch (err) {};
+        return finder.found;
+    }
+
+    /// The outermost loop around the unwrap that is `root` or inside it.
+    fn outermostLoopUpTo(self: Reassignment, root: u32) ?u32 {
+        const tags = self.tree.nodes.items(.tag);
+        var outermost: ?u32 = null;
+        var node = self.unwrap_node;
+        var depth: usize = 0;
+        while (depth < self.parent_map.len) : (depth += 1) {
+            switch (tags[node]) {
+                .@"while", .while_simple, .while_cont, .@"for", .for_simple => outermost = node,
+                else => {},
+            }
+            if (node == root) break;
+            node = self.parent_map[node];
+            if (node == 0) break;
+        }
+        return outermost;
+    }
+
+    const Finder = struct {
+        var_node: u32,
+        unwrap_token: u32,
+        parent_map: []const u32,
+        root: u32,
+        /// The tokens of the loop around the unwrap. An assignment in it also runs before the
+        /// unwrap of the next iteration, wherever it is. Empty when there is no such loop.
+        loop_first_token: u32 = 1,
+        loop_last_token: u32 = 0,
+        found: bool = false,
+        stop: bool = false,
+
+        pub fn visit(self: *Finder, tree: *const std.zig.Ast, node: u32, tag: std.zig.Ast.Node.Tag) error{}!void {
+            switch (tag) {
+                .assign => {
+                    const lhs, const rhs = tree.nodes.items(.data)[node].node_and_node;
+                    if (!sameVariable(tree, @intFromEnum(lhs), self.var_node)) return;
+                    if (isTakenAsNonNull(tree, @intFromEnum(rhs))) return;
+                },
+                .assign_destructure => {
+                    for (tree.assignDestructure(@enumFromInt(node)).ast.variables) |target| {
+                        if (sameVariable(tree, @intFromEnum(target), self.var_node)) break;
+                    } else return;
+                },
+                else => return,
+            }
+            // An assignment that holds the unwrap, as `x = x.? + 1`, assigns after it.
+            const last_token = tree.lastToken(@enumFromInt(node));
+            const in_loop = tree.firstToken(@enumFromInt(node)) >= self.loop_first_token and last_token <= self.loop_last_token;
+            if (!in_loop and last_token >= self.unwrap_token) return;
+            self.found = !self.returnsBeforeTheUnwrap(tree, node);
+            self.stop = self.found;
+        }
+
+        /// True when a block around the assignment has a `return` after it and does not hold the
+        /// unwrap: the function ends before the assigned value can reach the unwrap.
+        fn returnsBeforeTheUnwrap(self: *const Finder, tree: *const std.zig.Ast, assign_node: u32) bool {
+            const tags = tree.nodes.items(.tag);
+            var child = assign_node;
+            var depth: usize = 0;
+            while (child != self.root and depth < self.parent_map.len) : (depth += 1) {
+                const parent = self.parent_map[child];
+                if (parent == 0) return false;
+                defer child = parent;
+                if (!ast_walk.isBlockTag(tags[parent])) continue;
+                if (tree.firstToken(@enumFromInt(parent)) <= self.unwrap_token and
+                    tree.lastToken(@enumFromInt(parent)) >= self.unwrap_token) return false;
+
+                var stmts_buf: [ast_walk.max_block_statements]u32 = undefined;
+                const stmt_count = ast_walk.getBlockStatements(tree, parent, &stmts_buf) orelse return false;
+                const child_index = std.mem.indexOfScalar(u32, stmts_buf[0..stmt_count], child) orelse return false;
+                for (stmts_buf[child_index + 1 .. stmt_count]) |stmt| {
+                    if (tags[stmt] == .@"return") return true;
+                }
+            }
+            return false;
+        }
+    };
 };
 
 /// The initializer of the `const` that `ident_node` names, when that `const` is declared in a block
@@ -1391,12 +1497,7 @@ fn constFlagInitializer(proof: NullProof, ident_node: u32) ?u32 {
         }
 
         const declared_at = declaration_index orelse continue;
-        var finder: AssignmentFinder = .{ .var_node = proof.var_node, .before_pos = unwrap_pos };
-        for (stmts_buf[declared_at + 1 .. stmt_count]) |stmt| {
-            if (token_starts[main_tokens[stmt]] >= unwrap_pos) break;
-            ast_walk.walk(AssignmentFinder, tree, stmt, &finder) catch |err| switch (err) {};
-            if (finder.found) return null;
-        }
+        if (proof.reassignment().inStatements(stmts_buf[declared_at + 1 .. stmt_count])) return null;
         return initializer;
     }
     return null;

@@ -97,6 +97,7 @@ pub const makePath = io.makePath;
 pub const deleteFile = io.deleteFile;
 pub const deleteTree = io.deleteTree;
 pub const stat = io.stat;
+pub const currentPathAlloc = io.currentPathAlloc;
 pub const timestamp = io.timestamp;
 
 test "Executor runs submitted tasks to completion" {
