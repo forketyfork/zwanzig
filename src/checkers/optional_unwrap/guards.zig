@@ -3,6 +3,7 @@ const compat = @import("../../compat.zig");
 const ast_walk = @import("../../ast_walk.zig");
 const call_utils = @import("../../analysis/call_utils.zig");
 const control_flow = @import("../../analysis/control_flow.zig");
+const fn_results = @import("../../analysis/fn_results.zig");
 const ids = @import("../../ids.zig");
 
 pub fn isGuardedByLazyInit(
@@ -103,7 +104,8 @@ fn assignsToVariable(
     switch (tags[node]) {
         .assign => {
             const lhs = @intFromEnum(datas[node].node_and_node[0]);
-            return sameVariable(tree, lhs, var_node);
+            const rhs = @intFromEnum(datas[node].node_and_node[1]);
+            return sameVariable(tree, lhs, var_node) and !removesOnlyTheError(tree, rhs);
         },
         .block, .block_semicolon => {
             const extra = datas[node].extra_range;
@@ -471,12 +473,37 @@ fn isTakenAsNonNull(tree: *const std.zig.Ast, value_node: u32) bool {
 
     return switch (tags[value_node]) {
         .@"orelse" => isOrelseWithEarlyExit(value_node, tags, datas),
-        // The statement after a `try` runs only on success
-        .@"try" => true,
-        // A `catch` that never yields a value works as `try`
-        .@"catch" => control_flow.neverYieldsValue(tree, @intFromEnum(datas[value_node].node_and_node[1])),
+        // The statement after a `try` runs only on success, and a `catch` that never yields a
+        // value works as `try`
+        .@"try", .@"catch" => leavesOnError(tree, value_node) and !removesOnlyTheError(tree, value_node),
         .number_literal, .char_literal, .string_literal, .multiline_string_literal, .enum_literal => true,
         .grouped_expression => isTakenAsNonNull(tree, @intFromEnum(datas[value_node].node_and_token[0])),
+        else => false,
+    };
+}
+
+/// True for `try a` and for `a catch <handler>` with a handler that never yields a value: the code
+/// goes on only with the value of `a`.
+fn leavesOnError(tree: *const std.zig.Ast, value_node: u32) bool {
+    return switch (tree.nodes.items(.tag)[value_node]) {
+        .@"try" => true,
+        .@"catch" => control_flow.neverYieldsValue(tree, @intFromEnum(tree.nodes.items(.data)[value_node].node_and_node[1])),
+        else => false,
+    };
+}
+
+/// True for `try f()` and `f() catch <exit>` when the file declares `f` with an optional under
+/// the error union, as `fn f() !?T`: the value that is left can be null.
+fn removesOnlyTheError(tree: *const std.zig.Ast, value_node: u32) bool {
+    const tags = tree.nodes.items(.tag);
+    const datas = tree.nodes.items(.data);
+    if (value_node >= tags.len) return false;
+
+    return switch (tags[value_node]) {
+        .grouped_expression => removesOnlyTheError(tree, @intFromEnum(datas[value_node].node_and_token[0])),
+        .@"try" => fn_results.callYieldsOptionalUnderError(tree, @intFromEnum(datas[value_node].node)),
+        .@"catch" => leavesOnError(tree, value_node) and
+            fn_results.callYieldsOptionalUnderError(tree, @intFromEnum(datas[value_node].node_and_node[0])),
         else => false,
     };
 }
@@ -550,7 +577,7 @@ fn isNonNullIdentifier(
                 const init_node = @intFromEnum(full.ast.init_node);
                 if (init_node != 0 and init_node < tags.len) {
                     if (tags[init_node] == .@"try") {
-                        return true;
+                        return !removesOnlyTheError(tree, init_node);
                     }
                     // Check for orelse with early exit
                     if (isOrelseWithEarlyExit(init_node, tags, datas)) {
@@ -1346,7 +1373,8 @@ fn impliesNotNullWhen(proof: NullProof, cond_node: u32, truth: bool) bool {
 }
 
 /// Looks for an assignment that can give the unwrapped variable a new value between a null check
-/// and the unwrap. Such an assignment voids the check. An assignment of a value that the guards
+/// and the unwrap: one to the variable itself, or one to a variable that holds it, as `box = other`
+/// for `box.value`. Such an assignment voids the check. An assignment of a value that the guards
 /// take as not null does not, and neither does one that is followed by a `return` before the code
 /// reaches the unwrap, as in a handler that cleans up and returns.
 const Reassignment = struct {
@@ -1414,12 +1442,14 @@ const Reassignment = struct {
             switch (tag) {
                 .assign => {
                     const lhs, const rhs = tree.nodes.items(.data)[node].node_and_node;
-                    if (!sameVariable(tree, @intFromEnum(lhs), self.var_node)) return;
-                    if (isTakenAsNonNull(tree, @intFromEnum(rhs))) return;
+                    if (sameVariable(tree, @intFromEnum(lhs), self.var_node)) {
+                        if (isTakenAsNonNull(tree, @intFromEnum(rhs))) return;
+                    } else if (!holdsVariable(tree, @intFromEnum(lhs), self.var_node)) return;
                 },
                 .assign_destructure => {
                     for (tree.assignDestructure(@enumFromInt(node)).ast.variables) |target| {
                         if (sameVariable(tree, @intFromEnum(target), self.var_node)) break;
+                        if (holdsVariable(tree, @intFromEnum(target), self.var_node)) break;
                     } else return;
                 },
                 else => return,
@@ -1533,6 +1563,48 @@ fn isNullIdentifier(tree: *const std.zig.Ast, node: u32) bool {
     const token = main_tokens[node];
     const name = tree.tokenSlice(token);
     return std.mem.eql(u8, name, "null");
+}
+
+/// True when an assignment to `target` gives `var_node` a new value because `var_node` is a part
+/// of what is written: `box`, `box.*` and `box[i]` hold `box.value` and `box.inner.value`.
+fn holdsVariable(tree: *const std.zig.Ast, target: u32, var_node: u32) bool {
+    const tags = tree.nodes.items(.tag);
+    const datas = tree.nodes.items(.data);
+
+    // A write to the pointee or to an element of a variable changes a part of that variable.
+    var written = target;
+    while (true) {
+        written = switch (tags[written]) {
+            .grouped_expression => @intFromEnum(datas[written].node_and_token[0]),
+            .deref => @intFromEnum(datas[written].node),
+            .array_access => @intFromEnum(datas[written].node_and_node[0]),
+            else => break,
+        };
+    }
+
+    var holder = var_node;
+    while (true) {
+        holder = switch (tags[holder]) {
+            .field_access, .grouped_expression, .unwrap_optional => @intFromEnum(datas[holder].node_and_token[0]),
+            .deref => @intFromEnum(datas[holder].node),
+            .array_access => @intFromEnum(datas[holder].node_and_node[0]),
+            else => return false,
+        };
+        if (sameTokens(tree, written, holder)) return true;
+    }
+}
+
+fn sameTokens(tree: *const std.zig.Ast, node1: u32, node2: u32) bool {
+    const first1 = tree.firstToken(@enumFromInt(node1));
+    const first2 = tree.firstToken(@enumFromInt(node2));
+    const count = tree.lastToken(@enumFromInt(node1)) - first1 + 1;
+    if (count != tree.lastToken(@enumFromInt(node2)) - first2 + 1) return false;
+
+    for (0..count) |offset| {
+        const index: u32 = @intCast(offset);
+        if (!std.mem.eql(u8, tree.tokenSlice(first1 + index), tree.tokenSlice(first2 + index))) return false;
+    }
+    return true;
 }
 
 fn sameVariable(tree: *const std.zig.Ast, node1: u32, node2: u32) bool {

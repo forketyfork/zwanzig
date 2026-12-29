@@ -5,6 +5,7 @@ test {
     _ = @import("analysis/call_resolver.zig");
     _ = @import("analysis/type_exprs.zig");
     _ = @import("analysis/control_flow.zig");
+    _ = @import("analysis/fn_results.zig");
     _ = @import("analyzer.zig");
     _ = @import("ast_walk.zig");
     _ = @import("bindings.zig");
@@ -31,6 +32,7 @@ test {
     _ = @import("cli/registry.zig");
     _ = @import("cli/rule_names.zig");
     _ = @import("cli/run.zig");
+    _ = @import("comments.zig");
     _ = @import("compat.zig");
     _ = @import("config.zig");
     _ = @import("diagnostic.zig");
@@ -39,6 +41,7 @@ test {
     _ = @import("engine/dot.zig");
     _ = @import("engine/env.zig");
     _ = @import("engine/graph.zig");
+    _ = @import("engine/int_arith.zig");
     _ = @import("engine/state.zig");
     _ = @import("engine/store.zig");
     _ = @import("engine/summary.zig");
