@@ -9,6 +9,7 @@ const config = @import("../config.zig");
 const build_metadata = @import("../build_metadata.zig");
 const args_mod = @import("args.zig");
 const merge_mod = @import("config_merge.zig");
+const excludes_mod = @import("excludes.zig");
 const registry = @import("registry.zig");
 const rule_names = @import("rule_names.zig");
 const RuleFilter = @import("../rule_filter.zig").RuleFilter;
@@ -114,6 +115,8 @@ fn printUsage(io_context: *compat.Context) !void {
     try writer.writeAll("  -h, --help        Show this help message and exit\n");
     try writer.writeAll("  --version         Show version and exit\n");
     try writer.writeAll("  --file <path>     Specify a file or directory to analyze (can be repeated)\n");
+    try writer.writeAll("  --exclude <pattern> Skip the matching files and directories inside a scanned\n");
+    try writer.writeAll("                    directory (can be repeated; adds to \"exclude\" of the config file)\n");
     try writer.writeAll("  --do <rule>       Only run the specified rule (can be repeated)\n");
     try writer.writeAll("  --skip <rule>     Skip the specified rule (can be repeated)\n");
     try writer.writeAll("  --target <triple> Specify target triple (e.g., x86_64-linux-gnu)\n");
@@ -133,6 +136,14 @@ fn printUsage(io_context: *compat.Context) !void {
     try writer.writeAll("  [path...]         Files or directories to analyze (default: current directory)\n");
     try writer.writeAll("\nIgnored directories (skipped inside a scanned directory, analyzed when named as a path):\n");
     try writer.writeAll("  .zig-cache/, zig-cache/, zig-out/, zig-pkg/, .zigmod/, .gyro/\n");
+    try writer.writeAll("\nExclude patterns (a path that is named as an argument is analyzed also when a pattern matches it):\n");
+    try writer.writeAll("  vendor            a name without '/': a file or directory with this name, at any depth\n");
+    try writer.writeAll("  src/generated     a path: relative to the current directory for --exclude,\n");
+    try writer.writeAll("                    to the directory of the config file for \"exclude\"\n");
+    try writer.writeAll("  /vendor, ./vendor a name only in that base directory\n");
+    try writer.writeAll("  build/            a trailing '/': directories only\n");
+    try writer.writeAll("  *.gen.zig, v?     '*' and '?' match inside one name\n");
+    try writer.writeAll("  **/data           '**' matches any number of directories\n");
     try stdout.flush();
 }
 
@@ -273,8 +284,42 @@ fn loadMergedConfig(io_context: *compat.Context, allocator: std.mem.Allocator, c
     };
 }
 
-fn discoverInputFiles(io_context: *compat.Context, allocator: std.mem.Allocator, cli_args: CliArgs) []const []const u8 {
-    return file_discovery.discoverFiles(io_context, allocator, cli_args.paths) catch |err| {
+fn buildExcludes(io_context: *compat.Context, allocator: std.mem.Allocator, cli_args: CliArgs, final_config: MergedConfig) excludes_mod.Excludes {
+    const result = excludes_mod.build(
+        allocator,
+        merge_mod.configPath(cli_args),
+        final_config.config_exclude,
+        cli_args.exclude,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => {
+            writeError(io_context, "Error: Out of memory\n");
+            std.process.exit(1);
+        },
+    };
+    switch (result) {
+        .excludes => |excludes| return excludes,
+        .invalid => |invalid| {
+            var stderr: compat.OutputWriter = undefined;
+            stderr.init(io_context, true);
+            defer stderr.deinit();
+            // This is already an error-reporting path; the exit status reports the usage
+            // error also when stderr cannot be written.
+            // zwanzig-disable-next-line: empty-catch-engine
+            excludes_mod.writeInvalidPattern(stderr.writer(), invalid) catch {};
+            // zwanzig-disable-next-line: empty-catch-engine
+            stderr.flush() catch {};
+            std.process.exit(1);
+        },
+    }
+}
+
+fn discoverInputFiles(
+    io_context: *compat.Context,
+    allocator: std.mem.Allocator,
+    cli_args: CliArgs,
+    excludes: *const excludes_mod.Excludes,
+) []const []const u8 {
+    return file_discovery.discoverFiles(io_context, allocator, cli_args.paths, &excludes.sets()) catch |err| {
         // zwanzig-disable: empty-catch-engine
         switch (err) {
             file_discovery.FileDiscoveryError.FileNotFound => {
@@ -282,6 +327,9 @@ fn discoverInputFiles(io_context: *compat.Context, allocator: std.mem.Allocator,
             },
             file_discovery.FileDiscoveryError.AccessDenied => {
                 writeError(io_context, "Error: Access denied\n");
+            },
+            file_discovery.FileDiscoveryError.CurrentDirectoryUnavailable => {
+                writeError(io_context, "Error: Cannot resolve the current directory, which the exclude patterns need\n");
             },
             else => {
                 writeError(io_context, "Error: Failed to discover files\n");
@@ -369,7 +417,10 @@ pub fn runParsed(allocator: std.mem.Allocator, cli_args: CliArgs, io_context: *c
     const final_config = loadMergedConfig(io_context, allocator, cli_args);
     defer merge_mod.freeMergedConfig(allocator, cli_args, final_config);
 
-    const files = discoverInputFiles(io_context, allocator, cli_args);
+    const excludes = buildExcludes(io_context, allocator, cli_args, final_config);
+    defer excludes.deinit(allocator);
+
+    const files = discoverInputFiles(io_context, allocator, cli_args, &excludes);
     defer file_discovery.freeDiscoveredFiles(allocator, files);
     log.info("discovered {d} file(s)", .{files.len});
 

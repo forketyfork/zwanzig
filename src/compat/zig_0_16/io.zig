@@ -187,6 +187,13 @@ pub fn deleteTree(context: *Context, path: []const u8) !void {
     return std.Io.Dir.cwd().deleteTree(context.io(), path);
 }
 
+/// The absolute path of the current directory. The caller frees it.
+pub fn currentPathAlloc(context: *Context, allocator: std.mem.Allocator) ![]u8 {
+    const path = try std.process.currentPathAlloc(context.io(), allocator);
+    defer allocator.free(path);
+    return allocator.dupe(u8, path);
+}
+
 pub fn stat(context: *Context, path: []const u8) !EntryKind {
     const result = try std.Io.Dir.cwd().statFile(context.io(), path, .{});
     return switch (result.kind) {

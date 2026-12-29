@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Runs the built zwanzig with command lines and config files that select rules, and
-# checks what the process prints and how it exits: a rule name that zwanzig does not
-# know is a usage error on the command line and in the config file, and the rule count
-# in the log is the number of rules that run.
+# Runs the built zwanzig with command lines and config files that select rules and
+# exclude paths, and checks what the process prints and how it exits:
+# - a rule name that zwanzig does not know is a usage error on the command line and in
+#   the config file, and the rule count in the log is the number of rules that run;
+# - `--exclude` and the `exclude` key of the config file keep files out of a directory
+#   scan, each relative to its own base directory, and an invalid pattern is a usage error.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -90,3 +92,74 @@ expect_not_in stderr.txt "analyzing with 2 rule(s)"
 expect_in stdout.txt "No issues found."
 
 echo "CLI rejects unknown rule names and reports the number of rules that run."
+
+# Each file has one TODO comment, so the issue count is the number of analyzed files.
+rm "$work_dir/a.zig" "$work_dir/custom.json"
+for file in src/main.zig src/gen/api.zig vendor/dep/lib.zig .tmp/copy/src/main.zig tools/vendor/x.zig; do
+    mkdir -p "$work_dir/$(dirname "$file")"
+    printf '// TODO %s\n' "$file" > "$work_dir/$file"
+done
+
+run --do todo .
+expect_status 1 "scan without excludes"
+expect_in stdout.txt "Found 5 issue(s)"
+
+run --do todo --exclude .tmp --exclude vendor .
+expect_status 1 "--exclude with two names"
+expect_in stdout.txt "Found 2 issue(s)"
+expect_in stdout.txt "src/main.zig"
+expect_in stdout.txt "src/gen/api.zig"
+
+run --do todo --exclude .tmp --exclude /vendor --exclude 'src/**/api.zig'
+expect_status 1 "--exclude with anchored patterns and no path"
+expect_in stdout.txt "Found 2 issue(s)"
+expect_in stdout.txt "src/main.zig"
+expect_in stdout.txt "tools/vendor/x.zig"
+
+run --do todo --exclude .tmp --exclude vendor . vendor/dep
+expect_status 1 "--exclude with a named path that a pattern matches"
+expect_in stdout.txt "Found 3 issue(s)"
+expect_in stdout.txt "vendor/dep/lib.zig"
+
+run --do todo --exclude '*' .
+expect_status 0 "--exclude that matches every entry"
+expect_in stderr.txt "No .zig files found."
+
+mkdir "$work_dir/conf"
+printf '{ "enabled_rules": ["todo"], "exclude": [".tmp", "/vendor"] }\n' > "$work_dir/.zwanzig.json"
+run .
+expect_status 1 "exclude in the default config file"
+expect_in stdout.txt "Found 3 issue(s)"
+expect_in stdout.txt "tools/vendor/x.zig"
+
+run --exclude gen .
+expect_status 1 "exclude in the config file and --exclude"
+expect_in stdout.txt "Found 2 issue(s)"
+expect_not_in stdout.txt "api.zig"
+
+# The patterns of a config file are relative to its directory: `/vendor` of conf/ is not
+# the vendor directory of the project, `../src` is not a pattern.
+printf '{ "enabled_rules": ["todo"], "exclude": [".tmp", "/vendor", "gen/"] }\n' > "$work_dir/conf/zwanzig.json"
+run --config conf/zwanzig.json .
+expect_status 1 "exclude in a config file of another directory"
+expect_in stdout.txt "Found 3 issue(s)"
+expect_in stdout.txt "vendor/dep/lib.zig"
+expect_in stdout.txt "tools/vendor/x.zig"
+
+(cd "$work_dir/src" && "$zwanzig" --config ../.zwanzig.json --exclude gen/api.zig .) > "$work_dir/stdout.txt" 2> "$work_dir/stderr.txt" && status=0 || status=$?
+expect_status 1 "--exclude relative to the current directory below the config file"
+expect_in stdout.txt "Found 1 issue(s)"
+expect_in stdout.txt "main.zig"
+
+run --exclude 'src//gen' .
+expect_status 1 "--exclude with an invalid pattern"
+expect_in stderr.txt "Error: invalid exclude pattern 'src//gen' in --exclude: the pattern has an empty path segment"
+expect_not_in stdout.txt "Found"
+
+printf '{ "exclude": ["../src"] }\n' > "$work_dir/conf/zwanzig.json"
+run --config conf/zwanzig.json .
+expect_status 1 "exclude with an invalid pattern in the config file"
+expect_in stderr.txt "Error: invalid exclude pattern '../src' in \"exclude\" of conf/zwanzig.json: '..' is not allowed"
+expect_not_in stdout.txt "Found"
+
+echo "CLI excludes paths from a directory scan and rejects invalid exclude patterns."
