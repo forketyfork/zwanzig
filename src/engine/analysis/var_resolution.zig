@@ -2,7 +2,13 @@ const std = @import("std");
 const ast_walk = @import("../../ast_walk.zig");
 const ids = @import("../../ids.zig");
 const Cfg = @import("../../cfg.zig").Cfg;
-const VarResolver = @import("../var_resolver.zig").VarResolver;
+
+/// The declaration of a `const` or `var`.
+pub const VarDeclInfo = struct {
+    decl_node: u32,
+    /// Declared at the top level of the file.
+    is_top_level: bool,
+};
 
 /// The variable ids of the fields that a function names, under the id of each variable that holds
 /// them: `box.inner.value` puts the ids of `box.inner` and `box.inner.value` under `box`, and the
@@ -115,7 +121,7 @@ pub fn mixin(comptime _Engine: type) type {
             return ids.varId(token);
         }
 
-        pub fn resolveDeclInfoFromIdentifier(self: *_Engine, identifier_node: u32, current_cfg: *const Cfg) ?VarResolver.DeclInfo {
+        pub fn resolveDeclInfoFromIdentifier(self: *_Engine, identifier_node: u32, current_cfg: *const Cfg) ?VarDeclInfo {
             const src = self.source orelse return null;
             const tree = src.ast() catch return null;
             const tags = tree.nodes.items(.tag);

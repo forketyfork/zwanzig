@@ -151,6 +151,18 @@ pub const Bindings = struct {
         return declaration.kind == .container_var and declaration.scope == .root;
     }
 
+    /// The node of the innermost function around the scope `id`, or null when the scope is not
+    /// inside a function.
+    pub fn enclosingFunction(self: *const Bindings, id: ScopeId) ?u32 {
+        var current: ?ScopeId = id;
+        while (current) |scope_id| {
+            const current_scope = self.scope(scope_id);
+            if (current_scope.kind == .function) return current_scope.node;
+            current = current_scope.parent;
+        }
+        return null;
+    }
+
     /// The innermost container scope around `id`, or `id` itself when it is one.
     pub fn enclosingContainer(self: *const Bindings, id: ScopeId) ScopeId {
         var current = id;
@@ -791,6 +803,13 @@ test "a nested function and container capture the names of the outer function" {
     try file.expectUse("capacity", 0, .param, 1);
     try file.expectUse("T", 0, .param, 1);
     try file.expectUse("Index", 0, .local_var, 2);
+    // The captured `Index` belongs to `List`, `index` to the nested `get`.
+    const list_fn = file.bindings.decl(try file.declAtLine("List", 1)).node;
+    const index_alias = file.bindings.decl(try file.declAtLine("Index", 2));
+    const index_param = file.bindings.decl(try file.declAtLine("index", 5));
+    try std.testing.expectEqual(list_fn, file.bindings.enclosingFunction(index_alias.scope).?);
+    try std.testing.expect(file.bindings.enclosingFunction(index_param.scope).? != list_fn);
+    try std.testing.expectEqual(@as(?u32, null), file.bindings.enclosingFunction(.root));
     try file.expectUse("T", 1, .param, 1);
     try file.expectUse("self", 0, .param, 5);
     try file.expectUse("index", 0, .param, 5);

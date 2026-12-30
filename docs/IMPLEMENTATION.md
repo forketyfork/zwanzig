@@ -14,6 +14,7 @@ Larger subsystems are split into focused submodules with thin facades:
 - `src/formatters/` - Output formatters (console text and SARIF)
 - `src/cfg/` - CFG graph types, builder, and DOT output (facade: `src/cfg.zig`)
 - `src/engine/` - Analysis engine internals (analysis, state, values, constraints, summaries, store) (facade: `src/engine.zig`)
+- `src/semantic/` - Declared types and comptime-known values of expressions, also across files
 - `src/types/` - Declaration index and type info read from the syntax tree (facade: `src/types.zig`)
 - `src/lib.zig` - Public library exports for embedding
 
@@ -116,7 +117,29 @@ Design decisions:
 
 A new binding construct is taught to `Bindings` and to nothing else.
 
-`TypeContext`, `shadowed-variable`, `unused-parameter` and the analysis engine resolve names through `Bindings`; the engine's `VarId` of a variable is the name token of its declaration. Two binders of their own remain: `VarResolver` (`src/engine/var_resolver.zig`), which `stack-escape-engine` builds per function, and the usage scan of `unused-decl`. `VarResolver` does not follow the value of a `break`, a range bound, a type expression or a nested container, so code that needs those asks `Bindings`.
+Every rule, every checker and the analysis engine resolve names through `Bindings`; the engine's `VarId` of a variable is the name token of its declaration.
+
+#### Declared types and comptime-known values
+
+`src/semantic/` answers the next questions about an expression: what type its declarations give it, and whether its value is known at compile time. `Source.semantics()` builds the layer once per file, and rules and checkers share it. A language construct is taught to this layer, not to a checker.
+
+- `types.zig`: `Expr` is an expression together with the file it is written in. `declaredType()` follows annotations, fields, return types, elements, `try`, `orelse` and `.?`; `container()` and `shape()` say what a type expression denotes; `isStdPath()` recognizes a declaration of the standard library through aliases.
+- `views.zig`: the standard library functions whose result points into an argument, and the shape of that result.
+- `comptime_known.zig`: `ComptimeKnown` classifies values and storage from the point of view of one function: `mentionsRuntimeValue()`, `isConstLocal()`, `isComptimeLocal()`.
+- `project.zig`: `Project` is the set of analyzed files. It lets `@import("x.zig")` lead from one file to another.
+
+Design decisions:
+
+- **A type is the expression that spells it.** There is no separate type model. Because `Expr` carries its file, an answer from another file needs no special case: a caller must read an `Expr` through its own `file`, not through the tree it started from.
+- **Unknown is an answer.** A question returns null when the declarations do not tell. Null never means "no".
+- **No evaluation.** A type that a generic function computes stays unknown.
+- **Only imports by path are followed**, and only to files that are part of the run. The file behind a module name is set by the build script; a guess by file name could give a wrong type. The project pass of `unused-decl` does accept such a guess, because there a wrong match only hides a report.
+- **Files load on demand.** A file is parsed for the project when an import first reaches it, under a lock of its own, because files are analyzed in parallel. The same source file can then have two `File` values, so containers are compared with `Container.eql`, not by pointer.
+- **A read error is not silent.** The types of the file are unknown to the checks, and the run fails with the error.
+
+What stays in `stack-escape-engine` is the escape analysis: where a value points, not what its type is.
+
+`TypeContext` and its `TypeInfo` answer older, name-based questions for the other checkers and do not use this layer.
 
 #### Analyzer
 
@@ -492,41 +515,13 @@ The rule:
 
 ### Example: unused-decl rule
 
-The `unused-decl` rule uses AST-based analysis to detect unused declarations:
+The `unused-decl` rule loops over the declarations of `Bindings` and reports each private container member that has no use. A use is one of:
 
-```zig
-fn check(src: *Source, allocator: std.mem.Allocator, diagnostics: *std.ArrayList(Diagnostic)) RuleError!void {
-    const tree = try src.ast();
-    const root_decls = tree.rootDecls();
+1. An identifier that resolves to the declaration (`Bindings.useCount()`). A field name of an enum or a union is not an identifier expression, so it is not a use.
+2. A member access `base.name`. When the type of `base` is known, the access counts only for the container of that type. When it is not known, it counts if the file is used as a struct, because `base` may be an instance of it.
+3. A decl literal `.name`, when the declaration is, or returns, an instance of the container that holds it.
 
-    // Collect non-pub declarations
-    var decls = std.ArrayList(DeclInfo).init(allocator);
-    for (root_decls) |decl_idx| {
-        const tag = tree.nodes.items(.tag)[decl_idx];
-        if (tag == .simple_var_decl or tag == .fn_decl) {
-            // Extract name, check if pub, skip special names
-            if (decl_info) |info| {
-                if (!info.is_pub and !isSpecialName(info.name)) {
-                    try decls.append(info);
-                }
-            }
-        }
-    }
-
-    // Check usage by scanning tokens
-    for (decls.items) |decl| {
-        if (!isNameUsed(source_content, decl.name, token_tags, token_starts)) {
-            try diagnostics.append(allocator, Diagnostic.init(...));
-        }
-    }
-}
-```
-
-The rule:
-1. Iterates root declarations to find `const`, `var`, and `fn` declarations
-2. Filters out exported (`pub`) declarations and special names
-3. Scans all identifier tokens to count usages of each declaration name
-4. Reports declarations that appear only once (their definition)
+The rule collects the member accesses and literals of the file once, by name, so its cost does not grow with the number of declarations times the size of the file.
 
 ### Project-wide unused-decl pass
 

@@ -123,7 +123,7 @@ type of each step decides; for a field whose type does not resolve, the
 variable's initializer does (a struct or array literal holds data by value, a
 pointer or slice does not). A declared type comes from a type annotation, a
 parameter, or the initializer: a method call on a container declared in the
-same file gives its return type, and `orelse`, `.?` and `try` unwrap it. An
+file, or in an analyzed file that it imports by path, gives its return type, and `orelse`, `.?` and `try` unwrap it. An
 allocating method of an allocator gives a pointer (`create`) or a slice. When a
 step goes through a pointer, the address takes the origin of the pointer
 itself, not of what was stored through it.

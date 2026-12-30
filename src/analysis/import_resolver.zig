@@ -72,6 +72,13 @@ pub const FileLookup = struct {
         return firstOf(&self.importMatches(importer_path, import_path));
     }
 
+    /// The file that `@import(import_path)` written in `importer_path` names when `import_path`
+    /// is the path of a file. The language takes every other string for the name of a module.
+    pub fn resolvePathImport(self: *const FileLookup, importer_path: []const u8, import_path: []const u8) ?usize {
+        if (!std.mem.endsWith(u8, import_path, ".zig")) return null;
+        return firstOf(&.{self.filesRelativeTo(importer_path, import_path)});
+    }
+
     /// Appends every file that `@import(import_path)` written in `importer_path`
     /// may name. A file that matches in more than one way is appended more than once.
     pub fn appendImportTargets(

@@ -27,7 +27,6 @@ const ProgramPoint = @import("../state.zig").ProgramPoint;
 const ProgramState = @import("../state.zig").ProgramState;
 const WideningKey = @import("../state.zig").WideningKey;
 const ResourceState = @import("../store.zig").ResourceState;
-const VarResolver = @import("../var_resolver.zig").VarResolver;
 const ExplodedGraph = @import("../graph.zig").ExplodedGraph;
 const AstNodeId = ids.AstNodeId;
 const CfgNodeId = ids.CfgNodeId;
@@ -71,8 +70,6 @@ pub const AnalysisEngine = struct {
     function_cfgs: std.AutoHashMap(AstNodeId, FunctionCfgEntry),
     /// Map from function name to AST node index
     function_names: std.StringHashMap(AstNodeId),
-    /// Cache of scope-aware variable resolvers per function
-    var_resolvers: std.AutoHashMap(AstNodeId, *VarResolver),
     /// Cache of assertion scopes per function
     assertion_scopes: std.AutoHashMap(AstNodeId, assertions.AssertionScope),
     /// Cache of the fields that each function names, by the variable that holds them
@@ -136,7 +133,6 @@ pub const AnalysisEngine = struct {
             .source = null,
             .function_cfgs = std.AutoHashMap(AstNodeId, FunctionCfgEntry).init(allocator),
             .function_names = std.StringHashMap(AstNodeId).init(allocator),
-            .var_resolvers = std.AutoHashMap(AstNodeId, *VarResolver).init(allocator),
             .assertion_scopes = std.AutoHashMap(AstNodeId, assertions.AssertionScope).init(allocator),
             .field_vars = std.AutoHashMap(AstNodeId, var_resolution_mod.FieldVars).init(allocator),
             .inlined_call_count = 0,
@@ -172,12 +168,6 @@ pub const AnalysisEngine = struct {
         }
         self.function_cfgs.deinit();
         self.function_names.deinit();
-        var resolver_iter = self.var_resolvers.valueIterator();
-        while (resolver_iter.next()) |resolver_ptr| {
-            resolver_ptr.*.deinit();
-            self.allocator.destroy(resolver_ptr.*);
-        }
-        self.var_resolvers.deinit();
         var scope_iter = self.assertion_scopes.valueIterator();
         while (scope_iter.next()) |scope| {
             scope.deinit(self.allocator);
@@ -438,7 +428,7 @@ pub const AnalysisEngine = struct {
         self: *AnalysisEngine,
         identifier_node: u32,
         current_cfg: *const Cfg,
-    ) ?VarResolver.DeclInfo {
+    ) ?var_resolution_mod.VarDeclInfo {
         return var_resolution.resolveDeclInfoFromIdentifier(self, identifier_node, current_cfg);
     }
 
