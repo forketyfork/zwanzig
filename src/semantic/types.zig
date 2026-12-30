@@ -185,6 +185,13 @@ pub const Container = struct {
         return null;
     }
 
+    /// The type of the constant or variable `name` of the container.
+    fn varType(self: Container, name: []const u8, depth: u32) ?Expr {
+        const decl = self.varDecl(name) orelse return null;
+        if (decl.ast.type_node.unwrap()) |type_node| return self.file.expr(@intFromEnum(type_node));
+        return self.file.expr(@intFromEnum(decl.ast.init_node.unwrap() orelse return null)).valueTypeAt(depth);
+    }
+
     /// The value of the member `const name = value;`, which is what a type alias names.
     pub fn aliasInit(self: Container, name: []const u8) ?Expr {
         const decl = self.varDecl(name) orelse return null;
@@ -203,6 +210,35 @@ pub const Container = struct {
             if (std.mem.eql(u8, fn_name, name)) return self.file.expr(@intFromEnum(member));
         }
         return null;
+    }
+
+    /// The name that the source gives the container: `Name` for `const Name = struct { ... };`,
+    /// and the name of the function for a container that a generic function returns. Null for a
+    /// file, whose name is chosen by the files that import it, and for any other container.
+    fn declaredName(self: Container) ?[]const u8 {
+        if (self.node == 0) return null;
+        const tree = self.file.tree;
+        const first = tree.firstToken(@enumFromInt(self.node));
+        if (first == 0) return null;
+        switch (tree.tokenTag(first - 1)) {
+            .equal => {
+                if (first < 3 or tree.tokenTag(first - 2) != .identifier or tree.tokenTag(first - 3) != .keyword_const) return null;
+                // `const instance = struct { ... }{};` names a value.
+                if (tree.tokenTag(tree.lastToken(@enumFromInt(self.node)) + 1) != .semicolon) return null;
+                return tree.tokenSlice(first - 2);
+            },
+            .keyword_return => {
+                const bindings = self.file.bindings;
+                const scope = for (bindings.scopes.items) |scope| {
+                    if (scope.kind == .container and scope.node == self.node) break scope;
+                } else return null;
+                const fn_node = bindings.enclosingFunction(scope.parent orelse return null) orelse return null;
+                var buffer: [1]Ast.Node.Index = undefined;
+                const proto = tree.fullFnProto(&buffer, @enumFromInt(fn_node)) orelse return null;
+                return tree.tokenSlice(proto.name_token orelse return null);
+            },
+            else => return null,
+        }
     }
 
     /// The declared return type of the function `name` of the container.
@@ -268,12 +304,16 @@ pub const Expr = struct {
     /// The value of the constant that the expression names: `Name`, or `Outer.Name` where
     /// `Outer` is a container or an imported file.
     fn aliasTargetAt(self: Expr, depth: u32) ?Expr {
+        return self.aliasTargetWithin(depth, depth);
+    }
+
+    fn aliasTargetWithin(self: Expr, depth: u32, calls: u32) ?Expr {
         switch (self.tag()) {
             .identifier => return self.aliasInit(),
             .field_access => {
                 if (depth == 0) return null;
                 const base, const name_token = self.data().node_and_token;
-                const holder = self.at(base).containerAt(depth - 1) orelse return null;
+                const holder = self.at(base).containerAt(depth - 1, calls) orelse return null;
                 return holder.aliasInit(identifierName(self.file.tree, name_token) orelse return null);
             },
             else => return null,
@@ -295,11 +335,20 @@ pub const Expr = struct {
         switch (self.tag()) {
             .identifier => {
                 if (self.file.paramOf(self.node)) |param| return self.at(param.type_expr orelse return null);
+                if (self.capturedValue()) |captured| {
+                    return if (captured.by_pointer) null else captured.typeAt(depth - 1);
+                }
                 const decl = self.file.varDeclOf(self.node) orelse return null;
                 if (decl.ast.type_node.unwrap()) |type_node| return self.at(type_node);
                 return self.at(decl.ast.init_node.unwrap() orelse return null).valueTypeAt(depth - 1);
             },
             .grouped_expression => return self.at(self.data().node_and_token[0]).declaredTypeAt(depth - 1),
+            .deref => {
+                const pointer = self.at(self.data().node);
+                const pointer_type = pointer.declaredTypeAt(depth - 1) orelse return pointer.pointeeTypeAt(depth - 1);
+                const ptr = pointer_type.file.tree.fullPtrType(@enumFromInt(pointer_type.node)) orelse return null;
+                return if (ptr.size == .one) pointer_type.at(ptr.ast.child_type) else null;
+            },
             .call, .call_comma, .call_one, .call_one_comma => return self.callReturnTypeAt(depth),
             .@"orelse" => {
                 const optional = self.at(self.data().node_and_node[0]).declaredTypeAt(depth - 1) orelse return null;
@@ -332,16 +381,101 @@ pub const Expr = struct {
             .field_access => {
                 const base_node, const name_token = self.data().node_and_token;
                 const base = self.at(base_node);
-                const base_type = base.declaredTypeAt(depth - 1) orelse
-                    views.readType(base, .field, depth - 1) orelse return null;
-                const holder = base_type.pointeeOrSelf().container() orelse return null;
-                return holder.fieldType(identifierName(tree, name_token) orelse return null);
+                const name = identifierName(tree, name_token) orelse return null;
+                const base_type = base.accessedTypeAt(depth - 1) orelse
+                    views.readType(base, .field, depth - 1) orelse {
+                    // `Sink.empty`: a constant of a container.
+                    const holder = base.containerWithin(depth - 1) orelse return null;
+                    return holder.varType(name, depth - 1);
+                };
+                const holder = base_type.pointeeOrSelf().containerWithin(depth - 1) orelse return null;
+                return holder.fieldType(name);
             },
             .array_access => {
                 const base = self.at(self.data().node_and_node[0]);
                 const base_type = base.declaredTypeAt(depth - 1) orelse
                     return views.readType(base, .element, depth - 1);
                 return base_type.elementType();
+            },
+            else => return null,
+        }
+    }
+
+    /// The type whose members `expr.name` finds: the declared type of the expression, without a
+    /// single-item pointer. Unlike `declaredType`, this also knows a pointer whose type is not
+    /// spelled anywhere, such as `&local`. Null for an expression that is itself a type.
+    fn accessedTypeAt(self: Expr, depth: u32) ?Expr {
+        if (depth == 0) return null;
+        const declared = self.declaredTypeAt(depth) orelse return self.pointeeTypeAt(depth);
+        return if (declared.isTypeKeyword()) null else declared.pointeeOrSelf();
+    }
+
+    /// The type that a pointer without a spelled type points to: `&x`, a constant or variable
+    /// initialized with it, or a capture by pointer.
+    fn pointeeTypeAt(self: Expr, depth: u32) ?Expr {
+        if (depth == 0) return null;
+        switch (self.tag()) {
+            .address_of => return self.at(self.data().node).declaredTypeAt(depth - 1),
+            .grouped_expression => return self.at(self.data().node_and_token[0]).pointeeTypeAt(depth - 1),
+            .identifier => {
+                if (self.capturedValue()) |captured| {
+                    return if (captured.by_pointer) captured.typeAt(depth - 1) else null;
+                }
+                const decl = self.file.varDeclOf(self.node) orelse return null;
+                if (decl.ast.type_node != .none) return null;
+                return self.at(decl.ast.init_node.unwrap() orelse return null).pointeeTypeAt(depth - 1);
+            },
+            else => return null,
+        }
+    }
+
+    const Captured = struct {
+        operand: Expr,
+        by_pointer: bool,
+        part: enum { optional_child, error_payload, element },
+
+        fn typeAt(self: Captured, depth: u32) ?Expr {
+            switch (self.part) {
+                .optional_child => return (self.operand.declaredTypeAt(depth) orelse return null).optionalChild(),
+                .error_payload => return (self.operand.declaredTypeAt(depth) orelse return null).errorUnionPayload(),
+                .element => {
+                    if (self.operand.declaredTypeAt(depth)) |operand_type| return operand_type.elementType();
+                    return (self.operand.pointeeTypeAt(depth) orelse return null).elementType();
+                },
+            }
+        }
+    };
+
+    /// What an identifier captures from the operand of an `if`, a `while` or a `for`. Null for an
+    /// error, an index and the capture of a `switch`, whose type depends on the case.
+    fn capturedValue(self: Expr) ?Captured {
+        const decl = self.file.declOf(self.node) orelse return null;
+        if (decl.kind != .capture) return null;
+        const tree = self.file.tree;
+        const node: Ast.Node.Index = @enumFromInt(decl.node);
+        const by_pointer = tree.tokenTag(decl.name_token - 1) == .asterisk;
+        const first_capture = decl.name_token - @intFromBool(by_pointer);
+
+        switch (tree.nodeTag(node)) {
+            .@"if", .if_simple => {
+                const full = tree.fullIf(node) orelse return null;
+                if (full.payload_token != first_capture) return null;
+                return .{ .operand = self.at(full.ast.cond_expr), .by_pointer = by_pointer, .part = if (full.error_token == null) .optional_child else .error_payload };
+            },
+            .@"while", .while_simple, .while_cont => {
+                const full = tree.fullWhile(node) orelse return null;
+                if (full.payload_token != first_capture) return null;
+                return .{ .operand = self.at(full.ast.cond_expr), .by_pointer = by_pointer, .part = if (full.error_token == null) .optional_child else .error_payload };
+            },
+            .@"for", .for_simple => {
+                const full = tree.fullFor(node) orelse return null;
+                var index: usize = 0;
+                var token = full.payload_token;
+                while (token < first_capture) : (token += 1) {
+                    if (tree.tokenTag(token) == .comma) index += 1;
+                }
+                if (index >= full.ast.inputs.len) return null;
+                return .{ .operand = self.at(full.ast.inputs[index]), .by_pointer = by_pointer, .part = .element };
             },
             else => return null,
         }
@@ -391,8 +525,8 @@ pub const Expr = struct {
             .field_access => {
                 const base_node, const name_token = fn_expr.data().node_and_token;
                 const base = self.at(base_node);
-                const base_type = base.declaredTypeAt(depth -| 1);
-                const holder = (if (base_type) |declared| declared.pointeeOrSelf() else base).container() orelse return null;
+                const base_type = base.accessedTypeAt(depth -| 1);
+                const holder = (base_type orelse base).containerWithin(depth -| 1) orelse return null;
                 return .{
                     .function = holder.function(identifierName(tree, name_token) orelse return null) orelse return null,
                     .receiver = if (base_type != null) base else null,
@@ -505,10 +639,17 @@ pub const Expr = struct {
     /// The container declaration that a type expression denotes: an inline `struct { ... }`, a
     /// named one, a declaration nested in one (`Connection.Tls`), `@This()`, or an imported file.
     pub fn container(self: Expr) ?Container {
-        return self.containerAt(max_depth);
+        return self.containerWithin(max_depth);
     }
 
-    fn containerAt(self: Expr, depth: u32) ?Container {
+    /// `calls` bounds the generic functions that the answer enters. A declaration can lead back
+    /// to itself through one, as in `const A = A.Make(u8);`, so each step into a call takes from
+    /// it, while the chain of names inside one call is bounded by `max_depth` alone.
+    fn containerWithin(self: Expr, calls: u32) ?Container {
+        return self.containerAt(max_depth, calls);
+    }
+
+    fn containerAt(self: Expr, depth: u32, calls: u32) ?Container {
         if (depth == 0) return null;
         if (isContainerTag(self.tag())) return .{ .file = self.file, .node = self.node };
         switch (self.tag()) {
@@ -520,11 +661,11 @@ pub const Expr = struct {
                     const scope = self.file.bindings.scope(self.file.bindings.enclosingContainer(decl.scope));
                     return .{ .file = self.file, .node = scope.node };
                 }
-                return target.containerAt(depth - 1);
+                return target.containerAt(depth - 1, calls);
             },
             .field_access => {
-                const target = self.aliasTargetAt(depth) orelse return null;
-                return target.containerAt(depth - 1);
+                const target = self.aliasTargetWithin(depth, calls) orelse return null;
+                return target.containerAt(depth - 1, calls);
             },
             .builtin_call_two, .builtin_call_two_comma => {
                 if (self.isThis()) return self.file.enclosingContainer(self.node);
@@ -532,13 +673,39 @@ pub const Expr = struct {
                 const imported = location.importedFile(self.importPath() orelse return null) orelse return null;
                 return .{ .file = imported, .node = 0 };
             },
+            .call, .call_comma, .call_one, .call_one_comma => return self.instantiatedContainer(calls),
             else => return null,
         }
+    }
+
+    /// The container that a call of a generic function gives: the one in the last statement of
+    /// the body, `return struct { ... };`. The types in it may name the parameters.
+    fn instantiatedContainer(self: Expr, calls: u32) ?Container {
+        if (calls == 0) return null;
+        const generic = (self.calleeAt(calls - 1) orelse return null).function;
+        if (generic.tag() != .fn_decl) return null;
+        if (!(returnTypeOf(generic) orelse return null).isTypeKeyword()) return null;
+        const tree = generic.file.tree;
+        var buffer: [2]Ast.Node.Index = undefined;
+        const statements = tree.blockStatements(&buffer, generic.data().node_and_node[1]) orelse return null;
+        if (statements.len == 0) return null;
+        const last = statements[statements.len - 1];
+        if (tree.nodeTag(last) != .@"return") return null;
+        return generic.at(tree.nodeData(last).opt_node.unwrap() orelse return null).containerWithin(calls - 1);
     }
 
     fn isThis(self: Expr) bool {
         const name = type_exprs.builtinCallName(self.file.tree, self.node) orelse return false;
         return std.mem.eql(u8, name, "@This");
+    }
+
+    fn isThisOrAlias(self: Expr) bool {
+        var current = self;
+        for (0..max_depth) |_| {
+            if (current.isThis()) return true;
+            current = current.aliasTargetAt(max_depth) orelse return false;
+        }
+        return false;
     }
 
     pub fn isArrayType(self: Expr) bool {
@@ -700,7 +867,7 @@ pub const Expr = struct {
             },
             .field_access => {
                 const base, const name_token = self.data().node_and_token;
-                const holder = self.at(base).containerAt(depth - 1) orelse return null;
+                const holder = self.at(base).containerWithin(depth - 1) orelse return null;
                 const name = identifierName(self.file.tree, name_token) orelse return null;
                 if (holder.fnReturnType(name)) |return_type| return return_type.isTypeKeyword();
                 const target = holder.aliasInit(name) orelse return null;
@@ -726,6 +893,27 @@ pub const Expr = struct {
             }
         }
         return null;
+    }
+
+    /// The name that the `receiver_type` of a config model is compared with, for the value before
+    /// the dot of a method call: its declared type as the source spells it, without a pointer
+    /// (`sink: *Sink` is a `Sink`) and without the arguments of a generic type
+    /// (`std.ArrayList(T)` is a `std.ArrayList`). `@This()` and an alias of it, such as `Self`,
+    /// stand for the name of the container. Null when the type is unknown or has no name.
+    pub fn receiverTypeName(self: Expr) ?[]const u8 {
+        const receiver_type = self.accessedTypeAt(max_depth) orelse return null;
+        const name = switch (receiver_type.tag()) {
+            .call, .call_comma, .call_one, .call_one_comma => receiver_type.genericFunction() orelse return null,
+            else => receiver_type,
+        };
+        if (name.isThisOrAlias()) {
+            if (name.container()) |holder| {
+                if (holder.declaredName()) |declared_name| return declared_name;
+            }
+        }
+        const tree = name.file.tree;
+        if (storageRoot(tree, name.node) == null) return null;
+        return tree.getNodeSource(@enumFromInt(name.node));
     }
 
     // The standard library, whose sources are not analyzed: its declarations are known by path.
@@ -910,6 +1098,176 @@ test "declared types follow fields, calls, elements and unwrapping" {
     try file.expectType("item", "*Item");
     try file.expectType("fallback", null);
     try file.expectType("unknown", null);
+}
+
+test "a receiver is named by its declared type without pointer and generic arguments" {
+    var file = TestFile.init(
+        \\const std = @import("std");
+        \\const Sink = struct {};
+        \\const Owner = struct { sink: Sink, list: *std.ArrayList(u8) };
+        \\fn f(sink: *Sink, optional: ?*Sink, owner: *Owner, many: []Sink, any: anytype) void {
+        \\    const local = Sink{};
+        \\    const from_local = local;
+        \\    const from_param = sink;
+        \\    const from_optional = optional.?;
+        \\    const from_field = owner.sink;
+        \\    const from_generic = owner.list;
+        \\    const from_slice = many;
+        \\    const from_anytype = any;
+        \\}
+    );
+    defer file.deinit();
+
+    const cases = [_]struct { name: []const u8, expected: ?[]const u8 }{
+        .{ .name = "from_local", .expected = "Sink" },
+        .{ .name = "from_param", .expected = "Sink" },
+        .{ .name = "from_optional", .expected = "Sink" },
+        .{ .name = "from_field", .expected = "Sink" },
+        .{ .name = "from_generic", .expected = "std.ArrayList" },
+        .{ .name = "from_slice", .expected = null },
+        .{ .name = "from_anytype", .expected = null },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqualDeep(case.expected, (try file.value(case.name)).receiverTypeName());
+    }
+}
+
+test "a receiver is named through pointers, captures and generic instances" {
+    var file = TestFile.init(
+        \\const Sink = struct {
+        \\    const empty: Sink = .{};
+        \\};
+        \\fn Pool(comptime T: type) type {
+        \\    return struct {
+        \\        item: T,
+        \\        sink: Sink,
+        \\        fn init() @This() {}
+        \\        fn makeSink(_: *@This()) Sink {}
+        \\    };
+        \\}
+        \\fn fallible() !?Sink {}
+        \\fn f(sink: *Sink, optional: ?*Sink, many: []Sink, pool: *Pool(u8)) void {
+        \\    var local = Sink{};
+        \\    const pointer = &local;
+        \\    const from_pointer = pointer;
+        \\    const from_deref = sink.*;
+        \\    const from_pointer_deref = pointer.*;
+        \\    const from_constant = Sink.empty;
+        \\    const from_instance_field = pool.sink;
+        \\    const from_instance_method = pool.makeSink();
+        \\    const from_instance_init = Pool(u8).init();
+        \\    if (optional) |captured| {
+        \\        const from_if = captured;
+        \\    }
+        \\    while (optional) |captured| {
+        \\        const from_while = captured;
+        \\    }
+        \\    for (0.., many) |index, *element| {
+        \\        const from_index = index;
+        \\        const from_element = element;
+        \\    }
+        \\    if (fallible()) |captured| {
+        \\        const from_payload = captured;
+        \\        const from_nested_payload = captured.?;
+        \\    } else |err| {
+        \\        const from_error = err;
+        \\    }
+        \\}
+        \\const instance = struct {
+        \\    fn f(self: @This()) void {
+        \\        const from_unnamed = self;
+        \\    }
+        \\}{};
+    );
+    defer file.deinit();
+
+    const cases = [_]struct { name: []const u8, expected: ?[]const u8 }{
+        .{ .name = "from_pointer", .expected = "Sink" },
+        .{ .name = "from_deref", .expected = "Sink" },
+        .{ .name = "from_pointer_deref", .expected = "Sink" },
+        .{ .name = "from_constant", .expected = "Sink" },
+        .{ .name = "from_instance_field", .expected = "Sink" },
+        .{ .name = "from_instance_method", .expected = "Sink" },
+        .{ .name = "from_instance_init", .expected = "Pool" },
+        .{ .name = "from_if", .expected = "Sink" },
+        .{ .name = "from_while", .expected = "Sink" },
+        .{ .name = "from_index", .expected = null },
+        .{ .name = "from_element", .expected = "Sink" },
+        .{ .name = "from_payload", .expected = null },
+        .{ .name = "from_nested_payload", .expected = "Sink" },
+        .{ .name = "from_error", .expected = null },
+        .{ .name = "from_unnamed", .expected = null },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("receiver: {s}\n", .{case.name});
+        try std.testing.expectEqualDeep(case.expected, (try file.value(case.name)).receiverTypeName());
+    }
+}
+
+test "a declaration that leads back to itself through a generic call has no container" {
+    var file = TestFile.init(
+        \\const A = A.Make(u8);
+        \\const B = Make(B);
+        \\fn Make(comptime T: type) type {
+        \\    return Make(T);
+        \\}
+        \\const from_a = A.init();
+        \\const from_b = B.init();
+    );
+    defer file.deinit();
+
+    try std.testing.expectEqual(null, (try file.value("from_a")).declaredType());
+    try std.testing.expectEqual(null, (try file.value("from_b")).declaredType());
+}
+
+test "a receiver typed with @This() is named by its container" {
+    var file = TestFile.init(
+        \\const File = @This();
+        \\const Sink = struct {
+        \\    const Self = @This();
+        \\    const Alias = Self;
+        \\    fn f(self: *Self, this: *const @This(), alias: *Alias) void {
+        \\        const from_self = self;
+        \\        const from_alias = alias;
+        \\        const from_this = this;
+        \\    }
+        \\};
+        \\const Packed = packed struct {
+        \\    const Self = @This();
+        \\    fn f(self: Self) void {
+        \\        const from_packed = self;
+        \\    }
+        \\};
+        \\fn Generic(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        value: T,
+        \\        fn f(self: *Self) void {
+        \\            const from_generic = self;
+        \\        }
+        \\    };
+        \\}
+        \\fn f(file: *File, this: *@This(), other: *Sink.Self) void {
+        \\    const from_file = file;
+        \\    const from_file_this = this;
+        \\    const from_outside = other;
+        \\}
+    );
+    defer file.deinit();
+
+    const cases = [_]struct { name: []const u8, expected: ?[]const u8 }{
+        .{ .name = "from_self", .expected = "Sink" },
+        .{ .name = "from_this", .expected = "Sink" },
+        .{ .name = "from_alias", .expected = "Sink" },
+        .{ .name = "from_packed", .expected = "Packed" },
+        .{ .name = "from_generic", .expected = "Generic" },
+        .{ .name = "from_file", .expected = "File" },
+        .{ .name = "from_file_this", .expected = null },
+        .{ .name = "from_outside", .expected = "Sink" },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqualDeep(case.expected, (try file.value(case.name)).receiverTypeName());
+    }
 }
 
 test "a name in a type resolves in its scope" {

@@ -89,7 +89,8 @@ pub const Config = struct {
     /// Returns the matching resource kind if found.
     /// Parameters:
     /// - method_name: The method/function name being called
-    /// - receiver_type: The type of the receiver (e.g., "MyPool" for MyPool.open())
+    /// - receiver_type: The name of the receiver's declared type, without a pointer and without
+    ///   generic arguments (see `receiverTypeName` in `semantic/types.zig`)
     /// - return_type: The return type of the call
     /// - fqn: Optional fully qualified name (e.g., "mymodule.createResource")
     pub fn matchResourceModel(self: *const Config, method_name: []const u8, receiver_type: ?[]const u8, return_type: ?[]const u8, fqn: ?[]const u8) ?ResourceModelKind {
@@ -138,6 +139,17 @@ pub const Config = struct {
             return model.kind;
         }
         return null;
+    }
+
+    /// Whether a call of `method_name` can match only after its receiver type is known. The type
+    /// is worth computing only then: this is asked for every call of every analyzed file.
+    pub fn comparesReceiver(models: anytype, method_name: []const u8) bool {
+        for (models) |model| {
+            if (model.receiver_type == null or model.fqn != null) continue;
+            const expected = model.method_name orelse return true;
+            if (std.mem.eql(u8, expected, method_name)) return true;
+        }
+        return false;
     }
 
     pub fn matchEscapeModel(self: *const Config, method_name: []const u8, receiver_type: ?[]const u8, fqn: ?[]const u8) ?*const EscapeModel {
@@ -462,7 +474,7 @@ const Parser = struct {
         var model: ResourceModel = .{ .kind = try self.enumTag(ResourceModelKind, obj, path, "kind") };
         errdefer model.deinit(self.allocator);
         model.method_name = try self.optionalString(obj, path, "method_name");
-        model.receiver_type = try self.optionalString(obj, path, "receiver_type");
+        model.receiver_type = try self.receiverType(obj, path);
         model.return_type = try self.optionalString(obj, path, "return_type");
         model.fqn = try self.optionalString(obj, path, "fqn");
         return model;
@@ -492,13 +504,27 @@ const Parser = struct {
         model.param_indices = try self.paramIndices(obj, path.in("param_indices"));
         model.fqn = try self.optionalString(obj, path, "fqn");
         model.method_name = try self.optionalString(obj, path, "method_name");
-        model.receiver_type = try self.optionalString(obj, path, "receiver_type");
+        model.receiver_type = try self.receiverType(obj, path);
 
         if (model.fqn == null and model.method_name == null and model.receiver_type == null) {
             return self.fail("{f} needs \"fqn\", \"method_name\" or \"receiver_type\" to say which calls it matches", .{path});
         }
         return model;
     }
+
+    /// A receiver is compared by the name of its type, without a pointer and generic arguments,
+    /// so a model for any other type expression matches nothing.
+    fn receiverType(self: *Parser, obj: std.json.ObjectMap, path: KeyPath) ConfigError!?[]const u8 {
+        const name = try self.optionalString(obj, path, "receiver_type") orelse return null;
+        errdefer self.allocator.free(name);
+        const is_quoted = std.mem.indexOf(u8, name, "@\"") != null;
+        if (name.len == 0 or (!is_quoted and std.mem.indexOfNone(u8, name, type_name_chars) != null)) {
+            return self.fail("{f} must be the name of a type without a pointer and without arguments, such as \"Sink\" or \"std.ArrayList\"", .{path.in("receiver_type")});
+        }
+        return name;
+    }
+
+    const type_name_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.";
 
     fn paramIndices(self: *Parser, obj: std.json.ObjectMap, path: KeyPath) ConfigError![]const u32 {
         const expected = "{f} must be a non-empty array of non-negative integers";
@@ -719,7 +745,7 @@ test "parseConfig: resource_models free_owned" {
     const content =
         \\{
         \\  "resource_models": [
-        \\    {"kind": "free_owned", "method_name": "deinit", "receiver_type": "*MyType"}
+        \\    {"kind": "free_owned", "method_name": "deinit", "receiver_type": "MyType"}
         \\  ]
         \\}
     ;
@@ -729,7 +755,7 @@ test "parseConfig: resource_models free_owned" {
     try std.testing.expectEqual(@as(usize, 1), config.resource_models.len);
     try std.testing.expectEqual(ResourceModelKind.free_owned, config.resource_models[0].kind);
     try std.testing.expectEqualStrings("deinit", config.resource_models[0].method_name.?);
-    try std.testing.expectEqualStrings("*MyType", config.resource_models[0].receiver_type.?);
+    try std.testing.expectEqualStrings("MyType", config.resource_models[0].receiver_type.?);
 }
 
 test "parseConfig: escape_models" {
@@ -777,7 +803,7 @@ test "Config.matchResourceModel" {
             ResourceModel{ .kind = .open, .method_name = "acquire" },
             ResourceModel{ .kind = .close, .method_name = "release", .receiver_type = "MyHandle" },
             ResourceModel{ .kind = .alloc, .fqn = "mymodule.createResource" },
-            ResourceModel{ .kind = .free_owned, .method_name = "deinit", .receiver_type = "*MyType" },
+            ResourceModel{ .kind = .free_owned, .method_name = "deinit", .receiver_type = "MyType" },
         },
     };
 
@@ -802,7 +828,7 @@ test "Config.matchResourceModel" {
     try std.testing.expectEqual(ResourceModelKind.alloc, fqn_match.?);
 
     // Match by receiver type + method name
-    const free_owned_match = cfg.matchResourceModel("deinit", "*MyType", null, null);
+    const free_owned_match = cfg.matchResourceModel("deinit", "MyType", null, null);
     try std.testing.expectEqual(ResourceModelKind.free_owned, free_owned_match.?);
 
     // No FQN match - wrong FQN
@@ -912,6 +938,9 @@ test "parseConfig: errors in resource_models name the entry and the field" {
     try expectInvalid("\"resource_models[0].receiver_type\" must be a string",
         \\{"resource_models": [{"kind": "open", "method_name": "acquire", "receiver_type": 1, "fqn": "a.b"}]}
     );
+    try expectInvalid("\"resource_models[0].receiver_type\" must be the name of a type without a pointer and without arguments, such as \"Sink\" or \"std.ArrayList\"",
+        \\{"resource_models": [{"kind": "free_owned", "method_name": "deinit", "receiver_type": "*const Pool"}]}
+    );
 }
 
 test "parseConfig: errors in escape_models name the entry and the field" {
@@ -933,6 +962,12 @@ test "parseConfig: errors in escape_models name the entry and the field" {
         \\  {"fqn": "a.c", "method_name": 7, "param_indices": [0], "captures_into": "return"}
         \\]}
     );
+    try expectInvalid("\"escape_models[0].receiver_type\" must be the name of a type without a pointer and without arguments, such as \"Sink\" or \"std.ArrayList\"",
+        \\{"escape_models": [{"receiver_type": "*Sink", "param_indices": [0], "captures_into": "receiver"}]}
+    );
+    inline for (.{ "", "?*Sink", "[]Sink", " Sink", "std.ArrayList(u8)" }) |name| {
+        try expectInvalid("\"escape_models[0].receiver_type\" must be the name of a type without a pointer and without arguments, such as \"Sink\" or \"std.ArrayList\"", "{\"escape_models\": [{\"receiver_type\": \"" ++ name ++ "\", \"param_indices\": [0], \"captures_into\": \"receiver\"}]}");
+    }
     try expectInvalid("\"escape_models[0]\" needs \"fqn\", \"method_name\" or \"receiver_type\" to say which calls it matches",
         \\{"escape_models": [{"param_indices": [0], "captures_into": "return"}]}
     );

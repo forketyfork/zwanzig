@@ -12,7 +12,6 @@ pub const ResolvedType = struct {
 pub const CallInfo = struct {
     call_node: u32,
     method_name: []const u8,
-    receiver_type: ?[]const u8,
     fqn: ?[]const u8,
     base_node: ?u32,
     param_count: usize,
@@ -24,7 +23,6 @@ pub fn isCallNode(tag: std.zig.Ast.Node.Tag) bool {
 
 pub fn resolveCall(
     tree: *const std.zig.Ast,
-    type_ctx: ?*TypeContext,
     call_node: u32,
     fqn_buffer: *[256]u8,
 ) ?CallInfo {
@@ -47,7 +45,6 @@ pub fn resolveCall(
             break :blk .{
                 .call_node = call_node,
                 .method_name = name,
-                .receiver_type = null,
                 .fqn = name,
                 .base_node = null,
                 .param_count = full_call.ast.params.len,
@@ -59,12 +56,10 @@ pub fn resolveCall(
             const field_token = field_access_data[1];
             if (field_token >= token_tags.len or token_tags[field_token] != .identifier) return null;
             const field_name = tree.tokenSlice(field_token);
-            const receiver_type = getReceiverTypeName(type_ctx, tree, base_node);
             const fqn = constructFqn(tree, base_node, field_name, fqn_buffer);
             break :blk .{
                 .call_node = call_node,
                 .method_name = field_name,
-                .receiver_type = receiver_type,
                 .fqn = fqn,
                 .base_node = base_node,
                 .param_count = full_call.ast.params.len,
@@ -82,16 +77,6 @@ pub fn callParam(tree: *const std.zig.Ast, call_node: u32, index: usize) ?u32 {
     const full_call = tree.fullCall(&call_buf, @enumFromInt(call_node)) orelse return null;
     if (index >= full_call.ast.params.len) return null;
     return @intFromEnum(full_call.ast.params[index]);
-}
-
-pub fn getReceiverTypeName(type_ctx: ?*TypeContext, tree: *const std.zig.Ast, base_node: u32) ?[]const u8 {
-    const ctx = type_ctx orelse return null;
-    const tags = tree.nodes.items(.tag);
-    if (base_node >= tags.len) return null;
-    if (ctx.getExpressionType(base_node)) |ti| {
-        return ti.type_str;
-    }
-    return null;
 }
 
 pub fn constructFqn(

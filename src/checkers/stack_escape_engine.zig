@@ -1278,7 +1278,7 @@ pub const StackEscapeEngineChecker = struct {
     fn resolveEscapeMatch(ctx: *AnalysisContext, call_info: CallInfo) ?EscapeMatch {
         const is_thread_spawn = isThreadSpawnFqn(call_info.fqn);
         if (ctx.config) |config| {
-            if (config.matchEscapeModel(call_info.method_name, call_info.receiver_type, call_info.fqn)) |model| {
+            if (config.matchEscapeModel(call_info.method_name, receiverTypeName(ctx, config.escape_models, call_info), call_info.fqn)) |model| {
                 return .{
                     .param_indices = model.param_indices,
                     .captures_into = model.captures_into,
@@ -1304,7 +1304,13 @@ pub const StackEscapeEngineChecker = struct {
     }
 
     fn resolveCallInfo(ctx: *AnalysisContext, call_node: u32) ?CallInfo {
-        return call_utils.resolveCall(ctx.tree, ctx.type_ctx, call_node, ctx.fqn_buffer);
+        return call_utils.resolveCall(ctx.tree, call_node, ctx.fqn_buffer);
+    }
+
+    /// The receiver type to compare with `models`, or null when none of them asks for it.
+    fn receiverTypeName(ctx: *AnalysisContext, models: anytype, call_info: CallInfo) ?[]const u8 {
+        if (!Config.comparesReceiver(models, call_info.method_name)) return null;
+        return ctx.file.expr(call_info.base_node orelse return null).receiverTypeName();
     }
 
     fn isThreadSpawnCall(ctx: *AnalysisContext, call_node: u32) bool {
@@ -2459,10 +2465,7 @@ pub const StackEscapeEngineChecker = struct {
         diagnostics: *std.ArrayList(Diagnostic),
         reported: *std.AutoHashMap(u64, void),
     ) CheckerError!void {
-        var call_info = resolveCallInfo(ctx, call_node) orelse return;
-        if (ctx.config != null and call_info.receiver_type == null) {
-            call_info.receiver_type = declaredReceiverTypeName(ctx, call_info);
-        }
+        const call_info = resolveCallInfo(ctx, call_node) orelse return;
         var std_indices: [2]u32 = undefined;
         const param_indices: []const u32 = if (resolveEscapeMatch(ctx, call_info)) |match| blk: {
             if (match.captures_into != .receiver) return;
@@ -2495,24 +2498,6 @@ pub const StackEscapeEngineChecker = struct {
             try reported.put(report_key, {});
             try emitStackEscapeDiagnostic(allocator, ctx, call_node, origin_token, .receiver, diagnostics);
         }
-    }
-
-    /// The name of the receiver's declared type as the source spells it, for a receiver whose
-    /// type the type context does not give: one held through a pointer (`sink: *Sink` is a
-    /// `Sink`), a field, or an instance of a generic type (`std.ArrayList(T)` is a
-    /// `std.ArrayList`). Receivers that outlive the function are mostly of these kinds.
-    fn declaredReceiverTypeName(ctx: *AnalysisContext, call_info: CallInfo) ?[]const u8 {
-        const base_node = call_info.base_node orelse return null;
-        const type_node = ctx.file.expr(base_node).declaredType() orelse return null;
-        const receiver_type = type_node.pointeeOrSelf();
-        const name = if (call_utils.isCallNode(receiver_type.tag())) receiver_type.genericFunction() orelse return null else receiver_type;
-        const name_tree = name.file.tree;
-        if (storageRoot(name_tree, name.node) == null) return null;
-        const last_token = name_tree.lastToken(@enumFromInt(name.node));
-        const token_starts = name_tree.tokens.items(.start);
-        const start = token_starts[name_tree.firstToken(@enumFromInt(name.node))];
-        const end = token_starts[last_token] + name_tree.tokenSlice(last_token).len;
-        return name_tree.source[start..end];
     }
 
     /// The origin of a field read through a local pointer (`head.status`) or through an element
@@ -3211,7 +3196,7 @@ pub const StackEscapeEngineChecker = struct {
                     return_type_str = ti.type_str;
                 }
             }
-            if (config.matchResourceModel(call_info.method_name, call_info.receiver_type, return_type_str, call_info.fqn)) |kind| {
+            if (config.matchResourceModel(call_info.method_name, receiverTypeName(ctx, config.resource_models, call_info), return_type_str, call_info.fqn)) |kind| {
                 if (kind == .alloc) return heap;
             }
         }

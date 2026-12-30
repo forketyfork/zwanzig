@@ -138,6 +138,32 @@ test "types declared in an imported file" {
     }
 }
 
+test "receiver_type matches a type declared in an imported file" {
+    var analyzer = src.Analyzer.init(std.testing.allocator);
+    defer analyzer.deinit();
+    try analyzer.registerChecker(&StackEscapeEngineChecker.checker);
+    analyzer.setConfig(.{
+        .rule_filter = .none,
+        .escape_models = &.{
+            .{ .method_name = "publish", .receiver_type = "Sink", .param_indices = &.{0}, .captures_into = .global },
+        },
+    });
+
+    const files = [_][]const u8{
+        "test/fixtures/cross_file_receiver/main.zig",
+        "test/fixtures/cross_file_receiver/library.zig",
+    };
+    try analyzer.setProjectFiles(&files);
+    for (files) |file| try analyzer.analyzeFile(file);
+    std.mem.sort(src.Diagnostic, analyzer.diagnostics.items, {}, src.Diagnostic.lessThan);
+
+    try std.testing.expectEqual(2, analyzer.diagnostics.items.len);
+    for ([_]usize{ 5, 10 }, analyzer.diagnostics.items) |line, diag| {
+        try std.testing.expectEqualStrings(files[0], diag.file_path);
+        try std.testing.expectEqual(line, diag.range.start.line);
+    }
+}
+
 test "project-wide unused declarations" {
     var analyzer = src.Analyzer.init(std.testing.allocator);
     defer analyzer.deinit();
