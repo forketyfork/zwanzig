@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-30
+
 ### Changed
 
 - `return-local-ptr` is now part of `stack-escape-engine`, so a returned pointer to a local is reported once, as an error. The old name still works in this release, and the next one will not accept it: `--do` and `enabled_rules` select `stack-escape-engine` for it, a suppression comment that has it suppresses `stack-escape-engine`, and in `--skip` and `disabled_rules` it has no effect. Zwanzig prints a warning when a flag or the config file has it. (#204)
