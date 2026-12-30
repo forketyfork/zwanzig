@@ -101,6 +101,9 @@ fn analyzeFilesParallel(
     if (first_error) |err| {
         return err;
     }
+    if (analyzer.project) |*project| {
+        if (project.firstFailure()) |err| return err;
+    }
 }
 
 fn writeUsage(writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -422,6 +425,7 @@ pub fn runParsed(allocator: std.mem.Allocator, cli_args: CliArgs, io_context: *c
     try configureAnalyzer(&analyzer, cli_args, final_config);
 
     log.info("analyzing with {d} rule(s) using {d} thread(s)", .{ analyzer.enabledCheckerCount(), cli_args.thread_count });
+    try analyzer.setProjectFiles(files);
     try analyzeFilesParallel(&analyzer, files, cli_args.thread_count, allocator, io_context);
     try analyzer.analyzeProjectUnusedDecls(files);
     log.info("analysis complete", .{});

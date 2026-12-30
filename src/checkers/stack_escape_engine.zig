@@ -9,7 +9,11 @@ const TypeContext = @import("../type_context.zig").TypeContext;
 const Config = @import("../config.zig").Config;
 const EscapeCapture = @import("../config.zig").EscapeCapture;
 const ids = @import("../ids.zig");
-const VarResolver = @import("../engine/var_resolver.zig").VarResolver;
+const types = @import("../semantic/types.zig");
+const views = @import("../semantic/views.zig");
+const ComptimeKnown = @import("../semantic/comptime_known.zig").ComptimeKnown;
+const identifierName = types.identifierName;
+const storageRoot = types.storageRoot;
 const Cfg = @import("../cfg.zig").Cfg;
 const EdgeKind = @import("../cfg.zig").EdgeKind;
 const ast_walk = @import("../ast_walk.zig");
@@ -253,17 +257,6 @@ pub const StackEscapeEngineChecker = struct {
         }
     };
 
-    /// The name an identifier token denotes, so that `h.@"local"` and `h.local` meet on one path.
-    /// Null for a quoted name with escape sequences, which callers treat as any field of its
-    /// struct.
-    fn identifierName(tree: *const std.zig.Ast, token: u32) ?[]const u8 {
-        const slice = tree.tokenSlice(token);
-        if (!std.mem.startsWith(u8, slice, "@\"")) return slice;
-        const quoted = slice[2 .. slice.len - 1];
-        if (std.mem.indexOfScalar(u8, quoted, '\\') != null) return null;
-        return quoted;
-    }
-
     /// Interns struct field names so paths can be compared by integer.
     const FieldNames = struct {
         allocator: std.mem.Allocator,
@@ -296,18 +289,17 @@ pub const StackEscapeEngineChecker = struct {
     const AnalysisContext = struct {
         src: *Source,
         tree: *const std.zig.Ast,
-        resolver: *VarResolver,
+        allocator: std.mem.Allocator,
+        /// The names and declared types of the file.
+        file: *const types.File,
+        /// The analyzed function.
+        fn_node: u32,
+        known: ComptimeKnown,
         type_ctx: ?*TypeContext,
         config: ?*const Config,
         helper_depth: u32,
         fqn_buffer: *[256]u8,
-        comptime_params: ?*const std.AutoHashMap(ids.VarId, void),
-        /// The declared type expression of each parameter of the analyzed function.
-        param_types: *const std.AutoHashMap(ids.VarId, u32),
         field_names: *FieldNames,
-        unique_root_decls: *const std.StringHashMapUnmanaged(u32),
-        /// How many functions of each name the file declares, at any depth.
-        fn_decl_counts: *const std.StringHashMapUnmanaged(u32),
         /// Locals whose storage may be reached through a pointer; see `collectAddressTaken`.
         address_taken: *const std.AutoHashMap(ids.VarId, void),
     };
@@ -321,62 +313,15 @@ pub const StackEscapeEngineChecker = struct {
         const tree = src.ast() catch return;
         const tags = tree.nodes.items(.tag);
 
-        var unique_root_decls: std.StringHashMapUnmanaged(u32) = .empty;
-        defer unique_root_decls.deinit(allocator);
-        try collectUniqueRootDecls(allocator, tree, &unique_root_decls);
-        var fn_decl_counts: std.StringHashMapUnmanaged(u32) = .empty;
-        defer fn_decl_counts.deinit(allocator);
-        try countFnDecls(allocator, tree, &fn_decl_counts);
+        const file = try src.semantics();
+        var address_taken = std.AutoHashMap(ids.VarId, void).init(allocator);
+        defer address_taken.deinit();
+        try collectAddressTaken(file, &address_taken);
 
         for (0..tags.len) |i| {
             if (tags[i] == .fn_decl) {
-                try analyzeFunction(src, allocator, ids.astId(@intCast(i)), diagnostics, context, &unique_root_decls, &fn_decl_counts);
+                try analyzeFunction(src, allocator, ids.astId(@intCast(i)), diagnostics, context, file, &address_taken);
             }
-        }
-    }
-
-    fn countFnDecls(
-        allocator: std.mem.Allocator,
-        tree: *const std.zig.Ast,
-        out: *std.StringHashMapUnmanaged(u32),
-    ) !void {
-        for (tree.nodes.items(.tag), 0..) |tag, i| {
-            if (tag != .fn_decl) continue;
-            var buf: [1]std.zig.Ast.Node.Index = undefined;
-            const proto = tree.fullFnProto(&buf, @enumFromInt(i)) orelse continue;
-            const name = identifierName(tree, proto.name_token orelse continue) orelse continue;
-            const entry = try out.getOrPut(allocator, name);
-            entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
-        }
-    }
-
-    /// Maps each name that the file declares exactly once, at its root, to that declaration.
-    /// A name declared again in any nested scope is left out, since a use of it may refer to
-    /// the nested declaration.
-    fn collectUniqueRootDecls(
-        allocator: std.mem.Allocator,
-        tree: *const std.zig.Ast,
-        out: *std.StringHashMapUnmanaged(u32),
-    ) !void {
-        var counts: std.StringHashMapUnmanaged(u32) = .empty;
-        defer counts.deinit(allocator);
-        for (tree.nodes.items(.tag), 0..) |tag, i| {
-            switch (tag) {
-                .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {},
-                else => continue,
-            }
-            const full = tree.fullVarDecl(@enumFromInt(i)) orelse continue;
-            const name_token = full.ast.mut_token + 1;
-            if (tree.tokenTag(name_token) != .identifier) continue;
-            const entry = try counts.getOrPut(allocator, tree.tokenSlice(name_token));
-            entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
-        }
-        for (tree.rootDecls()) |decl| {
-            const full = tree.fullVarDecl(decl) orelse continue;
-            const name_token = full.ast.mut_token + 1;
-            if (tree.tokenTag(name_token) != .identifier) continue;
-            const name = tree.tokenSlice(name_token);
-            if (counts.get(name) == 1) try out.put(allocator, name, @intFromEnum(decl));
         }
     }
 
@@ -386,25 +331,14 @@ pub const StackEscapeEngineChecker = struct {
         fn_node: ids.AstNodeId,
         diagnostics: *std.ArrayList(Diagnostic),
         context: checker_mod.CheckerContext,
-        unique_root_decls: *const std.StringHashMapUnmanaged(u32),
-        fn_decl_counts: *const std.StringHashMapUnmanaged(u32),
+        file: *const types.File,
+        address_taken: *const std.AutoHashMap(ids.VarId, void),
     ) CheckerError!void {
         var cfg_handle = (context.getOrBuildCfg(allocator, src, fn_node) catch return) orelse return;
         defer cfg_handle.deinit();
 
         const tree = src.ast() catch return;
-        var resolver = VarResolver.init(allocator, tree, fn_node) catch return;
-        defer resolver.deinit();
-
         var fqn_buffer: [256]u8 = undefined;
-        var comptime_params = std.AutoHashMap(ids.VarId, void).init(allocator);
-        defer comptime_params.deinit();
-        var param_types = std.AutoHashMap(ids.VarId, u32).init(allocator);
-        defer param_types.deinit();
-        try collectParams(tree, fn_node, &comptime_params, &param_types);
-        var address_taken = std.AutoHashMap(ids.VarId, void).init(allocator);
-        defer address_taken.deinit();
-        try collectAddressTaken(tree, &resolver, &address_taken);
         var field_names: FieldNames = .{ .allocator = allocator };
         defer field_names.deinit();
         const helper_depth = if (context.config) |config|
@@ -415,17 +349,16 @@ pub const StackEscapeEngineChecker = struct {
         var analysis_ctx = AnalysisContext{
             .src = src,
             .tree = tree,
-            .resolver = &resolver,
+            .allocator = allocator,
+            .file = file,
+            .fn_node = ids.astIndex(fn_node),
+            .known = .{ .file = file, .fn_node = ids.astIndex(fn_node) },
             .type_ctx = context.type_context,
             .config = context.config,
             .helper_depth = helper_depth,
             .fqn_buffer = &fqn_buffer,
-            .comptime_params = &comptime_params,
-            .param_types = &param_types,
             .field_names = &field_names,
-            .unique_root_decls = unique_root_decls,
-            .fn_decl_counts = fn_decl_counts,
-            .address_taken = &address_taken,
+            .address_taken = address_taken,
         };
 
         var call_cfg_map = std.AutoHashMap(u32, ids.CfgNodeId).init(allocator);
@@ -530,7 +463,7 @@ pub const StackEscapeEngineChecker = struct {
                 .assign => try handleAssignSpawn(ctx, node.ir_node, node.index, call_cfg_map, spawn_sites, spawn_seen),
                 .call => {
                     if (isThreadSpawnCall(ctx, ast_node)) {
-                        try appendSpawnSite(spawn_sites, spawn_seen, ast_node, node.index, null, false, ctx.resolver.allocator);
+                        try appendSpawnSite(spawn_sites, spawn_seen, ast_node, node.index, null, false, ctx.allocator);
                     }
                     try handleThreadMethodCall(
                         ctx,
@@ -555,7 +488,7 @@ pub const StackEscapeEngineChecker = struct {
                     const call_node = unwrapCallNode(ctx.tree, ast_node) orelse continue;
                     if (isThreadSpawnCall(ctx, call_node)) {
                         const has_try_error_edge = node.ir_node.tag == .try_expr;
-                        try appendSpawnSite(spawn_sites, spawn_seen, call_node, node.index, null, has_try_error_edge, ctx.resolver.allocator);
+                        try appendSpawnSite(spawn_sites, spawn_seen, call_node, node.index, null, has_try_error_edge, ctx.allocator);
                     }
                     try handleThreadMethodCall(
                         ctx,
@@ -599,7 +532,7 @@ pub const StackEscapeEngineChecker = struct {
 
         const init_tag = tags[init_idx];
         const has_try_error_edge = init_tag == .@"try";
-        try appendSpawnSite(spawn_sites, spawn_seen, call_node, spawn_cfg, var_id, has_try_error_edge, ctx.resolver.allocator);
+        try appendSpawnSite(spawn_sites, spawn_seen, call_node, spawn_cfg, var_id, has_try_error_edge, ctx.allocator);
     }
 
     fn handleAssignSpawn(
@@ -625,12 +558,12 @@ pub const StackEscapeEngineChecker = struct {
         const call_node = unwrapCallNode(tree, rhs_node) orelse return;
         if (!isThreadSpawnCall(ctx, call_node)) return;
 
-        const var_id = ctx.resolver.resolve(lhs_node) orelse return;
+        const var_id = varOf(ctx, lhs_node) orelse return;
         const spawn_cfg = call_cfg_map.get(call_node) orelse cfg_node;
 
         const rhs_tag = tags[rhs_node];
         const has_try_error_edge = rhs_tag == .@"try";
-        try appendSpawnSite(spawn_sites, spawn_seen, call_node, spawn_cfg, var_id, has_try_error_edge, ctx.resolver.allocator);
+        try appendSpawnSite(spawn_sites, spawn_seen, call_node, spawn_cfg, var_id, has_try_error_edge, ctx.allocator);
     }
 
     fn appendSpawnSite(
@@ -677,11 +610,11 @@ pub const StackEscapeEngineChecker = struct {
         const base_node = method.base_node;
 
         if (base_node < tags.len and tags[base_node] == .identifier) {
-            const var_id = ctx.resolver.resolve(base_node) orelse return;
+            const var_id = varOf(ctx, base_node) orelse return;
             if (method.kind == .join) {
-                try appendVarNode(join_nodes, var_id, cfg_node, ctx.resolver.allocator);
+                try appendVarNode(join_nodes, var_id, cfg_node, ctx.allocator);
             } else {
-                try appendVarNode(detach_nodes, var_id, cfg_node, ctx.resolver.allocator);
+                try appendVarNode(detach_nodes, var_id, cfg_node, ctx.allocator);
             }
             return;
         }
@@ -759,8 +692,8 @@ pub const StackEscapeEngineChecker = struct {
         const method = threadMethod(tree, call_node) orelse return true;
         if (method.kind == .detach) return true;
         if (method.base_node >= tree.nodes.len or tree.nodes.items(.tag)[method.base_node] != .identifier) return true;
-        const decl_node = ctx.resolver.resolveDeclNode(method.base_node) orelse return false;
-        return isConstDeclNode(tree, decl_node);
+        const decl = ctx.file.varDeclOf(method.base_node) orelse return false;
+        return ctx.file.isConst(decl);
     }
 
     const ThreadMethod = struct {
@@ -1324,7 +1257,7 @@ pub const StackEscapeEngineChecker = struct {
             }
         }
 
-        if (stdViewCall(ctx, call_info.call_node)) |view| {
+        if (views.stdView(ctx.file.expr(call_info.call_node))) |view| {
             return .{ .param_indices = view.param_indices, .captures_into = .@"return", .is_thread_spawn = false };
         }
 
@@ -1413,7 +1346,7 @@ pub const StackEscapeEngineChecker = struct {
                 return originOfStorage(ctx, state, @intFromEnum(slice.ast.sliced), depth);
             },
             .array_access => {
-                if (isPointerFreeRead(ctx, expr_node)) return Origin.unknown();
+                if (ctx.file.expr(expr_node).isPointerFreeRead()) return Origin.unknown();
                 const pair = datas[expr_node].node_and_node;
                 return originOfExpr(ctx, state, @intFromEnum(pair[0]), depth);
             },
@@ -1459,11 +1392,11 @@ pub const StackEscapeEngineChecker = struct {
     }
 
     fn originFromIdentifier(ctx: *AnalysisContext, state: *const OriginState, ident_node: u32) Origin {
-        if (ctx.resolver.resolve(ident_node)) |var_id| {
+        if (varOf(ctx, ident_node)) |var_id| {
             if (state.tracksVar(var_id)) return state.valueAt(Path.root(var_id));
         }
 
-        if (isComptimeIdentifier(ctx, ident_node)) {
+        if (ctx.known.isNamedConstant(ident_node)) {
             return .{ .kind = .static, .token = treeMainToken(ctx.tree, ident_node) };
         }
 
@@ -1492,7 +1425,7 @@ pub const StackEscapeEngineChecker = struct {
             .array_init_dot_two,
             .array_init_dot_two_comma,
             => {
-                if (isComptimeArrayLiteral(ctx, child_node)) {
+                if (ctx.known.isLiteral(child_node)) {
                     return .{ .kind = .static, .token = treeMainToken(tree, address_node) };
                 }
                 return .{ .kind = .stack, .token = treeMainToken(tree, address_node) };
@@ -1506,23 +1439,23 @@ pub const StackEscapeEngineChecker = struct {
             .struct_init_dot_two,
             .struct_init_dot_two_comma,
             => {
-                if (isComptimeStructLiteral(ctx, child_node)) {
+                if (ctx.known.isLiteral(child_node)) {
                     return .{ .kind = .static, .token = treeMainToken(tree, address_node) };
                 }
                 return .{ .kind = .stack, .token = treeMainToken(tree, address_node) };
             },
             .identifier => {
-                if (isTopLevelConst(ctx, child_node) or isComptimeConstLocal(ctx, child_node, max_type_depth)) {
+                if (ctx.known.isStaticConst(child_node) or ctx.known.isConstLocal(child_node) or ctx.known.isComptimeLocal(child_node)) {
                     return .{ .kind = .static, .token = treeMainToken(tree, address_node) };
                 }
-                if (isLocalDecl(ctx, child_node)) {
+                if (ctx.file.isLocalOf(child_node, ctx.fn_node)) {
                     return .{ .kind = .stack, .token = treeMainToken(tree, address_node) };
                 }
                 return Origin.unknown();
             },
             .field_access => {
                 const base_node = @intFromEnum(datas[child_node].node_and_token[0]);
-                if (isTopLevelConst(ctx, base_node) or isTypeValued(ctx, base_node, max_type_depth) or isComptimeConstLocalProjection(ctx, base_node, true)) {
+                if (ctx.known.isStaticConst(base_node) or ctx.file.expr(base_node).isTypeValued() or ctx.known.isConstLocalProjection(base_node, true)) {
                     return .{ .kind = .static, .token = treeMainToken(tree, address_node) };
                 }
                 if (isFrameStorage(ctx, state, base_node, .field)) {
@@ -1538,7 +1471,7 @@ pub const StackEscapeEngineChecker = struct {
             .array_access => {
                 const pair = datas[child_node].node_and_node;
                 const base_node = @intFromEnum(pair[0]);
-                if (isTopLevelConst(ctx, base_node) or isComptimeConstLocalProjection(ctx, base_node, true)) {
+                if (ctx.known.isStaticConst(base_node) or ctx.known.isConstLocalProjection(base_node, true)) {
                     return .{ .kind = .static, .token = treeMainToken(tree, address_node) };
                 }
                 if (isFrameStorage(ctx, state, base_node, .element)) {
@@ -1678,282 +1611,10 @@ pub const StackEscapeEngineChecker = struct {
         return if (has_any) combined else Origin.unknown();
     }
 
-    const ViewResult = enum {
-        /// `[]u8`, also with a sentinel.
-        byte_slice,
-        /// `*[N]u8`.
-        byte_array_pointer,
-        /// A slice of the type that the first argument names.
-        slice_of_type_arg,
-        /// A slice of the elements that the viewed argument has.
-        slice_of_arg_elements,
-        /// A slice over bytes read as the type that the first argument names.
-        bytes_as_slice,
-        /// A pointer to bytes read as one value of the type that the first argument names.
-        bytes_as_value,
-    };
-
-    /// A standard library function whose result points into the memory of the arguments at
-    /// `param_indices`, and what that result is. The result type is declared in the standard
-    /// library, where `declaredTypeOf` cannot see it, so `result` stands in for it.
-    const StdView = struct {
-        namespace: []const []const u8,
-        name: []const u8,
-        param_indices: []const u32,
-        result: ViewResult,
-    };
-
-    /// Holds the names of every supported Zig release: `trimLeft` and `trimRight` exist in
-    /// 0.15.2 only, `bufPrintZ` up to 0.16.0, `bufPrintSentinel` since 0.16.0. Only functions
-    /// that return the view itself are listed; one that returns an optional or an iterator
-    /// needs more than the origin of its argument.
-    const std_views = [_]StdView{
-        .{ .namespace = &.{"fmt"}, .name = "bufPrint", .param_indices = &.{0}, .result = .byte_slice },
-        .{ .namespace = &.{"fmt"}, .name = "bufPrintZ", .param_indices = &.{0}, .result = .byte_slice },
-        .{ .namespace = &.{"fmt"}, .name = "bufPrintSentinel", .param_indices = &.{0}, .result = .byte_slice },
-        .{ .namespace = &.{"ascii"}, .name = "lowerString", .param_indices = &.{0}, .result = .byte_slice },
-        .{ .namespace = &.{"ascii"}, .name = "upperString", .param_indices = &.{0}, .result = .byte_slice },
-        .{ .namespace = &.{ "fs", "path" }, .name = "basename", .param_indices = &.{0}, .result = .byte_slice },
-        .{ .namespace = &.{ "fs", "path" }, .name = "basenamePosix", .param_indices = &.{0}, .result = .byte_slice },
-        .{ .namespace = &.{ "fs", "path" }, .name = "basenameWindows", .param_indices = &.{0}, .result = .byte_slice },
-        .{ .namespace = &.{ "fs", "path" }, .name = "extension", .param_indices = &.{0}, .result = .byte_slice },
-        .{ .namespace = &.{ "fs", "path" }, .name = "stem", .param_indices = &.{0}, .result = .byte_slice },
-        .{ .namespace = &.{"mem"}, .name = "sliceTo", .param_indices = &.{0}, .result = .slice_of_arg_elements },
-        .{ .namespace = &.{"mem"}, .name = "span", .param_indices = &.{0}, .result = .slice_of_arg_elements },
-        .{ .namespace = &.{"mem"}, .name = "trim", .param_indices = &.{1}, .result = .slice_of_type_arg },
-        .{ .namespace = &.{"mem"}, .name = "trimStart", .param_indices = &.{1}, .result = .slice_of_type_arg },
-        .{ .namespace = &.{"mem"}, .name = "trimEnd", .param_indices = &.{1}, .result = .slice_of_type_arg },
-        .{ .namespace = &.{"mem"}, .name = "trimLeft", .param_indices = &.{1}, .result = .slice_of_type_arg },
-        .{ .namespace = &.{"mem"}, .name = "trimRight", .param_indices = &.{1}, .result = .slice_of_type_arg },
-        .{ .namespace = &.{"mem"}, .name = "asBytes", .param_indices = &.{0}, .result = .byte_array_pointer },
-        .{ .namespace = &.{"mem"}, .name = "sliceAsBytes", .param_indices = &.{0}, .result = .byte_slice },
-        .{ .namespace = &.{"mem"}, .name = "bytesAsSlice", .param_indices = &.{1}, .result = .bytes_as_slice },
-        .{ .namespace = &.{"mem"}, .name = "bytesAsValue", .param_indices = &.{1}, .result = .bytes_as_value },
-    };
-
-    fn stdViewCall(ctx: *AnalysisContext, call_node: u32) ?*const StdView {
-        const callee = getCallCalleeNode(ctx.tree, call_node) orelse return null;
-        return stdViewOfCallee(ctx, callee, max_type_depth);
-    }
-
-    /// The view function that `callee` names as `std.<namespace>.<name>`, also through an alias
-    /// of the function, of the namespace or of `std`. The name alone never decides: a project's
-    /// own `fmt.bufPrint` is not the standard library's.
-    fn stdViewOfCallee(ctx: *AnalysisContext, callee: u32, depth: u32) ?*const StdView {
-        if (depth == 0) return null;
-        const tree = ctx.tree;
-        switch (tree.nodes.items(.tag)[callee]) {
-            .identifier => {
-                const init_node = typeAliasInit(ctx, callee) orelse return null;
-                return stdViewOfCallee(ctx, init_node, depth - 1);
-            },
-            .field_access => {
-                const base, const name_token = tree.nodes.items(.data)[callee].node_and_token;
-                const name = tree.tokenSlice(name_token);
-                for (&std_views) |*view| {
-                    if (!std.mem.eql(u8, view.name, name)) continue;
-                    if (isStdNamespacePath(ctx, @intFromEnum(base), view.namespace, depth - 1)) return view;
-                }
-                return null;
-            },
-            else => return null,
-        }
-    }
-
-    /// `std.<path>`, such as `std.fs.path`, also through an alias of `std` or of a namespace on
-    /// the way.
-    fn isStdNamespacePath(ctx: *AnalysisContext, node: u32, path: []const []const u8, depth: u32) bool {
-        if (path.len == 0) return isStdImport(ctx, node, depth);
-        if (depth == 0) return false;
-        const tree = ctx.tree;
-        switch (tree.nodes.items(.tag)[node]) {
-            .identifier => {
-                const init_node = typeAliasInit(ctx, node) orelse return false;
-                return isStdNamespacePath(ctx, init_node, path, depth - 1);
-            },
-            .field_access => {
-                const base, const field_token = tree.nodes.items(.data)[node].node_and_token;
-                if (!std.mem.eql(u8, tree.tokenSlice(field_token), path[path.len - 1])) return false;
-                return isStdNamespacePath(ctx, @intFromEnum(base), path[0 .. path.len - 1], depth - 1);
-            },
-            else => return false,
-        }
-    }
-
-    const ViewElement = union(enum) {
-        byte,
-        /// The type expression of an element.
-        type_node: u32,
-        /// The type expression that the bytes of a buffer are read as. Such a value is whatever
-        /// the bytes hold, so nothing ties it to the memory it is read from.
-        reinterpreted: u32,
-        unresolved,
-    };
-
-    const ViewShape = union(enum) {
-        /// A slice, or a pointer to an array: it has a `len` and elements.
-        sequence: struct { indirection: Indirection, element: ViewElement },
-        /// A pointer to bytes read as one value of the type that the node names.
-        reinterpreted_value: u32,
-    };
-
-    /// The shape of `expr_node` when it is a view: the result of a `std_views` function, a slice
-    /// expression, the address of an array, or a local initialized with one of these.
-    fn viewShapeOf(ctx: *AnalysisContext, expr_node: u32, depth: u32) ?ViewShape {
-        if (depth == 0) return null;
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        const datas = tree.nodes.items(.data);
-        if (expr_node >= tags.len) return null;
-
-        switch (tags[expr_node]) {
-            .identifier => {
-                const decl_node = ctx.resolver.resolveDeclNode(expr_node) orelse return null;
-                const full = tree.fullVarDecl(@enumFromInt(decl_node)) orelse return null;
-                if (full.ast.type_node != .none) return null;
-                const init_node = full.ast.init_node.unwrap() orelse return null;
-                return viewShapeOf(ctx, @intFromEnum(init_node), depth - 1);
-            },
-            .grouped_expression => return viewShapeOf(ctx, @intFromEnum(datas[expr_node].node_and_token[0]), depth - 1),
-            .@"try" => return viewShapeOf(ctx, @intFromEnum(datas[expr_node].node), depth - 1),
-            // A view is a slice or pointer already, so a handler that yields a value must
-            // coerce to the same elements: `bufPrint(&buf, ...) catch "?"` is still bytes.
-            .@"catch" => return viewShapeOf(ctx, @intFromEnum(datas[expr_node].node_and_node[0]), depth - 1),
-            .slice, .slice_open, .slice_sentinel => {
-                const slice = tree.fullSlice(@enumFromInt(expr_node)) orelse return null;
-                const sliced = viewShapeOf(ctx, @intFromEnum(slice.ast.sliced), depth - 1) orelse
-                    return .{ .sequence = .{ .indirection = .slice, .element = elementOfViewed(ctx, @intFromEnum(slice.ast.sliced), depth - 1) } };
-                return switch (sliced) {
-                    .sequence => |sequence| .{ .sequence = .{ .indirection = .slice, .element = sequence.element } },
-                    .reinterpreted_value => null,
-                };
-            },
-            .address_of => {
-                const operand: u32 = @intFromEnum(datas[expr_node].node);
-                const operand_type = declaredTypeOf(ctx, operand, depth - 1) orelse return null;
-                if (!isArrayType(ctx, operand_type, depth - 1)) return null;
-                return .{ .sequence = .{ .indirection = .pointer, .element = elementOfViewed(ctx, operand, depth - 1) } };
-            },
-            .call, .call_comma, .call_one, .call_one_comma => {
-                const view = stdViewCall(ctx, expr_node) orelse return null;
-                switch (view.result) {
-                    .byte_slice => return .{ .sequence = .{ .indirection = .slice, .element = .byte } },
-                    .byte_array_pointer => return .{ .sequence = .{ .indirection = .pointer, .element = .byte } },
-                    .slice_of_type_arg => {
-                        const type_arg = call_utils.callParam(tree, expr_node, 0) orelse return null;
-                        return .{ .sequence = .{ .indirection = .slice, .element = .{ .type_node = type_arg } } };
-                    },
-                    .slice_of_arg_elements => {
-                        const arg = call_utils.callParam(tree, expr_node, view.param_indices[0]) orelse return null;
-                        return .{ .sequence = .{ .indirection = .slice, .element = elementOfViewed(ctx, arg, depth - 1) } };
-                    },
-                    .bytes_as_slice => {
-                        const type_arg = call_utils.callParam(tree, expr_node, 0) orelse return null;
-                        return .{ .sequence = .{ .indirection = .slice, .element = .{ .reinterpreted = type_arg } } };
-                    },
-                    .bytes_as_value => return .{ .reinterpreted_value = call_utils.callParam(tree, expr_node, 0) orelse return null },
-                }
-            },
-            else => return null,
-        }
-    }
-
-    /// The element of the array, slice or pointer that `arg_node` hands to a view function,
-    /// as `&buf`, `buf[0..n]`, a typed pointer or another view.
-    fn elementOfViewed(ctx: *AnalysisContext, arg_node: u32, depth: u32) ViewElement {
-        if (depth == 0) return .unresolved;
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        const datas = tree.nodes.items(.data);
-
-        if (viewShapeOf(ctx, arg_node, depth - 1)) |shape| return switch (shape) {
-            .sequence => |sequence| sequence.element,
-            .reinterpreted_value => .unresolved,
-        };
-
-        var storage = arg_node;
-        while (true) {
-            switch (tags[storage]) {
-                .address_of => storage = @intFromEnum(datas[storage].node),
-                .grouped_expression => storage = @intFromEnum(datas[storage].node_and_token[0]),
-                .slice, .slice_open, .slice_sentinel => {
-                    const slice = tree.fullSlice(@enumFromInt(storage)) orelse return .unresolved;
-                    storage = @intFromEnum(slice.ast.sliced);
-                },
-                else => break,
-            }
-        }
-        const storage_type = declaredTypeOf(ctx, storage, depth - 1) orelse return .unresolved;
-        return .{ .type_node = elementType(ctx, storage_type) orelse return .unresolved };
-    }
-
-    /// The type of what a view yields when it is read through: an element of a sequence for
-    /// `access` = `.element`, the value behind a pointer to one for `.field`.
-    fn viewReadType(ctx: *AnalysisContext, view_node: u32, access: StorageAccess, depth: u32) ?u32 {
-        const shape = viewShapeOf(ctx, view_node, depth) orelse return null;
-        switch (shape) {
-            .sequence => |sequence| {
-                if (access != .element) return null;
-                return switch (sequence.element) {
-                    .type_node, .reinterpreted => |type_node| type_node,
-                    .byte, .unresolved => null,
-                };
-            },
-            .reinterpreted_value => |type_node| return if (access == .field) type_node else null,
-        }
-    }
-
-    /// True when `expr_node` reads through a view something that cannot point into the viewed
-    /// memory: the length, a byte, or a value that reinterpreted bytes hold, unless its declared
-    /// type is a pointer or slice. Elements of a declared type are left to `declaredTypeOf`.
-    fn isPointerFreeReadOfView(ctx: *AnalysisContext, expr_node: u32) bool {
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        const datas = tree.nodes.items(.data);
-
-        var node = expr_node;
-        while (true) {
-            switch (tags[node]) {
-                .field_access => {
-                    const base: u32 = @intFromEnum(datas[node].node_and_token[0]);
-                    if (viewShapeOf(ctx, base, max_type_depth)) |shape| return switch (shape) {
-                        // `len` and `ptr` are the slice's own fields: only a direct read of `len` counts.
-                        .sequence => node == expr_node and std.mem.eql(u8, tree.tokenSlice(datas[node].node_and_token[1]), "len"),
-                        .reinterpreted_value => !isIndirectRead(ctx, expr_node),
-                    };
-                    node = base;
-                },
-                .array_access => {
-                    const base: u32 = @intFromEnum(datas[node].node_and_node[0]);
-                    if (viewShapeOf(ctx, base, max_type_depth)) |shape| return switch (shape) {
-                        .sequence => |sequence| switch (sequence.element) {
-                            .byte => true,
-                            .reinterpreted => !isIndirectRead(ctx, expr_node),
-                            .type_node, .unresolved => false,
-                        },
-                        .reinterpreted_value => false,
-                    };
-                    node = base;
-                },
-                .grouped_expression => node = @intFromEnum(datas[node].node_and_token[0]),
-                else => return false,
-            }
-        }
-    }
-
-    /// True when the declared type of `expr_node` resolves to a pointer or slice.
-    fn isIndirectRead(ctx: *AnalysisContext, expr_node: u32) bool {
-        const read_type = declaredTypeOf(ctx, expr_node, max_type_depth) orelse return false;
-        return switch (typeShape(ctx, read_type, max_type_depth)) {
-            .pointer, .slice => true,
-            .pointer_free, .other => false,
-        };
-    }
-
     /// Origin of the pointers a field read yields. Reading an array field copies the array,
     /// so the field's own storage is not part of the result; see `originOfStorage`.
     fn originFromFieldAccess(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) Origin {
-        if (isPointerFreeRead(ctx, expr_node)) return Origin.unknown();
+        if (ctx.file.expr(expr_node).isPointerFreeRead()) return Origin.unknown();
         if (originOfIndirectRead(ctx, state, expr_node)) |origin| return origin;
         if (readPath(ctx, expr_node)) |path| return state.valueAt(path);
         const base_node = @intFromEnum(ctx.tree.nodes.items(.data)[expr_node].node_and_token[0]);
@@ -1968,7 +1629,7 @@ pub const StackEscapeEngineChecker = struct {
         if (expr_node >= tags.len) return null;
 
         switch (tags[expr_node]) {
-            .identifier => return Path.root(ctx.resolver.resolve(expr_node) orelse return null),
+            .identifier => return Path.root(varOf(ctx, expr_node) orelse return null),
             .grouped_expression => return readPath(ctx, @intFromEnum(datas[expr_node].node_and_token[0])),
             .deref => return readPath(ctx, @intFromEnum(datas[expr_node].node)),
             .field_access => {
@@ -2010,9 +1671,9 @@ pub const StackEscapeEngineChecker = struct {
     }
 
     fn isUnionValue(ctx: *AnalysisContext, expr_node: u32) bool {
-        const type_node = declaredTypeOf(ctx, expr_node, max_type_depth) orelse return false;
-        const container = containerOfType(ctx, pointeeOrSelf(ctx, type_node), max_type_depth) orelse return false;
-        return ctx.tree.tokenTag(ctx.tree.nodes.items(.main_token)[container]) == .keyword_union;
+        const type_node = ctx.file.expr(expr_node).declaredType() orelse return false;
+        const container = type_node.pointeeOrSelf().container() orelse return false;
+        return container.isUnion();
     }
 
     const AssignTarget = struct {
@@ -2035,7 +1696,7 @@ pub const StackEscapeEngineChecker = struct {
 
         switch (tags[lhs_node]) {
             .identifier => {
-                const var_id = ctx.resolver.resolve(lhs_node) orelse return null;
+                const var_id = varOf(ctx, lhs_node) orelse return null;
                 return .{ .path = Path.root(var_id), .strong = true };
             },
             .grouped_expression => return assignTarget(ctx, @intFromEnum(datas[lhs_node].node_and_token[0])),
@@ -2076,22 +1737,21 @@ pub const StackEscapeEngineChecker = struct {
 
         switch (tags[expr_node]) {
             .identifier => {
-                const var_id = ctx.resolver.resolve(expr_node) orelse return false;
+                const var_id = varOf(ctx, expr_node) orelse return false;
                 if (ctx.address_taken.contains(var_id)) return false;
-                if (!isLocalDecl(ctx, expr_node)) return false;
-                if (declaredTypeOf(ctx, expr_node, max_type_depth)) |type_node| {
-                    return containerOfType(ctx, type_node, max_type_depth) != null;
+                if (!ctx.file.isLocalOf(expr_node, ctx.fn_node)) return false;
+                if (ctx.file.expr(expr_node).declaredType()) |type_node| {
+                    return type_node.container() != null;
                 }
-                const decl_node = ctx.resolver.resolveDeclNode(expr_node) orelse return false;
-                const full = tree.fullVarDecl(@enumFromInt(decl_node)) orelse return false;
+                const full = ctx.file.varDeclOf(expr_node) orelse return false;
                 const init_node = full.ast.init_node.unwrap() orelse return false;
                 var buf: [2]std.zig.Ast.Node.Index = undefined;
                 return tree.fullStructInit(&buf, init_node) != null;
             },
             .grouped_expression => return isByValueStorage(ctx, @intFromEnum(datas[expr_node].node_and_token[0])),
             .field_access => {
-                const type_node = declaredTypeOf(ctx, expr_node, max_type_depth) orelse return false;
-                if (containerOfType(ctx, type_node, max_type_depth) == null) return false;
+                const type_node = ctx.file.expr(expr_node).declaredType() orelse return false;
+                if (type_node.container() == null) return false;
                 return isByValueStorage(ctx, @intFromEnum(datas[expr_node].node_and_token[0]));
             },
             else => return false,
@@ -2148,7 +1808,7 @@ pub const StackEscapeEngineChecker = struct {
             },
             .identifier, .field_access => {
                 const source = readPath(ctx, expr_node) orelse return appendOrigin(allocator, ctx, state, expr_node, rel, out);
-                if (!state.tracksVar(source.var_id) or isPointerFreeRead(ctx, expr_node) or originOfIndirectRead(ctx, state, expr_node) != null) {
+                if (!state.tracksVar(source.var_id) or ctx.file.expr(expr_node).isPointerFreeRead() or originOfIndirectRead(ctx, state, expr_node) != null) {
                     return appendOrigin(allocator, ctx, state, expr_node, rel, out);
                 }
                 try out.append(allocator, .{ .rel = rel, .origin = state.effective(source) });
@@ -2196,10 +1856,10 @@ pub const StackEscapeEngineChecker = struct {
     /// address of a part, is taken, those a part of which is sliced, and receivers of method
     /// calls, which may take `*Self`.
     fn collectAddressTaken(
-        tree: *const std.zig.Ast,
-        resolver: *const VarResolver,
+        file: *const types.File,
         out: *std.AutoHashMap(ids.VarId, void),
     ) !void {
+        const tree = file.tree;
         const tags = tree.nodes.items(.tag);
         const datas = tree.nodes.items(.data);
         for (tags, 0..) |tag, i| {
@@ -2219,402 +1879,30 @@ pub const StackEscapeEngineChecker = struct {
                 else => continue,
             };
             const root = storageRoot(tree, operand) orelse continue;
-            // Only identifiers inside the analyzed function resolve.
-            const var_id = resolver.resolve(root) orelse continue;
-            try out.put(var_id, {});
+            const decl = file.declOf(root) orelse continue;
+            try out.put(ids.varId(decl.name_token), {});
         }
     }
 
-    /// The identifier at the root of a chain of field accesses and element reads.
-    fn storageRoot(tree: *const std.zig.Ast, expr_node: u32) ?u32 {
-        const tags = tree.nodes.items(.tag);
-        const datas = tree.nodes.items(.data);
-        var node = expr_node;
-        while (node < tags.len) {
-            switch (tags[node]) {
-                .identifier => return node,
-                .field_access, .grouped_expression, .unwrap_optional => node = @intFromEnum(datas[node].node_and_token[0]),
-                .array_access => node = @intFromEnum(datas[node].node_and_node[0]),
-                .slice, .slice_open, .slice_sentinel => {
-                    const slice = tree.fullSlice(@enumFromInt(node)) orelse return null;
-                    node = @intFromEnum(slice.ast.sliced);
-                },
-                else => return null,
-            }
-        }
-        return null;
+    /// The id of the variable that an identifier refers to. A name of a function has none.
+    fn varOf(ctx: *AnalysisContext, ident_node: u32) ?ids.VarId {
+        const decl = ctx.file.declOf(ident_node) orelse return null;
+        if (decl.kind == .container_fn) return null;
+        return ids.varId(decl.name_token);
     }
 
-    const TypeShape = enum { pointer, slice, pointer_free, other };
-
-    const Indirection = enum { none, pointer, slice };
-
-    const max_type_depth: u32 = 8;
-
-    /// Classifies a type expression. `pointer_free` means values of the type are made of scalars
-    /// only, so a copy of one cannot carry a pointer into the stack.
-    fn typeShape(ctx: *AnalysisContext, type_node: u32, depth: u32) TypeShape {
-        if (depth == 0) return .other;
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        if (type_node >= tags.len) return .other;
-
-        switch (tags[type_node]) {
-            .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
-                const ptr = tree.fullPtrType(@enumFromInt(type_node)) orelse return .other;
-                return if (ptr.size == .slice) .slice else .pointer;
-            },
-            .array_type, .array_type_sentinel => {
-                const array = tree.fullArrayType(@enumFromInt(type_node)) orelse return .other;
-                const element = typeShape(ctx, @intFromEnum(array.ast.elem_type), depth - 1);
-                return if (element == .pointer_free) .pointer_free else .other;
-            },
-            .identifier => {
-                if (isScalarTypeName(tree.tokenSlice(tree.nodes.items(.main_token)[type_node]))) return .pointer_free;
-                const alias_init = typeAliasInit(ctx, type_node) orelse return .other;
-                return typeShape(ctx, alias_init, depth - 1);
-            },
-            else => {
-                // A struct or union declared in the file whose fields all hold scalars. An enum
-                // has no typed field at all.
-                if (!isContainerTag(tags[type_node])) return .other;
-                var buf: [2]std.zig.Ast.Node.Index = undefined;
-                const members = containerMembers(tree, type_node, &buf) orelse return .other;
-                const is_enum = tree.tokenTag(tree.nodes.items(.main_token)[type_node]) == .keyword_enum;
-                for (members) |member| {
-                    const field = tree.fullContainerField(member) orelse continue;
-                    const field_type = field.ast.type_expr.unwrap() orelse {
-                        if (is_enum) continue;
-                        return .other;
-                    };
-                    if (typeShape(ctx, @intFromEnum(field_type), depth - 1) != .pointer_free) return .other;
-                }
-                return .pointer_free;
-            },
-        }
-    }
-
-    fn isScalarTypeName(name: []const u8) bool {
-        const fixed = [_][]const u8{ "bool", "usize", "isize", "f16", "f32", "f64", "f80", "f128", "comptime_int", "comptime_float" };
-        for (fixed) |candidate| {
-            if (std.mem.eql(u8, name, candidate)) return true;
-        }
-        if (name.len < 2 or (name[0] != 'u' and name[0] != 'i')) return false;
-        for (name[1..]) |c| {
-            if (!std.ascii.isDigit(c)) return false;
-        }
-        return true;
-    }
-
-    /// The initializer of the `const Name = ...;` that a type identifier names, in its lexical scope.
-    /// The function's resolver covers its own body; a name used outside it, such as a field type
-    /// of a top-level struct, resolves only when the file declares that name once.
-    fn typeAliasInit(ctx: *AnalysisContext, ident_node: u32) ?u32 {
-        const decl_node = if (ctx.resolver.resolve(ident_node) == null)
-            ctx.unique_root_decls.get(ctx.tree.tokenSlice(ctx.tree.nodes.items(.main_token)[ident_node])) orelse return null
-        else
-            ctx.resolver.resolveDeclNode(ident_node) orelse return null;
-        const full = ctx.tree.fullVarDecl(@enumFromInt(decl_node)) orelse return null;
-        if (full.ast.type_node != .none) return null;
-        const init_node = full.ast.init_node.unwrap() orelse return null;
-        return @intFromEnum(init_node);
-    }
-
-    fn isContainerTag(tag: std.zig.Ast.Node.Tag) bool {
-        return switch (tag) {
-            .container_decl,
-            .container_decl_trailing,
-            .container_decl_two,
-            .container_decl_two_trailing,
-            .container_decl_arg,
-            .container_decl_arg_trailing,
-            .tagged_union,
-            .tagged_union_trailing,
-            .tagged_union_two,
-            .tagged_union_two_trailing,
-            .tagged_union_enum_tag,
-            .tagged_union_enum_tag_trailing,
-            => true,
-            else => false,
-        };
-    }
-
-    /// The container declaration a type expression denotes: an inline `struct { ... }`, a named
-    /// one, a declaration nested in one (`Connection.Tls`), or `@This()`. The file's own struct is
-    /// the root node, 0.
-    fn containerOfType(ctx: *AnalysisContext, type_node: u32, depth: u32) ?u32 {
-        if (depth == 0) return null;
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        if (type_node >= tags.len) return null;
-        if (isContainerTag(tags[type_node])) return type_node;
-        switch (tags[type_node]) {
-            .identifier => {
-                const alias_init = typeAliasInit(ctx, type_node) orelse return null;
-                return containerOfType(ctx, alias_init, depth - 1);
-            },
-            .field_access => {
-                const base, const name_token = tree.nodes.items(.data)[type_node].node_and_token;
-                const base_container = containerOfType(ctx, @intFromEnum(base), depth - 1) orelse return null;
-                const decl_init = containerDeclInit(tree, base_container, tree.tokenSlice(name_token)) orelse return null;
-                return containerOfType(ctx, decl_init, depth - 1);
-            },
-            .builtin_call_two, .builtin_call_two_comma => {
-                const name = type_exprs.builtinCallName(tree, type_node) orelse return null;
-                if (!std.mem.eql(u8, name, "@This")) return null;
-                return enclosingContainer(tree, type_node);
-            },
-            else => return null,
-        }
-    }
-
-    /// The innermost container declaration that holds `node`, or the root when none does.
-    fn enclosingContainer(tree: *const std.zig.Ast, node: u32) u32 {
-        const tags = tree.nodes.items(.tag);
-        const first = tree.firstToken(@enumFromInt(node));
-        var best: u32 = 0;
-        var best_span: u32 = std.math.maxInt(u32);
-        for (tags, 0..) |tag, i| {
-            if (i == 0 or !isContainerTag(tag)) continue;
-            const start = tree.firstToken(@enumFromInt(i));
-            const end = tree.lastToken(@enumFromInt(i));
-            if (first < start or first > end) continue;
-            if (end - start < best_span) {
-                best = @intCast(i);
-                best_span = end - start;
-            }
-        }
-        return best;
-    }
-
-    /// The members of a container declaration, or of the file when `container_node` is the root.
-    fn containerMembers(tree: *const std.zig.Ast, container_node: u32, buf: *[2]std.zig.Ast.Node.Index) ?[]const std.zig.Ast.Node.Index {
-        if (container_node == 0) return tree.rootDecls();
-        const container = tree.fullContainerDecl(buf, @enumFromInt(container_node)) orelse return null;
-        return container.ast.members;
-    }
-
-    /// The initializer of the `const` named `name` that the container declares.
-    fn containerDeclInit(tree: *const std.zig.Ast, container_node: u32, name: []const u8) ?u32 {
-        var buf: [2]std.zig.Ast.Node.Index = undefined;
-        const members = containerMembers(tree, container_node, &buf) orelse return null;
-        for (members) |member| {
-            const full = tree.fullVarDecl(member) orelse continue;
-            if (tree.tokenTag(full.ast.mut_token) != .keyword_const) continue;
-            if (!std.mem.eql(u8, tree.tokenSlice(full.ast.mut_token + 1), name)) continue;
-            if (full.ast.type_node != .none) return null;
-            return @intFromEnum(full.ast.init_node.unwrap() orelse return null);
-        }
-        return null;
-    }
-
-    fn containerFieldType(tree: *const std.zig.Ast, container_node: u32, field_name: []const u8) ?u32 {
-        var buf: [2]std.zig.Ast.Node.Index = undefined;
-        const members = containerMembers(tree, container_node, &buf) orelse return null;
-        for (members) |member| {
-            const field = tree.fullContainerField(member) orelse continue;
-            const name = identifierName(tree, field.ast.main_token) orelse continue;
-            if (!std.mem.eql(u8, name, field_name)) continue;
-            const type_expr = field.ast.type_expr.unwrap() orelse return null;
-            return @intFromEnum(type_expr);
-        }
-        return null;
-    }
-
-    /// The declared type expression of `expr_node`, resolved from declarations and struct
-    /// field types without consulting any name-based type lookup.
-    fn declaredTypeOf(ctx: *AnalysisContext, expr_node: u32, depth: u32) ?u32 {
-        if (depth == 0) return null;
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        const datas = tree.nodes.items(.data);
-        if (expr_node >= tags.len) return null;
-
-        switch (tags[expr_node]) {
-            .identifier => {
-                const decl_node = ctx.resolver.resolveDeclNode(expr_node) orelse {
-                    const var_id = ctx.resolver.resolve(expr_node) orelse return null;
-                    return ctx.param_types.get(var_id);
-                };
-                const full = tree.fullVarDecl(@enumFromInt(decl_node)) orelse return null;
-                if (full.ast.type_node.unwrap()) |type_node| return @intFromEnum(type_node);
-                const init_node = full.ast.init_node.unwrap() orelse return null;
-                var buf: [2]std.zig.Ast.Node.Index = undefined;
-                if (tree.fullStructInit(&buf, init_node)) |struct_init| {
-                    return if (struct_init.ast.type_expr.unwrap()) |t| @intFromEnum(t) else null;
-                }
-                if (tree.fullArrayInit(&buf, init_node)) |array_init| {
-                    return if (array_init.ast.type_expr.unwrap()) |t| @intFromEnum(t) else null;
-                }
-                return declaredTypeOf(ctx, @intFromEnum(init_node), depth - 1);
-            },
-            .grouped_expression => return declaredTypeOf(ctx, @intFromEnum(datas[expr_node].node_and_token[0]), depth - 1),
-            .call, .call_comma, .call_one, .call_one_comma => return methodReturnType(ctx, expr_node, depth),
-            .@"orelse" => {
-                const lhs_type = declaredTypeOf(ctx, @intFromEnum(datas[expr_node].node_and_node[0]), depth - 1) orelse return null;
-                return optionalChild(tree, lhs_type);
-            },
-            .unwrap_optional => {
-                const base_type = declaredTypeOf(ctx, @intFromEnum(datas[expr_node].node_and_token[0]), depth - 1) orelse return null;
-                return optionalChild(tree, base_type);
-            },
-            .@"try" => {
-                const operand_type = declaredTypeOf(ctx, @intFromEnum(datas[expr_node].node), depth - 1) orelse return null;
-                return errorUnionPayload(tree, operand_type);
-            },
-            .@"catch" => {
-                // A handler that yields a value takes part in peer type resolution, so the
-                // payload type alone may be wrong: `get() catch fallback_slice` is a slice.
-                if (!control_flow.neverYieldsValue(tree, @intFromEnum(datas[expr_node].node_and_node[1]))) return null;
-                const operand_type = declaredTypeOf(ctx, @intFromEnum(datas[expr_node].node_and_node[0]), depth - 1) orelse return null;
-                return errorUnionPayload(tree, operand_type);
-            },
-            .builtin_call_two, .builtin_call_two_comma => {
-                const name = type_exprs.builtinCallName(tree, expr_node) orelse return null;
-                if (!std.mem.eql(u8, name, "@as")) return null;
-                var buf: [2]std.zig.Ast.Node.Index = undefined;
-                const params = tree.builtinCallParams(&buf, @enumFromInt(expr_node)) orelse return null;
-                if (params.len != 2) return null;
-                return @intFromEnum(params[0]);
-            },
-            .field_access => {
-                const base: u32 = @intFromEnum(datas[expr_node].node_and_token[0]);
-                const base_type = declaredTypeOf(ctx, base, depth - 1) orelse
-                    viewReadType(ctx, base, .field, depth - 1) orelse return null;
-                const container = containerOfType(ctx, pointeeOrSelf(ctx, base_type), max_type_depth) orelse return null;
-                const field_name = identifierName(tree, datas[expr_node].node_and_token[1]) orelse return null;
-                return containerFieldType(tree, container, field_name);
-            },
-            .array_access => {
-                const base: u32 = @intFromEnum(datas[expr_node].node_and_node[0]);
-                const base_type = declaredTypeOf(ctx, base, depth - 1) orelse
-                    return viewReadType(ctx, base, .element, depth - 1);
-                return elementType(ctx, base_type);
-            },
-            else => return null,
-        }
-    }
-
-    /// The declared return type of a call to a function declared in this file: a method of a
-    /// value (`self.freeSlot()` with `self: *Opener`), a function of a container type
-    /// (`Connection.Plain.create(...)`), or a file-scope function (`makeBuffer()`).
-    fn methodReturnType(ctx: *AnalysisContext, call_node: u32, depth: u32) ?u32 {
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        const datas = tree.nodes.items(.data);
-        var call_buf: [1]std.zig.Ast.Node.Index = undefined;
-        const call = tree.fullCall(&call_buf, @enumFromInt(call_node)) orelse return null;
-        const callee: u32 = @intFromEnum(call.ast.fn_expr);
-        var container: u32 = 0;
-        var method_name: []const u8 = undefined;
-        switch (tags[callee]) {
-            .field_access => {
-                const base: u32 = @intFromEnum(datas[callee].node_and_token[0]);
-                container = if (declaredTypeOf(ctx, base, depth - 1)) |base_type|
-                    containerOfType(ctx, pointeeOrSelf(ctx, base_type), max_type_depth) orelse return null
-                else
-                    containerOfType(ctx, base, max_type_depth) orelse return null;
-                method_name = identifierName(tree, datas[callee].node_and_token[1]) orelse return null;
-            },
-            .identifier => {
-                // A local of the same name shadows the file-scope function, and a function of a
-                // nested container may be the one in scope, so only a name the file declares once counts.
-                if (ctx.resolver.resolve(callee) != null) return null;
-                method_name = identifierName(tree, tree.nodes.items(.main_token)[callee]) orelse return null;
-                if (ctx.fn_decl_counts.get(method_name) != 1) return null;
-            },
-            else => return null,
-        }
-
-        var container_buf: [2]std.zig.Ast.Node.Index = undefined;
-        const members = containerMembers(tree, container, &container_buf) orelse return null;
-        for (members) |member| {
-            if (tags[@intFromEnum(member)] != .fn_decl) continue;
-            var proto_buf: [1]std.zig.Ast.Node.Index = undefined;
-            const proto = tree.fullFnProto(&proto_buf, member) orelse continue;
-            const name_token = proto.name_token orelse continue;
-            const name = identifierName(tree, name_token) orelse continue;
-            if (!std.mem.eql(u8, name, method_name)) continue;
-            return @intFromEnum(proto.ast.return_type.unwrap() orelse return null);
-        }
-        return null;
-    }
-
-    /// `fn f() !T` declares `T` as its return type; only `E!T` has an error union node.
-    fn errorUnionPayload(tree: *const std.zig.Ast, type_node: u32) u32 {
-        if (tree.nodes.items(.tag)[type_node] == .error_union) return @intFromEnum(tree.nodes.items(.data)[type_node].node_and_node[1]);
-        return type_node;
-    }
-
-    fn optionalChild(tree: *const std.zig.Ast, type_node: u32) ?u32 {
-        if (tree.nodes.items(.tag)[type_node] != .optional_type) return null;
-        return @intFromEnum(tree.nodes.items(.data)[type_node].node);
-    }
-
-    /// For a single-item pointer type, its child type; otherwise the type itself.
-    fn pointeeOrSelf(ctx: *AnalysisContext, type_node: u32) u32 {
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        switch (tags[type_node]) {
-            .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
-                const ptr = tree.fullPtrType(@enumFromInt(type_node)) orelse return type_node;
-                if (ptr.size == .one) return @intFromEnum(ptr.ast.child_type);
-            },
-            else => {},
-        }
-        return type_node;
-    }
-
-    fn elementType(ctx: *AnalysisContext, type_node: u32) ?u32 {
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        switch (tags[type_node]) {
-            .array_type, .array_type_sentinel => {
-                const array = tree.fullArrayType(@enumFromInt(type_node)) orelse return null;
-                return @intFromEnum(array.ast.elem_type);
-            },
-            .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
-                const ptr = tree.fullPtrType(@enumFromInt(type_node)) orelse return null;
-                if (ptr.size == .one) return elementType(ctx, @intFromEnum(ptr.ast.child_type));
-                return @intFromEnum(ptr.ast.child_type);
-            },
-            else => return null,
-        }
-    }
-
-    /// True when reading `expr_node` copies only scalars, which cannot carry a pointer into the
-    /// stack, however many stack pointers the container it is read from holds.
-    fn isPointerFreeRead(ctx: *AnalysisContext, expr_node: u32) bool {
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        const datas = tree.nodes.items(.data);
-        if (expr_node >= tags.len) return false;
-
-        if (isPointerFreeReadOfView(ctx, expr_node)) return true;
-        if (tags[expr_node] == .field_access) {
-            const field_name = tree.tokenSlice(datas[expr_node].node_and_token[1]);
-            if (std.mem.eql(u8, field_name, "len")) {
-                const base_type = declaredTypeOf(ctx, @intFromEnum(datas[expr_node].node_and_token[0]), max_type_depth) orelse return false;
-                const sized = pointeeOrSelf(ctx, base_type);
-                if (tags[sized] == .array_type or tags[sized] == .array_type_sentinel) return true;
-                if (typeShape(ctx, base_type, max_type_depth) == .slice) return true;
-            }
-        }
-        const read_type = declaredTypeOf(ctx, expr_node, max_type_depth) orelse return false;
-        return typeShape(ctx, read_type, max_type_depth) == .pointer_free;
-    }
+    const max_type_depth: u32 = types.max_depth;
 
     /// How the local `ident_node` reaches its data. Taking the address of an element of a pointer or
     /// slice yields an address in the pointee; for a slice's own `len` and `ptr` fields, or for a
     /// pointer's pointee fields, `.slice` and `.pointer` tell the two apart.
-    fn declaredIndirection(ctx: *AnalysisContext, ident_node: u32) Indirection {
+    fn declaredIndirection(ctx: *AnalysisContext, ident_node: u32) views.Indirection {
         const tree = ctx.tree;
         const tags = tree.nodes.items(.tag);
-        const decl_node = ctx.resolver.resolveDeclNode(ident_node) orelse return .none;
-        const full = tree.fullVarDecl(@enumFromInt(decl_node)) orelse return .none;
+        const full = ctx.file.varDeclOf(ident_node) orelse return .none;
 
         if (full.ast.type_node.unwrap()) |type_node| {
-            switch (typeShape(ctx, @intFromEnum(type_node), max_type_depth)) {
+            switch (ctx.file.expr(@intFromEnum(type_node)).shape()) {
                 .pointer => return .pointer,
                 .slice => return .slice,
                 .pointer_free, .other => {},
@@ -2626,13 +1914,13 @@ pub const StackEscapeEngineChecker = struct {
             .slice, .slice_open, .slice_sentinel => return .slice,
             else => {},
         }
-        if (viewShapeOf(ctx, @intFromEnum(init_node), max_type_depth)) |shape| return switch (shape) {
+        if (views.viewOf(ctx.file.expr(@intFromEnum(init_node)))) |shape| return switch (shape) {
             .sequence => |sequence| sequence.indirection,
             .reinterpreted_value => .pointer,
         };
-        const init_type = declaredTypeOf(ctx, @intFromEnum(init_node), max_type_depth) orelse
+        const init_type = ctx.file.expr(@intFromEnum(init_node)).declaredType() orelse
             return allocationIndirection(ctx, @intFromEnum(init_node));
-        return switch (typeShape(ctx, init_type, max_type_depth)) {
+        return switch (init_type.shape()) {
             .pointer => .pointer,
             .slice => .slice,
             .pointer_free, .other => .none,
@@ -2642,7 +1930,7 @@ pub const StackEscapeEngineChecker = struct {
     /// What `expr_node` yields when it is a call of an allocating method on an allocator, with
     /// its error handled by `try` or by a `catch` that yields no value: `create` gives a pointer,
     /// the other methods a slice.
-    fn allocationIndirection(ctx: *AnalysisContext, expr_node: u32) Indirection {
+    fn allocationIndirection(ctx: *AnalysisContext, expr_node: u32) views.Indirection {
         const tree = ctx.tree;
         const tags = tree.nodes.items(.tag);
         const datas = tree.nodes.items(.data);
@@ -2666,8 +1954,6 @@ pub const StackEscapeEngineChecker = struct {
         return if (makes_one) .pointer else .slice;
     }
 
-    const StorageAccess = enum { field, element };
-
     /// True when the local `ident_node` holds the result of a call whose return type is declared
     /// in another file, such as `const keys = slice.items(.key);`. Its elements are taken to lie
     /// outside the frame: a call that indexes into its result returns a slice or pointer far more
@@ -2675,22 +1961,21 @@ pub const StackEscapeEngineChecker = struct {
     /// a field of such a local is still judged as frame storage.
     fn isUnresolvedCallResult(ctx: *AnalysisContext, ident_node: u32) bool {
         const tree = ctx.tree;
-        const decl_node = ctx.resolver.resolveDeclNode(ident_node) orelse return false;
-        const full = tree.fullVarDecl(@enumFromInt(decl_node)) orelse return false;
+        const full = ctx.file.varDeclOf(ident_node) orelse return false;
         if (full.ast.type_node != .none) return false;
         const init_node: u32 = @intFromEnum(full.ast.init_node.unwrap() orelse return false);
         if (unwrapCallNode(tree, init_node) == null) return false;
         // `make() catch @as([4]u8, @splat(0))` may yield the handler's array by value.
         if (tree.nodes.items(.tag)[init_node] == .@"catch" and
             !control_flow.neverYieldsValue(tree, @intFromEnum(tree.nodes.items(.data)[init_node].node_and_node[1]))) return false;
-        return declaredTypeOf(ctx, init_node, max_type_depth) == null;
+        return ctx.file.expr(init_node).declaredType() == null;
     }
 
     /// True when `expr_node` is storage in this stack frame, so that the address of one of its
     /// fields or elements points into the frame. A local, or a chain of by-value fields and array
     /// elements under one, qualifies; reaching through a pointer, a slice's elements, or a
     /// heap-backed local does not.
-    fn isFrameStorage(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, access: StorageAccess) bool {
+    fn isFrameStorage(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, access: views.Access) bool {
         const tree = ctx.tree;
         const tags = tree.nodes.items(.tag);
         const datas = tree.nodes.items(.data);
@@ -2698,7 +1983,7 @@ pub const StackEscapeEngineChecker = struct {
 
         switch (tags[expr_node]) {
             .identifier => {
-                if (!isLocalDecl(ctx, expr_node) or isHeapBacked(ctx, state, expr_node)) return false;
+                if (!isFrameLocal(ctx, expr_node) or isHeapBacked(ctx, state, expr_node)) return false;
                 const indirection = declaredIndirection(ctx, expr_node);
                 return switch (access) {
                     .field => indirection != .pointer,
@@ -2711,10 +1996,10 @@ pub const StackEscapeEngineChecker = struct {
                 return isFrameStorage(ctx, state, @intFromEnum(datas[expr_node].node_and_token[0]), .field);
             },
             .array_access => {
-                const element_type = declaredTypeOf(ctx, expr_node, max_type_depth) orelse return false;
+                const element_type = ctx.file.expr(expr_node).declaredType() orelse return false;
                 const holds_storage = switch (access) {
-                    .field => containerOfType(ctx, element_type, max_type_depth) != null,
-                    .element => isArrayType(ctx, element_type, max_type_depth),
+                    .field => element_type.container() != null,
+                    .element => element_type.isArrayType(),
                 };
                 return holds_storage and isFrameStorage(ctx, state, @intFromEnum(datas[expr_node].node_and_node[0]), .element);
             },
@@ -2722,112 +2007,22 @@ pub const StackEscapeEngineChecker = struct {
         }
     }
 
-    /// True when `expr_node` is known to evaluate to a type, so that `expr_node.name` names a
-    /// container-level declaration with static storage rather than a field. Only the language's
-    /// own type syntax counts, never naming conventions: a value taken for a type would hide a
-    /// real escape.
-    fn isTypeValued(ctx: *AnalysisContext, expr_node: u32, depth: u32) bool {
-        if (depth == 0) return false;
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        const datas = tree.nodes.items(.data);
-        if (expr_node >= tags.len) return false;
-
-        const tag = tags[expr_node];
-        if (type_exprs.isTypeDefinitionTag(tag) or type_exprs.isFunctionTypeTag(tag) or type_exprs.isTypeConstructorTag(tag)) return true;
-        switch (tag) {
-            .identifier => return isTypeIdentifier(ctx, expr_node, depth),
-            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
-                const name = type_exprs.builtinCallName(tree, expr_node) orelse return false;
-                return type_exprs.isTypeFactoryBuiltin(name);
-            },
-            .field_access, .unwrap_optional => return type_exprs.isTypeInfoDerivedExpr(tree, expr_node),
-            .grouped_expression => return isTypeValued(ctx, @intFromEnum(datas[expr_node].node_and_token[0]), depth - 1),
-            .@"comptime" => return isTypeValued(ctx, @intFromEnum(datas[expr_node].node), depth - 1),
-            .@"if", .if_simple => {
-                const full_if = tree.fullIf(@enumFromInt(expr_node)) orelse return false;
-                const else_expr = full_if.ast.else_expr.unwrap() orelse return false;
-                return isTypeBranch(ctx, @intFromEnum(full_if.ast.then_expr), depth) and
-                    isTypeBranch(ctx, @intFromEnum(else_expr), depth);
-            },
-            .@"switch", .switch_comma => {
-                const full_switch = tree.switchFull(@enumFromInt(expr_node));
-                const on_type_info = type_exprs.isTypeInfoBaseExpr(tree, @intFromEnum(full_switch.ast.condition));
-                var saw_type = false;
-                for (full_switch.ast.cases) |case_node| {
-                    const full_case = tree.fullSwitchCase(case_node) orelse return false;
-                    const target = @intFromEnum(full_case.ast.target_expr);
-                    if (type_exprs.isCompileErrorExpr(tree, target)) continue;
-                    const is_type = (on_type_info and type_exprs.isTypeInfoPayloadField(tree, full_case.payload_token, target)) or
-                        isTypeValued(ctx, target, depth - 1);
-                    if (!is_type) return false;
-                    saw_type = true;
-                }
-                return saw_type;
-            },
-            else => return false,
-        }
-    }
-
-    fn isTypeBranch(ctx: *AnalysisContext, branch_node: u32, depth: u32) bool {
-        return type_exprs.isCompileErrorExpr(ctx.tree, branch_node) or isTypeValued(ctx, branch_node, depth - 1);
-    }
-
-    /// A primitive type name, a `type` parameter, or a constant declared as `type` or
-    /// initialized with a type. A name used outside the function, such as in the initializer of
-    /// a file-scope alias, resolves only when the file declares that name once.
-    fn isTypeIdentifier(ctx: *AnalysisContext, ident_node: u32, depth: u32) bool {
-        const tree = ctx.tree;
-        const name = tree.tokenSlice(tree.nodes.items(.main_token)[ident_node]);
-        if (ctx.resolver.resolveDeclNode(ident_node)) |decl_node| return isTypeDecl(ctx, decl_node, depth);
-        if (ctx.resolver.resolve(ident_node)) |var_id| {
-            const type_node = ctx.param_types.get(var_id) orelse return false;
-            return isTypeKeyword(tree, type_node);
-        }
-        if (std.zig.primitives.isPrimitive(name)) return !isPrimitiveValue(name);
-        const decl_node = ctx.unique_root_decls.get(name) orelse return false;
-        return isTypeDecl(ctx, decl_node, depth);
-    }
-
-    fn isTypeDecl(ctx: *AnalysisContext, decl_node: u32, depth: u32) bool {
-        const tree = ctx.tree;
-        const full = tree.fullVarDecl(@enumFromInt(decl_node)) orelse return false;
-        if (full.ast.type_node.unwrap()) |type_node| return isTypeKeyword(tree, @intFromEnum(type_node));
-        const is_comptime_known = tree.tokens.items(.tag)[full.ast.mut_token] == .keyword_const or full.comptime_token != null;
-        if (!is_comptime_known) return false;
-        const init_node = full.ast.init_node.unwrap() orelse return false;
-        return isTypeValued(ctx, @intFromEnum(init_node), depth - 1);
-    }
-
-    fn isTypeKeyword(tree: *const std.zig.Ast, node: u32) bool {
-        if (tree.nodes.items(.tag)[node] != .identifier) return false;
-        return std.mem.eql(u8, tree.tokenSlice(tree.nodes.items(.main_token)[node]), "type");
-    }
-
-    fn isPrimitiveValue(name: []const u8) bool {
-        const values = [_][]const u8{ "true", "false", "null", "undefined" };
-        for (values) |value| {
-            if (std.mem.eql(u8, name, value)) return true;
-        }
-        return false;
-    }
-
     /// True when the field `expr_node` holds its own fields (`.field`) or elements (`.element`)
     /// by value rather than through a pointer. The field's declared type decides; when it does
     /// not resolve, the value the field is initialized with tells.
-    fn fieldHoldsStorage(ctx: *AnalysisContext, expr_node: u32, access: StorageAccess) bool {
+    fn fieldHoldsStorage(ctx: *AnalysisContext, expr_node: u32, access: views.Access) bool {
         const initialized = initializerShape(ctx, expr_node);
-        const type_node = declaredTypeOf(ctx, expr_node, max_type_depth) orelse return switch (access) {
+        const type_node = ctx.file.expr(expr_node).declaredType() orelse return switch (access) {
             .field => initialized == .struct_value,
             .element => initialized == .array_value,
         };
         return switch (access) {
-            .field => switch (typeShape(ctx, type_node, max_type_depth)) {
+            .field => switch (type_node.shape()) {
                 .pointer => false,
                 .slice, .pointer_free => true,
-                .other => containerOfType(ctx, type_node, max_type_depth) != null or initialized != .indirect,
+                .other => type_node.container() != null or initialized != .indirect,
             },
-            .element => isArrayType(ctx, type_node, max_type_depth) or initialized == .array_value,
+            .element => type_node.isArrayType() or initialized == .array_value,
         };
     }
 
@@ -2844,8 +2039,8 @@ pub const StackEscapeEngineChecker = struct {
         switch (tree.nodes.items(.tag)[value]) {
             .address_of => return .indirect,
             .identifier => {
-                const type_node = declaredTypeOf(ctx, value, max_type_depth) orelse return .unknown;
-                return switch (typeShape(ctx, type_node, max_type_depth)) {
+                const type_node = ctx.file.expr(value).declaredType() orelse return .unknown;
+                return switch (type_node.shape()) {
                     .pointer, .slice => .indirect,
                     .pointer_free, .other => .unknown,
                 };
@@ -2864,8 +2059,7 @@ pub const StackEscapeEngineChecker = struct {
 
         switch (tags[expr_node]) {
             .identifier => {
-                const decl_node = ctx.resolver.resolveDeclNode(expr_node) orelse return null;
-                const full = tree.fullVarDecl(@enumFromInt(decl_node)) orelse return null;
+                const full = ctx.file.varDeclOf(expr_node) orelse return null;
                 return @intFromEnum(full.ast.init_node.unwrap() orelse return null);
             },
             .grouped_expression => return fieldInitializer(ctx, @intFromEnum(datas[expr_node].node_and_token[0])),
@@ -2886,22 +2080,13 @@ pub const StackEscapeEngineChecker = struct {
         }
     }
 
-    fn isArrayType(ctx: *AnalysisContext, type_node: u32, depth: u32) bool {
-        if (depth == 0) return false;
-        const tags = ctx.tree.nodes.items(.tag);
-        if (type_node >= tags.len) return false;
-        switch (tags[type_node]) {
-            .array_type, .array_type_sentinel => return true,
-            .identifier => {
-                const alias_init = typeAliasInit(ctx, type_node) orelse return false;
-                return isArrayType(ctx, alias_init, depth - 1);
-            },
-            else => return false,
-        }
+    /// True for a local of the function whose storage is in the stack frame.
+    fn isFrameLocal(ctx: *AnalysisContext, ident_node: u32) bool {
+        return ctx.file.isLocalOf(ident_node, ctx.fn_node) and !ctx.known.isComptimeLocal(ident_node);
     }
 
     fn isHeapBacked(ctx: *AnalysisContext, state: *const OriginState, ident_node: u32) bool {
-        const var_id = ctx.resolver.resolve(ident_node) orelse return false;
+        const var_id = varOf(ctx, ident_node) orelse return false;
         return state.effective(Path.root(var_id)).kind == .heap;
     }
 
@@ -2914,7 +2099,7 @@ pub const StackEscapeEngineChecker = struct {
         const datas = tree.nodes.items(.data);
         if (expr_node >= tags.len) return Origin.unknown();
 
-        if (isComptimeConstLocalProjection(ctx, expr_node, false)) {
+        if (ctx.known.isConstLocalProjection(expr_node, false)) {
             return .{ .kind = .static, .token = treeMainToken(tree, expr_node) };
         }
 
@@ -2938,32 +2123,18 @@ pub const StackEscapeEngineChecker = struct {
         return originOfExpr(ctx, state, expr_node, depth);
     }
 
+    /// Origin of the array that a field of a local holds by value, known from the value that the
+    /// declaration of the local initializes the field with, or from the type of the field.
     fn localArrayFieldOrigin(ctx: *AnalysisContext, expr_node: u32) ?Origin {
         const tree = ctx.tree;
-        const datas = tree.nodes.items(.data);
-        const token_tags = tree.tokens.items(.tag);
-        const base_node = @intFromEnum(datas[expr_node].node_and_token[0]);
-        const field_token = datas[expr_node].node_and_token[1];
-
-        if (isLocalDecl(ctx, base_node)) {
-            if (ctx.type_ctx) |type_ctx| {
-                if (type_ctx.getExpressionType(expr_node)) |info| {
-                    if (info.kind == .array) {
-                        return .{ .kind = .stack, .token = treeMainToken(tree, expr_node) };
-                    }
-                    if (info.type_str) |type_str| {
-                        if (isArrayValueTypeName(type_str)) {
-                            return .{ .kind = .stack, .token = treeMainToken(tree, expr_node) };
-                        }
-                    }
-                }
-            }
+        const base_node = @intFromEnum(tree.nodes.items(.data)[expr_node].node_and_token[0]);
+        if (!isFrameLocal(ctx, base_node)) return null;
+        if (fieldInitializer(ctx, expr_node)) |value_node| {
+            if (localArrayOriginToken(ctx, value_node)) |token| return .{ .kind = .stack, .token = token };
+            if (ctx.file.expr(value_node).isArrayValue()) return .{ .kind = .stack, .token = treeMainToken(tree, value_node) };
         }
-
-        if (field_token < token_tags.len and token_tags[field_token] == .identifier) {
-            return localStructFieldArrayOrigin(ctx, base_node, tree.tokenSlice(field_token));
-        }
-        return null;
+        if (!ctx.file.expr(expr_node).isArrayValue()) return null;
+        return .{ .kind = .stack, .token = treeMainToken(tree, expr_node) };
     }
 
     fn resolveHelperReturnParamIndex(ctx: *AnalysisContext, call_info: CallInfo) ?u32 {
@@ -3109,628 +2280,12 @@ pub const StackEscapeEngineChecker = struct {
         return null;
     }
 
-    fn isComptimeIdentifier(ctx: *AnalysisContext, ident_node: u32) bool {
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        const token_tags = tree.tokens.items(.tag);
-        if (ident_node >= tags.len) return false;
-        if (tags[ident_node] != .identifier) return false;
-        const token = tree.nodes.items(.main_token)[ident_node];
-        if (token >= token_tags.len or token_tags[token] != .identifier) return false;
-        const name = tree.tokenSlice(token);
-
-        if (std.mem.eql(u8, name, "true") or std.mem.eql(u8, name, "false") or std.mem.eql(u8, name, "null") or std.mem.eql(u8, name, "undefined")) {
-            return true;
-        }
-
-        if (ctx.resolver.resolveDeclInfo(ident_node)) |decl_info| {
-            if (decl_info.is_top_level and isConstDeclNode(tree, decl_info.decl_node)) {
-                return true;
-            }
-        }
-
-        if (ctx.comptime_params) |params| {
-            if (ctx.resolver.resolve(ident_node)) |var_id| {
-                if (params.get(var_id) != null) {
-                    return true;
-                }
-            }
-        }
-
-        if (ctx.type_ctx) |type_ctx| {
-            if (type_ctx.isDeclConst(name)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    fn isTopLevelConst(ctx: *AnalysisContext, ident_node: u32) bool {
-        if (ctx.resolver.resolveDeclInfo(ident_node)) |decl_info| {
-            if (decl_info.is_top_level and isConstDeclNode(ctx.tree, decl_info.decl_node)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    fn isLocalDecl(ctx: *AnalysisContext, ident_node: u32) bool {
-        if (ctx.resolver.resolveDeclInfo(ident_node)) |decl_info| {
-            return !decl_info.is_top_level;
-        }
-        return false;
-    }
-
+    /// The declared name of the local that `ident_node` refers to, when it holds an array by value.
     fn localArrayOriginToken(ctx: *AnalysisContext, ident_node: u32) ?u32 {
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        if (ident_node >= tags.len or tags[ident_node] != .identifier) return null;
-        if (!isLocalDecl(ctx, ident_node)) return null;
-        if (ctx.resolver.resolveDeclNode(ident_node)) |decl_node| {
-            if (isArrayDeclNode(tree, decl_node)) {
-                return declNameToken(ctx, ident_node) orelse treeMainToken(tree, ident_node);
-            }
-        }
-
-        if (ctx.type_ctx) |type_ctx| {
-            const type_info = type_ctx.getExpressionType(ident_node) orelse return null;
-            if (type_info.kind == .array) {
-                return declNameToken(ctx, ident_node) orelse treeMainToken(tree, ident_node);
-            }
-            if (type_info.type_str) |type_str| {
-                if (isArrayValueTypeName(type_str)) {
-                    return declNameToken(ctx, ident_node) orelse treeMainToken(tree, ident_node);
-                }
-            }
-        }
-
-        return null;
-    }
-
-    fn declNameToken(ctx: *AnalysisContext, ident_node: u32) ?u32 {
-        const decl_node = ctx.resolver.resolveDeclNode(ident_node) orelse return null;
-        const full = ctx.tree.fullVarDecl(@enumFromInt(decl_node)) orelse return null;
-        const name_token = full.ast.mut_token + 1;
-        if (name_token >= ctx.tree.tokens.items(.tag).len) return null;
-        if (ctx.tree.tokenTag(name_token) == .identifier) {
-            return name_token;
-        }
-        return treeMainToken(ctx.tree, decl_node);
-    }
-
-    fn isArrayValueTypeName(type_str: []const u8) bool {
-        var slice = type_str;
-        if (slice.len > 0 and slice[0] == '?') {
-            slice = slice[1..];
-        }
-        if (std.mem.startsWith(u8, slice, "const ")) {
-            slice = slice["const ".len..];
-        }
-        if (std.mem.startsWith(u8, slice, "volatile ")) {
-            slice = slice["volatile ".len..];
-        }
-        if (slice.len < 2 or slice[0] != '[') return false;
-        const second = slice[1];
-        if (second == ']' or second == '*') return false;
-        return true;
-    }
-
-    fn isArrayDeclNode(tree: *const std.zig.Ast, decl_node: u32) bool {
-        const tags = tree.nodes.items(.tag);
-        if (decl_node >= tags.len) return false;
-        switch (tags[decl_node]) {
-            .simple_var_decl,
-            .aligned_var_decl,
-            .local_var_decl,
-            .global_var_decl,
-            => {},
-            else => return false,
-        }
-
-        const full = tree.fullVarDecl(@enumFromInt(decl_node)) orelse return false;
-        if (full.ast.type_node.unwrap()) |type_node| {
-            if (isArrayTypeNode(tree, @intFromEnum(type_node))) {
-                return true;
-            }
-        }
-        if (full.ast.init_node.unwrap()) |init_node| {
-            if (isArrayLiteralNode(tree, @intFromEnum(init_node))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    fn isArrayTypeNode(tree: *const std.zig.Ast, type_node: u32) bool {
-        const tags = tree.nodes.items(.tag);
-        if (type_node >= tags.len) return false;
-        return tags[type_node] == .array_type or tags[type_node] == .array_type_sentinel;
-    }
-
-    fn isArrayLiteralNode(tree: *const std.zig.Ast, node: u32) bool {
-        const tags = tree.nodes.items(.tag);
-        if (node >= tags.len) return false;
-        return switch (tags[node]) {
-            .array_init,
-            .array_init_comma,
-            .array_init_one,
-            .array_init_one_comma,
-            .array_init_dot,
-            .array_init_dot_comma,
-            .array_init_dot_two,
-            .array_init_dot_two_comma,
-            => true,
-            else => false,
-        };
-    }
-
-    fn localStructFieldArrayOrigin(ctx: *AnalysisContext, base_node: u32, field_name: []const u8) ?Origin {
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        const token_tags = tree.tokens.items(.tag);
-
-        if (base_node >= tags.len or tags[base_node] != .identifier) return null;
-        if (!isLocalDecl(ctx, base_node)) return null;
-        const decl_node = ctx.resolver.resolveDeclNode(base_node) orelse return null;
-        const full = tree.fullVarDecl(@enumFromInt(decl_node)) orelse return null;
-        const init_node = full.ast.init_node.unwrap() orelse return null;
-        const init_idx = @intFromEnum(init_node);
-
-        switch (tags[init_idx]) {
-            .struct_init,
-            .struct_init_comma,
-            .struct_init_one,
-            .struct_init_one_comma,
-            .struct_init_dot,
-            .struct_init_dot_comma,
-            .struct_init_dot_two,
-            .struct_init_dot_two_comma,
-            => {},
-            else => return null,
-        }
-
-        var buf: [2]std.zig.Ast.Node.Index = undefined;
-        const struct_init = tree.fullStructInit(&buf, @enumFromInt(init_idx)) orelse return null;
-        for (struct_init.ast.fields) |value_node| {
-            // A field initializer reads `.name = value`: the name sits two tokens before the value.
-            const first_token = tree.firstToken(value_node);
-            if (first_token < 2) continue;
-            const name_token = first_token - 2;
-            if (token_tags[name_token] != .identifier) continue;
-            if (!std.mem.eql(u8, tree.tokenSlice(name_token), field_name)) continue;
-            return arrayValueOrigin(ctx, @intFromEnum(value_node));
-        }
-
-        return null;
-    }
-
-    fn arrayValueOrigin(ctx: *AnalysisContext, value_node: u32) ?Origin {
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        if (value_node >= tags.len) return null;
-
-        if (isArrayLiteralNode(tree, value_node)) {
-            return .{ .kind = .stack, .token = treeMainToken(tree, value_node) };
-        }
-
-        if (tags[value_node] == .identifier) {
-            if (localArrayOriginToken(ctx, value_node)) |token| {
-                return .{ .kind = .stack, .token = token };
-            }
-        }
-
-        if (ctx.type_ctx) |type_ctx| {
-            if (type_ctx.getExpressionType(value_node)) |info| {
-                if (info.kind == .array) {
-                    return .{ .kind = .stack, .token = treeMainToken(tree, value_node) };
-                }
-                if (info.type_str) |type_str| {
-                    if (isArrayValueTypeName(type_str)) {
-                        return .{ .kind = .stack, .token = treeMainToken(tree, value_node) };
-                    }
-                }
-            }
-        }
-
-        return null;
-    }
-
-    fn isConstDeclNode(tree: *const std.zig.Ast, decl_node: u32) bool {
-        const tags = tree.nodes.items(.tag);
-        const token_tags = tree.tokens.items(.tag);
-        if (decl_node >= tags.len) return false;
-        switch (tags[decl_node]) {
-            .simple_var_decl,
-            .aligned_var_decl,
-            .local_var_decl,
-            .global_var_decl,
-            => {
-                const main_token = tree.nodes.items(.main_token)[decl_node];
-                return main_token < token_tags.len and token_tags[main_token] == .keyword_const;
-            },
-            else => return false,
-        }
-    }
-
-    /// True when `expr_node` is a `const` local whose value is known at compile time, or a field
-    /// or element of one. The language reference stores such a `const` in the global constant
-    /// data section, so its address stays valid after the function returns. The value is known
-    /// when the initializer names no runtime value; see `mentionsRuntimeValue`.
-    ///
-    /// `through_fields` allows field accesses on the way. That is right for taking an address,
-    /// which stays inside the constant or in comptime-known memory reached through a default
-    /// field value. It is wrong for slicing a field: `r.target.view[0..]` borrows from whatever
-    /// the field points to, and a default `target` pointer may point to memory that holds a
-    /// stack slice.
-    fn isComptimeConstLocalProjection(ctx: *AnalysisContext, expr_node: u32, through_fields: bool) bool {
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        const datas = tree.nodes.items(.data);
-        var node = expr_node;
-        while (node < tags.len) {
-            switch (tags[node]) {
-                .identifier => return isComptimeConstLocal(ctx, node, max_type_depth),
-                .grouped_expression => node = @intFromEnum(datas[node].node_and_token[0]),
-                .field_access => {
-                    if (!through_fields) return false;
-                    node = @intFromEnum(datas[node].node_and_token[0]);
-                },
-                .array_access => node = @intFromEnum(datas[node].node_and_node[0]),
-                else => return false,
-            }
-        }
-        return false;
-    }
-
-    fn isComptimeConstLocal(ctx: *AnalysisContext, ident_node: u32, depth: u32) bool {
-        if (depth == 0) return false;
-        const tree = ctx.tree;
-        if (!isLocalDecl(ctx, ident_node)) return false;
-        const decl_node = ctx.resolver.resolveDeclNode(ident_node) orelse return false;
-        if (!isConstDeclNode(tree, decl_node)) return false;
-        const full = tree.fullVarDecl(@enumFromInt(decl_node)) orelse return false;
-        const init_node = full.ast.init_node.unwrap() orelse return false;
-        return !mentionsRuntimeValueAt(ctx, @intFromEnum(init_node), depth - 1);
-    }
-
-    /// True unless an element of the array literal evaluates a runtime value; see `mentionsRuntimeValue`.
-    fn isComptimeArrayLiteral(ctx: *AnalysisContext, array_node: u32) bool {
-        const tree = ctx.tree;
-        var buf: [2]std.zig.Ast.Node.Index = undefined;
-        const array_init = tree.fullArrayInit(&buf, @enumFromInt(array_node)) orelse return false;
-        for (array_init.ast.elements) |elem| {
-            if (mentionsRuntimeValue(ctx, @intFromEnum(elem))) return false;
-        }
-        return true;
-    }
-
-    /// True unless a field value of the struct literal evaluates a runtime value; see `mentionsRuntimeValue`.
-    /// A value that cannot be classified, such as a function in a vtable literal
-    /// (`&.{ .alloc = alloc, .free = free }`), does not make the literal stack-backed.
-    fn isComptimeStructLiteral(ctx: *AnalysisContext, struct_node: u32) bool {
-        const tree = ctx.tree;
-        var buf: [2]std.zig.Ast.Node.Index = undefined;
-        const struct_init = tree.fullStructInit(&buf, @enumFromInt(struct_node)) orelse return false;
-        for (struct_init.ast.fields) |field_value| {
-            if (mentionsRuntimeValue(ctx, @intFromEnum(field_value))) return false;
-        }
-        return true;
-    }
-
-    const RuntimeLocalFinder = struct {
-        ctx: *AnalysisContext,
-        /// Bounds the walk through the initializers of the consts the expression names.
-        depth: u32,
-        /// Operand of the `&` being walked: the address of a global names static memory, whereas
-        /// reading a mutable global yields a runtime value.
-        address_operand: u32 = 0,
-        found: bool = false,
-
-        fn scan(self: *@This(), node: u32) void {
-            if (self.found or node == 0) return;
-            const tree = self.ctx.tree;
-            const tags = tree.nodes.items(.tag);
-            if (node >= tags.len) return;
-
-            switch (tags[node]) {
-                .identifier => {
-                    if (self.namesRuntimeValue(node)) self.found = true;
-                    return;
-                },
-                .address_of => self.address_operand = @intFromEnum(tree.nodes.items(.data)[node].node),
-                // Everything under `comptime` is evaluated by the compiler.
-                .@"comptime" => return,
-                .call, .call_comma, .call_one, .call_one_comma => {
-                    // The arguments of a type function are comptime-known.
-                    if (!isTypeFunctionCall(self.ctx, node)) self.found = true;
-                    return;
-                },
-                .asm_simple, .@"asm" => {
-                    self.found = true;
-                    return;
-                },
-                // A load from a mutable global is a runtime value although the address is not.
-                .deref => if (pointsToMutableGlobal(self.ctx, @intFromEnum(tree.nodes.items(.data)[node].node), max_type_depth)) {
-                    self.found = true;
-                    return;
-                },
-                .field_access => if (pointsToMutableGlobal(self.ctx, @intFromEnum(tree.nodes.items(.data)[node].node_and_token[0]), max_type_depth)) {
-                    self.found = true;
-                    return;
-                },
-                .array_access => if (pointsToMutableGlobal(self.ctx, @intFromEnum(tree.nodes.items(.data)[node].node_and_node[0]), max_type_depth)) {
-                    self.found = true;
-                    return;
-                },
-                .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
-                    // `@TypeOf` does not evaluate its operands.
-                    const name = type_exprs.builtinCallName(tree, node) orelse "";
-                    if (std.mem.eql(u8, name, "@TypeOf")) return;
-                    if (isRuntimeBuiltin(name) or isRuntimeBuiltinCall(tree, node, name)) {
-                        self.found = true;
-                        return;
-                    }
-                },
-                else => {},
-            }
-
-            const child = struct {
-                fn visitChild(_: *const std.zig.Ast, child_node: u32, finder: *RuntimeLocalFinder) error{}!void {
-                    finder.scan(child_node);
-                }
-            };
-            ast_walk.walkChildren(RuntimeLocalFinder, tree, node, self, child.visitChild) catch unreachable;
-        }
-
-        fn namesRuntimeValue(self: *@This(), ident_node: u32) bool {
-            const ctx = self.ctx;
-            if (ctx.resolver.resolve(ident_node) == null) return false;
-            if (isComptimeIdentifier(ctx, ident_node) or isComptimeConstLocal(ctx, ident_node, self.depth)) return false;
-            if (isTypeValued(ctx, ident_node, max_type_depth)) return false;
-
-            const decl_info = ctx.resolver.resolveDeclInfo(ident_node) orelse {
-                // A capture of an `inline for` is comptime-known when its input is.
-                const var_id = ctx.resolver.resolve(ident_node) orelse return true;
-                const capture = inlineForCapture(ctx.tree, ids.varIndex(var_id)) orelse return true;
-                if (mentionsRuntimeValueAt(ctx, capture.input, self.depth)) return true;
-                // A value read from a mutable global array is a runtime value; a pointer to it is not.
-                return !capture.by_pointer and pointsToMutableGlobal(ctx, capture.input, max_type_depth);
-            };
-            if (decl_info.is_top_level) {
-                if (ident_node == self.address_operand) return false;
-                const full = ctx.tree.fullVarDecl(@enumFromInt(decl_info.decl_node)) orelse return false;
-                return ctx.tree.tokenTag(full.ast.mut_token) == .keyword_var;
-            }
-            if (ctx.tree.fullVarDecl(@enumFromInt(decl_info.decl_node))) |full| {
-                if (full.comptime_token != null) return false;
-            }
-            return true;
-        }
-    };
-
-    /// Builtins that yield a run-time value even when every operand is known at compile time:
-    /// `@intFromPtr(&global)` waits for the linker, and the others read the machine state.
-    fn isRuntimeBuiltin(name: []const u8) bool {
-        const names = [_][]const u8{
-            "@intFromPtr",
-            "@atomicLoad",
-            "@atomicRmw",
-            "@cmpxchgStrong",
-            "@cmpxchgWeak",
-            "@returnAddress",
-            "@frameAddress",
-            "@errorReturnTrace",
-            "@cVaArg",
-            "@wasmMemorySize",
-            "@wasmMemoryGrow",
-        };
-        for (names) |candidate| {
-            if (std.mem.eql(u8, name, candidate)) return true;
-        }
-        return false;
-    }
-
-    /// True when the call returns a type, which the compiler knows at compile time: `Make(u8)`,
-    /// `std.ArrayList(u8)`. The return type is read from the callee's declaration in this file,
-    /// following aliases. A callee declared elsewhere (`std.ArrayList`) is judged by its name:
-    /// the style guide, which `identifier-style` enforces, makes a function that returns `type`
-    /// TitleCase.
-    fn isTypeFunctionCall(ctx: *AnalysisContext, call_node: u32) bool {
-        const tree = ctx.tree;
-        var buf: [1]std.zig.Ast.Node.Index = undefined;
-        const call = tree.fullCall(&buf, @enumFromInt(call_node)) orelse return false;
-        const callee: u32 = @intFromEnum(call.ast.fn_expr);
-        if (calleeReturnsType(ctx, callee, max_type_depth)) |returns_type| return returns_type;
-
-        const tags = tree.nodes.items(.tag);
-        const name_token = switch (tags[callee]) {
-            .identifier => tree.nodes.items(.main_token)[callee],
-            .field_access => tree.nodes.items(.data)[callee].node_and_token[1],
-            else => return false,
-        };
-        return std.ascii.isUpper(tree.tokenSlice(name_token)[0]);
-    }
-
-    /// Whether the function that `callee` names returns `type`, or null when its declaration is
-    /// not in this file.
-    fn calleeReturnsType(ctx: *AnalysisContext, callee: u32, depth: u32) ?bool {
-        if (depth == 0) return null;
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        if (callee >= tags.len) return null;
-
-        switch (tags[callee]) {
-            .grouped_expression => return calleeReturnsType(ctx, @intFromEnum(tree.nodes.items(.data)[callee].node_and_token[0]), depth - 1),
-            .identifier => {
-                if (ctx.resolver.resolveDeclNode(callee)) |decl_node| {
-                    const full = tree.fullVarDecl(@enumFromInt(decl_node)) orelse return null;
-                    if (tree.tokenTag(full.ast.mut_token) != .keyword_const) return false;
-                    const init_node = full.ast.init_node.unwrap() orelse return null;
-                    return calleeReturnsType(ctx, @intFromEnum(init_node), depth - 1);
-                }
-                if (ctx.resolver.resolve(callee) != null) return null;
-                return rootCalleeReturnsType(ctx, tree.tokenSlice(tree.nodes.items(.main_token)[callee]), depth);
-            },
-            else => return null,
-        }
-    }
-
-    fn rootCalleeReturnsType(ctx: *AnalysisContext, name: []const u8, depth: u32) ?bool {
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        for (tree.rootDecls()) |decl| {
-            const decl_node = @intFromEnum(decl);
-            if (tags[decl_node] == .fn_decl) {
-                var buffer: [1]std.zig.Ast.Node.Index = undefined;
-                const proto_node = tree.nodes.items(.data)[decl_node].node_and_node[0];
-                const proto = tree.fullFnProto(&buffer, proto_node) orelse continue;
-                const name_token = proto.name_token orelse continue;
-                if (!std.mem.eql(u8, tree.tokenSlice(name_token), name)) continue;
-                const return_type = proto.ast.return_type.unwrap() orelse return false;
-                return isTypeKeyword(tree, @intFromEnum(return_type));
-            }
-            const full = tree.fullVarDecl(decl) orelse continue;
-            if (!std.mem.eql(u8, tree.tokenSlice(full.ast.mut_token + 1), name)) continue;
-            if (tree.tokenTag(full.ast.mut_token) != .keyword_const) return false;
-            const init_node = full.ast.init_node.unwrap() orelse return null;
-            return calleeReturnsType(ctx, @intFromEnum(init_node), depth - 1);
-        }
-        return null;
-    }
-
-    const InlineForCapture = struct {
-        /// The expression the loop iterates, for this capture.
-        input: u32,
-        by_pointer: bool,
-    };
-
-    /// The capture at `capture_token`, when an `inline for` binds it. The loop unrolls at compile
-    /// time, so a capture is comptime-known when its input is, which includes the index of a range
-    /// input such as `0..`. Null when the token is not a capture of an `inline for`.
-    fn inlineForCapture(tree: *const std.zig.Ast, capture_token: u32) ?InlineForCapture {
-        const tags = tree.nodes.items(.tag);
-        for (tags, 0..) |tag, i| {
-            if (tag != .for_simple and tag != .@"for") continue;
-            const full_for = tree.fullFor(@enumFromInt(i)) orelse continue;
-            if (full_for.inline_token == null) continue;
-            const body_first = tree.firstToken(full_for.ast.then_expr);
-            if (capture_token < full_for.payload_token or capture_token >= body_first) continue;
-
-            var capture_index: usize = 0;
-            var token = full_for.payload_token;
-            while (tree.tokenTag(token) != .pipe) : (token += 1) {
-                if (tree.tokenTag(token) != .identifier) continue;
-                if (token == capture_token) {
-                    if (capture_index >= full_for.ast.inputs.len) return null;
-                    return .{
-                        .input = @intFromEnum(full_for.ast.inputs[capture_index]),
-                        .by_pointer = token > full_for.payload_token and tree.tokenTag(token - 1) == .asterisk,
-                    };
-                }
-                capture_index += 1;
-            }
-        }
-        return null;
-    }
-
-    /// `@call` runs at run time unless its modifier is `.compile_time`.
-    fn isRuntimeBuiltinCall(tree: *const std.zig.Ast, node: u32, name: []const u8) bool {
-        if (!std.mem.eql(u8, name, "@call")) return false;
-        var buf: [2]std.zig.Ast.Node.Index = undefined;
-        const params = tree.builtinCallParams(&buf, @enumFromInt(node)) orelse return true;
-        if (params.len == 0) return true;
-        const modifier = params[0];
-        if (tree.nodes.items(.tag)[@intFromEnum(modifier)] != .enum_literal) return true;
-        const period_token = tree.firstToken(modifier);
-        if (tree.tokenTag(period_token) != .period) return true;
-        return !std.mem.eql(u8, tree.tokenSlice(period_token + 1), "compile_time");
-    }
-
-    /// True when `expr_node` is a pointer to the storage of a global `var`: `&counter`, a cast of
-    /// one, or a global or local `const` initialized with one. Reading through such a pointer
-    /// yields a runtime value.
-    fn pointsToMutableGlobal(ctx: *AnalysisContext, expr_node: u32, depth: u32) bool {
-        if (depth == 0) return false;
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        const datas = tree.nodes.items(.data);
-        if (expr_node >= tags.len) return false;
-
-        switch (tags[expr_node]) {
-            .grouped_expression => return pointsToMutableGlobal(ctx, @intFromEnum(datas[expr_node].node_and_token[0]), depth - 1),
-            .address_of => {
-                const root = storageRoot(tree, @intFromEnum(datas[expr_node].node)) orelse return false;
-                return namesGlobalVar(ctx, root);
-            },
-            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
-                // Casts keep the address: `@ptrCast(&counter)` still points to the global.
-                const name = type_exprs.builtinCallName(tree, expr_node) orelse return false;
-                const casts = [_][]const u8{ "@ptrCast", "@alignCast", "@constCast", "@volatileCast", "@as" };
-                for (casts) |cast| {
-                    if (!std.mem.eql(u8, name, cast)) continue;
-                    var buf: [2]std.zig.Ast.Node.Index = undefined;
-                    const params = tree.builtinCallParams(&buf, @enumFromInt(expr_node)) orelse return false;
-                    if (params.len == 0) return false;
-                    return pointsToMutableGlobal(ctx, @intFromEnum(params[params.len - 1]), depth - 1);
-                }
-                return false;
-            },
-            .identifier => {
-                if (ctx.resolver.resolve(expr_node)) |var_id| {
-                    const decl_info = ctx.resolver.resolveDeclInfo(expr_node) orelse {
-                        const capture = inlineForCapture(tree, ids.varIndex(var_id)) orelse return false;
-                        return capture.by_pointer and pointsToMutableGlobal(ctx, capture.input, depth - 1);
-                    };
-                    // A local `const` alias such as `const p = &counter;` points where its initializer does.
-                    if (!decl_info.is_top_level) {
-                        const local = tree.fullVarDecl(@enumFromInt(decl_info.decl_node)) orelse return false;
-                        if (tree.tokenTag(local.ast.mut_token) != .keyword_const) return false;
-                        const init_node = local.ast.init_node.unwrap() orelse return false;
-                        return pointsToMutableGlobal(ctx, @intFromEnum(init_node), depth - 1);
-                    }
-                }
-                const full = globalDecl(ctx, expr_node) orelse return false;
-                if (tree.tokenTag(full.ast.mut_token) != .keyword_const) return false;
-                const init_node = full.ast.init_node.unwrap() orelse return false;
-                return pointsToMutableGlobal(ctx, @intFromEnum(init_node), depth - 1);
-            },
-            else => return false,
-        }
-    }
-
-    fn namesGlobalVar(ctx: *AnalysisContext, ident_node: u32) bool {
-        const full = globalDecl(ctx, ident_node) orelse return false;
-        return ctx.tree.tokenTag(full.ast.mut_token) == .keyword_var;
-    }
-
-    /// The declaration of the file-scope variable that `ident_node` names. An identifier in the
-    /// initializer of another declaration is outside the analyzed function and does not resolve,
-    /// so it is looked up by name.
-    fn globalDecl(ctx: *AnalysisContext, ident_node: u32) ?std.zig.Ast.full.VarDecl {
-        const decl_node = if (ctx.resolver.resolve(ident_node) == null)
-            ctx.unique_root_decls.get(ctx.tree.tokenSlice(ctx.tree.nodes.items(.main_token)[ident_node])) orelse return null
-        else blk: {
-            const decl_info = ctx.resolver.resolveDeclInfo(ident_node) orelse return null;
-            if (!decl_info.is_top_level) return null;
-            break :blk decl_info.decl_node;
-        };
-        return ctx.tree.fullVarDecl(@enumFromInt(decl_node));
-    }
-
-    /// True when `expr_node` names a runtime value: a parameter or capture that is not `comptime`,
-    /// a `var` (global or local) that is read, a local `const` whose initializer names a runtime
-    /// value, a load through a pointer to a global `var`, a call (outside `comptime` and
-    /// `@call(.compile_time, ...)`), inline assembly, or a builtin that reads machine state.
-    /// Operands of `@TypeOf` are not evaluated and do not count.
-    fn mentionsRuntimeValue(ctx: *AnalysisContext, expr_node: u32) bool {
-        return mentionsRuntimeValueAt(ctx, expr_node, max_type_depth);
-    }
-
-    fn mentionsRuntimeValueAt(ctx: *AnalysisContext, expr_node: u32, depth: u32) bool {
-        var finder = RuntimeLocalFinder{ .ctx = ctx, .depth = depth };
-        finder.scan(expr_node);
-        return finder.found;
+        if (!isFrameLocal(ctx, ident_node)) return null;
+        if (!ctx.file.expr(ident_node).isArrayValue()) return null;
+        const decl = ctx.file.declOf(ident_node) orelse return null;
+        return decl.name_token;
     }
 
     // ---------------------------------------------------------------------------------------
@@ -3823,8 +2378,8 @@ pub const StackEscapeEngineChecker = struct {
                 // The origin of a scalar read from a stack-backed slice whose type does not
                 // resolve is that of the slice; the declared type of the target tells that no
                 // pointer is stored.
-                if (declaredTypeOf(ctx, lhs_node, max_type_depth)) |type_node| {
-                    if (typeShape(ctx, type_node, max_type_depth) == .pointer_free) return;
+                if (ctx.file.expr(lhs_node).declaredType()) |type_node| {
+                    if (type_node.shape() == .pointer_free) return;
                 }
             }
 
@@ -3920,22 +2475,17 @@ pub const StackEscapeEngineChecker = struct {
     /// `Sink`), a field, or an instance of a generic type (`std.ArrayList(T)` is a
     /// `std.ArrayList`). Receivers that outlive the function are mostly of these kinds.
     fn declaredReceiverTypeName(ctx: *AnalysisContext, call_info: CallInfo) ?[]const u8 {
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
         const base_node = call_info.base_node orelse return null;
-        const type_node = declaredTypeOf(ctx, base_node, max_type_depth) orelse return null;
-        var name_node = pointeeOrSelf(ctx, type_node);
-        if (call_utils.isCallNode(tags[name_node])) {
-            var call_buf: [1]std.zig.Ast.Node.Index = undefined;
-            const call = tree.fullCall(&call_buf, @enumFromInt(name_node)) orelse return null;
-            name_node = @intFromEnum(call.ast.fn_expr);
-        }
-        if (storageRoot(tree, name_node) == null) return null;
-        const last_token = tree.lastToken(@enumFromInt(name_node));
-        const token_starts = tree.tokens.items(.start);
-        const start = token_starts[tree.firstToken(@enumFromInt(name_node))];
-        const end = token_starts[last_token] + tree.tokenSlice(last_token).len;
-        return tree.source[start..end];
+        const type_node = ctx.file.expr(base_node).declaredType() orelse return null;
+        const receiver_type = type_node.pointeeOrSelf();
+        const name = if (call_utils.isCallNode(receiver_type.tag())) receiver_type.genericFunction() orelse return null else receiver_type;
+        const name_tree = name.file.tree;
+        if (storageRoot(name_tree, name.node) == null) return null;
+        const last_token = name_tree.lastToken(@enumFromInt(name.node));
+        const token_starts = name_tree.tokens.items(.start);
+        const start = token_starts[name_tree.firstToken(@enumFromInt(name.node))];
+        const end = token_starts[last_token] + name_tree.tokenSlice(last_token).len;
+        return name_tree.source[start..end];
     }
 
     /// The origin of a field read through a local pointer (`head.status`) or through an element
@@ -3963,14 +2513,13 @@ pub const StackEscapeEngineChecker = struct {
                 else => return null,
             }
         }
-        const decl_info = ctx.resolver.resolveDeclInfo(root) orelse return null;
-        if (decl_info.is_top_level) return null;
-        const full = tree.fullVarDecl(@enumFromInt(decl_info.decl_node)) orelse return null;
+        if (!ctx.file.isLocalOf(root, ctx.fn_node)) return null;
+        const full = ctx.file.varDeclOf(root) orelse return null;
         const init_node: u32 = @intFromEnum(full.ast.init_node.unwrap() orelse return null);
 
-        // What reinterpreted bytes hold is judged by `isPointerFreeReadOfView`: a pointer among
+        // What reinterpreted bytes hold is judged by `views.isPointerFreeRead`: a pointer among
         // them keeps the origin of the bytes.
-        if (viewShapeOf(ctx, root, max_type_depth)) |shape| switch (shape) {
+        if (views.viewOf(ctx.file.expr(root))) |shape| switch (shape) {
             .reinterpreted_value => return null,
             .sequence => |sequence| if (sequence.element == .reinterpreted) return null,
         };
@@ -4097,17 +2646,9 @@ pub const StackEscapeEngineChecker = struct {
 
         switch (tags[expr_node]) {
             .identifier => {
-                const var_id = ctx.resolver.resolve(expr_node) orelse {
-                    const decl = containerDeclNamed(ctx, expr_node) orelse return null;
-                    return if (decl.threadlocal_token == null) .global else null;
-                };
-                const decl_info = ctx.resolver.resolveDeclInfo(expr_node) orelse {
-                    // A binding without a declaration is a parameter or a payload capture. Only
-                    // the name of a parameter is followed by its type.
-                    return if (tree.tokenTag(ids.varIndex(var_id) + 1) == .colon) .pointer else null;
-                };
-                const full = tree.fullVarDecl(@enumFromInt(decl_info.decl_node)) orelse return null;
-                if (decl_info.is_top_level) return if (full.threadlocal_token == null) .global else null;
+                if (ctx.file.paramOf(expr_node) != null) return .pointer;
+                const full = ctx.file.varDeclOf(expr_node) orelse return null;
+                if (!ctx.file.isLocalOf(expr_node, ctx.fn_node)) return if (full.threadlocal_token == null) .global else null;
                 if (tree.tokenTag(full.ast.mut_token) != .keyword_const) return null;
                 const init_node = full.ast.init_node.unwrap() orelse return null;
                 return outlivingStorage(ctx, @intFromEnum(init_node), depth - 1);
@@ -4115,10 +2656,10 @@ pub const StackEscapeEngineChecker = struct {
             .field_access => {
                 const base_node: u32 = @intFromEnum(datas[expr_node].node_and_token[0]);
                 // `Type.name` is a container-level declaration.
-                if (isTypeValued(ctx, base_node, max_type_depth)) {
-                    const container = containerOfType(ctx, base_node, max_type_depth) orelse return .global;
+                if (ctx.file.expr(base_node).isTypeValued()) {
+                    const container = ctx.file.expr(base_node).container() orelse return .global;
                     const name = identifierName(tree, datas[expr_node].node_and_token[1]) orelse return .global;
-                    const decl = memberVarDecl(tree, container, name) orelse return .global;
+                    const decl = container.varDecl(name) orelse return .global;
                     return if (decl.threadlocal_token == null) .global else null;
                 }
                 return outlivingStorage(ctx, base_node, depth - 1);
@@ -4166,33 +2707,6 @@ pub const StackEscapeEngineChecker = struct {
             return std.mem.eql(u8, name, "main");
         }
         return false;
-    }
-
-    /// The declaration that `ident_node`, which the resolver does not know, names in a container
-    /// around it. The resolver covers the function's own bindings and the file's root
-    /// declarations; a name it leaves out is taken for a container-level one only when such a
-    /// declaration is found.
-    fn containerDeclNamed(ctx: *AnalysisContext, ident_node: u32) ?std.zig.Ast.full.VarDecl {
-        const tree = ctx.tree;
-        const token = tree.nodes.items(.main_token)[ident_node];
-        const name = identifierName(tree, token) orelse return null;
-        for (tree.nodes.items(.tag), 0..) |tag, i| {
-            if (i == 0 or !isContainerTag(tag)) continue;
-            if (token < tree.firstToken(@enumFromInt(i)) or token > tree.lastToken(@enumFromInt(i))) continue;
-            if (memberVarDecl(tree, @intCast(i), name)) |decl| return decl;
-        }
-        return null;
-    }
-
-    fn memberVarDecl(tree: *const std.zig.Ast, container_node: u32, name: []const u8) ?std.zig.Ast.full.VarDecl {
-        var buf: [2]std.zig.Ast.Node.Index = undefined;
-        const members = containerMembers(tree, container_node, &buf) orelse return null;
-        for (members) |member| {
-            const full = tree.fullVarDecl(member) orelse continue;
-            const member_name = identifierName(tree, full.ast.mut_token + 1) orelse continue;
-            if (std.mem.eql(u8, member_name, name)) return full;
-        }
-        return null;
     }
 
     /// True when the stored value is gone again on every path from the store to the exit of the
@@ -4481,8 +2995,8 @@ pub const StackEscapeEngineChecker = struct {
             } else continue;
             break candidate;
         } else return null;
-        const type_node = declaredTypeOf(ctx, base_node, max_type_depth) orelse return null;
-        if (stdContainerKind(ctx, type_node) != kind) return null;
+        const type_node = ctx.file.expr(base_node).declaredType() orelse return null;
+        if (stdContainerKind(type_node) != kind) return null;
         const stored: usize = switch (kind) {
             .sequence => 1,
             .map => 2,
@@ -4496,38 +3010,14 @@ pub const StackEscapeEngineChecker = struct {
 
     /// The kind of standard container that a type expression instantiates, such as
     /// `*std.ArrayList(T)`, also through aliases of the type or of the container function.
-    fn stdContainerKind(ctx: *AnalysisContext, type_node: u32) ?StdContainer {
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        var node = pointeeOrSelf(ctx, type_node);
-        var called = false;
-        var depth = max_type_depth;
-        while (depth > 0) : (depth -= 1) {
-            switch (tags[node]) {
-                .identifier => node = typeAliasInit(ctx, node) orelse return null,
-                .call, .call_comma, .call_one, .call_one_comma => {
-                    if (called) return null;
-                    called = true;
-                    var call_buf: [1]std.zig.Ast.Node.Index = undefined;
-                    const call = tree.fullCall(&call_buf, @enumFromInt(node)) orelse return null;
-                    node = @intFromEnum(call.ast.fn_expr);
-                },
-                .field_access => {
-                    if (!called) return null;
-                    const base, const name_token = tree.nodes.items(.data)[node].node_and_token;
-                    const name = tree.tokenSlice(name_token);
-                    for (std_containers) |container| {
-                        if (!std.mem.eql(u8, name, container.name)) continue;
-                        const in_std = if (container.namespace) |namespace|
-                            isStdNamespace(ctx, @intFromEnum(base), namespace, depth)
-                        else
-                            isStdImport(ctx, @intFromEnum(base), depth);
-                        if (in_std) return container.kind;
-                    }
-                    return null;
-                },
-                else => return null,
-            }
+    fn stdContainerKind(type_expr: types.Expr) ?StdContainer {
+        const function = type_expr.pointeeOrSelf().genericFunction() orelse return null;
+        for (std_containers) |container| {
+            const in_std = if (container.namespace) |namespace|
+                function.isStdPath(&.{ namespace, container.name })
+            else
+                function.isStdPath(&.{container.name});
+            if (in_std) return container.kind;
         }
         return null;
     }
@@ -4684,41 +3174,6 @@ pub const StackEscapeEngineChecker = struct {
     }
 
     /// Records the function's `comptime` parameters and the declared type of each parameter.
-    fn collectParams(
-        tree: *const std.zig.Ast,
-        fn_node: ids.AstNodeId,
-        comptime_out: *std.AutoHashMap(ids.VarId, void),
-        types_out: *std.AutoHashMap(ids.VarId, u32),
-    ) !void {
-        const fn_index = ids.astIndex(fn_node);
-        const tags = tree.nodes.items(.tag);
-        if (fn_index >= tags.len) return;
-        if (tags[fn_index] != .fn_decl) return;
-
-        const data = tree.nodes.items(.data)[fn_index];
-        const proto_node = @intFromEnum(data.node_and_node[0]);
-        if (proto_node == 0 or proto_node >= tags.len) return;
-
-        var buffer: [1]std.zig.Ast.Node.Index = undefined;
-        const proto = switch (tags[proto_node]) {
-            .fn_proto => tree.fnProto(@enumFromInt(proto_node)),
-            .fn_proto_simple => tree.fnProtoSimple(&buffer, @enumFromInt(proto_node)),
-            .fn_proto_one => tree.fnProtoOne(&buffer, @enumFromInt(proto_node)),
-            .fn_proto_multi => tree.fnProtoMulti(@enumFromInt(proto_node)),
-            else => return,
-        };
-
-        var it = proto.iterate(tree);
-        while (it.next()) |param| {
-            const name_token = param.name_token orelse continue;
-            if (tree.tokenTag(name_token) != .identifier) continue;
-            if (param.type_expr) |type_expr| try types_out.put(ids.varId(name_token), @intFromEnum(type_expr));
-            const comptime_token = param.comptime_noalias orelse continue;
-            if (tree.tokenTag(comptime_token) != .keyword_comptime) continue;
-            try comptime_out.put(ids.varId(name_token), {});
-        }
-    }
-
     /// Origin of the result of a call that allocates, or null when the call is not one.
     fn originOfAllocation(ctx: *AnalysisContext, state: *const OriginState, call_info: CallInfo, depth: u32) ?Origin {
         const heap: Origin = .{ .kind = .heap, .token = treeMainToken(ctx.tree, call_info.call_node) };
@@ -4787,8 +3242,7 @@ pub const StackEscapeEngineChecker = struct {
     }
 
     fn declInit(ctx: *AnalysisContext, ident_node: u32) ?u32 {
-        const decl_node = ctx.resolver.resolveDeclNode(ident_node) orelse return null;
-        const full = ctx.tree.fullVarDecl(@enumFromInt(decl_node)) orelse return null;
+        const full = ctx.file.varDeclOf(ident_node) orelse return null;
         return @intFromEnum(full.ast.init_node.unwrap() orelse return null);
     }
 
@@ -4804,8 +3258,8 @@ pub const StackEscapeEngineChecker = struct {
         if (tree.nodes.items(.tag)[callee] != .field_access) return null;
         const provider, const method_token = tree.nodes.items(.data)[callee].node_and_token;
         if (!std.mem.eql(u8, tree.tokenSlice(method_token), "allocator")) return null;
-        if (methodReturnType(ctx, call_node, max_type_depth)) |return_type| {
-            if (!isStdAllocatorType(ctx, pointeeOrSelf(ctx, return_type), max_type_depth)) return null;
+        if (ctx.file.expr(call_node).callReturnType()) |return_type| {
+            if (!return_type.isStdAllocator()) return null;
         }
         return @intFromEnum(provider);
     }
@@ -4813,10 +3267,12 @@ pub const StackEscapeEngineChecker = struct {
     fn providerMemory(ctx: *AnalysisContext, provider_node: u32) AllocatorMemory {
         const tree = ctx.tree;
         const root = storageRoot(tree, provider_node) orelse return .unknown;
-        const var_id = ctx.resolver.resolve(root) orelse return .heap;
-        if (ctx.param_types.contains(var_id)) return .heap;
-        if (ctx.resolver.resolveDeclInfo(root)) |decl_info| {
-            if (decl_info.is_top_level) return .heap;
+        // An allocator of a parameter, of a container or of another file outlives the function.
+        const decl = ctx.file.declOf(root) orelse return .heap;
+        switch (decl.kind) {
+            .container_fn, .container_var, .param => return .heap,
+            .local_var => if (!ctx.file.isLocalOf(root, ctx.fn_node)) return .heap,
+            .capture => {},
         }
         if (root == provider_node) {
             if (fixedBufferOf(ctx, root)) |buffer_node| return .{ .buffer = buffer_node };
@@ -4830,8 +3286,7 @@ pub const StackEscapeEngineChecker = struct {
     fn fixedBufferOf(ctx: *AnalysisContext, ident_node: u32) ?u32 {
         const tree = ctx.tree;
         const tags = tree.nodes.items(.tag);
-        const decl_node = ctx.resolver.resolveDeclNode(ident_node) orelse return null;
-        const full = tree.fullVarDecl(@enumFromInt(decl_node)) orelse return null;
+        const full = ctx.file.varDeclOf(ident_node) orelse return null;
         const init_node = full.ast.init_node.unwrap() orelse return null;
         var call_buf: [1]std.zig.Ast.Node.Index = undefined;
         const call = tree.fullCall(&call_buf, init_node) orelse return null;
@@ -4863,67 +3318,8 @@ pub const StackEscapeEngineChecker = struct {
     /// `const Allocator = std.mem.Allocator;`.
     fn isAllocator(ctx: *AnalysisContext, expr_node: u32) bool {
         if (allocator_utils.isAllocatorExpr(ctx.tree, ctx.type_ctx, expr_node)) return true;
-        const type_node = declaredTypeOf(ctx, expr_node, max_type_depth) orelse return false;
-        return isStdAllocatorType(ctx, pointeeOrSelf(ctx, type_node), max_type_depth);
-    }
-
-    fn isStdAllocatorType(ctx: *AnalysisContext, type_node: u32, depth: u32) bool {
-        if (depth == 0) return false;
-        const tree = ctx.tree;
-        switch (tree.nodes.items(.tag)[type_node]) {
-            .identifier => {
-                const init_node = typeAliasInit(ctx, type_node) orelse return false;
-                return isStdAllocatorType(ctx, pointeeOrSelf(ctx, init_node), depth - 1);
-            },
-            .field_access => {
-                const base, const field_token = tree.nodes.items(.data)[type_node].node_and_token;
-                if (!std.mem.eql(u8, tree.tokenSlice(field_token), "Allocator")) return false;
-                return isStdNamespace(ctx, @intFromEnum(base), "mem", depth - 1);
-            },
-            else => return false,
-        }
-    }
-
-    /// `std.<name>`, `@import("std").<name>`, or a file-scope alias of either.
-    fn isStdNamespace(ctx: *AnalysisContext, node: u32, name: []const u8, depth: u32) bool {
-        if (depth == 0) return false;
-        const tree = ctx.tree;
-        switch (tree.nodes.items(.tag)[node]) {
-            .identifier => {
-                const init_node = typeAliasInit(ctx, node) orelse return false;
-                return isStdNamespace(ctx, init_node, name, depth - 1);
-            },
-            .field_access => {
-                const base, const field_token = tree.nodes.items(.data)[node].node_and_token;
-                if (!std.mem.eql(u8, tree.tokenSlice(field_token), name)) return false;
-                return isStdImport(ctx, @intFromEnum(base), depth - 1);
-            },
-            else => return false,
-        }
-    }
-
-    fn isStdImport(ctx: *AnalysisContext, node: u32, depth: u32) bool {
-        if (depth == 0) return false;
-        const tree = ctx.tree;
-        switch (tree.nodes.items(.tag)[node]) {
-            .identifier => {
-                const init_node = typeAliasInit(ctx, node) orelse return false;
-                return isStdImport(ctx, init_node, depth - 1);
-            },
-            .builtin_call_two, .builtin_call_two_comma => {
-                const name = type_exprs.builtinCallName(tree, node) orelse return false;
-                if (!std.mem.eql(u8, name, "@import")) return false;
-                var buf: [2]std.zig.Ast.Node.Index = undefined;
-                const params = tree.builtinCallParams(&buf, @enumFromInt(node)) orelse return false;
-                if (params.len != 1) return false;
-                const arg = @intFromEnum(params[0]);
-                if (tree.nodes.items(.tag)[arg] != .string_literal) return false;
-                // Files of the standard library import it by path.
-                const path = tree.tokenSlice(tree.nodes.items(.main_token)[arg]);
-                return std.mem.eql(u8, path, "\"std\"") or std.mem.eql(u8, path, "\"std.zig\"");
-            },
-            else => return false,
-        }
+        const type_node = ctx.file.expr(expr_node).declaredType() orelse return false;
+        return type_node.isStdAllocator();
     }
 };
 

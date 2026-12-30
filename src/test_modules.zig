@@ -47,7 +47,6 @@ test {
     _ = @import("engine/store.zig");
     _ = @import("engine/summary.zig");
     _ = @import("engine/value.zig");
-    _ = @import("engine/var_resolver.zig");
     _ = @import("file_discovery.zig");
     _ = @import("formatters/console.zig");
     _ = @import("formatters/sarif.zig");
@@ -61,6 +60,10 @@ test {
     _ = @import("rules/return_local_pointer.zig");
     _ = @import("rules/sentinel_alloc.zig");
     _ = @import("rules/shadowed_variable.zig");
+    _ = @import("semantic/comptime_known.zig");
+    _ = @import("semantic/project.zig");
+    _ = @import("semantic/types.zig");
+    _ = @import("semantic/views.zig");
     _ = @import("source.zig");
     _ = @import("suppression.zig");
     _ = @import("type_context.zig");

@@ -24,6 +24,7 @@ const log = std.log.scoped(.analyzer);
 const diagnostic_mod = @import("diagnostic.zig");
 const suppression = @import("suppression.zig");
 const project_unused_decl = @import("project_unused_decl.zig");
+const Project = @import("semantic/project.zig").Project;
 const ParseFailure = @import("parse_failure.zig").ParseFailure;
 
 /// A project written for another Zig release can have hundreds of files that do not parse;
@@ -51,6 +52,8 @@ pub const Analyzer = struct {
     io_context: ?*compat.Context = null,
     /// Files that do not parse, in the order of analysis until `sortedUnparsedFiles` runs.
     unparsed_files: std.ArrayList(ParseFailure) = .empty,
+    /// The files of the run, among which the imports of a file resolve.
+    project: ?Project = null,
 
     pub fn init(allocator: std.mem.Allocator) Analyzer {
         return Analyzer{
@@ -75,7 +78,15 @@ pub const Analyzer = struct {
         return self.io_context orelse compat.defaultContext();
     }
 
+    /// Lets the checks of one file see the declarations of the others that it imports. `files`
+    /// must outlive the analyzer, and the analyzer must not move after the call.
+    pub fn setProjectFiles(self: *Analyzer, files: []const []const u8) !void {
+        std.debug.assert(self.project == null);
+        self.project = try Project.init(self.allocator, self.getIoContext(), files);
+    }
+
     pub fn deinit(self: *Analyzer) void {
+        if (self.project) |*project| project.deinit();
         self.checker_manager.deinit();
         for (self.diagnostics.items) |*diag| {
             diag.deinit(self.allocator);
@@ -296,6 +307,7 @@ pub const Analyzer = struct {
 
         var source = Source.init(scratch_allocator, file_path, content);
         defer source.deinit();
+        if (self.project) |*project| source.project = project;
         const type_info_available = source.hasTypeInfo();
 
         var cached_artifacts: ?CachedArtifacts = null;

@@ -205,8 +205,7 @@ Is the code usable in zwanzig? Not as a dependency or a copy:
 - It is built around the language server: `DocumentStore` handles, URIs, an
   arena per request, and tolerance for half-written code.
 - Zwanzig already has the parts that ZLS would bring first: scopes
-  (`VarResolver`), declared types (`TypeContext`, and the private resolver in
-  `stack_escape_engine.zig`) and an import resolver
+  (`src/bindings.zig`), declared types (`src/semantic/`) and an import resolver
   (`src/analysis/import_resolver.zig`).
 
 The design is usable, and single functions can be adapted under the MIT
@@ -231,8 +230,8 @@ No tool was found that reads Sema results from a release compiler.
 | Target and build options | yes; the result is valid for one set | no | no |
 | Successful compilation | yes | no; the file must parse | no; the file must parse |
 | Run time cost | one compilation per root module, plus reading a large file | parsing of imported files | none |
-| Need 1: resolved types across files | named runtime locals, parameters and functions in reached code; no expressions | declared and simply inferred types, fields, call results, single-return generic types; not types computed at compile time | within one file, in one checker |
-| Need 2: compile-time-known value | indirect and undocumented | syntactic classifier, shared by all checkers | syntactic classifier, private to each checker |
+| Need 1: resolved types across files | named runtime locals, parameters and functions in reached code; no expressions | declared and simply inferred types, fields, call results, single-return generic types; not types computed at compile time | declared types, across files that import each other by path |
+| Need 2: compile-time-known value | indirect and undocumented | syntactic classifier, shared by all checkers | syntactic classifier, shared by the checkers |
 | Need 3: function only called at compile time | not answerable: "absent" also means "unreferenced" | approximation from the call sites in the analyzed files; unknown for a public function of a library | not available |
 | Works on code that does not compile, and on unreferenced code | no | yes | yes |
 | Maintenance per Zig release | follow what the compiler emits; undocumented | follow `std.zig.Ast` changes, which zwanzig does already | as today |

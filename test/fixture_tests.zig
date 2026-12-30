@@ -107,6 +107,39 @@ test "shadowed_variable fixtures" {
     try runFixturesInDir(std.testing.allocator, &ShadowedVariableRule.rule, "test/fixtures/shadowed_variable");
 }
 
+test "types declared in an imported file" {
+    const Expected = struct { line: usize, rule: []const u8 };
+    const expected = [_]Expected{
+        .{ .line = 13, .rule = "stack-escape-engine" },
+        .{ .line = 18, .rule = "return-local-ptr" },
+        .{ .line = 18, .rule = "stack-escape-engine" },
+    };
+
+    var analyzer = src.Analyzer.init(std.testing.allocator);
+    defer analyzer.deinit();
+    try analyzer.registerRule(&ReturnLocalPointerRule.rule);
+    try analyzer.registerRule(&UnusedDeclRule.rule);
+    try analyzer.registerChecker(&StackEscapeEngineChecker.checker);
+
+    const files = [_][]const u8{
+        "test/fixtures/cross_file/main.zig",
+        "test/fixtures/cross_file/library.zig",
+    };
+    try analyzer.setProjectFiles(&files);
+    for (files) |file| try analyzer.analyzeFile(file);
+    std.mem.sort(src.Diagnostic, analyzer.diagnostics.items, {}, src.Diagnostic.lessThan);
+
+    errdefer for (analyzer.diagnostics.items) |diag| {
+        std.debug.print("{s}:{d}: [{s}] {s}\n", .{ diag.file_path, diag.range.start.line, diag.rule_id, diag.message });
+    };
+    try std.testing.expectEqual(expected.len, analyzer.diagnostics.items.len);
+    for (expected, analyzer.diagnostics.items) |want, diag| {
+        try std.testing.expectEqualStrings(files[0], diag.file_path);
+        try std.testing.expectEqual(want.line, diag.range.start.line);
+        try std.testing.expectEqualStrings(want.rule, diag.rule_id);
+    }
+}
+
 test "project-wide unused declarations" {
     var analyzer = src.Analyzer.init(std.testing.allocator);
     defer analyzer.deinit();

@@ -3,6 +3,8 @@ const compat = @import("compat.zig");
 const diagnostic = @import("diagnostic.zig");
 const types_mod = @import("types.zig");
 const bindings_mod = @import("bindings.zig");
+const semantic_types = @import("semantic/types.zig");
+const Project = @import("semantic/project.zig").Project;
 const log = std.log.scoped(.source);
 
 pub const Location = diagnostic.Location;
@@ -23,6 +25,9 @@ pub const Source = struct {
     cached_decl_index: ?DeclIndex = null,
     decl_index_load_attempted: bool = false,
     cached_bindings: ?Bindings = null,
+    cached_semantics: ?semantic_types.File = null,
+    /// The files that are analyzed together with this one; its imports resolve among them.
+    project: ?*Project = null,
 
     pub fn init(allocator: std.mem.Allocator, file_path: []const u8, content: [:0]const u8) Source {
         return Source{
@@ -45,6 +50,9 @@ pub const Source = struct {
         }
         if (self.cached_decl_index) |*decl_index| {
             decl_index.deinit();
+        }
+        if (self.cached_semantics) |*cached| {
+            cached.deinit(self.allocator);
         }
         if (self.cached_bindings) |*cached| {
             cached.deinit();
@@ -80,6 +88,16 @@ pub const Source = struct {
             self.cached_bindings = try Bindings.init(self.allocator, tree);
         }
         return &self.cached_bindings.?;
+    }
+
+    /// The declared types of the file; see `semantic/types.zig`. Like the bindings, they are
+    /// shared by every rule and checker that runs on this source.
+    pub fn semantics(self: *Source) std.mem.Allocator.Error!*const semantic_types.File {
+        if (self.cached_semantics == null) {
+            const location = if (self.project) |project| project.locate(self.file_path) else null;
+            self.cached_semantics = try .init(self.allocator, try self.ast(), try self.bindings(), location);
+        }
+        return &self.cached_semantics.?;
     }
 
     pub fn locationMapper(self: *Source) !*const LocationMapper {
