@@ -1,4 +1,4 @@
-// EXPECT: line=9 rule=return-local-ptr severity=warning
+// EXPECT: line=9 rule=stack-escape-engine severity=error
 const std = @import("std");
 
 const Ast = std.zig.Ast;

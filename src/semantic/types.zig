@@ -191,8 +191,8 @@ pub const Container = struct {
         return aliasInitOf(self.file, decl);
     }
 
-    /// The declared return type of the function `name` of the container.
-    fn fnReturnType(self: Container, name: []const u8) ?Expr {
+    /// The function named `name` that the container declares.
+    pub fn function(self: Container, name: []const u8) ?Expr {
         const tree = self.file.tree;
         var buffer: [2]Ast.Node.Index = undefined;
         for (self.members(&buffer)) |member| {
@@ -200,10 +200,35 @@ pub const Container = struct {
             var proto_buffer: [1]Ast.Node.Index = undefined;
             const proto = tree.fullFnProto(&proto_buffer, member) orelse continue;
             const fn_name = identifierName(tree, proto.name_token orelse continue) orelse continue;
-            if (!std.mem.eql(u8, fn_name, name)) continue;
-            return self.file.expr(@intFromEnum(proto.ast.return_type.unwrap() orelse return null));
+            if (std.mem.eql(u8, fn_name, name)) return self.file.expr(@intFromEnum(member));
         }
         return null;
+    }
+
+    /// The declared return type of the function `name` of the container.
+    fn fnReturnType(self: Container, name: []const u8) ?Expr {
+        return returnTypeOf(self.function(name) orelse return null);
+    }
+};
+
+/// The function that a call runs.
+pub const Callee = struct {
+    /// The declaration of the function, or its prototype when it has no body.
+    function: Expr,
+    /// The value before the dot of a method call, which is the first argument.
+    receiver: ?Expr,
+
+    pub fn isReceiver(self: Callee, param_index: u32) bool {
+        return self.receiver != null and param_index == 0;
+    }
+
+    /// The expression that `call`, a call of this function, gives for a declared parameter.
+    pub fn argument(self: Callee, call: Expr, param_index: u32) ?Expr {
+        if (self.isReceiver(param_index)) return self.receiver;
+        var buffer: [1]Ast.Node.Index = undefined;
+        const full = call.file.tree.fullCall(&buffer, @enumFromInt(call.node)) orelse return null;
+        const index = if (self.receiver != null) param_index - 1 else param_index;
+        return if (index < full.ast.params.len) call.at(full.ast.params[index]) else null;
     }
 };
 
@@ -348,23 +373,35 @@ pub const Expr = struct {
     }
 
     fn callReturnTypeAt(self: Expr, depth: u32) ?Expr {
+        return returnTypeOf((self.calleeAt(depth) orelse return null).function);
+    }
+
+    /// The function that a call runs, when an analyzed file declares it: a method of a value, a
+    /// function of a container type or of an imported file, or a function called by its name.
+    pub fn callee(self: Expr) ?Callee {
+        return self.calleeAt(max_depth);
+    }
+
+    fn calleeAt(self: Expr, depth: u32) ?Callee {
         const tree = self.file.tree;
         var buffer: [1]Ast.Node.Index = undefined;
         const call = tree.fullCall(&buffer, @enumFromInt(self.node)) orelse return null;
-        const callee = self.at(call.ast.fn_expr);
-        switch (callee.tag()) {
+        const fn_expr = self.at(call.ast.fn_expr);
+        switch (fn_expr.tag()) {
             .field_access => {
-                const base_node, const name_token = callee.data().node_and_token;
+                const base_node, const name_token = fn_expr.data().node_and_token;
                 const base = self.at(base_node);
-                const holder = if (base.declaredTypeAt(depth -| 1)) |base_type|
-                    base_type.pointeeOrSelf().container() orelse return null
-                else
-                    base.container() orelse return null;
-                return holder.fnReturnType(identifierName(tree, name_token) orelse return null);
+                const base_type = base.declaredTypeAt(depth -| 1);
+                const holder = (if (base_type) |declared| declared.pointeeOrSelf() else base).container() orelse return null;
+                return .{
+                    .function = holder.function(identifierName(tree, name_token) orelse return null) orelse return null,
+                    .receiver = if (base_type != null) base else null,
+                };
             },
             .identifier => {
-                const proto = self.file.fnProtoOf(callee.node, &buffer) orelse return null;
-                return self.at(proto.ast.return_type.unwrap() orelse return null);
+                const decl = self.file.declOf(fn_expr.node) orelse return null;
+                if (decl.kind != .container_fn) return null;
+                return .{ .function = self.at(decl.node), .receiver = null };
             },
             else => return null,
         }
@@ -747,6 +784,13 @@ pub const Expr = struct {
     }
 };
 
+/// The declared return type of a function declaration or prototype.
+fn returnTypeOf(function: Expr) ?Expr {
+    var buffer: [1]Ast.Node.Index = undefined;
+    const proto = function.file.tree.fullFnProto(&buffer, @enumFromInt(function.node)) orelse return null;
+    return function.at(proto.ast.return_type.unwrap() orelse return null);
+}
+
 fn aliasInitOf(file: *const File, decl: Ast.full.VarDecl) ?Expr {
     if (decl.ast.type_node != .none or !file.isConst(decl)) return null;
     return file.expr(@intFromEnum(decl.ast.init_node.unwrap() orelse return null));
@@ -774,6 +818,16 @@ pub fn storageRoot(tree: *const Ast, expr_node: u32) ?u32 {
             else => return null,
         }
     }
+}
+
+/// The name token of a struct initializer entry `.name = value`, given its value node.
+pub fn structInitFieldNameToken(tree: *const Ast, value_node: u32) ?u32 {
+    const first_token = tree.firstToken(@enumFromInt(value_node));
+    if (first_token < 3) return null;
+    const name_token = first_token - 2;
+    if (tree.tokenTag(name_token) != .identifier) return null;
+    if (tree.tokenTag(name_token - 1) != .period or tree.tokenTag(name_token + 1) != .equal) return null;
+    return name_token;
 }
 
 pub fn isContainerTag(tag: Ast.Node.Tag) bool {

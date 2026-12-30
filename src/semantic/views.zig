@@ -23,6 +23,8 @@ const Result = enum {
     bytes_as_slice,
     /// A pointer to bytes read as one value of the type that the first argument names.
     bytes_as_value,
+    /// A node of `std.zig.Ast` with its lists of child nodes, or one such list.
+    syntax_node,
 };
 
 /// A standard library function whose result points into the memory of the arguments at
@@ -63,6 +65,44 @@ const std_views = [_]StdView{
     .{ .path = &.{ "mem", "bytesAsValue" }, .param_indices = &.{1}, .result = .bytes_as_value },
 };
 
+/// The methods of `std.zig.Ast` that put child nodes into the buffer of the caller and return
+/// slices of it. Most code that analyzes Zig code calls them.
+const syntax_tree_views = [_]StdView{
+    syntaxTreeView("arrayInitDotTwo"),
+    syntaxTreeView("arrayInitOne"),
+    syntaxTreeView("blockStatements"),
+    syntaxTreeView("builtinCallParams"),
+    syntaxTreeView("callOne"),
+    syntaxTreeView("containerDeclTwo"),
+    syntaxTreeView("fnProtoOne"),
+    syntaxTreeView("fnProtoSimple"),
+    syntaxTreeView("fullArrayInit"),
+    syntaxTreeView("fullCall"),
+    syntaxTreeView("fullContainerDecl"),
+    syntaxTreeView("fullFnProto"),
+    syntaxTreeView("fullStructInit"),
+    syntaxTreeView("structInitDotTwo"),
+    syntaxTreeView("structInitOne"),
+    syntaxTreeView("taggedUnionTwo"),
+};
+
+const syntax_tree_type = [_][]const u8{ "zig", "Ast" };
+
+fn syntaxTreeView(comptime method: []const u8) StdView {
+    return .{ .path = &(syntax_tree_type ++ .{method}), .param_indices = &.{0}, .result = .syntax_node };
+}
+
+/// The fields of the results of `syntax_tree_views` that lead to memory of the buffer. The other
+/// fields are tokens and nodes, which are integers.
+const syntax_list_path = [_][]const u8{ "ast", "elements", "fields", "members", "params" };
+
+fn isOnSyntaxListPath(name: []const u8) bool {
+    for (syntax_list_path) |candidate| {
+        if (std.mem.eql(u8, candidate, name)) return true;
+    }
+    return false;
+}
+
 /// The standard library view function that the call names, also through an alias of the function,
 /// of its namespace or of `std`.
 pub fn stdView(call: Expr) ?*const StdView {
@@ -78,6 +118,11 @@ pub fn stdView(call: Expr) ?*const StdView {
                     // The name is the cheaper test, and most calls fail it.
                     if (!std.mem.eql(u8, view.path[view.path.len - 1], name)) continue;
                     if (callee.isStdPath(view.path)) return view;
+                }
+                for (&syntax_tree_views) |*view| {
+                    if (!std.mem.eql(u8, view.path[view.path.len - 1], name)) continue;
+                    const receiver_type = callee.at(callee.data().node_and_token[0]).declaredType() orelse return null;
+                    return if (receiver_type.pointeeOrSelf().isStdPath(&syntax_tree_type)) view else null;
                 }
                 return null;
             },
@@ -104,6 +149,8 @@ pub const View = union(enum) {
     sequence: struct { indirection: Indirection, element: Element },
     /// A pointer to bytes read as one value of the type that the expression names.
     reinterpreted_value: Expr,
+    /// What a method of `std.zig.Ast` returns over the buffer that it was given.
+    syntax_node,
 };
 
 /// The shape of `expr` when it is a view: the result of a `std_views` function, a slice
@@ -122,11 +169,11 @@ fn viewAt(expr: Expr, depth: u32) ?View {
             if (decl.ast.type_node != .none) return null;
             return viewAt(expr.at(decl.ast.init_node.unwrap() orelse return null), depth - 1);
         },
-        .grouped_expression => return viewAt(expr.at(expr.data().node_and_token[0]), depth - 1),
+        .grouped_expression, .unwrap_optional => return viewAt(expr.at(expr.data().node_and_token[0]), depth - 1),
         .@"try" => return viewAt(expr.at(expr.data().node), depth - 1),
         // A view is a slice or pointer already, so a handler that yields a value must
         // coerce to the same elements: `bufPrint(&buf, ...) catch "?"` is still bytes.
-        .@"catch" => return viewAt(expr.at(expr.data().node_and_node[0]), depth - 1),
+        .@"catch", .@"orelse" => return viewAt(expr.at(expr.data().node_and_node[0]), depth - 1),
         .slice, .slice_open, .slice_sentinel => {
             const slice = tree.fullSlice(@enumFromInt(expr.node)) orelse return null;
             const operand = expr.at(slice.ast.sliced);
@@ -134,7 +181,7 @@ fn viewAt(expr: Expr, depth: u32) ?View {
                 return .{ .sequence = .{ .indirection = .slice, .element = elementOfViewed(operand, depth - 1) } };
             return switch (sliced) {
                 .sequence => |sequence| .{ .sequence = .{ .indirection = .slice, .element = sequence.element } },
-                .reinterpreted_value => null,
+                .reinterpreted_value, .syntax_node => null,
             };
         },
         .address_of => {
@@ -161,6 +208,7 @@ fn viewAt(expr: Expr, depth: u32) ?View {
                     return .{ .sequence = .{ .indirection = .slice, .element = .{ .reinterpreted = type_arg } } };
                 },
                 .bytes_as_value => return .{ .reinterpreted_value = callArg(expr, 0) orelse return null },
+                .syntax_node => return .syntax_node,
             }
         },
         else => return null,
@@ -177,7 +225,7 @@ fn elementOfViewed(arg: Expr, depth: u32) Element {
     if (depth == 0) return .unresolved;
     if (viewAt(arg, depth - 1)) |view| return switch (view) {
         .sequence => |sequence| sequence.element,
-        .reinterpreted_value => .unresolved,
+        .reinterpreted_value, .syntax_node => .unresolved,
     };
 
     var storage = arg;
@@ -211,6 +259,7 @@ pub fn readType(expr: Expr, access: Access, depth: u32) ?Expr {
             };
         },
         .reinterpreted_value => |type_expr| return if (access == .field) type_expr else null,
+        .syntax_node => return null,
     }
 }
 
@@ -219,20 +268,24 @@ pub fn readType(expr: Expr, access: Access, depth: u32) ?Expr {
 /// pointer or slice. Elements of a declared type are left to `Expr.declaredType`.
 pub fn isPointerFreeRead(expr: Expr) bool {
     var current = expr;
+    var reads_syntax_list = true;
     while (true) {
         switch (current.tag()) {
             .field_access => {
                 const base_node, const name_token = current.data().node_and_token;
+                if (!isOnSyntaxListPath(expr.file.tree.tokenSlice(name_token))) reads_syntax_list = false;
                 const base = current.at(base_node);
                 if (viewOf(base)) |view| return switch (view) {
                     // `len` and `ptr` are the slice's own fields: only a direct read of `len` counts.
                     .sequence => current.node == expr.node and std.mem.eql(u8, expr.file.tree.tokenSlice(name_token), "len"),
                     .reinterpreted_value => !expr.isIndirect(),
+                    .syntax_node => !reads_syntax_list,
                 };
                 current = base;
             },
             .array_access => {
                 const base = current.at(current.data().node_and_node[0]);
+                reads_syntax_list = false;
                 if (viewOf(base)) |view| return switch (view) {
                     .sequence => |sequence| switch (sequence.element) {
                         .byte => true,
@@ -240,10 +293,11 @@ pub fn isPointerFreeRead(expr: Expr) bool {
                         .typed, .unresolved => false,
                     },
                     .reinterpreted_value => false,
+                    .syntax_node => true,
                 };
                 current = base;
             },
-            .grouped_expression => current = current.at(current.data().node_and_token[0]),
+            .grouped_expression, .unwrap_optional => current = current.at(current.data().node_and_token[0]),
             else => return false,
         }
     }

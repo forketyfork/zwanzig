@@ -33,6 +33,14 @@ pub fn isAllocatingMethod(name: []const u8) bool {
     return false;
 }
 
+/// An allocating method that fills the new memory with a copy of its second argument.
+pub fn isDupeMethod(name: []const u8) bool {
+    for ([_][]const u8{ "dupe", "dupeSentinel", "dupeZ" }) |method| {
+        if (std.mem.eql(u8, name, method)) return true;
+    }
+    return false;
+}
+
 fn isAllocatorType(type_ctx: ?*TypeContext, expr_node: u32) bool {
     const ctx = type_ctx orelse return false;
     const info = ctx.getExpressionType(expr_node) orelse return false;

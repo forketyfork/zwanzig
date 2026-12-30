@@ -307,45 +307,6 @@ const path_z: [:0]u8 = try allocator.dupeZ(u8, path);  // not reported
 
 Without a config file and without `--do`/`--skip`, the rule is skipped.
 
-### return-local-ptr
-
-Detects functions that return slices or pointers derived from local stack buffers. This catches use-after-return bugs where the returned data points to memory that becomes invalid when the function returns. The rule only reports when the function’s return type is a pointer/slice (including optional or error-union wrappers).
-
-The rule uses heuristics to detect the pattern:
-1. A local array variable is declared (e.g., `var buf: [N]T = undefined;`)
-2. Its address is passed to a function call (`&buf`)
-3. The result of that call (or a field of it) is returned
-4. Or the local buffer itself is returned as a pointer/slice (e.g., `return &buf` or `return buf[0..]`)
-
-**Bad:**
-```zig
-fn getMembers(tree: *const Ast, node_idx: u32) ?[]const Node.Index {
-    var buf: [2]Node.Index = undefined;  // Local buffer on stack
-    // containerDeclTwo fills buf and returns struct with .members pointing to buf
-    return tree.containerDeclTwo(&buf, node_idx).ast.members;  // Dangling pointer!
-}
-```
-
-**Good:**
-```zig
-fn getMembers(tree: *const Ast, node_idx: u32, buf: *[2]Node.Index) ?[]const Node.Index {
-    // Buffer passed from caller, stays alive after return
-    return tree.containerDeclTwo(buf, node_idx).ast.members;
-}
-
-// Caller:
-var buf: [2]Node.Index = undefined;
-const members = getMembers(tree, node_idx, &buf);
-```
-
-Locals declared inside a `comptime { }` block, and `comptime var` locals, are not reported: their memory is managed by the compiler rather than the stack frame, so the returned pointer stays valid (the standard library's `meta.declList` relies on this). A runtime local in the same function is still reported, even when it shares a name with a comptime local.
-
-The result of an allocating method of an allocator is new memory, so `return allocator.dupe(u8, try selfExePath(&buf));` is not reported. The allocator is recognized by its name (`allocator`, `std.heap.page_allocator`), as the result of `x.allocator()`, or by its declared type `std.mem.Allocator`, for a parameter or a field (`self.gpa`), also through aliases such as `const Allocator = std.mem.Allocator;`. A user-defined type named `Allocator` does not count. An allocator that the function itself creates, such as `fba.allocator()` of a local `FixedBufferAllocator`, does not count either, because it may hand out memory of a local buffer. The methods are those that return new memory: `alloc`, `alignedAlloc`, `allocSentinel`, `create`, `dupe`, `dupeZ`, `dupeSentinel`, `print` and their variants. `dupe` copies only the elements, so it counts only for elements that hold no pointer, such as `u8` or a struct of integers: `gpa.dupe([]u8, &.{&buf})` still holds a pointer to `buf` and is reported. A method of another type with the same name (`cache.dupe(u8, &buf)`) is still reported.
-
-Known limit: the address of the local may appear anywhere in the arguments of the returned call, also inside a nested call, so the rule reports calls that only read from the local. `return std.mem.trim(u8, std.fmt.bufPrint(&buf, ...), " ");` is a real escape. But `return phc_format.serialize(HashResult{ .salt = try BinValue(max_salt_len).fromSlice(&salt), ... }, buf);`, as in the standard library's `crypto/argon2.zig`, `bcrypt.zig` and `scrypt.zig`, copies `salt` and returns a slice of the caller's `buf`, and it is reported too. The rule cannot tell the two apart without knowing what the callee returns.
-
-This rule complements `stack-escape-engine` by catching patterns where the escape happens through an intermediate function call that the dataflow analysis can't track.
-
 ### deinit-lifecycle
 
 Detects two lifecycle patterns that often produce double-cleanup bugs during error unwind:
@@ -882,7 +843,7 @@ Detects stack-backed pointers/slices that escape the current function scope or a
 Key patterns:
 - Stack array literals (e.g., `&.{ "open", owned_url }`) captured into a long-lived value
 - Values captured into detached threads without a guaranteed `join()`
-- Returning values that contain stack-backed references
+- Returning a pointer or slice to a local, or a value that contains one, also through a called function: `return fill(&buf);`, `return if (c) &x else p;`
 - Storing a stack-backed value where it outlives the call: through a pointer parameter (`out.* = &n;`, `self.p = &x;`), in a container-level `var`, or in a container that outlives the function (`list.append(gpa, &x)`)
 - Escape is reported if any path proves a stack-backed origin can reach a capture sink
 
@@ -928,6 +889,31 @@ fn visit(self: *Walker) void {
 }
 ```
 
+**Bad:**
+```zig
+fn getMembers(tree: *const Ast, node: Node.Index) ?[]const Node.Index {
+    var buf: [2]Node.Index = undefined;
+    const container = tree.fullContainerDecl(&buf, node) orelse return null;
+    return container.ast.members; // a slice of `buf`
+}
+```
+
+**Good:**
+```zig
+fn getMembers(tree: *const Ast, node: Node.Index, buf: *[2]Node.Index) ?[]const Node.Index {
+    const container = tree.fullContainerDecl(buf, node) orelse return null;
+    return container.ast.members; // the buffer of the caller
+}
+```
+
+The result of a call points into the frame when the called function returns the argument that does. For a function or method of an analyzed file, also of one that is imported by path, its `return` statements tell which parameters it returns, and in which field of the result. A return on any path counts. A call that only reads the local, such as `return encode(&salt, out);` where `encode` returns a part of `out`, is not reported.
+
+A function whose declared return type holds no pointer, such as `usize`, is not reported for its return value. Locals of a `comptime { }` block and `comptime var` locals have static storage and are not reported either.
+
+The result of an allocating method of an allocator is new memory, so `return allocator.dupe(u8, &buf);` is not reported. `dupe` copies the elements only: `gpa.dupe([]u8, &.{&buf})` still holds a pointer to `buf` and is reported.
+
+The checker includes the former rule `return-local-ptr`. That name is still accepted in this release: `--do` and `enabled_rules` select `stack-escape-engine` for it, a suppression comment that has it suppresses `stack-escape-engine`, and in `--skip` and `disabled_rules` it has no effect. Zwanzig prints a warning when a flag or the config file has it.
+
 A store is reported when its target outlives the function: storage under a parameter (a parameter cannot be assigned, so such a store goes through a pointer), a container-level variable, or a local `const` derived from one of them (`const self: *Self = @ptrCast(@alignCast(ctx));`). It is not reported when:
 - the target is a local, or is reached through a pointer to a local;
 - the stored value is gone again on every path to the exit: the target is assigned once more, or the container gives its elements up (`pop`, `remove`, `clear...`, `deinit`, ...). A `defer` that does so counts, an `errdefer` does not;
@@ -936,6 +922,7 @@ A store is reported when its target outlives the function: storage under a param
 - the target is a `threadlocal var`. Every store of a frame address into one that was found in the standard libraries of Zig 0.16.0 and 0.17.1 and in eight other projects is the entry function of a thread publishing its own frame (`current = &self;`), which lives as long as the thread does; none is a bug. A plain container-level `var` is still reported.
 
 Known limits:
+- A call of a function that zwanzig does not see, such as one of a module of another package, has no known result, so `return codec.view(&buf);` is not reported. The standard library functions listed below are the exception.
 - A store through a local `var` pointer, through a payload capture (`|*item|`) or through the result of a call (`map.getOrPut(key)`) is not reported: where these point is not known.
 - A local container that receives a stack-backed value is not followed; returning or storing that container later is not reported.
 - A function that blocks until the other side is done with the pointer (a rendezvous such as `future.awaiter = &num_completed;`) is reported, although the pointer is never used after the return.
@@ -946,6 +933,7 @@ Built-in escape models:
 - `std.Thread.spawn` captures its argument tuple into the spawned thread
 - The standard containers keep the values they are handed: `append`, `appendAssumeCapacity`, `appendBounded`, `insert`, `insertAssumeCapacity`, `insertBounded`, `add`, `push`, `pushBack...` and `pushFront...` of `std.ArrayList` (managed, unmanaged and aligned), `std.MultiArrayList`, `std.SegmentedList`, `std.PriorityQueue`, `std.PriorityDequeue` and `std.Deque` keep their last argument; `put`, `putNoClobber`, `putAssumeCapacity`, `putAssumeCapacityNoClobber`, `fetchPut` and `fetchPutAssumeCapacity` of the hash maps and array hash maps keep the key and the value. The receiver is recognized by its declared type (a parameter, a field, an annotated variable, also through an alias). Methods that copy elements out of a slice, such as `appendSlice`, keep nothing of the slice itself. The intrusive lists (`std.DoublyLinkedList`, `std.SinglyLinkedList`) have no model: linking a node that lives in the frame for the duration of a call is their normal use.
 - Standard library functions that return a view of an argument: the result points where that argument points. These are `std.fmt.bufPrint`, `bufPrintZ` and `bufPrintSentinel`, `std.ascii.lowerString` and `upperString`, `std.fs.path.basename`, `basenamePosix`, `basenameWindows`, `extension` and `stem`, and `std.mem.sliceTo`, `span`, `trim`, `trimStart`, `trimEnd`, `trimLeft`, `trimRight`, `asBytes`, `sliceAsBytes`, `bytesAsSlice` and `bytesAsValue`
+- The methods of `std.zig.Ast` that put child nodes into a buffer of the caller, such as `fullCall`, `fullContainerDecl`, `containerDeclTwo` and `builtinCallParams`: the lists of nodes in the result (`ast.params`, `ast.members`, ...) point into that buffer, its other fields do not
 
 Config:
 - `escape_models`: custom escape/capture rules. A model with `captures_into: receiver` reports under the same conditions as a built-in container model: the receiver must outlive the function, and the capture must not be undone before the exit

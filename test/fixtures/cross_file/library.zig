@@ -20,3 +20,8 @@ pub fn makeBuffer(seed: u8) Buffer {
 pub fn root() main {
     return .{};
 }
+
+pub fn head(buf: []u8) []u8 {
+    buf[0] = 0;
+    return buf[0..1];
+}

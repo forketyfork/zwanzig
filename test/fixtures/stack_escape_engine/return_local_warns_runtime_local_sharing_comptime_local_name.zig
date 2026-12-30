@@ -1,4 +1,4 @@
-// EXPECT: line=8 rule=return-local-ptr severity=warning
+// EXPECT: line=8 rule=stack-escape-engine severity=error
 fn mixed(comptime n: usize) *const [n]u8 {
     comptime {
         var buf: [n]u8 = undefined;

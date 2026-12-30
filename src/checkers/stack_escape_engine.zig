@@ -11,6 +11,8 @@ const EscapeCapture = @import("../config.zig").EscapeCapture;
 const ids = @import("../ids.zig");
 const types = @import("../semantic/types.zig");
 const views = @import("../semantic/views.zig");
+const returned_params = @import("../semantic/returned_params.zig");
+const ReturnedParam = returned_params.ReturnedParam;
 const ComptimeKnown = @import("../semantic/comptime_known.zig").ComptimeKnown;
 const identifierName = types.identifierName;
 const storageRoot = types.storageRoot;
@@ -302,6 +304,29 @@ pub const StackEscapeEngineChecker = struct {
         field_names: *FieldNames,
         /// Locals whose storage may be reached through a pointer; see `collectAddressTaken`.
         address_taken: *const std.AutoHashMap(ids.VarId, void),
+        call_results: *CallResults,
+    };
+
+    /// What the called functions return of their parameters. The answer for a call does not
+    /// depend on the dataflow, which asks for it on every visit of the call.
+    const CallResults = struct {
+        arena: std.heap.ArenaAllocator,
+        by_call: std.AutoHashMapUnmanaged(Key, []const ReturnedParam) = .empty,
+
+        const Key = struct { call_node: u32, depth: u32 };
+
+        fn deinit(self: *CallResults) void {
+            self.arena.deinit();
+        }
+
+        fn get(self: *CallResults, call_node: u32, callee: types.Callee, depth: u32) ![]const ReturnedParam {
+            const allocator = self.arena.allocator();
+            const key: Key = .{ .call_node = call_node, .depth = depth };
+            if (self.by_call.get(key)) |known| return known;
+            const returned = try returned_params.returnedParams(allocator, callee, depth);
+            try self.by_call.put(allocator, key, returned);
+            return returned;
+        }
     };
 
     fn checkAst(
@@ -317,10 +342,12 @@ pub const StackEscapeEngineChecker = struct {
         var address_taken = std.AutoHashMap(ids.VarId, void).init(allocator);
         defer address_taken.deinit();
         try collectAddressTaken(file, &address_taken);
+        var call_results: CallResults = .{ .arena = .init(allocator) };
+        defer call_results.deinit();
 
         for (0..tags.len) |i| {
             if (tags[i] == .fn_decl) {
-                try analyzeFunction(src, allocator, ids.astId(@intCast(i)), diagnostics, context, file, &address_taken);
+                try analyzeFunction(src, allocator, ids.astId(@intCast(i)), diagnostics, context, file, &address_taken, &call_results);
             }
         }
     }
@@ -333,6 +360,7 @@ pub const StackEscapeEngineChecker = struct {
         context: checker_mod.CheckerContext,
         file: *const types.File,
         address_taken: *const std.AutoHashMap(ids.VarId, void),
+        call_results: *CallResults,
     ) CheckerError!void {
         var cfg_handle = (context.getOrBuildCfg(allocator, src, fn_node) catch return) orelse return;
         defer cfg_handle.deinit();
@@ -359,6 +387,7 @@ pub const StackEscapeEngineChecker = struct {
             .fqn_buffer = &fqn_buffer,
             .field_names = &field_names,
             .address_taken = address_taken,
+            .call_results = call_results,
         };
 
         var call_cfg_map = std.AutoHashMap(u32, ids.CfgNodeId).init(allocator);
@@ -1106,7 +1135,7 @@ pub const StackEscapeEngineChecker = struct {
 
         for (match.param_indices) |param_index| {
             const param_node = call_utils.callParam(ctx.tree, call_info.call_node, @intCast(param_index)) orelse continue;
-            const origin = originOfExpr(ctx, state, param_node, ctx.helper_depth);
+            const origin = try originOfExpr(ctx, state, param_node, ctx.helper_depth);
             if (origin.kind != .stack) continue;
 
             if (match.captures_into == .thread and match.is_thread_spawn) {
@@ -1148,8 +1177,11 @@ pub const StackEscapeEngineChecker = struct {
 
         const expr_opt = datas[ret_node].opt_node.unwrap() orelse return;
         const expr_node = @intFromEnum(expr_opt);
-        const origin = originOfExpr(ctx, state, expr_node, ctx.helper_depth);
+        const origin = try originOfExpr(ctx, state, expr_node, ctx.helper_depth);
         if (origin.kind != .stack) return;
+        // The origin of a scalar read from a stack-backed value whose type does not resolve is
+        // that of the value; the declared return type tells that no pointer is returned.
+        if (returnsPointerFree(ctx)) return;
 
         const origin_token = origin.token orelse treeMainToken(tree, expr_node);
         const report_key = reportKey(ret_node, origin_token);
@@ -1164,6 +1196,13 @@ pub const StackEscapeEngineChecker = struct {
             .@"return",
             diagnostics,
         );
+    }
+
+    fn returnsPointerFree(ctx: *AnalysisContext) bool {
+        var buffer: [1]std.zig.Ast.Node.Index = undefined;
+        const proto = ctx.tree.fullFnProto(&buffer, @enumFromInt(ctx.fn_node)) orelse return false;
+        const return_type = proto.ast.return_type.unwrap() orelse return false;
+        return ctx.file.expr(@intFromEnum(return_type)).payloadType().shape() == .pointer_free;
     }
 
     fn emitStackEscapeDiagnostic(
@@ -1300,7 +1339,7 @@ pub const StackEscapeEngineChecker = struct {
         };
     }
 
-    fn originOfExpr(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) Origin {
+    fn originOfExpr(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) std.mem.Allocator.Error!Origin {
         const tree = ctx.tree;
         const tags = tree.nodes.items(.tag);
         const datas = tree.nodes.items(.data);
@@ -1352,10 +1391,10 @@ pub const StackEscapeEngineChecker = struct {
             },
             .field_access => return originFromFieldAccess(ctx, state, expr_node, depth),
             .@"try" => return originOfExpr(ctx, state, @intFromEnum(datas[expr_node].node), depth),
-            .@"catch" => {
+            .@"catch", .@"orelse" => {
                 const pair = datas[expr_node].node_and_node;
-                const left = originOfExpr(ctx, state, @intFromEnum(pair[0]), depth);
-                const right = originOfExpr(ctx, state, @intFromEnum(pair[1]), depth);
+                const left = try originOfExpr(ctx, state, @intFromEnum(pair[0]), depth);
+                const right = try originOfExpr(ctx, state, @intFromEnum(pair[1]), depth);
                 return mergeOrigin(left, right);
             },
             .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
@@ -1377,6 +1416,12 @@ pub const StackEscapeEngineChecker = struct {
             },
             .call, .call_comma, .call_one, .call_one_comma => return originFromCall(ctx, state, expr_node, depth),
             .@"switch", .switch_comma => return originFromSwitch(ctx, state, expr_node, depth),
+            .@"if", .if_simple => {
+                const full_if = tree.fullIf(@enumFromInt(expr_node)) orelse return Origin.unknown();
+                const then_origin = try originOfExpr(ctx, state, @intFromEnum(full_if.ast.then_expr), depth);
+                const else_expr = full_if.ast.else_expr.unwrap() orelse return then_origin;
+                return mergeOrigin(then_origin, try originOfExpr(ctx, state, @intFromEnum(else_expr), depth));
+            },
             else => return Origin.unknown(),
         }
     }
@@ -1384,7 +1429,7 @@ pub const StackEscapeEngineChecker = struct {
     /// Origin of the memory that `expr_node` refers to when it is not storage in this frame:
     /// for a tracked pointer, slice or field, the origin held at its own path, not that of what
     /// was stored through it.
-    fn originOfReferent(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) Origin {
+    fn originOfReferent(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) std.mem.Allocator.Error!Origin {
         if (readPath(ctx, expr_node)) |path| {
             if (state.tracksVar(path.var_id)) return state.effective(path);
         }
@@ -1409,7 +1454,7 @@ pub const StackEscapeEngineChecker = struct {
         address_node: u32,
         child_node: u32,
         depth: u32,
-    ) Origin {
+    ) std.mem.Allocator.Error!Origin {
         const tree = ctx.tree;
         const tags = tree.nodes.items(.tag);
         const datas = tree.nodes.items(.data);
@@ -1461,7 +1506,7 @@ pub const StackEscapeEngineChecker = struct {
                 if (isFrameStorage(ctx, state, base_node, .field)) {
                     return .{ .kind = .stack, .token = treeMainToken(tree, address_node) };
                 }
-                const base_origin = originOfReferent(ctx, state, base_node, depth);
+                const base_origin = try originOfReferent(ctx, state, base_node, depth);
                 return switch (base_origin.kind) {
                     .stack => .{ .kind = .stack, .token = treeMainToken(tree, address_node) },
                     .static => .{ .kind = .static, .token = treeMainToken(tree, address_node) },
@@ -1477,7 +1522,7 @@ pub const StackEscapeEngineChecker = struct {
                 if (isFrameStorage(ctx, state, base_node, .element)) {
                     return .{ .kind = .stack, .token = treeMainToken(tree, address_node) };
                 }
-                const base_origin = originOfReferent(ctx, state, base_node, depth);
+                const base_origin = try originOfReferent(ctx, state, base_node, depth);
                 return switch (base_origin.kind) {
                     .stack => .{ .kind = .stack, .token = treeMainToken(tree, address_node) },
                     .static => .{ .kind = .static, .token = treeMainToken(tree, address_node) },
@@ -1485,7 +1530,7 @@ pub const StackEscapeEngineChecker = struct {
                 };
             },
             else => {
-                const inner_origin = originOfExpr(ctx, state, child_node, depth);
+                const inner_origin = try originOfExpr(ctx, state, child_node, depth);
                 return switch (inner_origin.kind) {
                     .static => .{ .kind = .static, .token = treeMainToken(tree, address_node) },
                     .stack => .{ .kind = .stack, .token = treeMainToken(tree, address_node) },
@@ -1495,7 +1540,7 @@ pub const StackEscapeEngineChecker = struct {
         }
     }
 
-    fn originFromAggregate(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) Origin {
+    fn originFromAggregate(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) std.mem.Allocator.Error!Origin {
         const tree = ctx.tree;
         const tags = tree.nodes.items(.tag);
 
@@ -1523,7 +1568,7 @@ pub const StackEscapeEngineChecker = struct {
         }
     }
 
-    fn originFromStructInit(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) Origin {
+    fn originFromStructInit(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) std.mem.Allocator.Error!Origin {
         const tree = ctx.tree;
         var buf: [2]std.zig.Ast.Node.Index = undefined;
         const struct_init = tree.fullStructInit(&buf, @enumFromInt(expr_node)) orelse return Origin.unknown();
@@ -1531,7 +1576,7 @@ pub const StackEscapeEngineChecker = struct {
         var combined = Origin.unknown();
         var has_any = false;
         for (struct_init.ast.fields) |value_node| {
-            const origin = originOfExpr(ctx, state, @intFromEnum(value_node), depth);
+            const origin = try originOfExpr(ctx, state, @intFromEnum(value_node), depth);
             combined = if (!has_any) origin else mergeOrigin(combined, origin);
             has_any = true;
         }
@@ -1539,7 +1584,7 @@ pub const StackEscapeEngineChecker = struct {
         return if (has_any) combined else Origin.unknown();
     }
 
-    fn originFromArrayInit(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) Origin {
+    fn originFromArrayInit(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) std.mem.Allocator.Error!Origin {
         const tree = ctx.tree;
         var buf: [2]std.zig.Ast.Node.Index = undefined;
         const array_init = tree.fullArrayInit(&buf, @enumFromInt(expr_node)) orelse return Origin.unknown();
@@ -1547,7 +1592,7 @@ pub const StackEscapeEngineChecker = struct {
         var combined = Origin.unknown();
         var has_any = false;
         for (array_init.ast.elements) |elem| {
-            const origin = originOfExpr(ctx, state, @intFromEnum(elem), depth);
+            const origin = try originOfExpr(ctx, state, @intFromEnum(elem), depth);
             combined = if (!has_any) origin else mergeOrigin(combined, origin);
             has_any = true;
         }
@@ -1555,7 +1600,7 @@ pub const StackEscapeEngineChecker = struct {
         return if (has_any) combined else Origin.unknown();
     }
 
-    fn originFromSwitch(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) Origin {
+    fn originFromSwitch(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) std.mem.Allocator.Error!Origin {
         const tree = ctx.tree;
         const full_switch = tree.switchFull(@enumFromInt(expr_node));
 
@@ -1563,7 +1608,7 @@ pub const StackEscapeEngineChecker = struct {
         var has_any = false;
         for (full_switch.ast.cases) |case_node| {
             const full_case = tree.fullSwitchCase(case_node) orelse continue;
-            const origin = originOfExpr(ctx, state, @intFromEnum(full_case.ast.target_expr), depth);
+            const origin = try originOfExpr(ctx, state, @intFromEnum(full_case.ast.target_expr), depth);
             combined = if (!has_any) origin else mergeOrigin(combined, origin);
             has_any = true;
         }
@@ -1571,7 +1616,7 @@ pub const StackEscapeEngineChecker = struct {
         return if (has_any) combined else Origin.unknown();
     }
 
-    fn originFromCall(ctx: *AnalysisContext, state: *const OriginState, call_node: u32, depth: u32) Origin {
+    fn originFromCall(ctx: *AnalysisContext, state: *const OriginState, call_node: u32, depth: u32) std.mem.Allocator.Error!Origin {
         const call_info = resolveCallInfo(ctx, call_node) orelse return Origin.unknown();
         const match = resolveEscapeMatch(ctx, call_info);
         if (match) |escape| {
@@ -1580,17 +1625,91 @@ pub const StackEscapeEngineChecker = struct {
             }
         }
 
-        if (originOfAllocation(ctx, state, call_info, depth)) |origin| return origin;
-
-        if (depth > 0) {
-            if (resolveHelperReturnParamIndex(ctx, call_info)) |param_index| {
-                if (call_utils.callParam(ctx.tree, call_info.call_node, @intCast(param_index))) |arg_node| {
-                    return originOfExpr(ctx, state, arg_node, depth - 1);
-                }
-            }
+        if (try originOfAllocation(ctx, state, call_info, depth)) |origin| {
+            if (origin.kind != .heap) return origin;
+            return mergeOrigin(origin, try originOfCopiedElements(ctx, state, call_node, depth));
         }
 
-        return Origin.unknown();
+        return originOfCallResult(ctx, state, call_node, null, depth);
+    }
+
+    /// Origin of the result of a call whose function is analyzed, or of its field `field`.
+    fn originOfCallResult(ctx: *AnalysisContext, state: *const OriginState, call_node: u32, field: ?[]const u8, depth: u32) std.mem.Allocator.Error!Origin {
+        if (depth == 0) return Origin.unknown();
+        const call = ctx.file.expr(call_node);
+        const callee = call.callee() orelse return Origin.unknown();
+        var combined = Origin.unknown();
+        for (try ctx.call_results.get(call_node, callee, depth - 1)) |returned| {
+            if (field) |name| {
+                if (returned.into.below(name) == null) continue;
+            }
+            combined = mergeOrigin(combined, try originOfReturnedParam(ctx, state, call, callee, returned, depth - 1));
+        }
+        return combined;
+    }
+
+    /// Origin of what `call` returns of one parameter of the function `callee`.
+    fn originOfReturnedParam(
+        ctx: *AnalysisContext,
+        state: *const OriginState,
+        call: types.Expr,
+        callee: types.Callee,
+        returned: ReturnedParam,
+        depth: u32,
+    ) std.mem.Allocator.Error!Origin {
+        const arg = callee.argument(call, returned.index) orelse return Origin.unknown();
+        // A method that takes `*Self` gets the address of a receiver that is a value.
+        const is_implicit_address = callee.isReceiver(returned.index) and returned.is_indirect and !arg.isIndirect() and
+            (arg.tag() != .identifier or declaredIndirection(ctx, arg.node) == .none);
+        if (returned.fields.len == 0) {
+            if (is_implicit_address) return originFromAddressOf(ctx, state, arg.node, arg.node, depth);
+            return originOfExpr(ctx, state, arg.node, depth);
+        }
+
+        // The result is what a field holds. The origin of a pointer tells where the pointee
+        // lives, not what its fields hold, so only a value that the caller names has an answer.
+        var holder = if (!returned.is_indirect or is_implicit_address)
+            arg
+        else if (arg.tag() == .address_of)
+            arg.at(arg.data().node)
+        else
+            return Origin.unknown();
+        // `.{ .buffer = &buf, .seed = &seed }`: only the field that the function returns counts.
+        var fields = returned.fields.slice();
+        while (fields.len > 0) : (fields = fields[1..]) {
+            var buffer: [2]std.zig.Ast.Node.Index = undefined;
+            if (ctx.tree.fullStructInit(&buffer, @enumFromInt(holder.node)) == null) break;
+            holder = holder.at(structInitField(ctx.tree, holder.node, fields[0]) orelse return Origin.unknown());
+        }
+        if (fields.len == 0) return originOfExpr(ctx, state, holder.node, depth);
+
+        const base = readPath(ctx, holder.node) orelse {
+            return if (returned.is_indirect) Origin.unknown() else try originOfExpr(ctx, state, holder.node, depth);
+        };
+        if (chainHasUnion(ctx, holder.node)) return state.valueAt(base);
+        var path = base;
+        for (fields) |name| path = childPath(path, ctx.field_names.lookup(name));
+        return state.valueAt(path);
+    }
+
+    /// Origin of the pointers in the elements that `gpa.dupe(T, items)` copies. The copy is new
+    /// memory, but `gpa.dupe([]u8, &.{&buf})` still holds a pointer to `buf`.
+    fn originOfCopiedElements(ctx: *AnalysisContext, state: *const OriginState, call_node: u32, depth: u32) std.mem.Allocator.Error!Origin {
+        const call_info = resolveCallInfo(ctx, call_node) orelse return Origin.unknown();
+        if (!allocator_utils.isDupeMethod(call_info.method_name)) return Origin.unknown();
+        const element_node = call_utils.callParam(ctx.tree, call_node, 0) orelse return Origin.unknown();
+        if (ctx.file.expr(element_node).shape() == .pointer_free) return Origin.unknown();
+
+        const items = ctx.file.expr(call_utils.callParam(ctx.tree, call_node, 1) orelse return Origin.unknown());
+        switch (items.tag()) {
+            .address_of => return originOfExpr(ctx, state, @intFromEnum(items.data().node), depth),
+            .slice, .slice_open, .slice_sentinel => {
+                const slice = ctx.tree.fullSlice(@enumFromInt(items.node)) orelse return Origin.unknown();
+                const sliced = ctx.file.expr(@intFromEnum(slice.ast.sliced));
+                return if (sliced.isArrayValue()) try originOfExpr(ctx, state, sliced.node, depth) else Origin.unknown();
+            },
+            else => return Origin.unknown(),
+        }
     }
 
     fn originFromCapturedArgs(
@@ -1599,12 +1718,12 @@ pub const StackEscapeEngineChecker = struct {
         call_info: CallInfo,
         param_indices: []const u32,
         depth: u32,
-    ) Origin {
+    ) std.mem.Allocator.Error!Origin {
         var combined = Origin.unknown();
         var has_any = false;
         for (param_indices) |param_index| {
             const arg_node = call_utils.callParam(ctx.tree, call_info.call_node, @intCast(param_index)) orelse continue;
-            const origin = originOfExpr(ctx, state, arg_node, depth);
+            const origin = try originOfExpr(ctx, state, arg_node, depth);
             combined = if (!has_any) origin else mergeOrigin(combined, origin);
             has_any = true;
         }
@@ -1613,12 +1732,26 @@ pub const StackEscapeEngineChecker = struct {
 
     /// Origin of the pointers a field read yields. Reading an array field copies the array,
     /// so the field's own storage is not part of the result; see `originOfStorage`.
-    fn originFromFieldAccess(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) Origin {
+    fn originFromFieldAccess(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) std.mem.Allocator.Error!Origin {
         if (ctx.file.expr(expr_node).isPointerFreeRead()) return Origin.unknown();
         if (originOfIndirectRead(ctx, state, expr_node)) |origin| return origin;
         if (readPath(ctx, expr_node)) |path| return state.valueAt(path);
-        const base_node = @intFromEnum(ctx.tree.nodes.items(.data)[expr_node].node_and_token[0]);
-        return originOfExpr(ctx, state, base_node, depth);
+        const base_node, const name_token = ctx.tree.nodes.items(.data)[expr_node].node_and_token;
+        if (unwrapCallNode(ctx.tree, @intFromEnum(base_node))) |call_node| {
+            if (ctx.tree.nodeTag(base_node) != .@"catch" and isFollowedCall(ctx, call_node)) {
+                return originOfCallResult(ctx, state, call_node, identifierName(ctx.tree, name_token), depth);
+            }
+        }
+        return originOfExpr(ctx, state, @intFromEnum(base_node), depth);
+    }
+
+    /// True when the body of the called function tells the origin of the result, rather than an
+    /// escape model or an allocator.
+    fn isFollowedCall(ctx: *AnalysisContext, call_node: u32) bool {
+        const call_info = resolveCallInfo(ctx, call_node) orelse return false;
+        return resolveEscapeMatch(ctx, call_info) == null and
+            !allocator_utils.isAllocatingMethod(call_info.method_name) and
+            ctx.file.expr(call_node).callee() != null;
     }
 
     /// The tracked path that a variable or field chain such as `h.inner.ptr` reads from.
@@ -1793,16 +1926,16 @@ pub const StackEscapeEngineChecker = struct {
                 const struct_init = tree.fullStructInit(&buf, @enumFromInt(expr_node)) orelse return;
                 for (struct_init.ast.fields) |value_node| {
                     const value_idx = @intFromEnum(value_node);
-                    const name_token = structInitFieldNameToken(tree, value_idx);
+                    const name_token = types.structInitFieldNameToken(tree, value_idx);
                     const field_name = if (name_token) |token| identifierName(tree, token) else null;
                     const name = try ctx.field_names.intern(field_name orelse {
-                        try out.append(allocator, .{ .rel = rel, .origin = originOfExpr(ctx, state, value_idx, ctx.helper_depth), .weak = true });
+                        try out.append(allocator, .{ .rel = rel, .origin = try originOfExpr(ctx, state, value_idx, ctx.helper_depth), .weak = true });
                         continue;
                     });
                     if (rel.child(name)) |field_rel| {
                         try collectValue(allocator, ctx, state, value_idx, field_rel, out);
                     } else {
-                        try out.append(allocator, .{ .rel = rel, .origin = originOfExpr(ctx, state, value_idx, ctx.helper_depth), .weak = true });
+                        try out.append(allocator, .{ .rel = rel, .origin = try originOfExpr(ctx, state, value_idx, ctx.helper_depth), .weak = true });
                     }
                 }
             },
@@ -1827,7 +1960,48 @@ pub const StackEscapeEngineChecker = struct {
                     try out.append(allocator, .{ .rel = field_rel, .origin = entry.value_ptr.*, .weak = weak });
                 }
             },
+            .@"try" => return collectValue(allocator, ctx, state, @intFromEnum(datas[expr_node].node), rel, out),
+            .call, .call_comma, .call_one, .call_one_comma => {
+                const origin = try originOfExpr(ctx, state, expr_node, ctx.helper_depth);
+                const elements = try originOfCopiedElements(ctx, state, expr_node, ctx.helper_depth);
+                const element_rel = rel.child(element_field);
+                if (origin.kind == .stack and isFollowedCall(ctx, expr_node)) {
+                    return collectCallResult(allocator, ctx, state, expr_node, rel, out);
+                }
+                if (origin.kind != .stack or elements.kind != .stack or element_rel == null) {
+                    return out.append(allocator, .{ .rel = rel, .origin = origin });
+                }
+                // The copy itself is on the heap; only its elements point into the frame.
+                try out.append(allocator, .{ .rel = rel, .origin = .{ .kind = .heap, .token = treeMainToken(tree, expr_node) } });
+                try out.append(allocator, .{ .rel = element_rel.?, .origin = elements });
+            },
             else => return appendOrigin(allocator, ctx, state, expr_node, rel, out),
+        }
+    }
+
+    /// Appends what a call of an analyzed function returns, keeping the fields of the result
+    /// that hold different parameters apart.
+    fn collectCallResult(
+        allocator: std.mem.Allocator,
+        ctx: *AnalysisContext,
+        state: *const OriginState,
+        call_node: u32,
+        rel: FieldChain,
+        out: *std.ArrayList(FieldOrigin),
+    ) !void {
+        try out.append(allocator, .{ .rel = rel, .origin = Origin.unknown() });
+        const call = ctx.file.expr(call_node);
+        const callee = call.callee() orelse return;
+        const depth = ctx.helper_depth;
+        if (depth == 0) return;
+        for (try ctx.call_results.get(call_node, callee, depth - 1)) |returned| {
+            var result_rel = rel;
+            for (returned.into.slice()) |name| {
+                result_rel = result_rel.child(try ctx.field_names.intern(name)) orelse break;
+            }
+            const origin = try originOfReturnedParam(ctx, state, call, callee, returned, depth - 1);
+            // Several returns may fill one field, so each joins what the others gave.
+            try out.append(allocator, .{ .rel = result_rel, .origin = origin, .weak = true });
         }
     }
 
@@ -1839,17 +2013,7 @@ pub const StackEscapeEngineChecker = struct {
         rel: FieldChain,
         out: *std.ArrayList(FieldOrigin),
     ) !void {
-        try out.append(allocator, .{ .rel = rel, .origin = originOfExpr(ctx, state, expr_node, ctx.helper_depth) });
-    }
-
-    /// The name token of a struct initializer entry `.name = value`, given its value node.
-    fn structInitFieldNameToken(tree: *const std.zig.Ast, value_node: u32) ?u32 {
-        const first_token = tree.firstToken(@enumFromInt(value_node));
-        if (first_token < 3) return null;
-        const name_token = first_token - 2;
-        if (tree.tokenTag(name_token) != .identifier) return null;
-        if (tree.tokenTag(name_token - 1) != .period or tree.tokenTag(name_token + 1) != .equal) return null;
-        return name_token;
+        try out.append(allocator, .{ .rel = rel, .origin = try originOfExpr(ctx, state, expr_node, ctx.helper_depth) });
     }
 
     /// Records the locals whose storage a pointer may reach: those whose address, or the
@@ -1917,6 +2081,7 @@ pub const StackEscapeEngineChecker = struct {
         if (views.viewOf(ctx.file.expr(@intFromEnum(init_node)))) |shape| return switch (shape) {
             .sequence => |sequence| sequence.indirection,
             .reinterpreted_value => .pointer,
+            .syntax_node => .none,
         };
         const init_type = ctx.file.expr(@intFromEnum(init_node)).declaredType() orelse
             return allocationIndirection(ctx, @intFromEnum(init_node));
@@ -2066,18 +2231,23 @@ pub const StackEscapeEngineChecker = struct {
             .field_access => {
                 const base_value = fieldInitializer(ctx, @intFromEnum(datas[expr_node].node_and_token[0])) orelse return null;
                 const field_name = identifierName(tree, datas[expr_node].node_and_token[1]) orelse return null;
-                var buf: [2]std.zig.Ast.Node.Index = undefined;
-                const struct_init = tree.fullStructInit(&buf, @enumFromInt(base_value)) orelse return null;
-                for (struct_init.ast.fields) |value_node| {
-                    const value_idx = @intFromEnum(value_node);
-                    const name_token = structInitFieldNameToken(tree, value_idx) orelse continue;
-                    const name = identifierName(tree, name_token) orelse continue;
-                    if (std.mem.eql(u8, name, field_name)) return value_idx;
-                }
-                return null;
+                return structInitField(tree, base_value, field_name);
             },
             else => return null,
         }
+    }
+
+    /// The value that the struct literal `init_node` gives to the field `field_name`.
+    fn structInitField(tree: *const std.zig.Ast, init_node: u32, field_name: []const u8) ?u32 {
+        var buf: [2]std.zig.Ast.Node.Index = undefined;
+        const struct_init = tree.fullStructInit(&buf, @enumFromInt(init_node)) orelse return null;
+        for (struct_init.ast.fields) |value_node| {
+            const value_idx = @intFromEnum(value_node);
+            const name_token = types.structInitFieldNameToken(tree, value_idx) orelse continue;
+            const name = identifierName(tree, name_token) orelse continue;
+            if (std.mem.eql(u8, name, field_name)) return value_idx;
+        }
+        return null;
     }
 
     /// True for a local of the function whose storage is in the stack frame.
@@ -2093,7 +2263,7 @@ pub const StackEscapeEngineChecker = struct {
     /// Origin of a pointer or slice formed by borrowing from `expr_node`'s storage, as slicing does.
     /// An array held directly in a local lives in the stack frame, whereas a pointer or slice
     /// operand lends the memory it points to.
-    fn originOfStorage(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) Origin {
+    fn originOfStorage(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) std.mem.Allocator.Error!Origin {
         const tree = ctx.tree;
         const tags = tree.nodes.items(.tag);
         const datas = tree.nodes.items(.data);
@@ -2135,149 +2305,6 @@ pub const StackEscapeEngineChecker = struct {
         }
         if (!ctx.file.expr(expr_node).isArrayValue()) return null;
         return .{ .kind = .stack, .token = treeMainToken(tree, expr_node) };
-    }
-
-    fn resolveHelperReturnParamIndex(ctx: *AnalysisContext, call_info: CallInfo) ?u32 {
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        const token_tags = tree.tokens.items(.tag);
-
-        const callee = getCallCalleeNode(ctx.tree, call_info.call_node) orelse return null;
-        if (tags[callee] != .identifier) return null;
-        const token = tree.nodes.items(.main_token)[callee];
-        if (token >= token_tags.len or token_tags[token] != .identifier) return null;
-        const name = tree.tokenSlice(token);
-
-        const decl = ctx.src.findDecl(name) orelse return null;
-        if (!decl.is_fn) return null;
-        const fn_ast = decl.ast_node orelse return null;
-
-        const return_expr = getSingleReturnExpr(tree, fn_ast) orelse return null;
-        const param_name = resolveParamNameFromExpr(tree, return_expr) orelse return null;
-        return findParamIndex(tree, fn_ast, param_name);
-    }
-
-    fn getCallCalleeNode(tree: *const std.zig.Ast, call_node: u32) ?u32 {
-        const tags = tree.nodes.items(.tag);
-        if (call_node >= tags.len) return null;
-        if (!call_utils.isCallNode(tags[call_node])) return null;
-        var call_buf: [1]std.zig.Ast.Node.Index = undefined;
-        const full_call = tree.fullCall(&call_buf, @enumFromInt(call_node)) orelse return null;
-        return @intFromEnum(full_call.ast.fn_expr);
-    }
-
-    fn getSingleReturnExpr(tree: *const std.zig.Ast, fn_node: u32) ?u32 {
-        const tags = tree.nodes.items(.tag);
-        const datas = tree.nodes.items(.data);
-
-        if (fn_node >= tags.len) return null;
-        if (tags[fn_node] != .fn_decl) return null;
-        const body_node = @intFromEnum(datas[fn_node].node_and_node[1]);
-        if (body_node == 0 or body_node >= tags.len) return null;
-
-        switch (tags[body_node]) {
-            .block, .block_semicolon => {
-                const extra = datas[body_node].extra_range;
-                const start = @intFromEnum(extra.start);
-                const end = @intFromEnum(extra.end);
-                const statements = tree.extra_data[start..end];
-                if (statements.len != 1) return null;
-                return returnExprFromNode(tree, statements[0]);
-            },
-            .block_two, .block_two_semicolon => {
-                const pair = datas[body_node].opt_node_and_opt_node;
-                const first = pair[0].unwrap();
-                const second = pair[1].unwrap();
-                if (first != null and second != null) return null;
-                if (first) |node| return returnExprFromNode(tree, @intFromEnum(node));
-                if (second) |node| return returnExprFromNode(tree, @intFromEnum(node));
-                return null;
-            },
-            .@"return" => return returnExprFromNode(tree, body_node),
-            else => return null,
-        }
-    }
-
-    fn returnExprFromNode(tree: *const std.zig.Ast, node: u32) ?u32 {
-        const tags = tree.nodes.items(.tag);
-        const datas = tree.nodes.items(.data);
-        if (node >= tags.len) return null;
-        if (tags[node] != .@"return") return null;
-        if (datas[node].opt_node.unwrap()) |expr| {
-            return @intFromEnum(expr);
-        }
-        return null;
-    }
-
-    fn resolveParamNameFromExpr(tree: *const std.zig.Ast, expr_node: u32) ?[]const u8 {
-        const tags = tree.nodes.items(.tag);
-        const datas = tree.nodes.items(.data);
-        const token_tags = tree.tokens.items(.tag);
-
-        if (expr_node >= tags.len) return null;
-        switch (tags[expr_node]) {
-            .identifier => {
-                const token = tree.nodes.items(.main_token)[expr_node];
-                if (token >= token_tags.len or token_tags[token] != .identifier) return null;
-                return tree.tokenSlice(token);
-            },
-            .field_access => {
-                const base = @intFromEnum(datas[expr_node].node_and_token[0]);
-                return resolveParamNameFromExpr(tree, base);
-            },
-            .slice, .slice_open, .slice_sentinel => {
-                const slice = tree.fullSlice(@enumFromInt(expr_node)) orelse return null;
-                return resolveParamNameFromExpr(tree, @intFromEnum(slice.ast.sliced));
-            },
-            .grouped_expression, .unwrap_optional => {
-                const child = @intFromEnum(datas[expr_node].node_and_token[0]);
-                return resolveParamNameFromExpr(tree, child);
-            },
-            .@"try" => return resolveParamNameFromExpr(tree, @intFromEnum(datas[expr_node].node)),
-            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
-                const name = type_exprs.builtinCallName(tree, expr_node) orelse return null;
-                if (!std.mem.eql(u8, name, "@as") and !std.mem.eql(u8, name, "@ptrCast")) return null;
-                var buf: [2]std.zig.Ast.Node.Index = undefined;
-                const params = tree.builtinCallParams(&buf, @enumFromInt(expr_node)) orelse return null;
-                if (params.len == 0) return null;
-                // @ptrCast is a single-argument builtin in Zig 0.15.2; the type comes from context.
-                const value_index: usize = if (std.mem.eql(u8, name, "@as")) 1 else 0;
-                if (value_index >= params.len) return null;
-                return resolveParamNameFromExpr(tree, @intFromEnum(params[value_index]));
-            },
-            else => return null,
-        }
-    }
-
-    fn findParamIndex(tree: *const std.zig.Ast, fn_node: u32, name: []const u8) ?u32 {
-        const tags = tree.nodes.items(.tag);
-        const datas = tree.nodes.items(.data);
-
-        if (fn_node >= tags.len) return null;
-        if (tags[fn_node] != .fn_decl) return null;
-        const proto_node = @intFromEnum(datas[fn_node].node_and_node[0]);
-        if (proto_node == 0 or proto_node >= tags.len) return null;
-
-        var buffer: [1]std.zig.Ast.Node.Index = undefined;
-        const proto = switch (tags[proto_node]) {
-            .fn_proto => tree.fnProto(@enumFromInt(proto_node)),
-            .fn_proto_simple => tree.fnProtoSimple(&buffer, @enumFromInt(proto_node)),
-            .fn_proto_one => tree.fnProtoOne(&buffer, @enumFromInt(proto_node)),
-            .fn_proto_multi => tree.fnProtoMulti(@enumFromInt(proto_node)),
-            else => return null,
-        };
-
-        var it = proto.iterate(tree);
-        var index: u32 = 0;
-        while (it.next()) |param| : (index += 1) {
-            const name_token = param.name_token orelse continue;
-            const token_tags = tree.tokens.items(.tag);
-            if (name_token >= token_tags.len or token_tags[name_token] != .identifier) continue;
-            const param_name = tree.tokenSlice(name_token);
-            if (std.mem.eql(u8, param_name, name)) return index;
-        }
-
-        return null;
     }
 
     /// The declared name of the local that `ident_node` refers to, when it holds an array by value.
@@ -2451,7 +2478,7 @@ pub const StackEscapeEngineChecker = struct {
         var undone: ?bool = null;
         for (param_indices) |param_index| {
             const param_node = call_utils.callParam(ctx.tree, call_info.call_node, @intCast(param_index)) orelse continue;
-            const origin = originOfExpr(ctx, state, param_node, ctx.helper_depth);
+            const origin = try originOfExpr(ctx, state, param_node, ctx.helper_depth);
             if (origin.kind != .stack) continue;
 
             if (undone == null) {
@@ -2520,7 +2547,7 @@ pub const StackEscapeEngineChecker = struct {
         // What reinterpreted bytes hold is judged by `views.isPointerFreeRead`: a pointer among
         // them keeps the origin of the bytes.
         if (views.viewOf(ctx.file.expr(root))) |shape| switch (shape) {
-            .reinterpreted_value => return null,
+            .reinterpreted_value, .syntax_node => return null,
             .sequence => |sequence| if (sequence.element == .reinterpreted) return null,
         };
 
@@ -3175,7 +3202,7 @@ pub const StackEscapeEngineChecker = struct {
 
     /// Records the function's `comptime` parameters and the declared type of each parameter.
     /// Origin of the result of a call that allocates, or null when the call is not one.
-    fn originOfAllocation(ctx: *AnalysisContext, state: *const OriginState, call_info: CallInfo, depth: u32) ?Origin {
+    fn originOfAllocation(ctx: *AnalysisContext, state: *const OriginState, call_info: CallInfo, depth: u32) std.mem.Allocator.Error!?Origin {
         const heap: Origin = .{ .kind = .heap, .token = treeMainToken(ctx.tree, call_info.call_node) };
         if (ctx.config) |config| {
             var return_type_str: ?[]const u8 = null;
@@ -3198,7 +3225,7 @@ pub const StackEscapeEngineChecker = struct {
         return switch (allocatorMemory(ctx, allocator_node, max_type_depth) orelse return null) {
             .heap => heap,
             .unknown => Origin.unknown(),
-            .buffer => |buffer_node| originOfExpr(ctx, state, buffer_node, depth),
+            .buffer => |buffer_node| try originOfExpr(ctx, state, buffer_node, depth),
         };
     }
 

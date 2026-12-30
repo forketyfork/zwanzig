@@ -155,7 +155,6 @@ AST/token rules:
 - sentinel-alloc: sentinel-terminated allocations losing sentinel type
 - identifier-style: naming conventions for types/functions/values
 - deinit-lifecycle: risky cleanup/reinit lifecycle patterns around `defer`/`errdefer`
-- return-local-ptr: slices or pointers to local stack buffers that a function returns
 - unknown-suppression: suppression comments that name a rule that does not exist
 
 Engine-backed checkers:
@@ -165,7 +164,7 @@ Engine-backed checkers:
 - empty-catch-engine: empty `catch {}` blocks
 - swallowed-error: catch blocks that ignore errors without rethrowing or logging
 - store-violations-engine: allocator/resource misuse (double-free, leaks, use-after-free/close)
-- stack-escape-engine: stack-backed values escaping via return or async/thread capture
+- stack-escape-engine: pointers and slices to locals that escape through a return, a store or a thread
 - divide-by-zero-engine: path-sensitive divide/modulo-by-zero detection
 - slice-bounds-engine: array/slice out-of-bounds access detection
 

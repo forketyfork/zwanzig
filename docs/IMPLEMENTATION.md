@@ -125,6 +125,7 @@ Every rule, every checker and the analysis engine resolve names through `Binding
 
 - `types.zig`: `Expr` is an expression together with the file it is written in. `declaredType()` follows annotations, fields, return types, elements, `try`, `orelse` and `.?`; `container()` and `shape()` say what a type expression denotes; `isStdPath()` recognizes a declaration of the standard library through aliases.
 - `views.zig`: the standard library functions whose result points into an argument, and the shape of that result.
+- `returned_params.zig`: which parameters a function returns, read from its body: the parameter itself or what a field of it holds, and the field of the result that it is in.
 - `comptime_known.zig`: `ComptimeKnown` classifies values and storage from the point of view of one function: `mentionsRuntimeValue()`, `isConstLocal()`, `isComptimeLocal()`.
 - `project.zig`: `Project` is the set of analyzed files. It lets `@import("x.zig")` lead from one file to another.
 
@@ -134,6 +135,7 @@ Design decisions:
 - **Unknown is an answer.** A question returns null when the declarations do not tell. Null never means "no".
 - **No evaluation.** A type that a generic function computes stays unknown.
 - **Only imports by path are followed**, and only to files that are part of the run. The file behind a module name is set by the build script; a guess by file name could give a wrong type. The project pass of `unused-decl` does accept such a guess, because there a wrong match only hides a report.
+- **A function without a visible body returns nothing known.** Taking the result of every call with `&local` among its arguments for a view of the local was tried: in the standard libraries of Zig 0.15.2, 0.16.0 and 0.17.1 each such report was wrong.
 - **Files load on demand.** A file is parsed for the project when an import first reaches it, under a lock of its own, because files are analyzed in parallel. The same source file can then have two `File` values, so containers are compared with `Container.eql`, not by pointer.
 - **A read error is not silent.** The types of the file are unknown to the checks, and the run fails with the error.
 

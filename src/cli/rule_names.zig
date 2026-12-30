@@ -5,6 +5,7 @@
 const std = @import("std");
 const RuleFilter = @import("../rule_filter.zig").RuleFilter;
 const name_suggestion = @import("../name_suggestion.zig");
+const renamed_rules = @import("../renamed_rules.zig");
 
 /// Where a rule name comes from, for the error message.
 pub const Origin = union(enum) {
@@ -16,11 +17,12 @@ pub const Origin = union(enum) {
 };
 
 /// The only place that decides whether a name selects a rule, on the command line, in the
-/// config file and in a suppression comment. A name that is accepted
-/// without being a registered rule, such as the old name of a renamed rule, belongs here.
+/// config file and in a suppression comment. The old name of a rule
+/// that another rule replaced is accepted too; see `renamed_rules.zig`.
 pub fn isKnown(known: []const []const u8, name: []const u8) bool {
+    const current = renamed_rules.currentName(name);
     for (known) |known_name| {
-        if (std.mem.eql(u8, known_name, name)) return true;
+        if (std.mem.eql(u8, known_name, current)) return true;
     }
     return false;
 }
@@ -45,12 +47,7 @@ pub fn writeUnknownRule(
     origin: Origin,
 ) std.Io.Writer.Error!void {
     try writer.print("Error: unknown rule '{s}' in ", .{name});
-    switch (origin) {
-        .do_flag => try writer.writeAll("--do"),
-        .skip_flag => try writer.writeAll("--skip"),
-        .enabled_rules => |config_path| try writer.print("\"enabled_rules\" of {s}", .{config_path}),
-        .disabled_rules => |config_path| try writer.print("\"disabled_rules\" of {s}", .{config_path}),
-    }
+    try writeOrigin(writer, origin);
     if (name_suggestion.closest(known, name)) |suggestion| {
         try writer.print("; did you mean '{s}'?", .{suggestion});
     }
@@ -60,6 +57,34 @@ pub fn writeUnknownRule(
         try writer.writeAll(known_name);
     }
     try writer.writeAll("\n");
+}
+
+/// Writes a warning for each name of the filter that is the old name of a rule, and returns
+/// how many there are.
+pub fn warnOnRenamed(writer: *std.Io.Writer, filter: RuleFilter, origin: Origin) std.Io.Writer.Error!usize {
+    const names, const effect = switch (filter) {
+        .none => return 0,
+        .allowlist => |list| .{ list, "it selects" },
+        .blocklist => |list| .{ list, "to turn its reports off, name" },
+    };
+    var count: usize = 0;
+    for (names) |name| {
+        const current = renamed_rules.replacement(name) orelse continue;
+        try writer.print("warning: rule '{s}' in ", .{name});
+        try writeOrigin(writer, origin);
+        try writer.print(" is now part of '{s}'; {s} '{s}'. The next release does not accept the old name.\n", .{ current, effect, current });
+        count += 1;
+    }
+    return count;
+}
+
+fn writeOrigin(writer: *std.Io.Writer, origin: Origin) std.Io.Writer.Error!void {
+    switch (origin) {
+        .do_flag => try writer.writeAll("--do"),
+        .skip_flag => try writer.writeAll("--skip"),
+        .enabled_rules => |config_path| try writer.print("\"enabled_rules\" of {s}", .{config_path}),
+        .disabled_rules => |config_path| try writer.print("\"disabled_rules\" of {s}", .{config_path}),
+    }
 }
 
 const test_names = [_][]const u8{
@@ -123,5 +148,18 @@ test "writeUnknownRule: names the rule, its origin, the suggestion and the known
         "Error: unknown rule 'unused' in \"disabled_rules\" of .zwanzig.json; did you mean 'unused-decl'?\nKnown rules: todo, unused-decl\n",
         "unused",
         .{ .disabled_rules = ".zwanzig.json" },
+    );
+}
+
+test "warnOnRenamed: says what the old name does" {
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    try std.testing.expectEqual(1, try warnOnRenamed(&output.writer, .{ .allowlist = &.{ "todo", "return-local-ptr" } }, .do_flag));
+    try std.testing.expectEqual(1, try warnOnRenamed(&output.writer, .{ .blocklist = &.{"return-local-ptr"} }, .{ .disabled_rules = "z.json" }));
+    try std.testing.expectEqual(0, try warnOnRenamed(&output.writer, .{ .allowlist = &.{"todo"} }, .do_flag));
+    try std.testing.expectEqualStrings(
+        "warning: rule 'return-local-ptr' in --do is now part of 'stack-escape-engine'; it selects 'stack-escape-engine'. The next release does not accept the old name.\n" ++
+            "warning: rule 'return-local-ptr' in \"disabled_rules\" of z.json is now part of 'stack-escape-engine'; to turn its reports off, name 'stack-escape-engine'. The next release does not accept the old name.\n",
+        output.written(),
     );
 }

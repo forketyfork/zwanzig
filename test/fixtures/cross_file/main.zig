@@ -30,3 +30,8 @@ pub fn roundTrip() void {
 fn touch(self: @This()) void {
     _ = self;
 }
+
+pub fn viewFromHelper() []u8 {
+    var buf: library.Buffer = undefined;
+    return library.head(&buf);
+}

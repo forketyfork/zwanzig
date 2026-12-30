@@ -234,6 +234,18 @@ fn exitOnUnknownRule(io_context: *compat.Context, filter: RuleFilter, origin: ru
     std.process.exit(1);
 }
 
+fn checkRuleNames(io_context: *compat.Context, filter: RuleFilter, origin: rule_names.Origin) void {
+    exitOnUnknownRule(io_context, filter, origin);
+    var stderr: compat.OutputWriter = undefined;
+    stderr.init(io_context, true);
+    defer stderr.deinit();
+    // The old name still works, so a warning that cannot be written does not stop the run.
+    // zwanzig-disable-next-line: empty-catch-engine
+    const count = rule_names.warnOnRenamed(stderr.writer(), filter, origin) catch return;
+    // zwanzig-disable-next-line: empty-catch-engine
+    if (count > 0) stderr.flush() catch {};
+}
+
 fn cliRuleOrigin(filter: RuleFilter) rule_names.Origin {
     return switch (filter) {
         .none, .allowlist => .do_flag,
@@ -252,7 +264,7 @@ fn configRuleOrigin(filter: RuleFilter, config_path: []const u8) rule_names.Orig
 /// not know ends the run, on the command line and in the config file. The config file is
 /// checked also when the command line replaces its rule selection.
 fn loadMergedConfig(io_context: *compat.Context, allocator: std.mem.Allocator, cli_args: CliArgs) MergedConfig {
-    exitOnUnknownRule(io_context, cli_args.rule_filter, cliRuleOrigin(cli_args.rule_filter));
+    checkRuleNames(io_context, cli_args.rule_filter, cliRuleOrigin(cli_args.rule_filter));
 
     const config_path = merge_mod.configPath(cli_args);
     var diagnostic: config.Diagnostic = .{};
@@ -260,7 +272,7 @@ fn loadMergedConfig(io_context: *compat.Context, allocator: std.mem.Allocator, c
     const loaded_config = merge_mod.loadConfigFile(io_context, allocator, cli_args, &diagnostic) catch |err|
         exitOnConfigError(io_context, config_path, err, diagnostic);
     if (loaded_config) |loaded| {
-        exitOnUnknownRule(io_context, loaded.rule_filter, configRuleOrigin(loaded.rule_filter, config_path));
+        checkRuleNames(io_context, loaded.rule_filter, configRuleOrigin(loaded.rule_filter, config_path));
     }
 
     return merge_mod.mergeLoadedConfig(allocator, cli_args, loaded_config) catch |err| switch (err) {
