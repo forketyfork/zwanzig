@@ -2,6 +2,7 @@ const std = @import("std");
 const compat = @import("../../compat.zig");
 const call_utils = @import("../../analysis/call_utils.zig");
 const allocator_utils = @import("../../analysis/allocator_utils.zig");
+const Config = @import("../../config.zig").Config;
 
 pub fn mixin(comptime _Engine: type) type {
     return struct {
@@ -61,7 +62,7 @@ pub fn mixin(comptime _Engine: type) type {
             const tags = tree.nodes.items(.tag);
 
             if (call_ast_node >= tags.len) return null;
-            const call_info = call_utils.resolveCall(tree, self.type_context, call_ast_node, &self.fqn_buffer) orelse return null;
+            const call_info = call_utils.resolveCall(tree, call_ast_node, &self.fqn_buffer) orelse return null;
 
             const first_arg: ?u32 = if (call_info.param_count > 0)
                 call_utils.callParam(tree, call_ast_node, 0)
@@ -79,7 +80,7 @@ pub fn mixin(comptime _Engine: type) type {
                 }
 
                 // Match against config resource models
-                if (config.matchResourceModel(call_info.method_name, call_info.receiver_type, return_type_str, call_info.fqn)) |model_kind| {
+                if (config.matchResourceModel(call_info.method_name, if (Config.comparesReceiver(config.resource_models, call_info.method_name)) receiverTypeName(self, call_info.base_node) else null, return_type_str, call_info.fqn)) |model_kind| {
                     const kind: ResourceCallKind = switch (model_kind) {
                         .alloc => .alloc,
                         .free => .free,
@@ -155,6 +156,13 @@ pub fn mixin(comptime _Engine: type) type {
                 }
             }
             return null;
+        }
+
+        fn receiverTypeName(self: *_Engine, base_node: ?u32) ?[]const u8 {
+            const src = self.source orelse return null;
+            const file = src.semantics() catch |err|
+                std.debug.panic("failed to read the declared types of {s}: {s}", .{ src.getFilePath(), @errorName(err) });
+            return file.expr(base_node orelse return null).receiverTypeName();
         }
 
         const ResourceReturnStatus = enum {

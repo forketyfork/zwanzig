@@ -287,10 +287,9 @@ Implementation note:
     keep nothing of the slice itself and have no model.
 
 A configured model that matches a call takes precedence over a built-in one.
-For a receiver whose type the type context does not give (one held through a
-pointer, a field, an instance of a generic type), `receiver_type` is compared
-with the declared type as the source spells it, without the pointer and
-without the arguments of a generic type.
+`receiver_type` is compared with the declared type of the receiver as the
+source spells it, without the pointer and without the arguments of a generic
+type.
 
 - View functions, whose result points into an argument, with
   `captures_into = return`:

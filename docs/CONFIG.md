@@ -136,7 +136,7 @@ Define custom resource acquisition/release patterns for `store-violations-engine
     {
       "kind": "free_owned",
       "method_name": "deinit",
-      "receiver_type": "*MyType"
+      "receiver_type": "MyType"
     }
   ]
 }
@@ -148,7 +148,7 @@ Define custom resource acquisition/release patterns for `store-violations-engine
 |-------|-------------|
 | `kind` | Resource operation type: `alloc`, `free`, `free_owned`, `open`, or `close` |
 | `method_name` | Method name to match (e.g., `"acquire"`) |
-| `receiver_type` | Type of the receiver object (e.g., `"MyResource"`) |
+| `receiver_type` | Type of the receiver object (e.g., `"MyResource"`), see [How `receiver_type` is compared](#how-receiver_type-is-compared) |
 | `return_type` | Return type of the function (e.g., `"FileHandle"`) |
 | `fqn` | Fully-qualified name pattern (e.g., `"my_module.create"`) |
 
@@ -194,10 +194,25 @@ Define escape/capture rules for `stack-escape-engine`.
 |-------|-------------|
 | `fqn` | Fully-qualified name pattern (e.g., `"std.process.Child.init"`) |
 | `method_name` | Method name to match (e.g., `"register"`) |
-| `receiver_type` | Type of the receiver object (e.g., `"Registry"`) |
+| `receiver_type` | Type of the receiver object (e.g., `"Registry"`), see [How `receiver_type` is compared](#how-receiver_type-is-compared) |
 | `param_indices` | Indices of arguments that are captured (0-based) |
 | `captures_into` | Where the capture escapes: `return`, `receiver`, `global`, or `thread` |
 
-A `receiver` capture is reported only when the receiver outlives the function: it is reached through a parameter or a container-level variable. A capture into a local receiver is not reported. For such a receiver, `receiver_type` is compared with the declared type as the source spells it, without the pointer and without the arguments of a generic type: `sink: *Sink` and a field `sink: Sink` are a `Sink`, `list: *std.ArrayList(T)` is a `std.ArrayList`.
+A `receiver` capture is reported only when the receiver outlives the function: it is reached through a parameter or a container-level variable. A capture into a local receiver is not reported.
 
 The standard containers have built-in models (see `stack-escape-engine` in [RULES.md](RULES.md)). A configured model that matches a call takes precedence over them.
+
+## How `receiver_type` is compared
+
+Resource models and escape models compare `receiver_type` in the same way. The receiver is the value before the dot of a method call, such as a variable, a parameter, a field, a capture or the result of a call. Zwanzig finds its type through the declarations of the analyzed files. The type must be equal to `receiver_type` as the source spells it, with two parts removed:
+
+- The pointer: `sink: *Sink` and `sink: Sink` are both a `Sink`.
+- The arguments of a generic type: `list: *std.ArrayList(T)` is a `std.ArrayList`.
+
+A `receiver_type` that is not a plain type name, such as `"*Sink"` or `"std.ArrayList(u8)"`, matches nothing and is therefore an error.
+
+`@This()` and an alias of it stand for the name of the struct: inside `const Sink = struct { const Self = @This(); ... };` a parameter `self: *Self` is a `Sink`, and inside a function `Pool(T)` with `return struct { ... };` it is a `Pool`. A file has no name of its own, so in a file that is a struct `self: *Self` is a `Self`.
+
+No other alias is resolved: `file: fs.File` is an `fs.File`, not a `std.fs.File`. Add one model for each spelling that the code uses.
+
+A receiver whose type zwanzig does not find matches no model that has a `receiver_type`. Examples are an `anytype` parameter, the capture of a `switch`, and the result of a function that is not in the analyzed files. Declare the type of the variable to make the model match.

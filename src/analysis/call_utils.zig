@@ -13,11 +13,10 @@ pub fn isCallNode(tag: std.zig.Ast.Node.Tag) bool {
 
 pub fn resolveCall(
     tree: *const std.zig.Ast,
-    type_ctx: ?*TypeContext,
     call_node: u32,
     fqn_buffer: *[256]u8,
 ) ?CallInfo {
-    return call_resolver.resolveCall(tree, type_ctx, call_node, fqn_buffer);
+    return call_resolver.resolveCall(tree, call_node, fqn_buffer);
 }
 
 pub fn callParam(tree: *const std.zig.Ast, call_node: u32, index: usize) ?u32 {
