@@ -1,4 +1,4 @@
-// EXPECT: line=6 rule=return-local-ptr severity=warning
+// EXPECT: line=6 rule=stack-escape-engine severity=error
 fn outer(buf: *[2]u32) []const u32 {
     const Inner = struct {
         fn bad() []const u32 {

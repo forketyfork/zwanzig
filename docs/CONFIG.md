@@ -31,7 +31,7 @@ Or to disable specific rules:
 
 ## Rule names
 
-Each name in `enabled_rules`, `disabled_rules`, `--do` and `--skip` must be the name of a rule or checker of the zwanzig version that runs; [RULES.md](RULES.md) lists them. A name that zwanzig does not know is an error: zwanzig prints the name, the key or flag that has it, the nearest known name if there is one and the list of known names, and exits with status 1. It does not analyze any file.
+Each name in `enabled_rules`, `disabled_rules`, `--do` and `--skip` must be the name of a rule or checker of the zwanzig version that runs; [RULES.md](RULES.md) lists them. A name that zwanzig does not know is an error: zwanzig prints the name, the key or flag that has it, the nearest known name if there is one and the list of known names, and exits with status 1. It does not analyze any file. The old name of a rule that is now part of another one gives a warning for one release; [RULES.md](RULES.md) mentions it at the rule.
 
 The config file is checked on every run, also when `--do` or `--skip` replaces its rule selection. A config file that is shared between zwanzig versions can therefore only name the rules that all of these versions know.
 

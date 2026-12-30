@@ -70,6 +70,26 @@ run --do dupe-import --do todoo a.zig
 expect_status 1 "--do with a known and an unknown rule"
 expect_in stderr.txt "Error: unknown rule 'todoo' in --do; did you mean 'todo'?"
 
+# The old name of a rule that is now part of another one works, with a warning.
+printf 'pub fn f() *u8 {\n    var x: u8 = 0;\n    return &x;\n}\npub fn g() *u8 {\n    var x: u8 = 0;\n    // zwanzig-disable-next-line: return-local-ptr\n    return &x;\n}\n' > "$work_dir/escape.zig"
+run --do return-local-ptr --do unknown-suppression escape.zig
+expect_status 1 "--do with the old name of a rule"
+expect_in stderr.txt "warning: rule 'return-local-ptr' in --do is now part of 'stack-escape-engine'"
+expect_in stdout.txt "Found 1 issue(s)"
+expect_in stdout.txt "escape.zig:3:5: error: [stack-escape-engine]"
+
+run --skip return-local-ptr escape.zig
+expect_status 1 "--skip with the old name of a rule"
+expect_in stderr.txt "warning: rule 'return-local-ptr' in --skip is now part of 'stack-escape-engine'"
+expect_in stdout.txt "escape.zig:3:5: error: [stack-escape-engine]"
+
+printf '{ "enabled_rules": ["return-local-ptr"] }\n' > "$work_dir/.zwanzig.json"
+run escape.zig
+expect_status 1 "enabled_rules with the old name of a rule"
+expect_in stderr.txt "warning: rule 'return-local-ptr' in \"enabled_rules\" of .zwanzig.json is now part of 'stack-escape-engine'"
+expect_in stdout.txt "escape.zig:3:5: error: [stack-escape-engine]"
+rm "$work_dir/escape.zig"
+
 printf '{ "enabled_rules": ["todo", "empty-catch"] }\n' > "$work_dir/.zwanzig.json"
 run a.zig
 expect_status 1 "enabled_rules with an unknown rule"

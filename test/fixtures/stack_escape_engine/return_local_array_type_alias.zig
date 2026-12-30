@@ -1,4 +1,4 @@
-// EXPECT: line=7 rule=return-local-ptr severity=warning message=returning slice/pointer derived from local variable 'buf' - the local goes out of scope
+// EXPECT: line=7 rule=stack-escape-engine severity=error
 const Buffer = [4]u8;
 const Bytes = []const u8;
 

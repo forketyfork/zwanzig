@@ -4,6 +4,7 @@ const Rule = @import("rule.zig").Rule;
 const Diagnostic = @import("rule.zig").Diagnostic;
 const Source = @import("source.zig").Source;
 const RuleFilter = @import("rule_filter.zig").RuleFilter;
+const renamed_rules = @import("renamed_rules.zig");
 const checker_mod = @import("checker.zig");
 const engine_scan_mod = @import("checkers/engine_scan.zig");
 const Checker = checker_mod.Checker;
@@ -202,6 +203,8 @@ pub const Analyzer = struct {
             .allowlist => |list| {
                 return containsRuleName(list, rule_name);
             },
+            // An old name selects the rule that replaced it but does not block it: the new rule
+            // reports more, and the user did not ask to turn that off.
             .blocklist => |list| {
                 for (list) |blocked| {
                     if (std.mem.eql(u8, rule_name, blocked)) {
@@ -215,7 +218,7 @@ pub const Analyzer = struct {
 
     fn containsRuleName(list: []const []const u8, rule_name: []const u8) bool {
         for (list) |item| {
-            if (std.mem.eql(u8, rule_name, item)) return true;
+            if (std.mem.eql(u8, rule_name, renamed_rules.currentName(item))) return true;
         }
         return false;
     }
@@ -685,6 +688,18 @@ test "Analyzer.isRuleEnabled: blocklist" {
     try std.testing.expect(!analyzer.isRuleEnabled("empty-catch"));
     try std.testing.expect(!analyzer.isRuleEnabled("unused-var"));
     try std.testing.expect(analyzer.isRuleEnabled("other-rule"));
+}
+
+test "Analyzer: the old name of a rule selects its replacement and blocks nothing" {
+    var analyzer = Analyzer.init(std.testing.allocator);
+    defer analyzer.deinit();
+
+    analyzer.setRuleFilter(.{ .allowlist = &.{"return-local-ptr"} });
+    try std.testing.expect(analyzer.isRuleEnabled("stack-escape-engine"));
+    try std.testing.expect(!analyzer.isRuleEnabled("todo"));
+
+    analyzer.setRuleFilter(.{ .blocklist = &.{"return-local-ptr"} });
+    try std.testing.expect(analyzer.isRuleEnabled("stack-escape-engine"));
 }
 
 test "Analyzer.shouldRunProjectUnusedDecls follows rule filter" {

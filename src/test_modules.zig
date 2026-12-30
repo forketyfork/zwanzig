@@ -56,12 +56,13 @@ test {
     _ = @import("path_exclude.zig");
     _ = @import("sarif_uri.zig");
     _ = @import("project_unused_decl.zig");
+    _ = @import("renamed_rules.zig");
     _ = @import("rules/identifier_style.zig");
-    _ = @import("rules/return_local_pointer.zig");
     _ = @import("rules/sentinel_alloc.zig");
     _ = @import("rules/shadowed_variable.zig");
     _ = @import("semantic/comptime_known.zig");
     _ = @import("semantic/project.zig");
+    _ = @import("semantic/returned_params.zig");
     _ = @import("semantic/types.zig");
     _ = @import("semantic/views.zig");
     _ = @import("source.zig");

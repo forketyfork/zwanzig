@@ -17,7 +17,6 @@ const ShadowedVariableRule = src.rules.shadowed_variable.ShadowedVariableRule;
 const IdentifierStyleRule = src.rules.identifier_style.IdentifierStyleRule;
 const SentinelAllocRule = src.rules.sentinel_alloc.SentinelAllocRule;
 const UnusedParameterRule = src.rules.unused_parameter.UnusedParameterRule;
-const ReturnLocalPointerRule = src.rules.return_local_pointer.ReturnLocalPointerRule;
 const DeinitLifecycleRule = src.rules.deinit_lifecycle.DeinitLifecycleRule;
 const UnknownSuppressionRule = src.rules.unknown_suppression.UnknownSuppressionRule;
 const OptionalUnwrapEngineChecker = src.checkers.optional_unwrap_engine.OptionalUnwrapEngineChecker;
@@ -111,13 +110,12 @@ test "types declared in an imported file" {
     const Expected = struct { line: usize, rule: []const u8 };
     const expected = [_]Expected{
         .{ .line = 13, .rule = "stack-escape-engine" },
-        .{ .line = 18, .rule = "return-local-ptr" },
         .{ .line = 18, .rule = "stack-escape-engine" },
+        .{ .line = 36, .rule = "stack-escape-engine" },
     };
 
     var analyzer = src.Analyzer.init(std.testing.allocator);
     defer analyzer.deinit();
-    try analyzer.registerRule(&ReturnLocalPointerRule.rule);
     try analyzer.registerRule(&UnusedDeclRule.rule);
     try analyzer.registerChecker(&StackEscapeEngineChecker.checker);
 
@@ -499,10 +497,6 @@ test "sentinel_alloc fixtures" {
 
 test "unused_parameter fixtures" {
     try runFixturesInDir(std.testing.allocator, &UnusedParameterRule.rule, "test/fixtures/unused_parameter");
-}
-
-test "return_local_ptr fixtures" {
-    try runFixturesInDir(std.testing.allocator, &ReturnLocalPointerRule.rule, "test/fixtures/return_local_ptr");
 }
 
 test "deinit_lifecycle fixtures" {

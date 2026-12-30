@@ -53,9 +53,9 @@ fn dupeFromLocalAllocatorAlias() ![]u8 {
     return allocator.dupe(u8, fill(&buf));
 }
 
-// EXPECT: line=23 rule=return-local-ptr severity=warning
-// EXPECT: line=28 rule=return-local-ptr severity=warning
-// EXPECT: line=33 rule=return-local-ptr severity=warning
-// EXPECT: line=38 rule=return-local-ptr severity=warning
-// EXPECT: line=45 rule=return-local-ptr severity=warning
-// EXPECT: line=53 rule=return-local-ptr severity=warning
+// EXPECT: line=23 rule=stack-escape-engine severity=error
+// EXPECT: line=28 rule=stack-escape-engine severity=error
+// EXPECT: line=33 rule=stack-escape-engine severity=error
+// EXPECT: line=38 rule=stack-escape-engine severity=error
+// EXPECT: line=45 rule=stack-escape-engine severity=error
+// EXPECT: line=53 rule=stack-escape-engine severity=error

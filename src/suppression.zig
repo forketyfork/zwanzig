@@ -1,5 +1,6 @@
 const std = @import("std");
 const CommentIterator = @import("comments.zig").CommentIterator;
+const renamed_rules = @import("renamed_rules.zig");
 
 const SuppressionError = error{
     OutOfMemory,
@@ -276,7 +277,7 @@ fn applyDirectiveWithRules(
 
     var names = directive.ruleNames();
     while (names.next()) |rule_name| {
-        const rule_id = rule_name.name;
+        const rule_id = renamed_rules.currentName(rule_name.name);
 
         switch (kind) {
             .next_line => {
@@ -321,6 +322,25 @@ test "parseSuppressions: next-line all rules" {
     try std.testing.expect(map.isSuppressed(3, "any-rule"));
     try std.testing.expect(map.isSuppressed(3, "other-rule"));
     try std.testing.expect(!map.isSuppressed(4, "any-rule"));
+}
+
+test "parseSuppressions: the old name of a rule suppresses the rule that replaced it" {
+    const content =
+        \\// zwanzig-disable-next-line: return-local-ptr
+        \\const x = 1;
+        \\// zwanzig-disable: return-local-ptr
+        \\const y = 2;
+        \\// zwanzig-enable: stack-escape-engine
+        \\const z = 3;
+    ;
+
+    var map = try parseSuppressions(std.testing.allocator, content);
+    defer map.deinit();
+
+    try std.testing.expect(map.isSuppressed(2, "stack-escape-engine"));
+    try std.testing.expect(!map.isSuppressed(2, "todo"));
+    try std.testing.expect(map.isSuppressed(4, "stack-escape-engine"));
+    try std.testing.expect(!map.isSuppressed(6, "stack-escape-engine"));
 }
 
 test "parseSuppressions: next-line specific rules" {

@@ -31,7 +31,6 @@ pub const rules = struct {
     pub const identifier_style = @import("rules/identifier_style.zig");
     pub const sentinel_alloc = @import("rules/sentinel_alloc.zig");
     pub const unused_parameter = @import("rules/unused_parameter.zig");
-    pub const return_local_pointer = @import("rules/return_local_pointer.zig");
     pub const deinit_lifecycle = @import("rules/deinit_lifecycle.zig");
     pub const unknown_suppression = @import("rules/unknown_suppression.zig");
 };

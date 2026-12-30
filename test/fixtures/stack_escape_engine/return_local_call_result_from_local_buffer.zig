@@ -1,4 +1,4 @@
-// EXPECT: line=8 rule=return-local-ptr severity=warning
+// EXPECT: line=8 rule=stack-escape-engine severity=error
 fn fill(buf: *[2]u32) []const u32 {
     return buf[0..];
 }

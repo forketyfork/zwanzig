@@ -9,11 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `return-local-ptr` is now part of `stack-escape-engine`, so a returned pointer to a local is reported once, as an error. The old name still works in this release, and the next one will not accept it: `--do` and `enabled_rules` select `stack-escape-engine` for it, a suppression comment that has it suppresses `stack-escape-engine`, and in `--skip` and `disabled_rules` it has no effect. Zwanzig prints a warning when a flag or the config file has it. (#204)
+- `stack-escape-engine` now reads from the body of a called function or method, also in a file imported by path, which arguments its result points into. It reports `return self.view(&buf);`, `return if (c) &x else p;`, a `dupe` of pointers to locals, and node lists of `std.zig.Ast` methods over a local buffer. (#204)
 - `stack-escape-engine`, `return-local-ptr` and `unused-decl` now read declared types from the analyzed files that a file imports by path, such as `@import("node.zig")`. `const node = try Node.create(gpa); return &node.base;` is no longer reported when `create` of another file returns a pointer, and the address of an element of an array that a function of another file returns by value is now reported. (#200)
 - `return-local-ptr` now recognizes an array type and a pointer return type through an alias, such as `const Buffer = [4]u8;`. (#200)
 
 ### Fixed
 
+- A call that only reads a local, such as `return serialize(&salt, out);`, is no longer reported as returning a pointer to it. A call of a function that zwanzig does not see, such as one of another package, is no longer reported either. (#204)
 - `unused-decl` no longer reports a private function that is called as a method in a file that is a struct (`self.helper()` with `const Foo = @This();`), nor a declaration that is used as a decl literal, such as `.fast`. On the Zig 0.16.0 standard library this removes 628 wrong reports. (#268)
 - `unused-decl` now reports an unused declaration that has the same name as a field of an enum or a union in the file. (#268)
 - `stack-escape-engine` no longer reports a pointer to a `comptime var` or to a local of a `comptime { }` block. (#200)

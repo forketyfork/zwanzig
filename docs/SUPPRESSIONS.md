@@ -63,4 +63,6 @@ src/main.zig:1:31: warning: [unknown-suppression] Suppression comment names the 
 src/main.zig:2:1: hint: [todo] remove
 ```
 
+The old name of a rule that is now part of another one stays valid for one release and suppresses that rule; [RULES.md](RULES.md) mentions it at the rule.
+
 `unknown-suppression` is a rule like the others: it is on by default, its diagnostics are in the `text`, `json` and `sarif` outputs, and a run that has them exits with status 1. To turn it off, for example for code that is also checked with a newer zwanzig that knows more rules, use `--skip unknown-suppression`, `disabled_rules`, or a suppression comment that names `unknown-suppression`.
