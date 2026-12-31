@@ -109,6 +109,27 @@ CI runs the same comparison on every pull request that changes code (job
 `corpus-diff` in `.github/workflows/build.yml`) and writes the report to the
 job summary and the job log.
 
+## Checking the control-flow graph
+
+The tests in `src/cfg/builder/flow.zig` check the graph of code that somebody thought of. `test/cfg_oracle/` checks it on random code: it generates functions with much control flow, runs them, and compares which event follows which with the paths of the graph. An event is a condition, a value or a call with a number of its own. When a run has a pair of events that no path of the graph has, the graph builder is wrong.
+
+`zig build test` checks 500 functions with a fixed seed. After a change of the graph builder, check more of them:
+
+```bash
+zig build cfg-oracle -- --seed 7 --functions 20000
+```
+
+A failure prints the seed, the function and the missing pairs. To look at one function again, or at a shorter version of it in a file:
+
+```bash
+zig build cfg-oracle -- --seed 7 --function 1234
+zig build cfg-oracle -- --file reduced.zig
+```
+
+- The functions run in an interpreter of the syntax tree (`interpreter.zig`), which uses nothing from the graph builder. After a change of the interpreter or the generator, compare it with the compiler, with each supported Zig version: `zig build cfg-oracle-compiled` compiles 60 of the functions and expects the same events.
+- The test does not find an edge that is too much. `--extra` prints the pairs that only the graph has, but most of them are right: a rare path did not run, or two conditions exclude each other, which the graph does not know.
+- `defer`, `errdefer`, `unreachable`, `asm`, and the ranges and captures of a `switch` are not generated, and the kinds of the edges are not checked. A return with an error is the same event as a return without one. The comment at the top of `generator.zig` lists the code that is left out because a compiler crashes on it.
+
 ## macOS SDK workaround
 
 On current macOS hosts the active `MacOSX.sdk/usr/lib/libSystem.tbd` can advertise only `arm64e-macos`, so Zig 0.15.2 cannot link the build runner and emits a long list of undefined libSystem symbols (`__availability_version_check`, `_realpath$DARWIN_EXTSN`, etc.). Upstream tracker: <https://codeberg.org/ziglang/zig/issues/31756>.

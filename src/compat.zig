@@ -113,6 +113,27 @@ pub fn runOnAnalysisStack(comptime function: anytype, args: anytype) !void {
     return result;
 }
 
+const ProgramMain = if (builtin.zig_version.minor >= 16) fn (std.process.Init) anyerror!void else fn () anyerror!void;
+
+/// The `main` of a program: `pub const main = compat.programMain(run);`. The first argument is
+/// the name of the program.
+pub fn programMain(comptime run: fn (std.mem.Allocator, []const []const u8) anyerror!void) ProgramMain {
+    if (builtin.zig_version.minor >= 16) return struct {
+        fn main(init: std.process.Init) anyerror!void {
+            try run(init.gpa, try init.minimal.args.toSlice(init.arena.allocator()));
+        }
+    }.main;
+    return struct {
+        fn main() anyerror!void {
+            var gpa: std.heap.DebugAllocator(.{}) = .init;
+            defer _ = gpa.deinit();
+            const args = try std.process.argsAlloc(gpa.allocator());
+            defer std.process.argsFree(gpa.allocator(), args);
+            try run(gpa.allocator(), args);
+        }
+    }.main;
+}
+
 pub const Context = io.Context;
 pub const Executor = io.Executor;
 pub const Mutex = io.Mutex;
