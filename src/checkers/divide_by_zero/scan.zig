@@ -243,14 +243,12 @@ fn emitDiagnostic(
     outcome: SiteOutcome,
 ) CheckerError!void {
     const main_tokens = tree.nodes.items(.main_token);
-    const token_starts = tree.tokens.items(.start);
 
     if (site.ast_node >= main_tokens.len) return;
     const token = main_tokens[site.ast_node];
-    if (token >= token_starts.len) return;
+    if (token >= tree.tokens.len) return;
 
-    const offset = token_starts[token];
-    const loc = src.byteToLocation(offset) catch return;
+    const range = src.tokenRange(token) catch return;
 
     const severity: checker_mod.Severity = switch (outcome) {
         .definite => .err,
@@ -270,14 +268,6 @@ fn emitDiagnostic(
         },
     };
 
-    const diagnostic = Diagnostic.initAtLocation(
-        allocator,
-        src.getFilePath(),
-        "divide-by-zero-engine",
-        severity,
-        message,
-        loc.line,
-        loc.column,
-    ) catch return;
+    const diagnostic = Diagnostic.init(allocator, src.getFilePath(), "divide-by-zero-engine", severity, message, range) catch return;
     try diagnostics.append(allocator, diagnostic);
 }

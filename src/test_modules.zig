@@ -69,6 +69,7 @@ test {
     _ = @import("semantic/types.zig");
     _ = @import("semantic/views.zig");
     _ = @import("source.zig");
+    _ = @import("source_lines.zig");
     _ = @import("suppression.zig");
     _ = @import("type_context.zig");
     _ = @import("types/type_info.zig");

@@ -1,4 +1,4 @@
-// EXPECT: line=4 rule=todo message=after slashes
+// EXPECT: line=4 rule=todo end_col=58 message=after slashes
 // EXPECT: line=5 rule=todo message=after a double quote
 // EXPECT: line=6 rule=todo message=after a single quote
 const slashes = [_]u8{ '/', '/' }; // TODO: after slashes
