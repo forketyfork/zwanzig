@@ -7,6 +7,7 @@ pub const Location = diagnostic_mod.Location;
 pub const SourceRange = diagnostic_mod.SourceRange;
 
 pub const RuleError = error{
+    TokenOutsideOfFile,
     OutOfMemory,
     Overflow,
     InvalidCharacter,

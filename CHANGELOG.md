@@ -7,12 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-31
+
 ### Added
 
+- `identifier-style` takes the accepted styles of types, functions, constants and variables from the config file, for C bindings and for projects with another convention. (#362)
 - A JSON Schema of the config file, `zwanzig.schema.json`, so that an editor can complete and check `.zwanzig.json`. The file can name it with the key `$schema`. (#286)
 - `rules` in the config file sets the severity of a rule, for example `"rules": { "todo": { "severity": "error" } }`. For `divide-by-zero-engine` and `slice-bounds-engine`, `possible` sets the severity of the findings that hold on some paths only, or turns them off. (#285)
 - `--fail-on <severity>` sets the lowest severity of a finding that fails the run. With `--fail-on error`, warnings and hints are reported and zwanzig exits with status 0. (#285)
-
 - `--format github` writes GitHub Actions workflow commands, so that a workflow shows the findings as annotations on a pull request without code scanning. (#284)
 - The `errdefer-without-error` rule reports an `errdefer` in a function whose return type cannot hold an error, such as `?[]u8` or `void`. It never runs, so its cleanup does not happen. The rule is on by default and gives a warning; turn it off with `--skip errdefer-without-error` or `disabled_rules`. (#342)
 - `stack-escape-engine` now knows where the memory of a standard allocator or container lies. It reports a returned `FixedBufferAllocator`, arena or `ArrayList.initBuffer` list over a local buffer, memory from such an allocator also through struct fields, reassignments and called functions, memory of `stackFallback`, and an allocator that points to a local arena, as in `return .{ .arena = arena, .gpa = arena.allocator() };`. A local with the name `allocator` is no longer taken for one with heap memory by its name. (#237)
@@ -20,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `empty-catch-engine` and `swallowed-error` now also check a `catch` inside a larger expression, such as `use(read() catch {})`, and in the block of an `orelse` or of a labeled block that gives a value. (#262)
 - `swallowed-error` no longer reports a handler that is one value or one jump, such as `catch null`, `catch 0` or `catch continue`, also as the prong of a `switch`. The rule option `report_defaults` brings these reports back. (#363)
 - A path that does not exist or cannot be read no longer stops the run. Zwanzig analyzes the other files, names the path and the cause on stderr, and exits with 1. The `json` output has the new array `read_failures`, and `sarif` reports a notification with the id `read-error`. (#274)
 - Every finding now has the range of the code that it is about, with the end after its last character. Before, many findings had an empty range at their first character, so the text output drew one caret and SARIF marked nothing. A finding that pointed at the `(` or `=` in the middle of a call or statement now starts where that call or statement starts on the same line, so its column can differ; its line does not. A finding about a whole file is an empty range at its start. (#293)
@@ -28,10 +31,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A very deep expression, such as a chain of 20,000 operators in generated code, no longer crashes the run. Zwanzig reports a file with more than 5,000 levels as one that does not parse, and analyzes the other files. (#295)
 - A build of zwanzig with safety checks no longer panics on some files with syntax errors, such as `fn f(g fn ()) void {}`. (#346)
+- The engine rules (`optional-unwrap`, `divide-by-zero-engine`, `slice-bounds-engine`, `store-violations-engine` and others) now follow `break`, `continue` and labels. Before, they took the code after a `break` or a `continue` to run next, so `while (x != null) { if (c) { x = next(); continue; } use(x.?); }` was reported, and a release before a `break` counted as a double free in the next iteration. They also follow a jump inside an expression, such as `const y = x orelse break;`, labeled blocks and switches, `while (true)`, and calls that never return, such as `std.process.exit(1)`. (#262)
+- `optional-unwrap` no longer reports an unwrap in a `comptime` block or in code that control does not reach. (#262)
+- `stack-escape-engine` no longer reports a joined thread when the handler of a failed `spawn` leaves, as in `const t = std.Thread.spawn(...) catch return; t.join();`. (#262, #308)
 - `unused-decl` no longer reports a public declaration that another file uses through an alias of a re-exported file (`const windows = os.windows;`), through a chain of re-exports or through a conditional import. (#315)
 - `unused-decl` no longer reports a declaration that is used through `anytype`, a type parameter, a field of a generic type or another value whose type it does not know. On the Zig 0.16.0 standard library, this and #315 remove about a third of the reports of the rule. (#316)
 - `unused-decl` and `stack-escape-engine` resolve an `@import` path relative to the importing file only. `../../a.zig` was taken for `a.zig`, an absolute path for a relative one, and a path relative to the current directory matched from any file. (#276)
 - A `build.zig` in the current directory that cannot be read is now reported. Before, `unused-decl` ignored the error and could report the public API of the package. (#276)
+- `store-violations-engine` now reports the leak of a resource that a field holds at the assignment to the field. It was reported at line 1 of the file. (#370)
 - `store-violations-engine` now recognizes a close with an argument (`file.close(io)`), through the type (`std.Io.File.close(file, io)`), through an alias (`posix.close(fd)`), of the raw handle (`posix.close(file.handle)`), as the argument of a method (`loop.close(file)`), and inside another expression (`if (linux.close(fd) != 0)`). It no longer reports a leak for these, and it now reports a double close and a use after close with them. A method named `close` of a type that is not a handle, such as a path of a drawing, no longer counts as the close of a resource. (#292)
 - `store-violations-engine` no longer takes an element, a pointee or a field for the resource that holds it. `free(list[0]); free(list[1]); free(list);`, `free(p.*); destroy(p);`, the free of each node of a linked list, and a free after the field got a new value are no longer reported as double frees. A double free or a use of the same element or field (`free(node.name); return node.name;`) is reported. (#300)
 - `swallowed-error` no longer reports a handler that keeps the error value, passes on another error, or asserts with `unreachable` or `@panic` that the error does not happen (#321). `empty-catch-engine`, `empty-errdefer` and `empty-defer` accept a block that has a comment, and `swallowed-error` a handler with one (#322). The messages say that a comment inside the handler explains an ignored error.
