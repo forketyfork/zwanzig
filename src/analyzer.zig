@@ -809,6 +809,30 @@ test "Analyzer text output format" {
     try testing.expect(std.mem.indexOf(u8, output, "test.zig:1:1") != null);
 }
 
+test "the settings of a rule drop the findings that they turn off" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    var analyzer = Analyzer.init(allocator);
+    defer analyzer.deinit();
+    analyzer.setConfig(.{
+        .rule_filter = .none,
+        .rules = &.{.{ .rule = "test-rule", .severity = .hint, .possible = .off }},
+    });
+
+    const range = diagnostic_mod.SourceRange.fromSingleLocation(diagnostic_mod.Location.init(1, 1));
+    for ([_]diagnostic_mod.Confidence{ .possible, .definite, .possible }) |confidence| {
+        var diag = try Diagnostic.init(allocator, "test.zig", "test-rule", .err, "message", range);
+        diag.confidence = confidence;
+        try analyzer.diagnostics.append(allocator, diag);
+    }
+    // The testing allocator checks that the messages of the dropped findings are freed.
+    analyzer.applyRuleSettings(0);
+
+    try testing.expectEqual(@as(usize, 1), analyzer.diagnostics.items.len);
+    try testing.expectEqual(diagnostic_mod.Severity.hint, analyzer.diagnostics.items[0].severity);
+}
+
 test "Analyzer SARIF output format" {
     const testing = std.testing;
     const allocator = testing.allocator;

@@ -365,6 +365,19 @@ printf '{ "enabled_rules": ["divide-by-zero-engine"], "rules": { "divide-by-zero
 run --config severity.json severity
 expect_in stdout.txt "hint: [divide-by-zero-engine] division by zero"
 
+# `d` is zero on one of the two paths, so the finding is a possible one.
+printf 'pub fn warn(flag: bool) u32 {\n    var d: u32 = 2;\n    if (flag) {\n        d = 0;\n    }\n    return 20 / d;\n}\n' > "$severity_dir/a.zig"
+printf '{ "enabled_rules": ["divide-by-zero-engine"], "use_widening": false, "rules": { "divide-by-zero-engine": { "severity": "error" } } }\n' > "$config"
+run --config severity.json severity
+expect_in stdout.txt "warning: [divide-by-zero-engine] possible division by zero"
+printf '{ "enabled_rules": ["divide-by-zero-engine"], "use_widening": false, "rules": { "divide-by-zero-engine": { "possible": "hint" } } }\n' > "$config"
+run --config severity.json severity
+expect_in stdout.txt "hint: [divide-by-zero-engine] possible division by zero"
+printf '{ "enabled_rules": ["divide-by-zero-engine"], "use_widening": false, "rules": { "divide-by-zero-engine": { "possible": "off" } } }\n' > "$config"
+run --config severity.json severity
+expect_status 0 "possible: off"
+expect_in stdout.txt "No issues found."
+
 printf '{ "rules": { "todos": { "severity": "hint" } } }\n' > "$config"
 run --config severity.json severity
 expect_status 1 "rules with an unknown rule"
