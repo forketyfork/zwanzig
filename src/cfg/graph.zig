@@ -2,6 +2,7 @@ const std = @import("std");
 const ir = @import("../ir.zig");
 const diagnostic = @import("../diagnostic.zig");
 const ids = @import("../ids.zig");
+const ast_walk = @import("../ast_walk.zig");
 
 pub const IrNode = ir.IrNode;
 pub const IrTag = ir.IrTag;
@@ -87,6 +88,8 @@ pub const Cfg = struct {
     fn_name: ?[]const u8,
     /// AST node index of the function
     fn_ast_node: ?AstNodeId,
+    /// The first graph node of each AST node that has one.
+    code_nodes: std.AutoHashMapUnmanaged(u32, CfgNodeId),
 
     pub fn init(allocator: std.mem.Allocator) Cfg {
         return .{
@@ -97,12 +100,14 @@ pub const Cfg = struct {
             .exit = ids.cfgId(0),
             .fn_name = null,
             .fn_ast_node = null,
+            .code_nodes = .empty,
         };
     }
 
     pub fn deinit(self: *Cfg) void {
         self.nodes.deinit(self.allocator);
         self.edges.deinit(self.allocator);
+        self.code_nodes.deinit(self.allocator);
     }
 
     pub fn addNode(self: *Cfg, ir_node: IrNode) !CfgNodeId {
@@ -111,7 +116,52 @@ pub const Cfg = struct {
             .ir_node = ir_node,
             .index = index,
         });
+        if (codeOf(ir_node)) |ast_node| {
+            const entry = try self.code_nodes.getOrPut(self.allocator, ast_node);
+            if (!entry.found_existing) entry.value_ptr.* = index;
+        }
         return index;
+    }
+
+    /// Removes the nodes from `first` on. The caller removes their edges.
+    pub fn truncateNodes(self: *Cfg, first: usize) void {
+        for (self.nodes.items[first..]) |node| {
+            const ast_node = codeOf(node.ir_node) orelse continue;
+            if (self.code_nodes.get(ast_node) == node.index) _ = self.code_nodes.remove(ast_node);
+        }
+        self.nodes.shrinkRetainingCapacity(first);
+    }
+
+    /// The code that runs at the node. The node that starts a body has the body as its AST node,
+    /// which has nodes of its own.
+    fn codeOf(ir_node: IrNode) ?u32 {
+        return switch (ir_node.tag) {
+            .loop_body, .block => null,
+            else => ir_node.ast_node,
+        };
+    }
+
+    /// The node whose code evaluates an expression: the one of the innermost statement, or of the
+    /// innermost part of a statement with a node of its own, that holds the expression. An
+    /// expression runs before the statement takes effect, so the states before the node count.
+    ///
+    /// Null for an expression that has no run-time state: control does not get to it, or it is in
+    /// a block that the compiler runs.
+    pub fn nodeOf(self: *const Cfg, tree: *const std.zig.Ast, parent_map: []const u32, ast_node: u32) ?CfgNodeId {
+        var node = ast_node;
+        var statement_has_node = true;
+        while (node != 0) : (node = parent_map[node]) {
+            const is_deferred = switch (tree.nodeTag(@enumFromInt(node))) {
+                .@"defer", .@"errdefer" => true,
+                else => false,
+            };
+            // The body of a `defer` has no nodes of its own.
+            if (statement_has_node or is_deferred) {
+                if (self.code_nodes.get(node)) |index| return index;
+            }
+            if (ast_walk.isBlockTag(tree.nodeTag(@enumFromInt(parent_map[node])))) statement_has_node = false;
+        }
+        return null;
     }
 
     pub fn addEdge(self: *Cfg, from: CfgNodeId, to: CfgNodeId) !void {

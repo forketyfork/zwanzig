@@ -273,6 +273,62 @@ fn regrown() ![]u8 {
     return allocator.realloc(small, 2);
 }
 
+const Nodes = struct { nodes: []Node, items: []*const u32, names: []const []const u8 };
+
+fn addressInSliceField() *u32 {
+    var storage: [2]Node = undefined;
+    var holder: Nodes = undefined;
+    holder.nodes = &storage;
+    return &holder.nodes[0].base;
+}
+
+fn elementOfLiteralInField() []const u8 {
+    var buf: [8]u8 = undefined;
+    const holder: Nodes = .{ .nodes = &.{}, .items = &.{}, .names = &.{&buf} };
+    return holder.names[0];
+}
+
+fn elementOfSlicedArray(n: u32) *const u32 {
+    var x = n;
+    x += 1;
+    var pointers = [_]*const u32{&x};
+    var holder: Nodes = undefined;
+    holder.items = pointers[0..];
+    return holder.items[0];
+}
+
+const Named = struct { base: u32, name: []const u8 };
+const NamedHolder = struct { named: *const Named };
+
+fn fieldOfPointerField() []const u8 {
+    var buf: [8]u8 = undefined;
+    var named: Named = .{ .base = 1, .name = "" };
+    named.name = &buf;
+    var holder: NamedHolder = undefined;
+    holder.named = &named;
+    return holder.named.name;
+}
+
+fn elementFromSameBuffer() ![]const u8 {
+    var buf: [64]u8 = undefined;
+    var fba = FixedBufferAllocator.init(&buf);
+    const allocator = fba.allocator();
+    const names = try allocator.alloc([]const u8, 2);
+    names[0] = try allocator.dupe(u8, "x");
+    return names[0];
+}
+
+fn overWithReset(buffer: []u8) !*Node {
+    var fba = FixedBufferAllocator.init(buffer);
+    fba.end_index = 0;
+    return fba.allocator().create(Node);
+}
+
+fn helperWithReset() !*Node {
+    var buf: [64]u8 = undefined;
+    return overWithReset(&buf);
+}
+
 // EXPECT: line=10 rule=stack-escape-engine severity=error
 // EXPECT: line=15 rule=stack-escape-engine severity=error
 // EXPECT: line=22 rule=stack-escape-engine severity=error
@@ -308,3 +364,9 @@ fn regrown() ![]u8 {
 // EXPECT: line=259 rule=stack-escape-engine severity=error
 // EXPECT: line=265 rule=stack-escape-engine severity=error
 // EXPECT: line=273 rule=stack-escape-engine severity=error
+// EXPECT: line=282 rule=stack-escape-engine severity=error
+// EXPECT: line=288 rule=stack-escape-engine severity=error
+// EXPECT: line=297 rule=stack-escape-engine severity=error
+// EXPECT: line=309 rule=stack-escape-engine severity=error
+// EXPECT: line=318 rule=stack-escape-engine severity=error
+// EXPECT: line=329 rule=stack-escape-engine severity=error

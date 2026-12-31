@@ -205,6 +205,14 @@ fn methodParts(call: Expr, receiver: Expr, name: []const u8, param_count: usize)
     for ([_][]const u8{ "realloc", "reallocAdvanced", "remap" }) |method| {
         if (std.mem.eql(u8, name, method)) return if (isAllocator(receiver)) comptime memoryOf(.receiver) else null;
     }
+    if (std.mem.eql(u8, name, "moveToUnmanaged") and param_count == 0) {
+        const container = containerOf(receiver.declaredType() orelse return null) orelse return null;
+        return if (container.keeps_allocator) comptime &.{.{ .from = .receiver, .what = .pointer_into_memory }} else null;
+    }
+    if (std.mem.eql(u8, name, "cloneWithAllocator") and param_count == 1) {
+        const container = containerOf(receiver.declaredType() orelse return null) orelse return null;
+        return if (container.keeps_allocator) comptime keepsAllocatorIn("allocator") else null;
+    }
     const is_owned_slice = std.mem.eql(u8, name, "toOwnedSlice") or std.mem.eql(u8, name, "toOwnedSliceSentinel");
     if (is_owned_slice or std.mem.eql(u8, name, "written") or std.mem.eql(u8, name, "clone") or std.mem.eql(u8, name, "toManaged")) {
         const receiver_type = receiver.declaredType() orelse return null;
@@ -357,15 +365,67 @@ fn calleeNode(call: Expr) ?Ast.Node.Index {
     return full.ast.fn_expr;
 }
 
-/// The type of `T.init(...)` and of the other constructors of the allocators and containers,
+/// True for the types of the standard library that this file knows, which are structs.
+pub fn isValueType(type_expr: Expr) bool {
+    return allocatorOf(type_expr) != null or containerOf(type_expr) != null or isAllocatingWriter(type_expr);
+}
+
+/// The type of `std.mem.zeroes(T)`, of `T.init(...)` and of the other constructors of the allocators and containers,
 /// whose return types are declared in the standard library.
 pub fn constructedType(call: Expr) ?Expr {
     const callee = call.at(calleeNode(call) orelse return null);
     if (callee.tag() != .field_access) return null;
     const base, const name_token = callee.data().node_and_token;
-    if (!isConstructorName(call.file.tree.tokenSlice(name_token))) return null;
+    const name = call.file.tree.tokenSlice(name_token);
+    for ([_][]const u8{ "zeroes", "zeroInit", "bytesToValue" }) |function| {
+        if (std.mem.eql(u8, name, function)) {
+            return if (callee.isStdPath(&.{ "mem", function })) (Operand{ .argument = 0 }).of(call) else null;
+        }
+    }
+    if (!isConstructorName(name)) return null;
     const type_expr = call.at(base);
-    return if (allocatorOf(type_expr) != null or containerOf(type_expr) != null or isAllocatingWriter(type_expr)) type_expr else null;
+    return if (isValueType(type_expr)) type_expr else null;
+}
+
+/// True for a call of a function whose result is always an error, such as
+/// `std.posix.unexpectedErrno(e)` and a function that is declared as `fn fail() error{Parse}`.
+pub fn returnsOnlyErrors(call: Expr) bool {
+    if (call.callReturnType()) |return_type| return isErrorSet(return_type);
+    const callee = call.at(calleeNode(call) orelse return false);
+    const unexpected = [_][]const []const u8{
+        &.{ "posix", "unexpectedErrno" },
+        &.{ "os", "windows", "unexpectedError" },
+        &.{ "os", "windows", "unexpectedStatus" },
+        &.{ "os", "windows", "unexpectedWSAError" },
+    };
+    for (unexpected) |path| {
+        if (callee.isStdPath(path)) return true;
+    }
+    return false;
+}
+
+/// An error set, also through constants that name it. A set that another file declares is known by
+/// the convention that its name ends with "Error".
+pub fn isErrorSet(type_expr: Expr) bool {
+    var current = type_expr;
+    for (0..max_depth) |_| {
+        switch (current.tag()) {
+            .error_set_decl, .merge_error_sets => return true,
+            .identifier => {
+                if (current.aliasInit()) |target| {
+                    current = target;
+                    continue;
+                }
+                return std.mem.eql(u8, current.file.tree.getNodeSource(@enumFromInt(current.node)), "anyerror");
+            },
+            .field_access => {
+                const name = current.file.tree.tokenSlice(current.data().node_and_token[1]);
+                return std.mem.endsWith(u8, name, "Error");
+            },
+            else => return false,
+        }
+    }
+    return false;
 }
 
 /// The name of the function that `call` calls, without what is before the dot.
@@ -381,15 +441,10 @@ pub fn calledName(call: Expr) ?[]const u8 {
 /// True when the variable `ident` holds an allocator implementation that no statement replaces.
 /// It is a `var` because its methods change it, but its initializer tells what it holds.
 pub fn isSetUpOnce(ident: Expr) bool {
-    if (allocatorOfValue(ident) == null) return false;
-    const file = ident.file;
-    const decl = file.bindings.resolve(ident.node) orelse return false;
-    for (file.tree.nodes.items(.tag), 0..) |tag, i| {
-        if (tag != .assign) continue;
-        const target = types.storageRoot(file.tree, @intFromEnum(file.tree.nodes.items(.data)[i].node_and_node[0])) orelse continue;
-        if (file.bindings.resolve(target) == decl) return false;
-    }
-    return true;
+    const changes = ident.file.changesOf(ident.node) orelse return false;
+    // A write through a pointer would not be seen.
+    if (changes.replaced or changes.address_taken) return false;
+    return allocatorOfValue(ident) != null;
 }
 
 // Containers.
@@ -482,7 +537,14 @@ pub fn isCount(access: Expr) bool {
         if (std.mem.eql(u8, name, candidate)) break true;
     } else false;
     if (!is_buffer_position and !is_size) return false;
-    const holder = access.at(base).declaredType() orelse return false;
+    const holder = access.at(base).declaredType() orelse {
+        // `fba.buffer.len`
+        const buffer = access.at(base);
+        if (!std.mem.eql(u8, name, "len") or buffer.tag() != .field_access) return false;
+        const owner, const buffer_token = buffer.data().node_and_token;
+        if (!std.mem.eql(u8, access.file.tree.tokenSlice(buffer_token), "buffer")) return false;
+        return allocatorOf(access.at(owner).declaredType() orelse return false) == .fixed_buffer;
+    };
     return if (is_buffer_position) allocatorOf(holder) == .fixed_buffer else containerOf(holder) != null;
 }
 

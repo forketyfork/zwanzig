@@ -239,7 +239,7 @@ pub fn mixin(comptime _Engine: type) type {
                 },
                 .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
                     const file = src.semantics() catch return null;
-                    const operand = carried_values.castOperand(file.expr(expr_node)) orelse return null;
+                    const operand = carried_values.pointerCastOperand(file.expr(expr_node)) orelse return null;
                     return resolveResourceVar(self, operand.node, current_cfg);
                 },
                 .call, .call_comma, .call_one, .call_one_comma => {
@@ -432,7 +432,7 @@ pub fn mixin(comptime _Engine: type) type {
             hash ^= @truncate((field_name_hash >> 24) & 0xFF);
             hash *%= fnv_prime;
 
-            return ids.varId(hash);
+            return ids.partVarId(hash);
         }
 
         pub fn resolveVarDeclInitNode(self: *_Engine, var_decl_node: u32) ?u32 {

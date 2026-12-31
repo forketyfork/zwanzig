@@ -6,11 +6,14 @@ const Diagnostic = @import("../diagnostic.zig").Diagnostic;
 const RuleError = @import("../rule.zig").RuleError;
 const type_exprs = @import("../analysis/type_exprs.zig");
 const bindings_mod = @import("../bindings.zig");
+const config_mod = @import("../config.zig");
 const kinds = @import("../semantic/kinds.zig");
 const semantic_types = @import("../semantic/types.zig");
 
 const Kind = kinds.Kind;
 const DeclId = bindings_mod.DeclId;
+const NamingOptions = config_mod.NamingOptions;
+const NamingStyles = config_mod.NamingStyles;
 
 /// Rule that enforces Zig naming conventions:
 /// - Type names (struct, enum, union, opaque, error set): PascalCase
@@ -31,43 +34,71 @@ pub const IdentifierStyleRule = struct {
         .checkFn = check,
     };
 
-    const Style = enum {
-        pascal_case,
-        camel_case,
-        snake_case,
-    };
+    /// The kinds of name that a project can choose the style of.
+    const Category = enum { types, functions, constants, variables };
 
-    /// The naming styles that a name may follow. A kind of name that the syntax does not tell
-    /// apart has more than one.
-    const Styles = struct {
-        pascal: bool = false,
-        camel: bool = false,
-        snake: bool = false,
+    const Categories = std.EnumSet(Category);
 
-        const any: Styles = .{ .pascal = true, .camel = true, .snake = true };
-
-        fn accepts(self: Styles, name: []const u8) bool {
-            return (self.pascal and isPascalCase(name)) or
-                (self.camel and isCamelCase(name)) or
-                (self.snake and isLowerSnakeCase(name));
-        }
-    };
-
-    /// The styles for a name that holds `kind`. A name that the file calls is callable, whatever
-    /// else is known about it.
-    fn stylesOf(kind: Kind, is_called: bool) Styles {
+    /// The categories that a name that holds `kind` may belong to; more than one where the
+    /// syntax does not tell them apart. `own` is the category of a value under this name. A
+    /// name that the file calls is callable, whatever else is known about it.
+    fn categoriesOf(kind: Kind, own: Category, is_called: bool) Categories {
+        const any: Categories = .initMany(&.{ .types, .functions, own });
         return switch (kind) {
-            .type => .{ .pascal = true },
-            .namespace, .type_or_value => if (kind == .type_or_value and is_called)
-                .any
-            else
-                .{ .pascal = true, .snake = true },
-            .function, .value_or_function => .{ .camel = true, .snake = true },
-            // A function that returns a namespace may follow the namespace's lowercase style.
-            .type_function => .{ .pascal = true, .camel = true },
-            .value => .{ .snake = true, .camel = is_called },
-            .unknown => .any,
+            .type => .initMany(&.{.types}),
+            .namespace => .initMany(&.{ .types, own }),
+            .type_or_value => if (is_called) any else .initMany(&.{ .types, own }),
+            .function, .value_or_function => .initMany(&.{ .functions, own }),
+            .type_function => .initMany(&.{.types}),
+            .value => if (is_called) .initMany(&.{ .functions, own }) else .initMany(&.{own}),
+            .unknown => any,
         };
+    }
+
+    fn stylesOf(options: NamingOptions, category: Category) NamingStyles {
+        return switch (category) {
+            .types => options.types orelse .initMany(&.{.PascalCase}),
+            .functions => options.functions orelse .initMany(&.{.camelCase}),
+            .constants => options.constants orelse .initMany(&.{.snake_case}),
+            .variables => options.variables orelse .initMany(&.{.snake_case}),
+        };
+    }
+
+    fn followsOne(name: []const u8, styles: NamingStyles) bool {
+        var iterator = styles.iterator();
+        while (iterator.next()) |style| {
+            const follows = switch (style) {
+                .PascalCase => isPascalCase(name),
+                .camelCase => isCamelCase(name),
+                .snake_case => isLowerSnakeCase(name),
+                .SCREAMING_SNAKE_CASE => isScreamingSnakeCase(name),
+            };
+            if (follows) return true;
+        }
+        return false;
+    }
+
+    /// True when the name that holds `kind` follows a style that is accepted for it.
+    fn acceptsHeld(options: NamingOptions, kind: Kind, categories: Categories, name: []const u8) bool {
+        const convention = switch (kind) {
+            // Snake_case and PascalCase are right for a namespace whatever the project chooses.
+            .namespace => isLowerSnakeCase(name) or isPascalCase(name),
+            // A function that returns a namespace may follow the lowercase style of namespaces.
+            .type_function => isCamelCase(name),
+            .type, .function, .value, .value_or_function, .type_or_value, .unknown => false,
+        };
+        return convention or accepts(options, categories, name);
+    }
+
+    /// True when the name follows a style of one of its categories. A category with no styles
+    /// is not checked, and so is a name that may belong to it.
+    fn accepts(options: NamingOptions, categories: Categories, name: []const u8) bool {
+        var iterator = categories.iterator();
+        while (iterator.next()) |category| {
+            const styles = stylesOf(options, category);
+            if (styles.count() == 0 or followsOne(name, styles)) return true;
+        }
+        return false;
     }
 
     /// The names of one file that the checks look up.
@@ -77,8 +108,9 @@ pub const IdentifierStyleRule = struct {
         decls: []?DeclId,
         /// True for a declaration that the file calls.
         called: []bool,
+        options: NamingOptions,
 
-        fn init(allocator: std.mem.Allocator, file: *const semantic_types.File) std.mem.Allocator.Error!Names {
+        fn init(allocator: std.mem.Allocator, file: *const semantic_types.File, options: NamingOptions) std.mem.Allocator.Error!Names {
             const bindings = file.bindings;
             const decls = try allocator.alloc(?DeclId, file.tree.tokens.len);
             errdefer allocator.free(decls);
@@ -90,7 +122,7 @@ pub const IdentifierStyleRule = struct {
 
             const called = try allocator.alloc(bool, bindings.declCount());
             @memset(called, false);
-            const names: Names = .{ .file = file, .decls = decls, .called = called };
+            const names: Names = .{ .file = file, .decls = decls, .called = called, .options = options };
             names.markCalled();
             return names;
         }
@@ -151,6 +183,12 @@ pub const IdentifierStyleRule = struct {
         }
     };
 
+    fn optionsOf(src: *const Source) NamingOptions {
+        const config = src.config orelse return .{};
+        const settings = config.ruleSettings("identifier-style") orelse return .{};
+        return settings.naming;
+    }
+
     fn check(src: *Source, allocator: std.mem.Allocator, diagnostics: *std.ArrayList(Diagnostic)) RuleError!void {
         const file = try src.semantics();
         const tree = file.tree;
@@ -158,7 +196,7 @@ pub const IdentifierStyleRule = struct {
         const datas = tree.nodes.items(.data);
         const token_tags = tree.tokens.items(.tag);
 
-        const names = try Names.init(allocator, file);
+        const names = try Names.init(allocator, file, optionsOf(src));
         defer names.deinit(allocator);
 
         for (tags, 0..) |tag, i| {
@@ -229,13 +267,14 @@ pub const IdentifierStyleRule = struct {
                     // A function returning a namespace may follow the namespace's own
                     // lowercase convention instead, as `std.log.scoped` does.
                     if (isTypeKeywordExpr(tree, proto.ast.return_type.unwrap())) {
-                        const allowed = isPascalCase(name) or
-                            (isCamelCase(name) and returnsNamespace(tree, body_node));
+                        const allowed = accepts(names.options, .initMany(&.{.types}), name) or
+                            ((isCamelCase(name) or accepts(names.options, .initMany(&.{.functions}), name)) and
+                                returnsNamespace(tree, body_node));
                         if (!allowed) {
-                            try emitDiagnostic(src, allocator, diagnostics, name_token, name, "type-returning function", .pascal_case);
+                            try emitDiagnostic(src, allocator, diagnostics, name_token, name, "type-returning function", stylesOf(names.options, .types));
                         }
-                    } else if (!isCamelCase(name)) {
-                        try emitDiagnostic(src, allocator, diagnostics, name_token, name, "function", .camel_case);
+                    } else if (!accepts(names.options, .initMany(&.{.functions}), name)) {
+                        try emitDiagnostic(src, allocator, diagnostics, name_token, name, "function", stylesOf(names.options, .functions));
                     }
                 }
             }
@@ -277,24 +316,27 @@ pub const IdentifierStyleRule = struct {
         }
 
         const held = names.holder(name_token);
-        const styles = stylesOf(held.kind, held.is_called);
-        if (styles.accepts(name)) return;
-        if (styles.pascal and isCTypeAliasName(name)) return;
-        if (is_const and styles.snake and isScreamingSnakeCase(name)) {
+        const own: Category = if (is_const) .constants else .variables;
+        const categories = categoriesOf(held.kind, own, held.is_called);
+        if (acceptsHeld(names.options, held.kind, categories, name)) return;
+        if (categories.contains(.types) and isCTypeAliasName(name)) return;
+        if (categories.contains(.constants) and isScreamingSnakeCase(name)) {
             if (init_node) |node| {
                 if (isExternalConventionAlias(tree, node)) return;
             }
         }
 
         const what = if (is_const) "constant" else "variable";
-        const kind_name: []const u8, const expected: Style = switch (held.kind) {
-            .type => .{ typeKindName(tree, full), .pascal_case },
-            .type_function => .{ "type-returning function", .pascal_case },
-            .function => .{ "function", .camel_case },
-            .namespace => .{ "namespace", .snake_case },
-            .value, .value_or_function, .type_or_value, .unknown => .{ what, .snake_case },
+        const kind_name: []const u8, const expected: Category = switch (held.kind) {
+            .type => .{ typeKindName(tree, full), .types },
+            .type_function => .{ "type-returning function", .types },
+            .function => .{ "function", .functions },
+            .namespace => .{ "namespace", own },
+            .value, .value_or_function, .type_or_value, .unknown => .{ what, own },
         };
-        try emitDiagnostic(src, allocator, diagnostics, name_token, name, kind_name, expected);
+        // The advice for a namespace is the one that holds in every project.
+        const styles: NamingStyles = if (held.kind == .namespace) .initMany(&.{.snake_case}) else stylesOf(names.options, expected);
+        try emitDiagnostic(src, allocator, diagnostics, name_token, name, kind_name, styles);
     }
 
     fn typeKindName(tree: *const std.zig.Ast, full: std.zig.Ast.full.VarDecl) []const u8 {
@@ -355,17 +397,19 @@ pub const IdentifierStyleRule = struct {
         name_token: std.zig.Ast.TokenIndex,
         name: []const u8,
         kind: []const u8,
-        expected_style: Style,
+        expected: NamingStyles,
     ) RuleError!void {
-        const style_name = switch (expected_style) {
-            .pascal_case => "PascalCase",
-            .camel_case => "camelCase",
-            .snake_case => "snake_case",
-        };
+        var styles: std.ArrayList(u8) = .empty;
+        defer styles.deinit(allocator);
+        var iterator = expected.iterator();
+        while (iterator.next()) |style| {
+            if (styles.items.len > 0) try styles.appendSlice(allocator, " or ");
+            try styles.appendSlice(allocator, @tagName(style));
+        }
         const message = try std.fmt.allocPrint(
             allocator,
             "{s} '{s}' should use {s} naming",
-            .{ kind, name, style_name },
+            .{ kind, name, styles.items },
         );
         defer allocator.free(message);
 
@@ -572,14 +616,14 @@ pub const IdentifierStyleRule = struct {
         const name = names.file.tree.tokenSlice(token);
         if (shouldSkipName(name)) return;
         const held = names.holder(token);
-        if (stylesOf(held.kind, held.is_called).accepts(name)) return;
-        const kind_name: []const u8, const expected: Style = switch (held.kind) {
-            .type => .{ what, .pascal_case },
-            .type_function => .{ "type-returning function", .pascal_case },
-            .function => .{ what, .camel_case },
-            .namespace, .value, .value_or_function, .type_or_value, .unknown => .{ what, .snake_case },
+        if (acceptsHeld(names.options, held.kind, categoriesOf(held.kind, .variables, held.is_called), name)) return;
+        const kind_name: []const u8, const expected: Category = switch (held.kind) {
+            .type => .{ what, .types },
+            .type_function => .{ "type-returning function", .types },
+            .function => .{ what, .functions },
+            .namespace, .value, .value_or_function, .type_or_value, .unknown => .{ what, .variables },
         };
-        try emitDiagnostic(src, allocator, diagnostics, token, name, kind_name, expected);
+        try emitDiagnostic(src, allocator, diagnostics, token, name, kind_name, stylesOf(names.options, expected));
     }
 
     fn checkParamName(

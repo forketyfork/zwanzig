@@ -37,7 +37,7 @@ const allocator_utils = @import("../analysis/allocator_utils.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
 const control_flow = @import("../analysis/control_flow.zig");
 
-const default_helper_depth: u32 = 3;
+pub const default_helper_depth: u32 = 3;
 
 pub const StackEscapeEngineChecker = struct {
     pub const checker: Checker = .{
@@ -283,10 +283,16 @@ pub const StackEscapeEngineChecker = struct {
                     direct_detach_spawns,
                 ),
                 .try_expr, .catch_expr => {
-                    const call_node = unwrapCallNode(ctx.tree, ast_node) orelse continue;
+                    // A call in the handler of the `catch` has a node of its own.
+                    const operand = if (node.ir_node.tag == .catch_expr)
+                        @intFromEnum(ctx.tree.nodeData(@enumFromInt(ast_node)).node_and_node[0])
+                    else
+                        ast_node;
+                    const call_node = unwrapCallNode(ctx.tree, operand) orelse continue;
                     if (isThreadSpawnCall(ctx, call_node)) {
-                        const has_try_error_edge = node.ir_node.tag == .try_expr;
-                        try appendSpawnSite(spawn_sites, spawn_seen, call_node, node.index, null, has_try_error_edge, ctx.allocator);
+                        try appendSpawnSite(spawn_sites, spawn_seen, call_node, node.index, null, true, ctx.allocator);
+                        // The check does not follow a handle that goes into a larger value.
+                        if (try isPartOfValue(ctx, ast_node)) try direct_join_spawns.put(call_node, {});
                     }
                     try handleThreadMethodCall(
                         ctx,
@@ -329,7 +335,7 @@ pub const StackEscapeEngineChecker = struct {
         const spawn_cfg = call_cfg_map.get(call_node) orelse cfg_node;
 
         const init_tag = tags[init_idx];
-        const has_try_error_edge = init_tag == .@"try";
+        const has_try_error_edge = init_tag == .@"try" or init_tag == .@"catch";
         try appendSpawnSite(spawn_sites, spawn_seen, call_node, spawn_cfg, var_id, has_try_error_edge, ctx.allocator);
     }
 
@@ -360,8 +366,21 @@ pub const StackEscapeEngineChecker = struct {
         const spawn_cfg = call_cfg_map.get(call_node) orelse cfg_node;
 
         const rhs_tag = tags[rhs_node];
-        const has_try_error_edge = rhs_tag == .@"try";
+        const has_try_error_edge = rhs_tag == .@"try" or rhs_tag == .@"catch";
         try appendSpawnSite(spawn_sites, spawn_seen, call_node, spawn_cfg, var_id, has_try_error_edge, ctx.allocator);
+    }
+
+    /// True for an expression inside another one, such as the `try` in `.{ try spawn(...) }` or in
+    /// `if (c) try spawn(...) else null`, and false for the whole value of a statement.
+    fn isPartOfValue(ctx: *AnalysisContext, expr_node: u32) !bool {
+        const parent_map = try ast_walk.buildParentMap(ctx.allocator, ctx.tree);
+        defer ctx.allocator.free(parent_map);
+        var node = parent_map[expr_node];
+        while (true) : (node = parent_map[node]) switch (ctx.tree.nodeTag(@enumFromInt(node))) {
+            .grouped_expression, .@"try", .@"catch" => {},
+            .simple_var_decl, .local_var_decl, .global_var_decl, .aligned_var_decl, .assign, .@"return" => return false,
+            else => |tag| return !ast_walk.isBlockTag(tag),
+        };
     }
 
     fn appendSpawnSite(
@@ -451,11 +470,8 @@ pub const StackEscapeEngineChecker = struct {
         const body: u32 = @intFromEnum(tree.nodes.items(.data)[defer_node].node);
         if (isLabeledBlock(tree, body)) return;
 
-        var stmts_buf: [ast_walk.max_block_statements]u32 = undefined;
-        const stmts: []const u32 = if (ast_walk.getBlockStatements(tree, body, &stmts_buf)) |count|
-            stmts_buf[0..count]
-        else
-            &.{body};
+        var buffer: [2]std.zig.Ast.Node.Index = undefined;
+        const stmts: []const u32 = ast_walk.blockStatements(tree, body, &buffer) orelse &.{body};
         for (stmts) |stmt| {
             if (stmt >= tags.len or !call_utils.isCallNode(tags[stmt])) continue;
             const call_node = stmt;
@@ -815,7 +831,7 @@ pub const StackEscapeEngineChecker = struct {
                 var value: std.ArrayList(FieldOrigin) = .empty;
                 defer value.deinit(allocator);
                 const declared = if (full.ast.type_node.unwrap()) |type_node| ctx.file.expr(@intFromEnum(type_node)) else null;
-                try collectValue(ctx, in_state, init_idx, .{ .result_type = declared, .depth = ctx.helper_depth }, &value);
+                try collectValue(ctx, in_state, init_idx, .{ .result_type = declared, .depth = ctx.helper_depth, .is_variable = true }, &value);
                 try out_state.assign(Path.root(ids.varId(name_token)), value.items);
             },
             .assign => {
@@ -1183,7 +1199,7 @@ pub const StackEscapeEngineChecker = struct {
                 // New memory holds only what was stored into it, wherever it lies.
                 if (readPath(ctx, expr_node)) |path| {
                     if (innerPointerLength(ctx, expr_node)) |len| return state.storedBehind(path, len);
-                    if (isAllocatedSlice(ctx, @intFromEnum(pair[0]))) return state.storedBehind(path, 0);
+                    if (isSliceOfElements(ctx, @intFromEnum(pair[0]))) return state.storedBehind(path, 0);
                 }
                 return originOfExpr(ctx, state, @intFromEnum(pair[0]), depth);
             },
@@ -1245,7 +1261,13 @@ pub const StackEscapeEngineChecker = struct {
     /// was stored through it.
     fn originOfReferent(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) std.mem.Allocator.Error!Origin {
         if (readPath(ctx, expr_node)) |path| {
-            if (innerPointerLength(ctx, expr_node)) |len| return state.storedBehind(path, len);
+            if (innerPointerLength(ctx, expr_node)) |len| {
+                // An element or a field that is no pointer lies in the memory of the pointer that
+                // it is reached through.
+                const expr = ctx.file.expr(expr_node);
+                if (expr.declaredType() != null and !expr.isIndirect()) return state.effective(path.prefix(len));
+                return state.storedBehind(path, len);
+            }
             if (state.tracksVar(path.var_id)) return state.effective(path);
         }
         return originOfExpr(ctx, state, expr_node, depth);
@@ -1903,6 +1925,9 @@ pub const StackEscapeEngineChecker = struct {
         result_type: ?types.Expr = null,
         /// Bounds the called functions that are followed.
         depth: u32,
+        /// The value goes to a variable of its own. What its pointer leads to is then found
+        /// through the initializer, which tells more than a copy made now.
+        is_variable: bool = false,
 
         fn field(self: Place, rel: FieldChain, field_type: ?types.Expr) Place {
             return .{ .rel = rel, .result_type = field_type, .depth = self.depth };
@@ -1983,6 +2008,15 @@ pub const StackEscapeEngineChecker = struct {
                 const memory_rel = rel.child(allocated_field) orelse return;
                 try out.append(allocator, .{ .rel = memory_rel, .origin = heapOrigin(ctx, expr_node) });
             },
+            .address_of => {
+                try appendOrigin(ctx, state, expr_node, place, out);
+                if (!place.is_variable) try collectPointee(ctx, state, @intFromEnum(datas[expr_node].node), place, out);
+            },
+            .slice, .slice_open, .slice_sentinel => {
+                try appendOrigin(ctx, state, expr_node, place, out);
+                const slice = tree.fullSlice(@enumFromInt(expr_node)) orelse return;
+                try collectPointee(ctx, state, @intFromEnum(slice.ast.sliced), place, out);
+            },
             .array_init,
             .array_init_comma,
             .array_init_one,
@@ -2023,6 +2057,21 @@ pub const StackEscapeEngineChecker = struct {
             },
             else => return appendOrigin(ctx, state, expr_node, place, out),
         }
+    }
+
+    /// Appends what the storage `storage_node` holds when a pointer or slice to it is made: the
+    /// elements of an array or slice, or the fields of a struct.
+    fn collectPointee(ctx: *AnalysisContext, state: *const OriginState, storage_node: u32, place: Place, out: *std.ArrayList(FieldOrigin)) std.mem.Allocator.Error!void {
+        if (isPointerFree(ctx, storage_node)) return;
+        if (ctx.file.expr(storage_node).isArrayValue()) {
+            const element_rel = place.rel.child(element_field) orelse return;
+            const held = try originOfExpr(ctx, state, storage_node, place.depth);
+            if (held.kind != .unknown) try out.append(ctx.allocator, .{ .rel = element_rel, .origin = held });
+            return;
+        }
+        var value = try valueOf(ctx, state, storage_node, .{ .depth = place.depth });
+        defer value.deinit();
+        try value.appendFields(place.rel, out);
     }
 
     /// Appends the join of the values of which the expression gives one.
@@ -2126,11 +2175,26 @@ pub const StackEscapeEngineChecker = struct {
         };
     }
 
-    /// True for a local that is declared with new memory of an allocator.
-    fn isAllocatedSlice(ctx: *AnalysisContext, ident_node: u32) bool {
-        const full = ctx.file.varDeclOf(ident_node) orelse return false;
-        const init_node = full.ast.init_node.unwrap() orelse return false;
-        return allocationIndirection(ctx, @intFromEnum(init_node), max_type_depth) == .slice;
+    /// True for a local slice whose elements are tracked apart from where the slice leads: new
+    /// memory of an allocator, the items of a list, or a part of one of these.
+    fn isSliceOfElements(ctx: *AnalysisContext, ident_node: u32) bool {
+        const tree = ctx.tree;
+        var node = ident_node;
+        for (0..max_type_depth) |_| {
+            switch (tree.nodeTag(@enumFromInt(node))) {
+                .identifier => {
+                    const full = ctx.file.varDeclOf(node) orelse return false;
+                    node = @intFromEnum(full.ast.init_node.unwrap() orelse return false);
+                },
+                .slice, .slice_open, .slice_sentinel => {
+                    const slice = tree.fullSlice(@enumFromInt(node)) orelse return false;
+                    node = @intFromEnum(slice.ast.sliced);
+                },
+                .field_access => return std_models.itemsElementType(ctx.file.expr(node), max_type_depth) != null,
+                else => return allocationIndirection(ctx, node, max_type_depth) == .slice,
+            }
+        }
+        return false;
     }
 
     /// What `expr_node` yields when it is new memory of an allocator, with its error handled by
@@ -2179,27 +2243,11 @@ pub const StackEscapeEngineChecker = struct {
         return if (std.mem.eql(u8, name, "create") or std.mem.eql(u8, name, "alignedCreate")) .pointer else .slice;
     }
 
-    /// True when the local `ident_node` holds the result of a call whose return type is declared
-    /// in another file, such as `const keys = slice.items(.key);`. Its elements are taken to lie
-    /// outside the frame: a call that indexes into its result returns a slice or pointer far more
-    /// often than an array by value. A struct by value is as common as a pointer, so the address of
-    /// a field of such a local is still judged as frame storage.
-    fn isUnresolvedCallResult(ctx: *AnalysisContext, ident_node: u32) bool {
-        const tree = ctx.tree;
-        const full = ctx.file.varDeclOf(ident_node) orelse return false;
-        if (full.ast.type_node != .none) return false;
-        const init_node: u32 = @intFromEnum(full.ast.init_node.unwrap() orelse return false);
-        if (unwrapCallNode(tree, init_node) == null) return false;
-        // `make() catch @as([4]u8, @splat(0))` may yield the handler's array by value.
-        if (tree.nodes.items(.tag)[init_node] == .@"catch" and
-            !control_flow.neverYieldsValue(tree, @intFromEnum(tree.nodes.items(.data)[init_node].node_and_node[1]))) return false;
-        return ctx.file.expr(init_node).declaredType() == null;
-    }
-
     /// True when `expr_node` is storage in this stack frame, so that the address of one of its
     /// fields or elements points into the frame. A local, or a chain of by-value fields and array
     /// elements under one, qualifies; reaching through a pointer, a slice's elements, or a
-    /// heap-backed local does not.
+    /// heap-backed local does not. A local that nothing tells the type of may be a pointer, so its
+    /// fields and elements are not taken for storage of the frame.
     fn isFrameStorage(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, access: views.Access) bool {
         const tree = ctx.tree;
         const tags = tree.nodes.items(.tag);
@@ -2209,10 +2257,15 @@ pub const StackEscapeEngineChecker = struct {
         switch (tags[expr_node]) {
             .identifier => {
                 if (!isFrameLocal(ctx, expr_node) or isHeapBacked(ctx, state, expr_node)) return false;
-                const indirection = declaredIndirection(ctx, expr_node);
-                return switch (access) {
-                    .field => indirection != .pointer,
-                    .element => indirection == .none and !isUnresolvedCallResult(ctx, expr_node),
+                return switch (declaredIndirection(ctx, expr_node)) {
+                    .none => switch (ctx.file.expr(expr_node).holding()) {
+                        .value => true,
+                        .slice => access == .field,
+                        .pointer, .unknown => false,
+                    },
+                    // `ptr` and `len` are fields of the slice itself.
+                    .slice => access == .field,
+                    .pointer => false,
                 };
             },
             .grouped_expression => return isFrameStorage(ctx, state, @intFromEnum(datas[expr_node].node_and_token[0]), access),
@@ -2343,9 +2396,13 @@ pub const StackEscapeEngineChecker = struct {
                 }
             },
             .field_access => {
-                if (localArrayFieldOrigin(ctx, expr_node)) |origin| return origin;
+                if (localArrayFieldOrigin(ctx, state, expr_node)) |origin| return origin;
+                // The array lies where the pointer leads that it is reached through.
+                if (ctx.file.expr(expr_node).isArrayValue()) return originFromAddressOf(ctx, state, expr_node, expr_node, depth);
             },
             .array_access => {
+                // A slice in an array or list leads to memory of its own.
+                if (isSequence(ctx.file.expr(expr_node))) return originOfExpr(ctx, state, expr_node, depth);
                 return originOfStorage(ctx, state, @intFromEnum(datas[expr_node].node_and_node[0]), depth);
             },
             .grouped_expression => {
@@ -2358,10 +2415,10 @@ pub const StackEscapeEngineChecker = struct {
 
     /// Origin of the array that a field of a local holds by value, known from the value that the
     /// declaration of the local initializes the field with, or from the type of the field.
-    fn localArrayFieldOrigin(ctx: *AnalysisContext, expr_node: u32) ?Origin {
+    fn localArrayFieldOrigin(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32) ?Origin {
         const tree = ctx.tree;
         const base_node = @intFromEnum(tree.nodes.items(.data)[expr_node].node_and_token[0]);
-        if (!isFrameLocal(ctx, base_node)) return null;
+        if (!isFrameStorage(ctx, state, base_node, .field)) return null;
         if (fieldInitializer(ctx, expr_node)) |value_node| {
             if (localArrayOriginToken(ctx, value_node)) |token| return .{ .kind = .stack, .token = token };
             if (ctx.file.expr(value_node).isArrayValue()) return .{ .kind = .stack, .token = treeMainToken(tree, value_node) };

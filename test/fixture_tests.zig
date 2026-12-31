@@ -1,5 +1,10 @@
 const std = @import("std");
 const fixture_runner = @import("fixture_runner.zig");
+
+test {
+    _ = @import("origin_flow_tests.zig");
+}
+
 const runFixturesInDir = fixture_runner.runFixturesInDir;
 const runCheckerFixturesInDir = fixture_runner.runCheckerFixturesInDir;
 
@@ -9,6 +14,7 @@ const compat = src.compat;
 const DupeImportRule = src.rules.dupe_import.DupeImportRule;
 const TodoCommentRule = src.rules.todo_comment.TodoCommentRule;
 const EmptyErrdeferRule = src.rules.empty_errdefer.EmptyErrdeferRule;
+const ErrdeferWithoutErrorRule = src.rules.errdefer_without_error.ErrdeferWithoutErrorRule;
 const EmptyDeferRule = src.rules.empty_defer.EmptyDeferRule;
 const UnreachableCodeRule = src.rules.unreachable_code.UnreachableCodeRule;
 const FileAsStructRule = src.rules.file_as_struct.FileAsStructRule;
@@ -22,6 +28,8 @@ const SuspiciousExpressionRule = src.rules.suspicious_expression.SuspiciousExpre
 const UnknownSuppressionRule = src.rules.unknown_suppression.UnknownSuppressionRule;
 const OptionalUnwrapEngineChecker = src.checkers.optional_unwrap_engine.OptionalUnwrapEngineChecker;
 const UnreachableCodeChecker = src.checkers.unreachable_code_checker.UnreachableCodeChecker;
+const SwallowedErrorChecker = src.checkers.swallowed_error.SwallowedErrorChecker;
+const EmptyCatchEngineChecker = src.checkers.empty_catch_engine.EmptyCatchEngineChecker;
 const StoreViolationsEngineChecker = src.checkers.store_violations_engine.StoreViolationsEngineChecker;
 const StackEscapeEngineChecker = src.checkers.stack_escape_engine.StackEscapeEngineChecker;
 const DivideByZeroEngineChecker = src.checkers.divide_by_zero_engine.DivideByZeroEngineChecker;
@@ -530,6 +538,10 @@ test "deinit_lifecycle fixtures" {
     try runFixturesInDir(std.testing.allocator, &DeinitLifecycleRule.rule, "test/fixtures/deinit_lifecycle");
 }
 
+test "errdefer_without_error fixtures" {
+    try runFixturesInDir(std.testing.allocator, &ErrdeferWithoutErrorRule.rule, "test/fixtures/errdefer_without_error");
+}
+
 test "suspicious_expression fixtures" {
     try runFixturesInDir(std.testing.allocator, &SuspiciousExpressionRule.rule, "test/fixtures/suspicious_expression");
 }
@@ -560,4 +572,12 @@ test "divide_by_zero_engine fixtures" {
 
 test "slice_bounds_engine fixtures" {
     try runCheckerFixturesInDir(std.testing.allocator, &SliceBoundsEngineChecker.checker, "test/fixtures/slice_bounds_engine");
+}
+
+test "swallowed_error fixtures" {
+    try runCheckerFixturesInDir(std.testing.allocator, &SwallowedErrorChecker.checker, "test/fixtures/swallowed_error");
+}
+
+test "empty_catch fixtures" {
+    try runCheckerFixturesInDir(std.testing.allocator, &EmptyCatchEngineChecker.checker, "test/fixtures/empty_catch");
 }

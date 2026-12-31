@@ -91,13 +91,27 @@ const Collector = struct {
                     const case = tree.fullSwitchCase(case_node) orelse continue;
                     try self.addArms(carried, &.{case.ast.target_expr});
                 }
+                try self.addBreaks(carried);
             },
             .block, .block_semicolon, .block_two, .block_two_semicolon => try self.addBreaks(carried),
-            .@"while", .while_simple, .while_cont, .@"for", .for_simple => try self.addBreaks(carried),
+            .@"while", .while_simple, .while_cont => {
+                try self.addBreaks(carried);
+                const full = tree.fullWhile(node) orelse return;
+                if (full.ast.else_expr.unwrap()) |else_expr| try self.addArms(carried, &.{else_expr});
+            },
+            .@"for", .for_simple => {
+                try self.addBreaks(carried);
+                const full = tree.fullFor(node) orelse return;
+                if (full.ast.else_expr.unwrap()) |else_expr| try self.addArms(carried, &.{else_expr});
+            },
+            // An arm that leaves the block with a value: `break :blk if (c) d else break :blk p`.
+            .@"break" => try self.addArms(carried, &.{expr.data().opt_token_and_opt_node[1].unwrap() orelse return}),
             // An arm that leaves the function with a value: `0 => return p`.
             .@"return" => try self.addArms(carried, &.{expr.data().opt_node.unwrap() orelse return}),
             .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
                 next.value = castOperand(expr) orelse fieldOfParent(expr) orelse return;
+                // `@intFromPtr(p)` is a number that leads to `p`, and not a name of `p`.
+                if (pointerCastOperand(expr) == null) next.wrapped = true;
                 try self.add(next);
             },
             .call, .call_comma, .call_one, .call_one_comma => try self.addCall(carried),
@@ -135,7 +149,7 @@ const Collector = struct {
     /// The values of the `break` statements that leave the block or the loop.
     fn addBreaks(self: *Collector, carried: Carried) Error!void {
         const tree = carried.value.file.tree;
-        var visitor: Breaks = .{ .collector = self, .carried = carried, .label = labelOf(tree, carried.value.node) };
+        var visitor: Breaks = .{ .collector = self, .carried = carried, .label = labelOf(tree, carried.value.node), .is_loop = isLoop(carried.value.tag()) };
         try ast_walk.walkChildren(Breaks, tree, carried.value.node, &visitor, Breaks.visit);
     }
 
@@ -143,6 +157,8 @@ const Collector = struct {
         collector: *Collector,
         carried: Carried,
         label: ?[]const u8,
+        /// The value is that of a loop, which a `break` without a label leaves.
+        is_loop: bool,
         /// Inside a loop in the visited code, where a `break` without a label belongs to that loop.
         in_loop: bool = false,
 
@@ -154,7 +170,7 @@ const Collector = struct {
                     const leaves = if (label_token.unwrap()) |token|
                         self.label != null and std.mem.eql(u8, tree.tokenSlice(token), self.label.?)
                     else
-                        !self.in_loop;
+                        self.is_loop and !self.in_loop;
                     if (leaves) try self.collector.addArms(self.carried, &.{value.unwrap() orelse return});
                     return;
                 },
@@ -163,13 +179,17 @@ const Collector = struct {
             }
             const outer = self.in_loop;
             defer self.in_loop = outer;
-            switch (node_tag) {
-                .@"while", .while_simple, .while_cont, .@"for", .for_simple => self.in_loop = true,
-                else => {},
-            }
+            if (isLoop(node_tag)) self.in_loop = true;
             try ast_walk.walkChildren(Breaks, tree, node, self, visit);
         }
     };
+
+    fn isLoop(node_tag: Ast.Node.Tag) bool {
+        return switch (node_tag) {
+            .@"while", .while_simple, .while_cont, .@"for", .for_simple => true,
+            else => false,
+        };
+    }
 
     /// `blk` of `blk: { ... }` and `blk: while (...)`.
     fn labelOf(tree: *const Ast, node: u32) ?[]const u8 {
@@ -213,6 +233,15 @@ fn fieldOfParent(expr: Expr) ?Expr {
     var buffer: [2]Ast.Node.Index = undefined;
     const params = tree.builtinCallParams(&buffer, @enumFromInt(expr.node)) orelse return null;
     return if (params.len == 2) expr.at(params[1]) else null;
+}
+
+/// The operand of a cast from one pointer type to another, whose result names the same memory.
+pub fn pointerCastOperand(expr: Expr) ?Expr {
+    const name = type_exprs.builtinCallName(expr.file.tree, expr.node) orelse return null;
+    for ([_][]const u8{ "@addrSpaceCast", "@alignCast", "@as", "@constCast", "@ptrCast", "@volatileCast" }) |cast| {
+        if (std.mem.eql(u8, name, cast)) return castOperand(expr);
+    }
+    return null;
 }
 
 /// The operand of a cast that keeps the value: a pointer cast, or a cast between a number and a

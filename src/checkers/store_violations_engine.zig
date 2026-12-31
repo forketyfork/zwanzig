@@ -12,7 +12,6 @@ const ResourceModel = config_mod.ResourceModel;
 const ids = @import("../ids.zig");
 const engine_scan = @import("engine_scan.zig");
 const store_mod = @import("../engine/store.zig");
-const StoreViolation = store_mod.StoreViolation;
 
 /// Engine-based checker that reports store violations (double-free, free without alloc).
 pub const StoreViolationsEngineChecker = struct {
@@ -61,11 +60,14 @@ pub const StoreViolationsEngineChecker = struct {
 
         for (run.engine.getGraph().nodes.items) |node| {
             for (node.state.getStoreViolations()) |violation| {
-                const token = if (violation.call_token) |t| t else ids.varIndex(violation.region);
+                const token = violation.call_token orelse ids.varToken(violation.region) orelse {
+                    log.warn("no place in the source for a {t} in {s}", .{ violation.kind, src.getFilePath() });
+                    continue;
+                };
                 const key: ReportedKey = .{ token, violation.kind };
                 if (state.reported.contains(key)) continue;
                 try state.reported.put(key, {});
-                try emitViolationDiagnostic(src, allocator, diagnostics, violation);
+                try emitViolationDiagnostic(src, allocator, diagnostics, violation.kind, token);
             }
         }
     }
@@ -74,9 +76,10 @@ pub const StoreViolationsEngineChecker = struct {
         src: *Source,
         allocator: std.mem.Allocator,
         diagnostics: *std.ArrayList(Diagnostic),
-        violation: StoreViolation,
+        kind: store_mod.StoreViolationKind,
+        token: u32,
     ) CheckerError!void {
-        const message = switch (violation.kind) {
+        const message = switch (kind) {
             .double_free => "double-free detected for resource",
             .free_without_alloc => "free without tracked allocation",
             .double_close => "double-close detected for resource",
@@ -87,7 +90,6 @@ pub const StoreViolationsEngineChecker = struct {
             .defer_frees_escapee => "resource is freed by defer but already escaped into an outer container — use-after-free",
         };
 
-        const token = violation.call_token orelse ids.varIndex(violation.region);
         const range = src.rangeAtToken(token) catch |err| {
             log.warn("failed to map store violation location: {}", .{err});
             return;

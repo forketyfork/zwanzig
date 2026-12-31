@@ -1,4 +1,4 @@
-// EXPECT: rule=divide-by-zero-engine severity=warning message=possible
+// EXPECT: rule=divide-by-zero-engine severity=warning confidence=possible message=possible
 // Widening merges the two values at the join to an unknown one.
 // CONFIG: {"use_widening": false}
 

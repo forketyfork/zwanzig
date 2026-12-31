@@ -120,24 +120,39 @@ pub fn mixin(comptime _Engine: type) type {
             var carried: std.ArrayList(carried_values.Carried) = .empty;
             defer carried.deinit(self.allocator);
             try carried_values.collect(self.allocator, expr, &carried);
-            for (carried.items) |item| try escapeValue(self, state, item, current_cfg);
+            for (carried.items) |item| try escapeValue(self, state, item, .always, current_cfg);
         }
 
         /// `p.name` and `p.*` read what is in the memory of `p`, so they carry the resources that
         /// were stored there, but not the memory itself. `&p.name`, `p.items[0..n]` and `p.ptr` can
         /// point into it. A part of a handle, such as `file.handle`, is the handle.
-        fn escapeValue(self: *_Engine, state: *ProgramState, carried: carried_values.Carried, current_cfg: *const Cfg) EngineError!void {
+        fn escapeValue(
+            self: *_Engine,
+            state: *ProgramState,
+            carried: carried_values.Carried,
+            when: enum {
+                always,
+                /// A pending `defer free(buf)` shows that the function still owns `buf`.
+                unless_pending,
+            },
+            current_cfg: *const Cfg,
+        ) EngineError!void {
             const src = self.source orelse return;
             const tree = src.ast() catch return;
+            if (argument_use.isPlainRead(carried.value)) return;
             var is_part = false;
             var node = carried.value.node;
             var addressed = carried.addressed;
             while (true) {
                 if (_Engine.var_resolution.resolveResourceVar(self, node, current_cfg)) |var_id| {
+                    if (when == .unless_pending and state.store.hasPendingRelease(var_id)) return;
                     const region_state = state.getRegionState(var_id);
                     const stays = (is_part and !addressed and region_state == .allocated) or
                         (carried.receiver_of_std and region_state == .open);
-                    try state.trackEscapeOwned(var_id);
+                    switch (when) {
+                        .always => try state.trackEscapeOwned(var_id),
+                        .unless_pending => try state.trackEscapeOwnedWithoutDefer(var_id),
+                    }
                     if (!stays) state.trackEscape(var_id);
                 }
                 if (tree.nodeTag(@enumFromInt(node)) == .field_access) {
@@ -425,6 +440,7 @@ pub fn mixin(comptime _Engine: type) type {
                 },
             };
             try checkInsertion(self, state, call_node, current_cfg);
+            if (!state.store.hasLiveResource()) return;
 
             var buffer: [1]std.zig.Ast.Node.Index = undefined;
             const full_call = tree.fullCall(&buffer, @enumFromInt(call_node)) orelse return;
@@ -455,11 +471,55 @@ pub fn mixin(comptime _Engine: type) type {
             } else false;
             if (!has_resource or !argument_use.mayKeep(call, passed)) return;
             for (carried.items) |item| {
-                // A pending `defer free(buf)` shows that the function still owns `buf`.
-                if (_Engine.var_resolution.resolveResourceVar(self, item.value.node, current_cfg)) |var_id| {
-                    if (state.store.hasPendingRelease(var_id)) continue;
-                }
-                try escapeValue(self, state, item, current_cfg);
+                if (argument_use.isSystemCall(call) and isOpenHandle(self, state, item.value.node, current_cfg)) continue;
+                try escapeValue(self, state, item, .unless_pending, current_cfg);
+            }
+        }
+
+        /// No function of the system takes over a descriptor, except the ones that close it.
+        fn isOpenHandle(self: *_Engine, state: *const ProgramState, value_node: u32, current_cfg: *const Cfg) bool {
+            const var_id = _Engine.var_resolution.resolveResourceVar(self, value_node, current_cfg) orelse return false;
+            return state.getRegionState(var_id) == .open;
+        }
+
+        /// `a, b = value;`: the targets hold what a call gives, and each target gets a part of a
+        /// literal.
+        pub fn destructure(self: *_Engine, state: *ProgramState, full: std.zig.Ast.full.AssignDestructure, current_cfg: *const Cfg) EngineError!void {
+            const src = self.source orelse return;
+            const tree = src.ast() catch return;
+            const value: u32 = @intFromEnum(full.ast.value_expr);
+            var buffer: [1]std.zig.Ast.Node.Index = undefined;
+            if (tree.fullCall(&buffer, full.ast.value_expr) == null) return releaseToUnknown(self, state, value, current_cfg);
+            const first: u32 = @intFromEnum(full.ast.variables[0]);
+            const holder = if (tree.fullVarDecl(full.ast.variables[0]) != null)
+                _Engine.var_resolution.resolveVarIdFromVarDecl(self, first)
+            else
+                _Engine.var_resolution.resolveResourceVar(self, first, current_cfg);
+            try recordOwnershipFromExpr(self, state, value, holder orelse return, current_cfg);
+        }
+
+        /// The owner of what the expression carries is not known any more, unless a pending `defer`
+        /// releases it.
+        pub fn releaseToUnknown(self: *_Engine, state: *ProgramState, expr_node: u32, current_cfg: *const Cfg) EngineError!void {
+            const expr = (try _Engine.resource_calls.exprOf(self, expr_node)) orelse return;
+            var carried: std.ArrayList(carried_values.Carried) = .empty;
+            defer carried.deinit(self.allocator);
+            try carried_values.collect(self.allocator, expr, &carried);
+            for (carried.items) |item| try escapeValue(self, state, item, .unless_pending, current_cfg);
+        }
+
+        /// Captures take parts of the value: the resources that a variable owns, and those that a call
+        /// gives back, as in `if (wrap(buf)) |holder|`.
+        pub fn releaseParts(self: *_Engine, state: *ProgramState, value_node: u32, current_cfg: *const Cfg) EngineError!void {
+            if (_Engine.var_resolution.resolveResourceVar(self, value_node, current_cfg)) |var_id| {
+                return state.trackEscapeOwnedWithoutDefer(var_id);
+            }
+            const expr = (try _Engine.resource_calls.exprOf(self, value_node)) orelse return;
+            var carried: std.ArrayList(carried_values.Carried) = .empty;
+            defer carried.deinit(self.allocator);
+            try carried_values.collect(self.allocator, expr, &carried);
+            for (carried.items) |item| {
+                if (item.wrapped) try escapeValue(self, state, item, .unless_pending, current_cfg);
             }
         }
 
@@ -471,7 +531,7 @@ pub fn mixin(comptime _Engine: type) type {
             var current = target_node;
             while (var_resolution_mod.innerExpr(tree, current)) |inner| : (current = inner) {
                 const holder = _Engine.var_resolution.resolveResourceVar(self, inner, current_cfg) orelse continue;
-                try state.trackEscapeOwned(holder);
+                try state.trackEscapeOwnedWithoutDefer(holder);
             }
         }
 
@@ -514,7 +574,7 @@ pub fn mixin(comptime _Engine: type) type {
                     if (item.receiver_of_std and state.getRegionState(var_id) == .open) continue;
                     try state.trackOwnership(var_id, container_var);
                 } else if (item.conditional or item.computed) {
-                    try escapeValue(self, state, item, current_cfg);
+                    try escapeValue(self, state, item, .unless_pending, current_cfg);
                 }
             }
         }
@@ -553,8 +613,7 @@ pub fn mixin(comptime _Engine: type) type {
             }
 
             if (self.type_context) |type_ctx| {
-                const token = ids.varIndex(container_var);
-                if (token < token_tags.len and token_tags[token] == .identifier) {
+                if (ids.varToken(container_var)) |token| {
                     const var_name = tree.tokenSlice(token);
                     if (type_ctx.getDeclType(var_name)) |type_info| {
                         if (type_info.kind == .pointer) {

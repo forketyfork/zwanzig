@@ -187,7 +187,10 @@ fn fallbackOf(call: Expr) ?Ast.Node.Index {
 /// type does not say it.
 fn hasArenaName(expr: Expr) bool {
     const name = lastName(expr) orelse return false;
-    return std.ascii.indexOfIgnoreCase(name, "arena") != null;
+    for (0..name.len) |start| {
+        if (std.ascii.startsWithIgnoreCase(name[start..], "arena")) return true;
+    }
+    return false;
 }
 
 fn isBuild(expr: Expr) bool {
@@ -283,6 +286,8 @@ const Returns = struct {
     }
 };
 
+const Source = @import("../source.zig").Source;
+
 fn expectAcquired(comptime call_source: []const u8, expected: ?Acquired) !void {
     const code = "const std = @import(\"std\");\nconst posix = std.posix;\nconst Allocator = std.mem.Allocator;\n" ++
         "const Socket = struct { fd: posix.fd_t, fn handle(self: *const Socket) posix.fd_t { return self.fd; } " ++
@@ -290,7 +295,7 @@ fn expectAcquired(comptime call_source: []const u8, expected: ?Acquired) !void {
         "const Pool = struct { fn create(_: Pool, _: type) !*u8 { return error.X; } fn openFile(_: Pool) u8 { return 0; } };\n" ++
         "fn f(gpa: Allocator, arena: Allocator, b: *std.Build, s: *Socket, pool: Pool, dir: std.Io.Dir, io: std.Io, x: anytype, list: *std.ArrayList(u8)) !void {\n" ++
         "    var state = std.heap.ArenaAllocator.init(gpa);\n    const temp = state.allocator();\n    use(" ++ call_source ++ ");\n    _ = .{ temp, arena, b, s, pool, dir, io, x, list };\n}\n";
-    var source = @import("../source.zig").Source.init(std.testing.allocator, "test.zig", code);
+    var source = Source.init(std.testing.allocator, "test.zig", code);
     defer source.deinit();
     const file = try source.semantics();
     const tree = file.tree;
@@ -310,7 +315,7 @@ fn expectAcquired(comptime call_source: []const u8, expected: ?Acquired) !void {
 
 test "memory is acquired from an allocator of any name, but not from an arena" {
     try expectAcquired("gpa.alloc(u8, 4)", .memory);
-    try expectAcquired("gpa.dupeZ(u8, \"a\")", .memory);
+    try expectAcquired("gpa.alignedAlloc(u8, .of(u64), 8)", .memory);
     try expectAcquired("std.fmt.allocPrint(gpa, \"\", .{})", .memory);
     try expectAcquired("std.testing.allocator.create(u8)", .memory);
     try expectAcquired("x.allocator.alloc(u8, 4)", .memory);
@@ -354,7 +359,7 @@ test "a parameter that a caller in the file fills with an arena" {
         \\}
         \\
     ;
-    var source = @import("../source.zig").Source.init(std.testing.allocator, "test.zig", code);
+    var source = Source.init(std.testing.allocator, "test.zig", code);
     defer source.deinit();
     const file = try source.semantics();
     var answers: [3]?Acquired = undefined;

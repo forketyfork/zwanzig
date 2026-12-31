@@ -53,7 +53,7 @@ error: 1 file(s) do not parse; rules that need the syntax tree skipped them:
   src/broken.zig:1:11: expected expression, found ';'
 ```
 
-A file that does not parse fails the run (see "Exit status" below); the version warning does not. The `json` and `sarif` formats stay on stdout, and the parse failures are part of them: `json` has a `parse_failures` array (`file`, `line`, `column`, `message`), and `sarif` reports an unsuccessful invocation (`runs[].invocations[].executionSuccessful: false`) with one `toolExecutionNotifications` entry of level `error` per file. The stderr messages are printed in every format.
+A file that does not parse fails the run (see "Exit status" below); the version warning does not. The `json`, `sarif` and `github` formats stay on stdout, and the parse failures are part of them: `github` writes an `error` annotation for each file, `json` has a `parse_failures` array (`file`, `line`, `column`, `message`), and `sarif` reports an unsuccessful invocation (`runs[].invocations[].executionSuccessful: false`) with one `toolExecutionNotifications` entry of level `error` per file. The stderr messages are printed in every format.
 
 ### Files that cannot be read
 
@@ -65,14 +65,16 @@ error: 1 path(s) cannot be read and are not analyzed:
   src/closed.zig: access denied
 ```
 
-The `json` output has these paths in a `read_failures` array (`file`, `message`), and `sarif` has one `toolExecutionNotifications` entry with the id `read-error` for each. Zwanzig does not see what such a file uses, so `unused-decl` can report a public declaration that only this file uses.
+The `json` output has these paths in a `read_failures` array (`file`, `message`), `sarif` has one `toolExecutionNotifications` entry with the id `read-error` for each, and `github` writes an `error` annotation for each. Zwanzig does not see what such a file uses, so `unused-decl` can report a public declaration that only this file uses.
 
 ### Exit status
 
 | Status | Meaning |
 |---|---|
-| 0 | Every file can be read, every file parses, and no issue is found. |
-| 1 | The run did not end clean: an issue is found, a file cannot be read or does not parse, or the command line or the config is wrong. |
+| 0 | Every file can be read, every file parses, and no issue of the `--fail-on` severity or higher is found. |
+| 1 | The run did not end clean: such an issue is found, a file cannot be read or does not parse, or the command line or the config is wrong. |
+
+`--fail-on <severity>` takes `error`, `warning` or `hint`. The default is `hint`, so every issue fails the run. With `--fail-on error`, warnings and hints are reported and the run passes. A file that cannot be read or does not parse fails the run at every threshold. The severity of a rule can be set in the config file, see [CONFIG.md](CONFIG.md#settings-of-a-rule).
 
 Zwanzig has no separate code per cause: issues and usage errors already share 1, and a CI step fails on any non-zero status. A file that cannot be read or does not parse uses 1 for the same reason, because the run could not check it. To tell the causes apart, read the `json` output: `total` counts issues and `parse_failures` and `read_failures` list the files that the run could not check.
 
@@ -165,7 +167,7 @@ An excluded file is not analyzed. The project pass of [`unused-decl`](RULES.md#u
 Add zwanzig to your project:
 
 ```bash
-zig fetch --save https://github.com/forketyfork/zwanzig/archive/refs/tags/v0.21.0.tar.gz
+zig fetch --save https://github.com/forketyfork/zwanzig/archive/refs/tags/v0.22.0.tar.gz
 ```
 
 Then wire a lint step in your `build.zig`:

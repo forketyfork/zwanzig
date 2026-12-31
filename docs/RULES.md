@@ -91,9 +91,12 @@ Detects unused container-level `const`, `var`, and `fn` declarations that aren't
 - Underscore-prefixed names (e.g., `_unused`) are ignored (explicit opt-out)
 - Special names like `main` and `panic` are ignored (entry points)
 - A member access counts as a use when it may name the declaration: `self.helper()` with `const Foo = @This();`, `value.helper()` on a value whose type is not known in a file that is a struct, and a decl literal such as `.fast` for `const fast: Options = ...` in `Options`
+- An access through `anytype`, a `comptime T: type` parameter or any other value whose type is not known counts as a use of each declaration with that name in the containers of the file
 - A field of an enum or a union with the name of a declaration (`enum { red }` beside `const red = 1;`) is not a use
 
 When `unused-decl` is enabled and more than one file is analyzed, zwanzig also runs a project pass over all analyzed files. That pass reports public top-level declarations that are not referenced by any other analyzed file, while ignoring `build.zig`'s `build` entrypoint, package API roots discovered from `root_source_file` in analyzed or workspace `build.zig` files, and alias-style re-exports to avoid library facade noise. Declarations exposed through another used public declaration's type, signature, field, initializer surface, typed receiver method call, or result-location method call are treated as used.
+
+The project pass follows imports, aliases of files (`const windows = os.windows;`), re-exports of any length and conditional imports. An `@import` path is relative to the directory of the importing file. When the receiver of an access is not known, as for `anytype`, a type parameter or a field of a generic type, the access counts as a use of the declarations with that name in every file. The same is true for a literal such as `.init(1)` or `.empty` where the expected type is not known, when the declaration gives an instance of its file. Members of `std`, of a `@cImport` and of slices are known and do not count, but the result of a call of `std` is not known. So the pass does not report an unused declaration when an unknown value has a member with the same name, and it does not see a use through `@field`, nor a function that only `std` calls by its name, such as `format`, or `hash` and `eql` of the context of a hash map.
 
 The project pass reads only the analyzed files. A file that `--exclude` or the `exclude` config key keeps out of the scan does not count as a user, so a public declaration that only excluded files use is reported.
 
@@ -183,7 +186,7 @@ fn bar(x: i32) void {
 
 ### empty-defer
 
-Flags empty `defer {}` blocks.
+Flags empty `defer {}` blocks. A block with a comment is not empty: the comment says why there is nothing to do.
 
 **Bad:**
 ```zig
@@ -202,7 +205,7 @@ fn foo() !void {
 
 ### empty-errdefer
 
-Flags empty `errdefer {}` blocks.
+Flags empty `errdefer {}` blocks. A block with a comment is not empty: the comment says why there is nothing to do.
 
 **Bad:**
 ```zig
@@ -220,6 +223,36 @@ fn foo() !void {
     // ...
 }
 ```
+
+### errdefer-without-error
+
+Reports an `errdefer` in a function that cannot return an error. It never runs. The compiler accepts it, and the resource leaks when the function leaves early.
+
+**Bad:**
+```zig
+fn read(allocator: std.mem.Allocator) ?[]u8 {
+    const buf = allocator.alloc(u8, 4) catch return null;
+    errdefer allocator.free(buf); // never runs
+    if (buf[0] == 0) return null; // leaks `buf`
+    return buf;
+}
+```
+
+**Good:**
+```zig
+fn read(allocator: std.mem.Allocator) ?[]u8 {
+    const buf = allocator.alloc(u8, 4) catch return null;
+    if (buf[0] == 0) {
+        allocator.free(buf);
+        return null;
+    }
+    return buf;
+}
+```
+
+The rule reads the return type of the innermost function around the `errdefer`, also through aliases. It reports a scalar, a pointer, a slice, an array, `void`, `type`, a container, and an optional of one of these. It reports nothing for an error union, an error set or an optional of one, and nothing for a type that zwanzig cannot find, such as a generic `T` or a type of another package.
+
+`errdefer unreachable;`, `errdefer comptime unreachable;`, and an `errdefer` with only `@compileError` or `@panic` are not reported: they state that no error follows. An `errdefer` in a `test` is not reported either.
 
 ### shadowed-variable
 
@@ -385,6 +418,8 @@ What a name holds comes from the syntax and the declarations, also those of file
 The branches of an `if`, a `switch` or a labeled block and the elements of a tuple need not have one kind, so the kind is known only when each of them has it. A branch that is `void`, `{}`, `null`, `undefined` or never returns does not count. A SCREAMING_SNAKE_CASE constant also mirrors an external convention when one of the branches refers to such a name, or when an ALL-CAPS function computes it, as the port of a C macro does (`const TIOCEXCL = IOCTL.IO('t', 13);`).
 
 A capture can hold a type when it comes from `inline for`, `inline while`, `if`, `switch`, or a loop under `comptime`, outside functions or in a function that returns `type`. When its kind is unknown there, PascalCase is accepted too.
+
+A project that follows another convention chooses the accepted styles of a kind of name in the config file; see [CONFIG.md](CONFIG.md#identifier-style-naming-styles).
 
 **Bad:**
 ```zig
@@ -732,6 +767,8 @@ The checker is path-sensitive and tracks:
 - branch constraints such as `x == 0`, `x != 0`, `x > 0`, `x <= -1`
 - mixed-path outcomes (reports "possible" when some paths are safe and some are unsafe)
 
+A definite finding is an error and a possible one a warning. The config key [`possible`](CONFIG.md#settings-of-a-rule) sets the severity of the possible findings or turns them off.
+
 Supported operations:
 - binary operators: `/` and `%`
 - builtins: `@divTrunc`, `@divFloor`, `@divExact`, `@mod`, `@rem`
@@ -772,7 +809,7 @@ Limitations:
 
 ### empty-catch-engine
 
-Detects empty `catch {}` blocks.
+Detects empty `catch {}` blocks. A comment between `catch` and the end of the block says why the error is ignored, and such a block is not reported. A comment above or behind the statement does not count.
 
 **Bad:**
 ```zig
@@ -787,6 +824,12 @@ const file = std.fs.cwd().openFile("test.txt", .{}) catch |err| {
 };
 ```
 
+```zig
+wakeup.notify() catch {
+    // The reader polls again after a second, so a lost wakeup is harmless.
+};
+```
+
 ### swallowed-error
 
 Detects catch blocks that ignore errors without rethrowing or logging. An error is "swallowed" when the handler:
@@ -794,7 +837,21 @@ Detects catch blocks that ignore errors without rethrowing or logging. An error 
 - Has a non-empty body (not just `catch {}`)
 - Doesn't rethrow the error
 - Doesn't call any functions (potential logging)
-- Simply continues execution
+- Simply continues execution, also with a `break` or a `continue`
+
+A handler that was written on purpose is not reported:
+
+- It has a comment, between `catch` and the end of the handler, that says why. A comment above or behind the statement does not count.
+- It reads the captured error as a value: stores it (`out.* = err;`), puts it in a struct (`.{ .failed = err }`), yields it, or passes it on, also through the capture of a `switch` prong (`else => |e| e`). A `switch (err)` or a comparison only chooses what to do, and `_ = err;` drops the error.
+- On every path it returns, yields another error (`catch error.InvalidAddress`) or asserts that it is not reached (`catch |err| switch (err) { error.WriteFailed => unreachable }`). A handler with a `break` or a `continue` that leaves it goes on in the function and does not count.
+
+So `catch |err| switch (err) { error.NotFound => {} }` is reported, until the prong or the handler has a comment.
+
+A handler that is one value or one jump states the outcome where the call is, and is not reported either: `catch null`, `catch 0`, `catch ""`, `catch .empty`, `catch continue`, `catch break`. The same holds for a `switch` or an `if` whose every branch is one of these or a failure (`error.Overflow => 255`). A block, an assignment (`error.Bad => failed = true`) and an empty prong are not. To have each default carry a comment, set the option `report_defaults`:
+
+```json
+{ "rules": { "swallowed-error": { "report_defaults": true } } }
+```
 
 **Bad:**
 ```zig
@@ -830,7 +887,7 @@ fn baz() i32 {
 
 Detects allocator/resource misuse: double-free, free-without-alloc, close-without-open, use-after-free/close, leaks, and **defer-frees-escapee** (a resource freed by `defer` that has already escaped into an outer container).
 
-**Error-path leak policy:** Leak checks run only on normal return paths. When a function returns an error (a literal error value, a caught error, a member of a named error set, or a value whose type is an error union), leak reports are suppressed. This avoids false positives in code that cleans up via `errdefer`.
+**Error-path leak policy:** Leak checks run only on normal return paths. When a function returns an error (a literal error value, a caught error, a member of a named error set, or a value whose type is an error union), leak reports are suppressed. When the returned value can be an error and its type is not known, as in `return parser.fail();` with a function that is not analyzed, a resource with an `errdefer` is not reported. This avoids false positives in code that cleans up via `errdefer`.
 
 **What is tracked:** The declared types decide, not the names.
 
@@ -854,7 +911,9 @@ Closing a handle that is built from literals only (for example, `std.fs.File{ .h
 - Reading from a resource does not give it away: `return buf.len;` and `return node.count;` leak it.
 - A local struct that holds a resource owns it. The resource is no longer tracked after a call that gets the struct, such as `node.deinit(gpa)`, unless the function only reads it.
 
-**Free of other memory:** "free without tracked allocation" is reported for memory of the stack frame. The free of an empty slice (`&.{}`) does nothing and is not reported, and neither is the free of memory of unknown origin, such as `(self.data - 8)[0..n]`.
+- The free of one field of such a struct ends the check for all resources that it owns, because the engine does not know which field holds which resource.
+
+**Free of other memory:** "free without tracked allocation" is reported for an array that is written out, such as `[_]u8{ 1, 2 }`. A buffer declared as `var buf: [16]u8 = undefined;` is not reported, because code often takes heap memory instead of it when more is needed. The free of an empty slice (`&.{}`) does nothing and is not reported, and neither is the free of memory of unknown origin, such as `(self.data - 8)[0..n]`.
 
 **Resource modeling:** Configurable `resource_models` can add project-specific APIs. Model matching uses shared call resolution for identifier calls, receiver methods, receiver types, and FQNs. `kind: "free_owned"` models APIs like `deinit` that free resources owned by a value without freeing the value itself.
 
@@ -970,6 +1029,8 @@ A value whose declared type holds no pointer points nowhere, whatever it was rea
 
 The result of an allocating method of an allocator is new memory, so `return allocator.dupe(u8, &buf);` is not reported. `dupe` copies the elements only: `gpa.dupe([]u8, &.{&buf})` still holds a pointer to `buf` and is reported.
 
+The address of a local always points into the frame. The address of a field or an element of it (`&x.field`, `&x[0]`) does only when `x` holds the value itself. When nothing tells the type of `x`, as for the result of a function of another package, `x` may be a pointer and nothing is reported.
+
 Memory of an allocator lies where the allocator gets it from. The checker follows this for the allocators and lists of the standard library:
 - memory of a `FixedBufferAllocator` lies in its buffer, also when an `ArenaAllocator` or a struct field is in between: `return arena.allocator().create(Node);` with an arena over `fba.allocator()` is reported when `fba` has a local buffer;
 - memory of `stackFallback` may lie in the frame, because small allocations come from its own buffer;
@@ -1038,6 +1099,8 @@ The checker tracks index values and array/slice lengths through the dataflow eng
 
 - **Definite OOB**: index is provably outside the valid range on all reaching paths
 - **Possible OOB**: index may be outside the valid range on some paths
+
+Both are errors. The config key [`possible`](CONFIG.md#settings-of-a-rule) sets the severity of the possible findings or turns them off.
 
 Supported sources of length information:
 - Array literals (e.g., `[_]u8{ 1, 2, 3 }` — length 3)

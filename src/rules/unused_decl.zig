@@ -5,7 +5,7 @@ const Diagnostic = @import("../rule.zig").Diagnostic;
 const Source = @import("../source.zig").Source;
 const bindings_mod = @import("../bindings.zig");
 const types = @import("../semantic/types.zig");
-const call_utils = @import("../analysis/call_utils.zig");
+const members = @import("../semantic/members.zig");
 
 const Ast = std.zig.Ast;
 
@@ -169,10 +169,12 @@ pub const UnusedDeclRule = struct {
         /// The field accesses by the name of the member.
         accesses: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
         literals: std.StringHashMapUnmanaged(void) = .empty,
+        /// The file has fields, or names its own struct with `@This()`.
+        file_is_value: bool = false,
 
         fn init(allocator: std.mem.Allocator, file: *const types.File) std.mem.Allocator.Error!MemberUses {
             const tree = file.tree;
-            var self: MemberUses = .{};
+            var self: MemberUses = .{ .file_is_value = fileHasFields(file) };
             errdefer self.deinit(allocator);
             for (tree.nodes.items(.tag), 0..) |tag, node| {
                 switch (tag) {
@@ -183,6 +185,9 @@ pub const UnusedDeclRule = struct {
                         try entry.value_ptr.append(allocator, @intCast(node));
                     },
                     .enum_literal => try self.literals.put(allocator, memberName(tree, tree.nodeMainToken(@enumFromInt(node))), {}),
+                    .builtin_call_two, .builtin_call_two_comma => if (file.expr(@intCast(node)).thisContainer()) |container| {
+                        if (container.node == 0) self.file_is_value = true;
+                    },
                     else => {},
                 }
             }
@@ -200,10 +205,10 @@ pub const UnusedDeclRule = struct {
             const name = bindings_mod.normalizeName(decl.name);
             if (self.accesses.get(name)) |accesses| {
                 for (accesses.items) |access| {
-                    if (mayAccess(file, access, decl)) return true;
+                    if (mayAccess(file, self.file_is_value, access, decl)) return true;
                 }
             }
-            return self.literals.contains(name) and mayBeDeclLiteral(file, decl);
+            return self.literals.contains(name) and members.mayBeDeclLiteral(decl.owner, file.bindings.decl(decl.id).node);
         }
     };
 
@@ -212,7 +217,7 @@ pub const UnusedDeclRule = struct {
     }
 
     /// True when the field access `node`, which has the name of `decl`, may name `decl`.
-    fn mayAccess(file: *const types.File, node: u32, decl: DeclInfo) bool {
+    fn mayAccess(file: *const types.File, file_is_value: bool, node: u32, decl: DeclInfo) bool {
         const base = file.expr(node).at(file.expr(node).data().node_and_token[0]);
         const accessed = if (base.declaredType()) |base_type|
             base_type.pointeeOrSelf().container()
@@ -223,8 +228,9 @@ pub const UnusedDeclRule = struct {
         }
 
         if (decl.owner.node == 0) {
-            // A value of a type that does not resolve may be an instance of the file's struct.
-            return accessed == null and fileHasFields(file) and !isInImport(base);
+            // A value of a type that does not resolve may be an instance of the file's struct, or
+            // the struct itself.
+            return accessed == null and file_is_value and !base.isFromOutside() and !isInImport(base);
         }
 
         const tree = file.tree;
@@ -232,28 +238,10 @@ pub const UnusedDeclRule = struct {
         const token = tree.nodeMainToken(@enumFromInt(node));
         if (token >= tree.firstToken(owner) and token <= tree.lastToken(owner)) return true;
         if (decl.is_function) return true;
+        // A type parameter or a value of an unknown type may stand for any container of the file.
+        if (accessed == null and !base.isFromOutside() and !isInImport(base)) return true;
         const owner_name = containerName(file, decl.owner.node) orelse return true;
         return mentionsName(base, owner_name);
-    }
-
-    /// `.name` yields a member of the type that the context expects, so it can only name a
-    /// declaration whose value, or whose result, is an instance of the container that holds it.
-    fn mayBeDeclLiteral(file: *const types.File, decl: DeclInfo) bool {
-        const node = file.bindings.decl(decl.id).node;
-        const type_expr = if (decl.is_function) blk: {
-            var buffer: [1]Ast.Node.Index = undefined;
-            const proto = file.tree.fullFnProto(&buffer, @enumFromInt(node)) orelse return false;
-            break :blk file.expr(@intFromEnum(proto.ast.return_type.unwrap() orelse return false));
-        } else blk: {
-            const full = file.tree.fullVarDecl(@enumFromInt(node)) orelse return false;
-            if (full.ast.type_node.unwrap()) |type_node| break :blk file.expr(@intFromEnum(type_node));
-            const value = file.expr(@intFromEnum(full.ast.init_node.unwrap() orelse return false));
-            break :blk value.valueType() orelse return call_utils.isCallNode(value.tag());
-        };
-        const instance = type_expr.payloadType();
-        if (instance.container()) |container| return container.eql(decl.owner);
-        // An instance of a generic type may be the container that the generic function returns.
-        return call_utils.isCallNode(instance.tag());
     }
 
     fn fileHasFields(file: *const types.File) bool {

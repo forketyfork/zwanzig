@@ -30,5 +30,25 @@ fn emptySlices(allocator: Allocator) void {
     defer allocator.free(none);
 }
 
+fn heapFallback(allocator: Allocator, big: bool) !void {
+    var stack: [16]u8 = undefined;
+    var buf: []u8 = &stack;
+    if (big) buf = try allocator.alloc(u8, 100);
+    defer if (big) allocator.free(buf);
+    buf[0] = 1;
+}
+
+fn heapFallbackBySize(allocator: Allocator, n: usize) !void {
+    var stack: [16]u8 = undefined;
+    const buf = if (n > stack.len) try allocator.alloc(u8, n) else stack[0..n];
+    buf[0] = 1;
+    if (n > stack.len) allocator.free(buf);
+}
+
+fn arrayWithoutElements(allocator: Allocator) void {
+    const none: [0]u8 = undefined;
+    allocator.free(&none);
+}
+
 // CONFIG: {"use_widening": false}
 // EXPECT: none
