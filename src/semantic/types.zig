@@ -8,6 +8,7 @@
 const std = @import("std");
 const ast_walk = @import("../ast_walk.zig");
 const bindings_mod = @import("../bindings.zig");
+const call_utils = @import("../analysis/call_utils.zig");
 const control_flow = @import("../analysis/control_flow.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
 const views = @import("views.zig");
@@ -946,6 +947,11 @@ pub const Expr = struct {
         return std.mem.eql(u8, name, "@This");
     }
 
+    /// The container that `@This()` denotes.
+    pub fn thisContainer(self: Expr) ?Container {
+        return if (self.isThis()) self.file.enclosingContainer(self.node) else null;
+    }
+
     fn isThisOrAlias(self: Expr) bool {
         var current = self;
         for (0..max_depth) |_| {
@@ -1038,13 +1044,6 @@ pub const Expr = struct {
     fn errorUnionPayload(self: Expr) Expr {
         if (self.tag() != .error_union) return self;
         return self.at(self.data().node_and_node[1]);
-    }
-
-    /// True for a `comptime T: type` parameter, which can be any container.
-    pub fn isTypeParameter(self: Expr) bool {
-        if (self.tag() != .identifier) return false;
-        const param = self.file.paramOf(self.node) orelse return false;
-        return self.at(param.type_expr orelse return false).isTypeKeyword();
     }
 
     /// True for the expression `type`.
@@ -1260,14 +1259,18 @@ pub const Expr = struct {
         const tree = self.file.tree;
         switch (self.tag()) {
             .identifier => return (self.aliasInit() orelse return false).isOutsideName(depth - 1),
-            .field_access => return self.at(self.data().node_and_token[0]).isOutsideName(depth - 1),
+            .field_access => {
+                const base = self.at(self.data().node_and_token[0]);
+                // `std.EnumArray(E, V).Value` is a type of the caller.
+                return base.isOutsideName(depth - 1) and !base.isCallOrAliasOfCall();
+            },
             .call, .call_comma, .call_one, .call_one_comma => {
                 // Only a function that returns a type has a TitleCase name.
                 var buffer: [1]Ast.Node.Index = undefined;
                 const call = tree.fullCall(&buffer, @enumFromInt(self.node)) orelse return false;
                 const name_token = tree.lastToken(call.ast.fn_expr);
                 // `std.meta.Child(P)` gives a type of the caller back.
-                if (self.at(call.ast.fn_expr).isStdPath(&.{ "meta", tree.tokenSlice(name_token) })) return false;
+                if (self.at(call.ast.fn_expr).isInStdMeta()) return false;
                 return std.ascii.isUpper(tree.tokenSlice(name_token)[0]) and self.at(call.ast.fn_expr).isOutsideName(depth - 1);
             },
             else => {
@@ -1276,6 +1279,25 @@ pub const Expr = struct {
                 return std.mem.eql(u8, import_path, "std") or std.mem.eql(u8, import_path, "builtin");
             },
         }
+    }
+
+    fn isCallOrAliasOfCall(self: Expr) bool {
+        var current = self;
+        for (0..max_depth) |_| {
+            if (call_utils.isCallNode(current.tag())) return true;
+            current = current.aliasInit() orelse return false;
+        }
+        return true;
+    }
+
+    /// True for a function of `std.meta`, also through an alias of the function.
+    fn isInStdMeta(self: Expr) bool {
+        var current = self;
+        for (0..max_depth) |_| {
+            if (current.tag() == .field_access) return current.at(current.data().node_and_token[0]).isStdPath(&.{"meta"});
+            current = current.aliasInit() orelse return false;
+        }
+        return true;
     }
 
     /// The string of `@import("...")`.

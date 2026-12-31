@@ -108,33 +108,66 @@ fn collectApiFiles(
     while (root_indexes.next()) |root_index| {
         switch (files[root_index]) {
             .left_out => {},
-            .parsed => |file| try addReexportedFiles(allocator, file, &api_files),
-            .unparsed => |*unparsed| addImportedFiles(&project.lookup, project.paths[root_index], &unparsed.tree, &api_files),
+            .parsed => |file| try addReexportedFiles(allocator, &project.lookup, project.paths[root_index], file, file.tree.rootDecls(), &api_files),
+            // The tree lacks declarations, so every import may be public.
+            .unparsed => |*unparsed| addImportedFiles(
+                &project.lookup,
+                project.paths[root_index],
+                &unparsed.tree,
+                0,
+                @intCast(unparsed.tree.tokens.len - 1),
+                &api_files,
+            ),
         }
     }
     return api_files;
 }
 
-/// Adds the files that the `pub` variables of the file name.
-fn addReexportedFiles(allocator: std.mem.Allocator, file: *const types.File, reached: *FileSet) !void {
-    for (file.tree.rootDecls()) |decl| {
-        const full = file.tree.fullVarDecl(decl) orelse continue;
-        if (!isPubToken(file.tree, full.visib_token)) continue;
+/// Adds the files that the `pub` variables among `decls`, of a container of the file, name.
+fn addReexportedFiles(
+    allocator: std.mem.Allocator,
+    lookup: *const import_resolver.FileLookup,
+    path: []const u8,
+    file: *const types.File,
+    decls: []const std.zig.Ast.Node.Index,
+    reached: *FileSet,
+) std.mem.Allocator.Error!void {
+    const tree = file.tree;
+    for (decls) |decl| {
+        const full = tree.fullVarDecl(decl) orelse continue;
+        if (!isPubToken(tree, full.visib_token)) continue;
         const init_node = full.ast.init_node.unwrap() orelse continue;
+
+        var buffer: [2]std.zig.Ast.Node.Index = undefined;
+        if (tree.fullContainerDecl(&buffer, init_node)) |container| {
+            try addReexportedFiles(allocator, lookup, path, file, container.ast.members, reached);
+            continue;
+        }
+
+        // Every file that the variable can name is public, also when others are not known.
         var receivers: members.Receivers = .{ .allocator = allocator };
         defer receivers.deinit();
-        // Every file that the variable can name is public, also when others are not known.
         _ = try receivers.addType(file.expr(@intFromEnum(init_node)));
         for (receivers.containers.items) |container| {
             if (container.node == 0) reached.set(fileIndex(container.file));
         }
+        // So is one that is an element, an argument or the value of a block.
+        addImportedFiles(lookup, path, tree, tree.firstToken(init_node), tree.lastToken(init_node), reached);
     }
 }
 
-/// Adds every file that the file imports. Its tree lacks declarations, so each may be public.
-fn addImportedFiles(lookup: *const import_resolver.FileLookup, path: []const u8, tree: *const std.zig.Ast, reached: *FileSet) void {
-    for (tree.tokens.items(.tag), 0..) |tag, token| {
-        if (tag != .builtin or !std.mem.eql(u8, tree.tokenSlice(@intCast(token)), "@import")) continue;
+/// Adds every file that the tokens from `first` to `last` import.
+fn addImportedFiles(
+    lookup: *const import_resolver.FileLookup,
+    path: []const u8,
+    tree: *const std.zig.Ast,
+    first: std.zig.Ast.TokenIndex,
+    last: std.zig.Ast.TokenIndex,
+    reached: *FileSet,
+) void {
+    for (first..last + 1) |i| {
+        const token: std.zig.Ast.TokenIndex = @intCast(i);
+        if (tree.tokenTag(token) != .builtin or !std.mem.eql(u8, tree.tokenSlice(token), "@import")) continue;
         const import_path = import_resolver.importPathFromBuiltinToken(tree, token) orelse continue;
         for (lookup.importTargets(path, import_path)) |targets| {
             for (targets) |target| reached.set(target);
@@ -633,7 +666,7 @@ fn collectProjectUsedDecls(
     for (files) |*file| switch (file.*) {
         .left_out => {},
         .parsed => |parsed| try references.scanFile(parsed),
-        .unparsed => |unparsed| try references.scanWords(unparsed.content),
+        .unparsed => |unparsed| try references.scanWords(&unparsed.tree),
     };
     try references.markNamesOfUnknownReferences(files);
 
@@ -757,8 +790,14 @@ const ReferenceScanner = struct {
     /// The syntax tree of a file that does not parse lacks parts of the file, so its
     /// references are not known. Every word in it may be a use. The tokens do not have every
     /// word: an invalid token, such as a string without its end, takes the rest of the line.
-    fn scanWords(self: *ReferenceScanner, source: []const u8) Error!void {
-        var words = std.mem.tokenizeAny(u8, source, not_in_words);
+    fn scanWords(self: *ReferenceScanner, tree: *const std.zig.Ast) Error!void {
+        for (tree.tokens.items(.tag), 0..) |tag, token| {
+            // Only a token shows where a quoted name ends.
+            if (tag != .identifier) continue;
+            const name_id = self.table.nameId(normalizeIdentifier(tree.tokenSlice(@intCast(token)))) orelse continue;
+            try self.names_of_unknown_references.put(self.allocator, name_id, {});
+        }
+        var words = std.mem.tokenizeAny(u8, tree.source, not_in_words);
         while (words.next()) |word| {
             const name_id = self.table.nameId(word) orelse continue;
             try self.names_of_unknown_references.put(self.allocator, name_id, {});
@@ -1632,4 +1671,33 @@ test "project unused declarations: the imports of a package root that does not p
     try std.testing.expect(!project.reports("api"));
     try std.testing.expect(project.reports("unused"));
     try std.testing.expectEqual(@as(usize, 1), project.diagnostics.items.len);
+}
+
+test "project unused declarations: every form of a re-export makes a file of a package public" {
+    try expectReportsOf(&.{
+        .{ "build.zig", "pub fn build(b: *B) void {\n    _ = b.addModule(\"m\", .{ .root_source_file = b.path(\"root.zig\") });\n}\n" },
+        .{
+            "root.zig",
+            \\pub const tuple = .{ @import("a.zig") };
+            \\pub const field = .{ .x = @import("b.zig") };
+            \\pub const wrapped = wrap(@import("c.zig"));
+            \\pub const block = blk: { break :blk @import("d.zig"); };
+            \\pub const space = struct { pub const deep = @import("e.zig"); const hidden = @import("f.zig"); };
+            \\
+        },
+        .{ "a.zig", "pub fn inTuple() void {}\n" },
+        .{ "b.zig", "pub fn inField() void {}\n" },
+        .{ "c.zig", "pub fn inCall() void {}\n" },
+        .{ "d.zig", "pub fn inBlock() void {}\n" },
+        .{ "e.zig", "pub fn inContainer() void {}\n" },
+        .{ "f.zig", "pub fn private() void {}\n" },
+    }, &.{"private"}, &.{ "inTuple", "inField", "inCall", "inBlock", "inContainer" });
+}
+
+test "project unused declarations: a package can have another root than the file with its name" {
+    try expectReportsOf(&.{
+        .{ "main.zig", "const util = @import(\"util\");\npub fn main() void {\n    util.run();\n}\n" },
+        .{ "util.zig", "pub fn run() void {}\n" },
+        .{ "root.zig", "pub fn run() void {}\npub fn notUsed() void {}\n" },
+    }, &.{"notUsed"}, &.{"run"});
 }

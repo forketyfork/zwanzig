@@ -8,7 +8,6 @@
 const std = @import("std");
 const control_flow = @import("../analysis/control_flow.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
-const call_utils = @import("../analysis/call_utils.zig");
 const types = @import("types.zig");
 
 const Ast = std.zig.Ast;
@@ -55,7 +54,8 @@ pub const Receivers = struct {
             .identifier => {
                 // The type of an initializer that needs the name of a package to find it.
                 const decl = value.file.varDeclOf(value.node) orelse return false;
-                if (decl.ast.type_node != .none) return false;
+                // A `comptime var` can hold another type by now. The type of a value stays.
+                if (decl.ast.type_node != .none or decl.comptime_token != null) return false;
                 const init = value.at(decl.ast.init_node.unwrap() orelse return false);
                 return self.addValue(init, depth - 1);
             },
@@ -163,7 +163,9 @@ pub const Receivers = struct {
                     const file = location.project.fileAt(file_index) orelse return false;
                     try self.containers.append(self.allocator, .{ .file = file, .node = 0 });
                 }
-                return file_indexes.len > 0;
+                // The build script gives a package its root, and `root` is the root of the program,
+                // so a file with the name can be another one. Only `std` always has its name.
+                return file_indexes.len > 0 and std.mem.eql(u8, package, "std");
             },
             else => return false,
         }
@@ -172,10 +174,7 @@ pub const Receivers = struct {
     fn addArm(self: *Receivers, arm: Expr, depth: u32) Error!bool {
         const tree = arm.file.tree;
         if (control_flow.neverYieldsValue(tree, arm.node) or type_exprs.isCompileErrorExpr(tree, arm.node)) return true;
-        if (arm.tag() == .identifier and arm.file.declOf(arm.node) == null) {
-            // `void`, `u8` and the other primitive types and values.
-            if (std.zig.primitives.isPrimitive(tree.tokenSlice(tree.nodeMainToken(@enumFromInt(arm.node))))) return true;
-        }
+        if (isPrimitiveName(arm)) return true;
         return self.addValue(arm, depth - 1);
     }
 
@@ -202,7 +201,8 @@ fn isOutside(expr: Expr) bool {
 }
 
 /// `.name` yields a member of the type that the context expects, so it can only name a
-/// declaration whose value, or whose result, is an instance of the container that holds it.
+/// declaration whose value, or whose result, is an instance of the container that holds it, or a
+/// pointer to one. Returns true when the type of the declaration is not known.
 /// `decl_node` is the variable or the function that `owner` declares.
 pub fn mayBeDeclLiteral(owner: Container, decl_node: u32) bool {
     const file = owner.file;
@@ -215,22 +215,37 @@ pub fn mayBeDeclLiteral(owner: Container, decl_node: u32) bool {
         const full = tree.fullVarDecl(node) orelse return false;
         if (full.ast.type_node.unwrap()) |type_node| break :blk file.expr(@intFromEnum(type_node));
         const value = file.expr(@intFromEnum(full.ast.init_node.unwrap() orelse return false));
-        break :blk value.valueType() orelse return call_utils.isCallNode(value.tag());
+        break :blk value.valueType() orelse return !isPlainValueOrType(value);
     };
-    const instance = type_expr.payloadType();
+    const instance = type_expr.payloadType().pointeeOrSelf();
     if (instance.container()) |container| return container.eql(owner);
-    // An instance of a generic type may be the container that the generic function returns.
-    return call_utils.isCallNode(instance.tag());
+    return !(instance.isWithoutDeclarations() or isPrimitiveName(instance) or instance.isFromOutside());
 }
 
-const TestReceiver = struct {
-    source: @import("../source.zig").Source,
+/// True for a literal of a number or a string, for a primitive value, and for a type: none of
+/// them is an instance of a container.
+fn isPlainValueOrType(value: Expr) bool {
+    return switch (value.tag()) {
+        .number_literal, .char_literal, .string_literal, .multiline_string_literal, .error_value => true,
+        .negation, .negation_wrap, .bool_not, .bool_and, .bool_or, .equal_equal, .bang_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal => true,
+        else => isPrimitiveName(value) or value.isTypeValued() or value.container() != null or value.isFromOutside() or value.importPath() != null,
+    };
+}
 
+/// `void`, `u8`, `true` and the other names that the language defines.
+fn isPrimitiveName(expr: Expr) bool {
+    if (expr.tag() != .identifier or expr.file.declOf(expr.node) != null) return false;
+    return std.zig.primitives.isPrimitive(expr.file.tree.tokenSlice(expr.file.tree.nodeMainToken(@enumFromInt(expr.node))));
+}
+
+const Source = @import("../source.zig").Source;
+
+const TestReceiver = struct {
     /// The names of the first member of each container that the receiver of `.probe` can be,
     /// with `...` at the end when these are not all.
     fn expect(code: [:0]const u8, expected: []const u8) !void {
         const allocator = std.testing.allocator;
-        var source = @import("../source.zig").Source.init(allocator, "test.zig", code);
+        var source = Source.init(allocator, "test.zig", code);
         defer source.deinit();
         const file = try source.semantics();
         const receiver = for (file.tree.nodes.items(.tag), 0..) |tag, node| {
@@ -281,7 +296,42 @@ test "a receiver of an unknown type is not complete" {
     try expect(declarations ++ "fn f(comptime T: type, x: T) void { _ = x.probe; }", "...");
     try expect(declarations ++ "fn f(x: std.ArrayList(A)) void { _ = x.items.probe; }", "...");
     try expect(declarations ++ "fn f(x: std.meta.Child(*A)) void { _ = x.probe; }", "...");
+    try expect(declarations ++ "const Child = std.meta.Child; fn f(x: Child(*A)) void { _ = x.probe; }", "...");
+    try expect(declarations ++ "const Map = std.EnumArray(E, A); fn f(x: Map.Value) void { _ = x.probe; }", "...");
+    try expect(declarations ++ "fn f() void { comptime var T = A; T = u8; _ = T.probe; }", "...");
+    try expect(declarations ++ "const root = @import(\"root\"); fn f() void { _ = root.probe; }", "...");
     try expect(declarations ++ "fn f(x: ?A) void { switch (x) { .a => |y| _ = y.probe } }", "...");
+}
+
+test "a decl literal can name a declaration unless its type is known to be another one" {
+    const code: [:0]const u8 =
+        \\const S = @This();
+        \\x: u32,
+        \\const Result = error{Bad}!S;
+        \\fn yes1() *S {}
+        \\fn yes2() Result {}
+        \\const yes3 = yes1;
+        \\const yes4 = if (a) S{ .x = 1 } else S{ .x = 2 };
+        \\const yes5: S = undefined;
+        \\fn no1() void {}
+        \\fn no2() []const S {}
+        \\const no3 = 1;
+        \\const no4 = struct {};
+        \\const no5 = true;
+        \\const no6 = @import("other.zig");
+        \\const no7: enum { a } = .a;
+    ;
+    var source = Source.init(std.testing.allocator, "test.zig", code);
+    defer source.deinit();
+    const file = try source.semantics();
+    const owner: Container = .{ .file = file, .node = 0 };
+    for (file.tree.rootDecls()) |decl| {
+        const name = file.tree.tokenSlice(file.tree.firstToken(decl) + 1);
+        const is_yes = std.mem.startsWith(u8, name, "yes");
+        if (!is_yes and !std.mem.startsWith(u8, name, "no")) continue;
+        errdefer std.debug.print("{s}\n", .{name});
+        try std.testing.expectEqual(is_yes, mayBeDeclLiteral(owner, @intFromEnum(decl)));
+    }
 }
 
 test "a receiver from outside of the project has no container" {
