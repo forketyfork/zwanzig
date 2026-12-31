@@ -90,6 +90,16 @@ fn helperWithArena(gpa: Allocator) ![]u8 {
     return makeText(arena.allocator());
 }
 
+fn freedAtEndOfBlock(gpa: Allocator) ![]const u8 {
+    var text: []const u8 = "";
+    {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        text = try arena.allocator().dupe(u8, "abc");
+    }
+    return text;
+}
+
 // EXPECT: line=9 rule=stack-escape-engine severity=error
 // EXPECT: line=17 rule=stack-escape-engine severity=error
 // EXPECT: line=24 rule=stack-escape-engine severity=error
@@ -102,3 +112,4 @@ fn helperWithArena(gpa: Allocator) ![]u8 {
 // EXPECT: line=79 rule=stack-escape-engine severity=error
 // EXPECT: line=80 rule=stack-escape-engine severity=error
 // EXPECT: line=90 rule=stack-escape-engine severity=error
+// EXPECT: line=100 rule=stack-escape-engine severity=error

@@ -8,7 +8,7 @@ const ast_walk = @import("../ast_walk.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
 const types = @import("types.zig");
 const Decl = @import("../bindings.zig").Decl;
-const DeclId = @import("../bindings.zig").DeclId;
+const ComptimeFunctions = @import("comptime_functions.zig").ComptimeFunctions;
 const ResolutionStack = @import("../resolution_stack.zig").ResolutionStack;
 
 const Ast = std.zig.Ast;
@@ -22,6 +22,8 @@ pub const LocalAnswers = struct {
     /// By the index of the declaration in `Bindings`.
     answers: []Answer,
     open: ResolutionStack(u32, max_nested_locals) = .{},
+    /// The functions of the file that only the compiler runs.
+    functions: ComptimeFunctions,
 
     /// Bounds the native stack that a chain of constants takes. A longer one counts as run-time.
     const max_nested_locals = 256;
@@ -30,12 +32,14 @@ pub const LocalAnswers = struct {
 
     pub fn init(allocator: std.mem.Allocator, file: *const File) std.mem.Allocator.Error!LocalAnswers {
         const answers = try allocator.alloc(Answer, file.bindings.declCount());
+        errdefer allocator.free(answers);
         @memset(answers, .not_asked);
-        return .{ .answers = answers };
+        return .{ .answers = answers, .functions = try ComptimeFunctions.init(allocator, file) };
     }
 
     pub fn deinit(self: *LocalAnswers, allocator: std.mem.Allocator) void {
         allocator.free(self.answers);
+        self.functions.deinit(allocator);
     }
 };
 
@@ -100,136 +104,7 @@ pub const ComptimeKnown = struct {
         const decl = self.file.varDeclOf(node) orelse return false;
         if (!self.file.isConst(decl)) return false;
         const init_node = decl.ast.init_node.unwrap() orelse return false;
-        return !self.isRuntimeOf(node, @intFromEnum(init_node)) or self.runsAtComptimeOnly(self.fn_node);
-    }
-
-    /// True when every use of the function in the file is a call that the compiler evaluates, and
-    /// no other file can use it. A `const` of such a function is static memory, as any value
-    /// that is known at compile time.
-    fn runsAtComptimeOnly(self: ComptimeKnown, fn_node: u32) bool {
-        const tree = self.file.tree;
-        var buffer: [1]Ast.Node.Index = undefined;
-        const proto = tree.fullFnProto(&buffer, @enumFromInt(fn_node)) orelse return false;
-        const name_token = proto.name_token orelse return false;
-        const id = for (0..self.file.bindings.declCount()) |index| {
-            const decl = self.file.bindings.decl(@enumFromInt(index));
-            if (decl.kind == .container_fn and decl.name_token == name_token) break index;
-        } else return false;
-        switch (self.locals.answers[id]) {
-            .not_asked => {},
-            .comptime_known => return true,
-            .runtime => return false,
-        }
-        var frame: @FieldType(LocalAnswers, "open").Frame = undefined;
-        // A function that calls itself runs when the call from outside does.
-        if (!self.locals.open.enter(&frame, @intCast(id))) return true;
-        defer self.locals.open.leave(&frame);
-
-        const is_private = proto.visib_token == null and proto.extern_export_inline_token == null;
-        const is_comptime = is_private and self.hasOnlyComptimeCalls(fn_node, @enumFromInt(id), types.identifierName(tree, name_token) orelse "");
-        self.locals.answers[id] = if (is_comptime) .comptime_known else .runtime;
-        return is_comptime;
-    }
-
-    fn hasOnlyComptimeCalls(self: ComptimeKnown, fn_node: u32, id: DeclId, name: []const u8) bool {
-        const file = self.file;
-        const tree = file.tree;
-        var uses: usize = 0;
-        var calls: usize = 0;
-        var has_outer_call = false;
-        for (tree.nodes.items(.tag), 0..) |tag, i| {
-            const node: Ast.Node.Index = @enumFromInt(i);
-            if (isUseOf(file, node, id, name)) uses += 1;
-            switch (tag) {
-                .call, .call_comma, .call_one, .call_one_comma => {},
-                else => continue,
-            }
-            var buffer: [1]Ast.Node.Index = undefined;
-            const call = tree.fullCall(&buffer, node) orelse continue;
-            if (!isUseOf(file, call.ast.fn_expr, id, name)) continue;
-            calls += 1;
-            const token = tree.firstToken(node);
-            const caller = enclosingFunctionBody(tree, token);
-            if (caller == fn_node) continue;
-            has_outer_call = true;
-            if (!self.isEvaluatedAtComptime(token, caller)) return false;
-        }
-        return has_outer_call and uses == calls;
-    }
-
-    /// True for an expression that names the function, also as a member (`Table.make`) or a decl
-    /// literal (`.make`). The container of these is not looked at: a use of another function of the
-    /// same name makes the answer "no" at worst.
-    fn isUseOf(file: *const File, node: Ast.Node.Index, id: DeclId, name: []const u8) bool {
-        const tree = file.tree;
-        const name_token = switch (tree.nodeTag(node)) {
-            .identifier => return file.bindings.resolve(@intFromEnum(node)) == id,
-            .field_access => tree.nodeData(node).node_and_token[1],
-            .enum_literal => tree.nodeMainToken(node),
-            else => return false,
-        };
-        return std.mem.eql(u8, types.identifierName(tree, name_token) orelse return true, name);
-    }
-
-    /// The function or test whose body holds the token, or null for the initializer or type of a
-    /// member of a container.
-    fn enclosingFunctionBody(tree: *const Ast, token: Ast.TokenIndex) ?u32 {
-        var found: ?u32 = null;
-        var found_start: Ast.TokenIndex = 0;
-        for (tree.nodes.items(.tag), 0..) |tag, i| {
-            const node: Ast.Node.Index = @enumFromInt(i);
-            const body = switch (tag) {
-                .fn_decl => tree.nodeData(node).node_and_node[1],
-                .test_decl => tree.nodeData(node).opt_token_and_node[1],
-                else => continue,
-            };
-            const start = tree.firstToken(body);
-            if (token < start or token > tree.lastToken(body) or start < found_start) continue;
-            found = @intCast(i);
-            found_start = start;
-        }
-        // The members of a container that a function declares are evaluated by the compiler too.
-        const start = if (found == null) return null else found_start;
-        for (tree.nodes.items(.tag), 0..) |tag, i| {
-            if (!types.isContainerTag(tag)) continue;
-            const node: Ast.Node.Index = @enumFromInt(i);
-            const first = tree.firstToken(node);
-            if (first > start and first < token and token <= tree.lastToken(node)) return null;
-        }
-        return found;
-    }
-
-    fn isEvaluatedAtComptime(self: ComptimeKnown, token: Ast.TokenIndex, caller: ?u32) bool {
-        const tree = self.file.tree;
-        const fn_node = caller orelse return true;
-        const body_start = tree.firstToken(@enumFromInt(fn_node));
-        for (self.file.comptime_ranges) |range| {
-            if (range.first > body_start and range.first <= token and token <= range.last) return true;
-        }
-        for (tree.nodes.items(.tag), 0..) |tag, i| {
-            const node: Ast.Node.Index = @enumFromInt(i);
-            switch (tag) {
-                // `[makeLength()]u8`
-                .array_type, .array_type_sentinel => {
-                    const array = tree.fullArrayType(node) orelse continue;
-                    if (holdsToken(tree, array.ast.elem_count, token)) return true;
-                },
-                .local_var_decl, .aligned_var_decl, .simple_var_decl => {
-                    const decl = tree.fullVarDecl(node) orelse continue;
-                    if (decl.ast.type_node.unwrap()) |type_node| {
-                        if (holdsToken(tree, type_node, token)) return true;
-                    }
-                    if (decl.comptime_token == null) continue;
-                    if (holdsToken(tree, decl.ast.init_node.unwrap() orelse continue, token)) return true;
-                },
-                else => {},
-            }
-        }
-        return tree.nodeTag(@enumFromInt(fn_node)) == .fn_decl and self.runsAtComptimeOnly(fn_node);
-    }
-
-    fn holdsToken(tree: *const Ast, node: Ast.Node.Index, token: Ast.TokenIndex) bool {
-        return tree.firstToken(node) <= token and token <= tree.lastToken(node);
+        return !self.isRuntimeOf(node, @intFromEnum(init_node)) or self.locals.functions.contains(self.fn_node);
     }
 
     /// Whether `value`, which the local or capture `ident_node` gets its value from, names a

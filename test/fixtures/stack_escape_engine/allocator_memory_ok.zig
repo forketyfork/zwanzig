@@ -231,3 +231,38 @@ fn helperThatReassigns(out: []u8) !*Node {
     var scratch: [64]u8 = undefined;
     return nodeInSecondBuffer(&scratch, out);
 }
+
+fn elementOfItemsLocal(gpa: Allocator) ![]const u8 {
+    var buf: [4][]const u8 = undefined;
+    var list = std.ArrayList([]const u8).initBuffer(&buf);
+    list.appendAssumeCapacity(try gpa.dupe(u8, "x"));
+    const items = list.items;
+    return items[0];
+}
+
+fn elementOfPartOfItems(gpa: Allocator) ![]const u8 {
+    var buf: [4][]const u8 = undefined;
+    var list = std.ArrayList([]const u8).initBuffer(&buf);
+    list.appendAssumeCapacity(try gpa.dupe(u8, "x"));
+    const head = list.items[0..1];
+    return head[0];
+}
+
+fn partOfElement(gpa: Allocator) ![]const u8 {
+    var buf: [4][]const u8 = undefined;
+    var list = std.ArrayList([]const u8).initBuffer(&buf);
+    list.appendAssumeCapacity(try gpa.dupe(u8, "xy"));
+    return list.items[0][1..];
+}
+
+fn nodeInDestructuredBuffer(scratch: []u8, out: []u8) !*Node {
+    var fba = FixedBufferAllocator.init(scratch);
+    var count: usize = 0;
+    fba, count = .{ FixedBufferAllocator.init(out), 1 };
+    return fba.allocator().create(Node);
+}
+
+fn helperThatDestructures(out: []u8) !*Node {
+    var scratch: [64]u8 = undefined;
+    return nodeInDestructuredBuffer(&scratch, out);
+}

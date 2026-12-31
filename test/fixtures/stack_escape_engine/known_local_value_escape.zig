@@ -104,6 +104,26 @@ fn standardType() *const u64 {
     return &timer.started;
 }
 
+const Block = struct { bytes: [8]u8, rows: [2][4]u8 };
+
+fn sliceThroughPointer() []u8 {
+    var block: Block = undefined;
+    const p = &block;
+    return p.bytes[0..];
+}
+
+fn sliceThroughTypedPointer() []u8 {
+    var block: Block = undefined;
+    const p: *Block = &block;
+    return p.bytes[0..2];
+}
+
+fn sliceOfRowThroughPointer() []u8 {
+    var block: Block = undefined;
+    const p = &block;
+    return p.rows[0][0..];
+}
+
 // EXPECT: line=14 rule=stack-escape-engine severity=error
 // EXPECT: line=19 rule=stack-escape-engine severity=error
 // EXPECT: line=24 rule=stack-escape-engine severity=error
@@ -120,3 +140,6 @@ fn standardType() *const u64 {
 // EXPECT: line=92 rule=stack-escape-engine severity=error
 // EXPECT: line=99 rule=stack-escape-engine severity=error
 // EXPECT: line=104 rule=stack-escape-engine severity=error
+// EXPECT: line=112 rule=stack-escape-engine severity=error
+// EXPECT: line=118 rule=stack-escape-engine severity=error
+// EXPECT: line=124 rule=stack-escape-engine severity=error

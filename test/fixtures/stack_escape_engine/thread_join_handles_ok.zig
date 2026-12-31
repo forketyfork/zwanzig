@@ -35,11 +35,11 @@ fn array() void {
     for (threads) |t| t.join();
 }
 
-fn arrayByIndex() !void {
+fn arrayByIndex() void {
     var n: u32 = 0;
     var threads: [4]std.Thread = undefined;
     for (0..threads.len) |i| {
-        threads[i] = try std.Thread.spawn(.{}, work, .{&n});
+        threads[i] = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
     }
     var i: usize = 0;
     while (i < threads.len) : (i += 1) {
@@ -58,12 +58,49 @@ fn deferredLoop() !void {
     }
 }
 
+fn joinedOnError() !void {
+    var n: u32 = 0;
+    var threads: [4]std.Thread = undefined;
+    var started: usize = 0;
+    errdefer for (threads[0..started]) |t| t.join();
+    for (&threads) |*t| {
+        t.* = try std.Thread.spawn(.{}, work, .{&n});
+        started += 1;
+    }
+    for (threads) |t| t.join();
+}
+
 fn allocatedHandles(gpa: std.mem.Allocator) !void {
     var n: u32 = 0;
     const threads = try gpa.alloc(std.Thread, 4);
     defer gpa.free(threads);
-    for (threads) |*t| t.* = try std.Thread.spawn(.{}, work, .{&n});
+    for (threads) |*t| t.* = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
     for (threads) |*t| {
+        t.join();
+    }
+}
+
+fn refilledAfterJoin() void {
+    var n: u32 = 0;
+    var threads: [4]std.Thread = undefined;
+    for (0..2) |_| {
+        for (&threads) |*t| t.* = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+        for (threads) |t| t.join();
+    }
+}
+
+fn firstAndOthers() void {
+    var n: u32 = 0;
+    var threads: [4]std.Thread = undefined;
+    threads[0] = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+    for (threads[1..]) |*t| t.* = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+    for (threads) |t| t.join();
+}
+
+fn joinedInEachRound(count: usize) void {
+    var n: u32 = 0;
+    for (0..count) |_| {
+        const t = std.Thread.spawn(.{}, work, .{&n}) catch return;
         t.join();
     }
 }
