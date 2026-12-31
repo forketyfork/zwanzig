@@ -18,6 +18,9 @@ pub const OriginKind = enum {
 pub const Origin = struct {
     kind: OriginKind,
     token: ?u32,
+    /// The local arena, list or other owner that the memory belongs to. Its `deinit` ends the life
+    /// of the memory, wherever the memory lies.
+    owner: ?ids.VarId = null,
 
     pub fn unknown() Origin {
         return .{ .kind = .unknown, .token = null };
@@ -39,6 +42,9 @@ pub const element_field: u32 = std.math.maxInt(u32) - 1;
 /// program can have the name.
 pub const allocated_name = "\x00allocated";
 pub const allocated_field: u32 = std.math.maxInt(u32) - 2;
+
+/// The name of `element_field` in the models of functions.
+pub const element_name = "\x00element";
 
 /// A chain of struct field names, each interned in `FieldNames`.
 pub const FieldChain = struct {
@@ -157,9 +163,30 @@ pub const OriginState = struct {
         if (path.fields.isAllocated()) return self.origins.get(path) orelse Origin.unknown();
         var len = path.fields.len;
         while (true) : (len -= 1) {
-            if (self.origins.get(path.prefix(len))) |origin| return origin;
+            if (self.origins.get(path.prefix(len))) |origin| return inherited(origin, path, len);
             if (len == 0) return Origin.unknown();
         }
+    }
+
+    /// What `path` takes from the entry of its prefix of `len` fields. An element of a list or of
+    /// other memory can point anywhere: the owner of the memory does not own it.
+    fn inherited(origin: Origin, path: Path, len: u8) Origin {
+        var result = origin;
+        if (std.mem.indexOfScalar(u32, path.fields.names[len..path.fields.len], element_field) != null) result.owner = null;
+        return result;
+    }
+
+    /// Appends what `storedBehind` tells, with the fields apart, placed at `rel`.
+    pub fn appendStored(self: *const OriginState, path: Path, outer_len: u8, rel: FieldChain, out: *std.ArrayList(FieldOrigin)) !void {
+        const first = out.items.len;
+        try self.appendValue(path, rel, out);
+        var origin = Origin.unknown();
+        var len = path.fields.len;
+        while (len > outer_len) : (len -= 1) {
+            origin = inherited(self.origins.get(path.prefix(len)) orelse continue, path, len);
+            break;
+        }
+        out.items[first].origin = origin;
     }
 
     /// The origin of what is stored in the memory that a pointer or slice at `path.prefix(outer_len)`
@@ -170,7 +197,7 @@ pub const OriginState = struct {
         var len = path.fields.len;
         while (len > outer_len) : (len -= 1) {
             if (self.origins.get(path.prefix(len))) |stored| {
-                result = stored;
+                result = inherited(stored, path, len);
                 break;
             }
             if (path.fields.isAllocated()) break;
@@ -307,10 +334,10 @@ pub const OriginState = struct {
         var iter = self.origins.iterator();
         while (iter.next()) |entry| {
             const key = entry.key_ptr.*;
-            const inherited = if (key.fields.len == 0 or key.fields.isAllocated()) Origin.unknown() else self.effective(key.parent());
+            const supplied = if (key.fields.len == 0 or key.fields.isAllocated()) Origin.unknown() else self.effective(key.parent());
             // What is stored behind a pointer is told apart from where the pointer leads, also when
             // both lie in the same memory; see `storedBehind`.
-            if (originEqual(entry.value_ptr.*, inherited) and inherited.kind == .unknown) try redundant.append(self.allocator, key);
+            if (originEqual(entry.value_ptr.*, supplied) and supplied.kind == .unknown) try redundant.append(self.allocator, key);
         }
         for (redundant.items) |key| {
             _ = self.origins.remove(key);
@@ -377,6 +404,7 @@ pub const FieldNames = struct {
 
     pub fn intern(self: *FieldNames, name: []const u8) !u32 {
         if (std.mem.eql(u8, name, allocated_name)) return allocated_field;
+        if (std.mem.eql(u8, name, element_name)) return element_field;
         const entry = try self.ids.getOrPut(self.allocator, name);
         if (!entry.found_existing) entry.value_ptr.* = @intCast(self.ids.count() - 1);
         return entry.value_ptr.*;
@@ -385,23 +413,34 @@ pub const FieldNames = struct {
     /// The id of `name`, or `untracked_field` when no path has used it yet.
     pub fn lookup(self: *const FieldNames, name: []const u8) u32 {
         if (std.mem.eql(u8, name, allocated_name)) return allocated_field;
+        if (std.mem.eql(u8, name, element_name)) return element_field;
         return self.ids.get(name) orelse untracked_field;
     }
 };
 
 pub fn originEqual(a: Origin, b: Origin) bool {
-    return a.kind == b.kind and a.token == b.token;
+    return a.kind == b.kind and a.token == b.token and a.owner == b.owner;
 }
 
 /// May-escape join: keeps any proven stack origin, otherwise preserves known safe origins. Two
 /// origins of one kind keep the earlier token whatever their order, so that a loop which moves
 /// origins between variables cannot alternate their tokens forever.
 pub fn mergeOrigin(a: Origin, b: Origin) Origin {
-    if (a.kind == b.kind) return .{ .kind = a.kind, .token = earlierToken(a.token, b.token) };
-    const higher, const lower = if (@intFromEnum(a.kind) > @intFromEnum(b.kind)) .{ a, b } else .{ b, a };
-    if (higher.kind == .heap and lower.kind == .static) return .{ .kind = .outliving, .token = earlierToken(a.token, b.token) };
-    if (higher.kind == .outliving) return .{ .kind = .outliving, .token = earlierToken(a.token, b.token) };
-    return higher;
+    var merged: Origin = if (@intFromEnum(a.kind) > @intFromEnum(b.kind)) a else b;
+    const token = earlierToken(a.token, b.token);
+    if (a.kind == b.kind or merged.kind == .outliving) {
+        merged.token = token;
+    } else if (merged.kind == .heap and @min(@intFromEnum(a.kind), @intFromEnum(b.kind)) == @intFromEnum(OriginKind.static)) {
+        merged = .{ .kind = .outliving, .token = token };
+    }
+    merged.owner = earlierOwner(a.owner, b.owner);
+    return merged;
+}
+
+fn earlierOwner(a: ?ids.VarId, b: ?ids.VarId) ?ids.VarId {
+    const a_owner = a orelse return b;
+    const b_owner = b orelse return a;
+    return if (ids.varIndex(a_owner) < ids.varIndex(b_owner)) a else b;
 }
 
 fn earlierToken(a: ?u32, b: ?u32) ?u32 {
@@ -424,6 +463,18 @@ test "assign joins a part cut at max_path_depth into the exact part on the same 
     try std.testing.expectEqual(OriginKind.stack, state.effective(landing).kind);
 }
 
+test "an element does not take the owner of the memory that it is in" {
+    var state = OriginState.init(std.testing.allocator);
+    defer state.deinit();
+    const list = Path.root(ids.varId(1));
+    try state.assign(list, &.{.{ .rel = .{}, .origin = .{ .kind = .heap, .token = 2, .owner = ids.varId(1) } }});
+    try std.testing.expectEqual(ids.varId(1), state.effective(list).owner.?);
+    const element = list.concat(FieldChain.of(element_field)).path;
+    try std.testing.expectEqual(null, state.effective(element).owner);
+    try state.assignWeak(element, &.{.{ .rel = .{}, .origin = .{ .kind = .heap, .token = 3, .owner = ids.varId(9) } }});
+    try std.testing.expectEqual(ids.varId(9), state.effective(element).owner.?);
+}
+
 test "mergeOrigin is a join: a chain of merges gives one result in any order" {
     const all = [_]Origin{
         .unknown(),
@@ -434,6 +485,9 @@ test "mergeOrigin is a join: a chain of merges gives one result in any order" {
         .{ .kind = .outliving, .token = 5 },
         .{ .kind = .stack, .token = 6 },
         .{ .kind = .stack, .token = 2 },
+        .{ .kind = .unknown, .token = null, .owner = ids.varId(7) },
+        .{ .kind = .heap, .token = 4, .owner = ids.varId(5) },
+        .{ .kind = .static, .token = 3, .owner = ids.varId(7) },
     };
     for (all) |a| for (all) |b| for (all) |c| {
         const left = mergeOrigin(mergeOrigin(a, b), c);
