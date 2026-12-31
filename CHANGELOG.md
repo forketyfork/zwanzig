@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A block with more than 64 statements is now analyzed completely. Before, `optional-unwrap` ignored a guard or an assignment after the 64th statement, `stack-escape-engine` ignored a `join()` there, and zwanzig printed the warning `processing may be incomplete`. (#313)
 - Files larger than 10 MB are now analyzed. Before, one such file ended the run with `error: StreamTooLong` and no file name. (#274)
 - On a file that does not parse, only the rules that read its text or tokens report: `todo`, `dupe-import` and `unknown-suppression`. The other rules reported names as unused because the parser had dropped their uses. `unused-decl` now counts every name in such a file as used in the other files too. (#317)
 - The range of an `unreachable-code-engine` finding no longer includes the blank lines after the code. (#293)

@@ -686,11 +686,8 @@ pub const StackEscapeEngineChecker = struct {
         const body: u32 = @intFromEnum(tree.nodes.items(.data)[defer_node].node);
         if (isLabeledBlock(tree, body)) return;
 
-        var stmts_buf: [ast_walk.max_block_statements]u32 = undefined;
-        const stmts: []const u32 = if (ast_walk.getBlockStatements(tree, body, &stmts_buf)) |count|
-            stmts_buf[0..count]
-        else
-            &.{body};
+        var buffer: [2]std.zig.Ast.Node.Index = undefined;
+        const stmts: []const u32 = ast_walk.blockStatements(tree, body, &buffer) orelse &.{body};
         for (stmts) |stmt| {
             if (stmt >= tags.len or !call_utils.isCallNode(tags[stmt])) continue;
             const call_node = stmt;

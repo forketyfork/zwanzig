@@ -2,11 +2,6 @@ const std = @import("std");
 const compat = @import("compat.zig");
 
 const Ast = std.zig.Ast;
-const log = std.log.scoped(.ast_walk);
-
-/// Maximum number of block statements to process. Blocks exceeding this limit
-/// will have guard detection truncated with a warning.
-pub const max_block_statements = 64;
 
 pub fn walk(
     comptime Visitor: type,
@@ -543,50 +538,11 @@ pub fn isBlockTag(tag: Ast.Node.Tag) bool {
     };
 }
 
-/// Extract statements from a block node into a buffer.
-/// Returns the number of statements, or null if the node is not a block.
-pub fn getBlockStatements(
-    tree: *const Ast,
-    block: u32,
-    stmts_buf: *[max_block_statements]u32,
-) ?usize {
-    const tags = tree.nodes.items(.tag);
-    const datas = tree.nodes.items(.data);
-
-    if (block >= tags.len) return null;
-
-    var stmt_count: usize = 0;
-
-    switch (tags[block]) {
-        .block, .block_semicolon => {
-            const extra = datas[block].extra_range;
-            const start: usize = @intFromEnum(extra.start);
-            const end: usize = @intFromEnum(extra.end);
-            const total_stmts = end - start;
-            if (total_stmts > max_block_statements) {
-                log.warn("block has {d} statements, exceeding limit of {d}; processing may be incomplete", .{ total_stmts, max_block_statements });
-            }
-            const len = @min(total_stmts, max_block_statements);
-            for (0..len) |i| {
-                stmts_buf[i] = tree.extra_data[start + i];
-                stmt_count += 1;
-            }
-        },
-        .block_two, .block_two_semicolon => {
-            const opt_nodes = datas[block].opt_node_and_opt_node;
-            if (opt_nodes[0].unwrap()) |n| {
-                stmts_buf[stmt_count] = @intFromEnum(n);
-                stmt_count += 1;
-            }
-            if (opt_nodes[1].unwrap()) |n| {
-                stmts_buf[stmt_count] = @intFromEnum(n);
-                stmt_count += 1;
-            }
-        },
-        else => return null,
-    }
-
-    return stmt_count;
+/// The statements of a block, or null if the node is not a block. The slice points into the tree
+/// or, for a block of at most two statements, into `buffer`.
+pub fn blockStatements(tree: *const Ast, block: u32, buffer: *[2]Ast.Node.Index) ?[]const u32 {
+    if (block >= tree.nodes.len) return null;
+    return @ptrCast(tree.blockStatements(buffer, @enumFromInt(block)) orelse return null);
 }
 
 /// Check if ancestor_node is an ancestor of descendant_node using a parent map.
@@ -595,8 +551,9 @@ pub fn isAncestor(ancestor_node: u32, descendant_node: u32, parent_map: []const 
     if (ancestor_node == descendant_node) return true;
 
     var node = descendant_node;
-    var depth: u32 = 0;
-    while (node < parent_map.len and depth < 64) : (depth += 1) {
+    // The parent map is a tree, so a path to the root has no more steps than the map has nodes.
+    var depth: usize = 0;
+    while (node < parent_map.len and depth < parent_map.len) : (depth += 1) {
         const parent = parent_map[node];
         if (parent == 0) break;
         if (parent == ancestor_node) return true;
@@ -827,4 +784,33 @@ test "isInsideTypeOfOperand tells unevaluated operands from evaluated code" {
     try std.testing.expect(inside != 0 and outside != 0);
     try std.testing.expect(isInsideTypeOfOperand(&tree, inside, parent_map));
     try std.testing.expect(!isInsideTypeOfOperand(&tree, outside, parent_map));
+}
+
+test "isAncestor has no limit on the depth" {
+    var parent_map: [200]u32 = undefined;
+    parent_map[0] = 0;
+    parent_map[1] = 0;
+    for (parent_map[2..], 1..) |*parent, i| parent.* = @intCast(i);
+    try std.testing.expect(isAncestor(1, 199, &parent_map));
+    try std.testing.expect(!isAncestor(199, 1, &parent_map));
+}
+
+test "blockStatements gives every statement of a block" {
+    const allocator = std.testing.allocator;
+    const source = "fn f() void {\n" ++ "    g();\n" ** 100 ++ "}\nfn h() void { g(); }\nfn e() void {}";
+    var tree = try compat.parseAst(allocator, source);
+    defer tree.deinit(allocator);
+
+    var lengths: [3]usize = undefined;
+    var count: usize = 0;
+    for (tree.nodes.items(.tag), 0..) |tag, i| {
+        var buffer: [2]Ast.Node.Index = undefined;
+        const statements = blockStatements(&tree, @intCast(i), &buffer) orelse {
+            try std.testing.expect(!isBlockTag(tag));
+            continue;
+        };
+        lengths[count] = statements.len;
+        count += 1;
+    }
+    try std.testing.expectEqualSlices(usize, &.{ 100, 1, 0 }, lengths[0..count]);
 }
