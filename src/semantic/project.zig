@@ -45,8 +45,10 @@ pub const Project = struct {
     };
 
     /// `allocator` must be thread-safe, and `paths` must outlive the result.
-    pub fn init(allocator: std.mem.Allocator, io_context: *compat.Context, paths: []const []const u8) std.mem.Allocator.Error!Project {
-        var lookup = try import_resolver.FileLookup.init(allocator, paths);
+    pub fn init(allocator: std.mem.Allocator, io_context: *compat.Context, paths: []const []const u8) !Project {
+        const current_dir = try compat.currentPathAlloc(io_context, allocator);
+        defer allocator.free(current_dir);
+        var lookup = try import_resolver.FileLookup.init(allocator, current_dir, paths);
         errdefer lookup.deinit();
         const entries = try allocator.alloc(Entry, paths.len);
         for (entries) |*entry| entry.* = .{};

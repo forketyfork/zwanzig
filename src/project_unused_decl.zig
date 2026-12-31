@@ -68,6 +68,7 @@ fn collectApiFiles(
     io_context: *compat.Context,
     allocator: std.mem.Allocator,
     resolution: *Resolution,
+    read_failures: *read_failure.ReadFailures,
 ) !FileSet {
     var roots = try FileSet.initEmpty(allocator, resolution.files.len);
     defer roots.deinit(allocator);
@@ -76,7 +77,7 @@ fn collectApiFiles(
         if (!std.mem.eql(u8, std.fs.path.basename(file.path), "build.zig")) continue;
         markBuildRootSourceFiles(resolution.lookup, file.tree, file.path, &roots);
     }
-    try markExternalBuildRootSourceFiles(io_context, allocator, resolution.lookup, "build.zig", &roots);
+    try markExternalBuildRootSourceFiles(io_context, allocator, resolution.lookup, "build.zig", &roots, read_failures);
 
     var api_files = try roots.clone(allocator);
     errdefer api_files.deinit(allocator);
@@ -93,12 +94,17 @@ fn markExternalBuildRootSourceFiles(
     lookup: *const import_resolver.FileLookup,
     build_path: []const u8,
     roots: *FileSet,
+    read_failures: *read_failure.ReadFailures,
 ) !void {
     if (lookup.findFile(build_path) != null) return;
 
     // Sentinel needed for std.zig.Ast.parse; free accounts for sentinel byte below.
     // zwanzig-disable-next-line: sentinel-alloc
-    const content = read_failure.readSource(io_context, allocator, build_path) catch return;
+    const content = read_failure.readSource(io_context, allocator, build_path) catch |err| switch (err) {
+        error.FileNotFound => return,
+        // Without the file, the public API of the package is not known.
+        else => return read_failures.add(allocator, build_path, err),
+    };
     defer allocator.free(content.ptr[0 .. content.len + 1]);
 
     var tree = try compat.parseAst(allocator, content);
@@ -144,7 +150,9 @@ pub fn analyze(
 ) !void {
     if (file_paths.len < 2) return;
 
-    const unique_paths = try import_resolver.uniquePaths(allocator, file_paths);
+    const current_dir = try compat.currentPathAlloc(io_context, allocator);
+    defer allocator.free(current_dir);
+    const unique_paths = try import_resolver.uniquePaths(allocator, current_dir, file_paths);
     defer allocator.free(unique_paths);
 
     var read_paths: std.ArrayList([]const u8) = .empty;
@@ -184,13 +192,13 @@ pub fn analyze(
     const resolver_files = try makeResolverFiles(allocator, files.items);
     defer allocator.free(resolver_files);
 
-    var lookup = try import_resolver.FileLookup.init(allocator, read_paths.items);
+    var lookup = try import_resolver.FileLookup.init(allocator, current_dir, read_paths.items);
     defer lookup.deinit();
 
     var resolution = try Resolution.init(allocator, resolver_files, &lookup);
     defer resolution.deinit();
 
-    var api_files = try collectApiFiles(io_context, allocator, &resolution);
+    var api_files = try collectApiFiles(io_context, allocator, &resolution, read_failures);
     defer api_files.deinit(allocator);
 
     var decls: std.ArrayList(DeclInfo) = .empty;

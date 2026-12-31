@@ -1,5 +1,6 @@
 const std = @import("std");
 const ast_walk = @import("../ast_walk.zig");
+const ResolutionStack = @import("../resolution_stack.zig").ResolutionStack;
 
 pub const File = struct {
     path: []const u8,
@@ -15,14 +16,15 @@ pub const FileSet = std.DynamicBitSetUnmanaged;
 /// Finds analyzed files by path and by import string with hash lookups, so that
 /// no query compares a path with every file.
 ///
-/// Two paths name the same file when they are equal or have the same normal form
-/// (see `normalizePath`). An import string may name a file in three ways: it is
-/// the path of the file as given, it is that path relative to the directory of
-/// the importing file, or it is a package name equal to the stem of the file.
+/// Two paths name the same file when they are the same absolute path without `.` and `..`.
+/// Symbolic links are not followed. An import string may name a file in two ways: it is the
+/// path of the file relative to the directory of the importing file, or it is a package name
+/// equal to the stem of the file.
 pub const FileLookup = struct {
     arena: std.heap.ArenaAllocator,
-    by_path: Map = .empty,
-    by_normalized_path: Map = .empty,
+    /// The absolute path that relative paths start at.
+    current_dir: []const u8,
+    by_absolute_path: Map = .empty,
     by_stem: Map = .empty,
 
     pub const Error = std.mem.Allocator.Error;
@@ -30,25 +32,19 @@ pub const FileLookup = struct {
     /// The file indices of each list are in ascending order.
     const Map = std.StringHashMapUnmanaged(std.ArrayList(u32));
 
-    /// `paths` must outlive the result.
-    pub fn init(allocator: std.mem.Allocator, paths: []const []const u8) Error!FileLookup {
-        var self: FileLookup = .{ .arena = std.heap.ArenaAllocator.init(allocator) };
-        errdefer self.arena.deinit();
-        const arena_allocator = self.arena.allocator();
+    /// `current_dir` is an absolute path. `paths` must outlive the result.
+    pub fn init(allocator: std.mem.Allocator, current_dir: []const u8, paths: []const []const u8) Error!FileLookup {
+        std.debug.assert(std.fs.path.isAbsolute(current_dir));
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        var self: FileLookup = .{ .arena = arena, .current_dir = try arena.allocator().dupe(u8, current_dir) };
+        const arena_allocator = arena.allocator();
+        defer self.arena = arena;
 
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
         for (paths, 0..) |path, index| {
             const file_index: u32 = @intCast(index);
-            try appendFile(arena_allocator, &self.by_path, path, file_index);
-
-            if (normalizePath(&buffer, path)) |normalized| {
-                if (self.by_normalized_path.getPtr(normalized)) |list| {
-                    try list.append(arena_allocator, file_index);
-                } else {
-                    const key = try arena_allocator.dupe(u8, normalized);
-                    try appendFile(arena_allocator, &self.by_normalized_path, key, file_index);
-                }
-            }
+            const absolute_path = try std.fs.path.resolve(arena_allocator, &.{ current_dir, path });
+            try appendFile(arena_allocator, &self.by_absolute_path, absolute_path, file_index);
 
             const basename = std.fs.path.basename(path);
             if (std.mem.endsWith(u8, basename, ".zig")) {
@@ -64,7 +60,7 @@ pub const FileLookup = struct {
 
     /// The first file that `path` names.
     pub fn findFile(self: *const FileLookup, path: []const u8) ?usize {
-        return firstOf(&.{ self.filesAt(path), self.filesEquivalentTo(path) });
+        return firstOf(&.{self.filesAt("", path)});
     }
 
     /// The first file that `@import(import_path)` written in `importer_path` may name.
@@ -93,36 +89,27 @@ pub const FileLookup = struct {
         }
     }
 
-    fn importMatches(self: *const FileLookup, importer_path: []const u8, import_path: []const u8) [3]FileList {
+    fn importMatches(self: *const FileLookup, importer_path: []const u8, import_path: []const u8) [2]FileList {
         return .{
-            self.filesAt(import_path),
             self.filesRelativeTo(importer_path, import_path),
             self.filesWithPackageName(import_path),
         };
     }
 
-    fn filesAt(self: *const FileLookup, path: []const u8) FileList {
-        const list = self.by_path.get(path) orelse return &.{};
-        return list.items;
-    }
-
-    fn filesEquivalentTo(self: *const FileLookup, path: []const u8) FileList {
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const normalized = normalizePath(&buffer, path) orelse return &.{};
-        const list = self.by_normalized_path.get(normalized) orelse return &.{};
-        return list.items;
-    }
-
     fn filesRelativeTo(self: *const FileLookup, importer_path: []const u8, import_path: []const u8) FileList {
-        const importer_dir = std.fs.path.dirname(importer_path) orelse "";
-        if (importer_dir.len == 0) return self.filesEquivalentTo(import_path);
+        return self.filesAt(std.fs.path.dirname(importer_path) orelse "", import_path);
+    }
 
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const resolved = std.fmt.bufPrint(&buffer, "{s}/{s}", .{ importer_dir, import_path }) catch |err| switch (err) {
-            // No analyzed file has a path that long.
-            error.NoSpaceLeft => return &.{},
+    /// The files that `path` names, when it is relative to `dir`.
+    fn filesAt(self: *const FileLookup, dir: []const u8, path: []const u8) FileList {
+        var buffer: [2 * std.fs.max_path_bytes]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+        const absolute_path = std.fs.path.resolve(fixed.allocator(), &.{ self.current_dir, dir, path }) catch |err| switch (err) {
+            // The path is longer than any that the system opens.
+            error.OutOfMemory => return &.{},
         };
-        return self.filesEquivalentTo(resolved);
+        const list = self.by_absolute_path.get(absolute_path) orelse return &.{};
+        return list.items;
     }
 
     fn filesWithPackageName(self: *const FileLookup, import_path: []const u8) FileList {
@@ -149,8 +136,8 @@ pub const FileLookup = struct {
 };
 
 /// The paths that name no file that an earlier path names, in their order.
-pub fn uniquePaths(allocator: std.mem.Allocator, paths: []const []const u8) FileLookup.Error![]const []const u8 {
-    var lookup = try FileLookup.init(allocator, paths);
+pub fn uniquePaths(allocator: std.mem.Allocator, current_dir: []const u8, paths: []const []const u8) FileLookup.Error![]const []const u8 {
+    var lookup = try FileLookup.init(allocator, current_dir, paths);
     defer lookup.deinit();
 
     var unique: std.ArrayList([]const u8) = .empty;
@@ -176,6 +163,10 @@ pub const ImportTargets = struct {
     per_file: []PerFile,
     /// Every distinct non-empty list, keyed by its bytes.
     lists: std.StringHashMapUnmanaged(void) = .empty,
+    /// The initializers that are being followed. One that leads back to itself names no file.
+    open_initializers: OpenInitializers = .{},
+
+    const OpenInitializers = ResolutionStack(struct { file_index: usize, node: usize }, 256);
 
     pub const Error = std.mem.Allocator.Error;
 
@@ -345,10 +336,13 @@ pub const ImportTargets = struct {
                 for (tree.rootDecls()) |decl_idx| {
                     const idx = @intFromEnum(decl_idx);
                     if (idx >= tags.len or !isVarDeclTag(tags[idx])) continue;
-                    const import_path = publicImportPath(tree, decl_idx) orelse continue;
-                    for (try self.targets.importTargets(file_index, import_path)) |target_index| {
-                        self.reached.set(target_index);
-                    }
+                    const full = tree.fullVarDecl(decl_idx) orelse continue;
+                    if (!isPubToken(tree, full.visib_token)) continue;
+                    const init_node = full.ast.init_node.unwrap() orelse continue;
+                    var reexported: std.ArrayList(u32) = .empty;
+                    defer reexported.deinit(self.targets.scratchAllocator());
+                    try self.targets.addInitializerTargets(file_index, @intFromEnum(init_node), &reexported);
+                    for (reexported.items) |target_index| self.reached.set(target_index);
                 }
 
                 for (try self.targets.usingnamespaceImports(file_index)) |site| {
@@ -377,7 +371,7 @@ pub const ImportTargets = struct {
     }
 
     /// Files that a variable named `alias_name`, declared in any scope of file
-    /// `file_index`, may refer to through an `@import` in its initializer.
+    /// `file_index`, may refer to through its initializer.
     fn aliasTargets(self: *ImportTargets, file_index: usize, alias_name: []const u8) Error!FileList {
         if (self.per_file[file_index].aliases.get(alias_name)) |cached| return cached;
 
@@ -390,7 +384,7 @@ pub const ImportTargets = struct {
             for (var_decls.items) |node_index| {
                 const full = tree.fullVarDecl(@enumFromInt(node_index)) orelse continue;
                 const init_node = full.ast.init_node.unwrap() orelse continue;
-                try self.addInitializerImportTargets(file_index, @intFromEnum(init_node), &targets);
+                try self.addInitializerTargets(file_index, @intFromEnum(init_node), &targets);
             }
         }
 
@@ -422,9 +416,11 @@ pub const ImportTargets = struct {
         return &per_file.var_decls_by_name.?;
     }
 
-    /// An `@import` initializer counts directly; any other initializer counts
-    /// every `@import` nested in it, such as `if (c) @import("a.zig") else @import("b.zig")`.
-    fn addInitializerImportTargets(
+    /// Adds the files that the value of an initializer may be: an `@import`, the file that
+    /// another name refers to, as in `const windows = os.windows;`, or one of these in an arm of
+    /// an `if`, a `switch`, an `orelse` or a `catch`. In any other expression, every nested
+    /// `@import` counts. A container is not the file that a declaration in it imports.
+    fn addInitializerTargets(
         self: *ImportTargets,
         file_index: usize,
         init_node: usize,
@@ -432,24 +428,54 @@ pub const ImportTargets = struct {
     ) Error!void {
         const tree = self.files[file_index].tree;
         const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
         if (init_node >= tags.len) return;
 
-        if (isBuiltinCallTag(tags[init_node])) {
-            const import_path = importPathFromBuiltinCall(tree, init_node) orelse return;
-            try targets.appendSlice(self.scratchAllocator(), try self.importTargets(file_index, import_path));
-            return;
-        }
+        var frame: OpenInitializers.Frame = undefined;
+        if (!self.open_initializers.enter(&frame, .{ .file_index = file_index, .node = init_node })) return;
+        defer self.open_initializers.leave(&frame);
 
-        var collector = NestedImportCollector{
-            .import_targets = self,
-            .file_index = file_index,
-            .targets = targets,
-        };
-        try ast_walk.walk(NestedImportCollector, tree, @intCast(init_node), &collector);
+        switch (tags[init_node]) {
+            .identifier,
+            .field_access,
+            .builtin_call,
+            .builtin_call_comma,
+            .builtin_call_two,
+            .builtin_call_two_comma,
+            => try targets.appendSlice(self.scratchAllocator(), try self.nodeTargets(file_index, init_node)),
+            .grouped_expression => try self.addInitializerTargets(file_index, @intFromEnum(datas[init_node].node_and_token[0]), targets),
+            .@"orelse", .@"catch" => {
+                const value, const other = datas[init_node].node_and_node;
+                try self.addInitializerTargets(file_index, @intFromEnum(value), targets);
+                try self.addInitializerTargets(file_index, @intFromEnum(other), targets);
+            },
+            .@"if", .if_simple => {
+                const full = tree.fullIf(@enumFromInt(init_node)) orelse return;
+                try self.addInitializerTargets(file_index, @intFromEnum(full.ast.then_expr), targets);
+                const else_expr = full.ast.else_expr.unwrap() orelse return;
+                try self.addInitializerTargets(file_index, @intFromEnum(else_expr), targets);
+            },
+            .@"switch", .switch_comma => {
+                for (tree.switchFull(@enumFromInt(init_node)).ast.cases) |case_node| {
+                    const case = tree.fullSwitchCase(case_node) orelse continue;
+                    try self.addInitializerTargets(file_index, @intFromEnum(case.ast.target_expr), targets);
+                }
+            },
+            else => {
+                var buffer: [2]std.zig.Ast.Node.Index = undefined;
+                if (tree.fullContainerDecl(&buffer, @enumFromInt(init_node)) != null) return;
+                var collector = NestedImportCollector{
+                    .import_targets = self,
+                    .file_index = file_index,
+                    .targets = targets,
+                };
+                try ast_walk.walk(NestedImportCollector, tree, @intCast(init_node), &collector);
+            },
+        }
     }
 
     /// Files that a `pub` root declaration named `member_name` of file `file_index`
-    /// re-exports through an `@import` initializer.
+    /// re-exports.
     fn publicMemberTargets(self: *ImportTargets, file_index: usize, member_name: []const u8) Error!FileList {
         if (self.per_file[file_index].public_members.get(member_name)) |cached| return cached;
 
@@ -470,8 +496,9 @@ pub const ImportTargets = struct {
             const name = normalizeIdentifier(tree.tokenSlice(name_token));
             if (!std.mem.eql(u8, name, member_name)) continue;
 
-            const import_path = publicImportPath(tree, decl_idx) orelse continue;
-            try targets.appendSlice(self.scratchAllocator(), try self.importTargets(file_index, import_path));
+            if (!isPubToken(tree, full.visib_token)) continue;
+            const init_node = full.ast.init_node.unwrap() orelse continue;
+            try self.addInitializerTargets(file_index, @intFromEnum(init_node), &targets);
         }
 
         const result = try self.intern(targets.items);
@@ -527,18 +554,6 @@ pub const ImportTargets = struct {
     };
 };
 
-/// The import string of `pub const name = @import("...");`.
-fn publicImportPath(tree: *const std.zig.Ast, var_decl: std.zig.Ast.Node.Index) ?[]const u8 {
-    const full = tree.fullVarDecl(var_decl) orelse return null;
-    if (!isPubToken(tree, full.visib_token)) return null;
-
-    const init_node = full.ast.init_node.unwrap() orelse return null;
-    const init_idx = @intFromEnum(init_node);
-    if (init_idx >= tree.nodes.len) return null;
-    if (!isBuiltinCallTag(tree.nodes.items(.tag)[init_idx])) return null;
-    return importPathFromBuiltinCall(tree, init_idx);
-}
-
 pub fn importPathFromBuiltinCall(tree: *const std.zig.Ast, node_idx: usize) ?[]const u8 {
     const main_tokens = tree.nodes.items(.main_token);
     if (node_idx >= main_tokens.len) return null;
@@ -569,46 +584,6 @@ pub fn importPathFromBuiltinToken(tree: *const std.zig.Ast, token: usize) ?[]con
     const literal = tree.tokenSlice(@intCast(string_token));
     if (literal.len < 2) return null;
     return literal[1 .. literal.len - 1];
-}
-
-/// The normal form of `path`: its segments without `.`, with each `..` taken
-/// together with the segment before it, joined by `/`. Null for a path that is
-/// too long or has too many segments; such a path names the same file only as
-/// an equal path.
-fn normalizePath(buffer: []u8, path: []const u8) ?[]const u8 {
-    var segments: [128][]const u8 = undefined;
-    var segment_count: usize = 0;
-
-    var rest = path;
-    while (rest.len > 0) {
-        const slash_index = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
-        const segment = rest[0..slash_index];
-        if (segment.len != 0 and !std.mem.eql(u8, segment, ".")) {
-            if (std.mem.eql(u8, segment, "..") and segment_count > 0) {
-                segment_count -= 1;
-            } else {
-                if (segment_count >= segments.len) return null;
-                segments[segment_count] = segment;
-                segment_count += 1;
-            }
-        }
-        if (slash_index == rest.len) break;
-        rest = rest[slash_index + 1 ..];
-    }
-
-    var len: usize = 0;
-    for (segments[0..segment_count]) |segment| {
-        if (len != 0) {
-            if (len >= buffer.len) return null;
-            buffer[len] = '/';
-            len += 1;
-        }
-        if (len + segment.len > buffer.len) return null;
-        @memcpy(buffer[len..][0..segment.len], segment);
-        len += segment.len;
-    }
-
-    return buffer[0..len];
 }
 
 pub fn normalizeIdentifier(ident: []const u8) []const u8 {
@@ -710,156 +685,73 @@ fn isPubToken(tree: *const std.zig.Ast, token: ?std.zig.Ast.TokenIndex) bool {
     return tree.tokenTag(tok) == .keyword_pub;
 }
 
-/// The definition that `FileLookup` implements: whether one import string, written
-/// in one file, may name one path. It compares one pair of paths at a time.
-const pairwise = struct {
-    fn importMayResolveToPath(importer_path: []const u8, import_path: []const u8, target_path: []const u8) bool {
-        if (importResolvesToPath(importer_path, import_path, target_path)) return true;
-        return packageImportMayResolveToPath(import_path, target_path);
-    }
-
-    fn importResolvesToPath(importer_path: []const u8, import_path: []const u8, target_path: []const u8) bool {
-        if (std.mem.eql(u8, import_path, target_path)) return true;
-
-        const importer_dir = std.fs.path.dirname(importer_path) orelse "";
-        if (importer_dir.len == 0) return pathsEquivalent(import_path, target_path);
-
-        var resolved_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const resolved = std.fmt.bufPrint(&resolved_buf, "{s}/{s}", .{ importer_dir, import_path }) catch return false;
-        return pathsEquivalent(resolved, target_path);
-    }
-
-    fn packageImportMayResolveToPath(import_path: []const u8, target_path: []const u8) bool {
-        if (std.mem.indexOfScalar(u8, import_path, '/') != null) return false;
-        if (std.mem.endsWith(u8, import_path, ".zig")) return false;
-
-        const basename = std.fs.path.basename(target_path);
-        if (!std.mem.endsWith(u8, basename, ".zig")) return false;
-        const stem = basename[0 .. basename.len - ".zig".len];
-        return std.mem.eql(u8, stem, import_path);
-    }
-
-    fn pathsEquivalent(a: []const u8, b: []const u8) bool {
-        var a_buf: [std.fs.max_path_bytes]u8 = undefined;
-        var b_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const normalized_a = normalizePath(&a_buf, a) orelse return false;
-        const normalized_b = normalizePath(&b_buf, b) orelse return false;
-        return std.mem.eql(u8, normalized_a, normalized_b);
-    }
-
-    fn sameFile(a: []const u8, b: []const u8) bool {
-        return std.mem.eql(u8, a, b) or pathsEquivalent(a, b);
-    }
-};
-
-/// A path with more segments than `normalizePath` accepts.
-fn pathWithoutNormalForm(allocator: std.mem.Allocator, prefix: []const u8) ![]const u8 {
-    var path: std.ArrayList(u8) = .empty;
-    errdefer path.deinit(allocator);
-    try path.appendSlice(allocator, prefix);
-    for (0..130) |_| try path.appendSlice(allocator, "d/");
-    try path.appendSlice(allocator, "deep.zig");
-    return path.toOwnedSlice(allocator);
-}
-
-test "file lookup names the same files as the pairwise definition of an import" {
+test "an import names a file relative to the directory of the importing file, or a package" {
     const allocator = std.testing.allocator;
-    const deep = try pathWithoutNormalForm(allocator, "");
-    defer allocator.free(deep);
-    const deep_again = try pathWithoutNormalForm(allocator, "./");
-    defer allocator.free(deep_again);
-
     const paths = [_][]const u8{
-        "main.zig",
-        "src/main.zig",
-        "src/a.zig",
-        "src/./b.zig",
-        "src/sub/../c.zig",
-        "/abs/src/a.zig",
-        "lib/std.zig",
-        "vendor/std.zig",
-        "src/dir/a.zig",
-        "a.zig",
-        "noext",
-        "x/noext",
-        deep,
-        deep_again,
-        // Equivalent to an earlier path: a lookup must still list both.
-        "./src/a.zig",
+        "main.zig", // 0: /work/main.zig
+        "src/a.zig", // 1
+        "src/./b.zig", // 2
+        "src/sub/../c.zig", // 3
+        "../a.zig", // 4: /a.zig
+        "/work/lib/std.zig", // 5
+        "vendor/std.zig", // 6
+        "../other/a.zig", // 7: /other/a.zig
+        "a.zig", // 8
+        "./src/a.zig", // 9: the same file as 1
     };
-    const imports = [_][]const u8{
-        "a.zig",       "./a.zig",        "../a.zig",    "dir/a.zig",  "sub/../c.zig",
-        "b.zig",       "c.zig",          "std",         "main",       "noext",
-        "src/a.zig",   "/abs/src/a.zig", "missing.zig", "a",          "../src/a.zig",
-        "main.zig",    "deep",           deep,          deep_again,   "",
-        "../main.zig", "../../a.zig",    "std.zig",     "x/../noext",
-    };
-
-    var lookup = try FileLookup.init(allocator, &paths);
+    var lookup = try FileLookup.init(allocator, "/work", &paths);
     defer lookup.deinit();
 
-    var expected: std.ArrayList(u32) = .empty;
-    defer expected.deinit(allocator);
-    var actual: std.ArrayList(u32) = .empty;
-    defer actual.deinit(allocator);
-
-    for (paths) |importer_path| {
-        for (imports) |import_path| {
-            expected.clearRetainingCapacity();
-            for (paths, 0..) |target_path, target_index| {
-                if (pairwise.importMayResolveToPath(importer_path, import_path, target_path)) {
-                    try expected.append(allocator, @intCast(target_index));
-                }
-            }
-
-            actual.clearRetainingCapacity();
-            try lookup.appendImportTargets(allocator, &actual, importer_path, import_path);
-            std.mem.sort(u32, actual.items, {}, std.sort.asc(u32));
-            var unique_len: usize = 0;
-            for (actual.items) |file_index| {
-                if (unique_len > 0 and actual.items[unique_len - 1] == file_index) continue;
-                actual.items[unique_len] = file_index;
-                unique_len += 1;
-            }
-
-            errdefer std.debug.print("importer '{s}', import '{s}'\n", .{ importer_path, import_path });
-            try std.testing.expectEqualSlices(u32, expected.items, actual.items[0..unique_len]);
-
-            const expected_first: ?usize = if (expected.items.len > 0) expected.items[0] else null;
-            try std.testing.expectEqual(expected_first, lookup.resolveImport(importer_path, import_path));
-        }
+    const cases = [_]struct { importer: []const u8, import: []const u8, files: []const u32 }{
+        .{ .importer = "src/a.zig", .import = "b.zig", .files = &.{2} },
+        .{ .importer = "src/a.zig", .import = "./b.zig", .files = &.{2} },
+        .{ .importer = "src/a.zig", .import = "x/../c.zig", .files = &.{3} },
+        .{ .importer = "src/b.zig", .import = "a.zig", .files = &.{ 1, 9 } },
+        .{ .importer = "src/b.zig", .import = "../a.zig", .files = &.{8} },
+        .{ .importer = "/work/src/b.zig", .import = "../a.zig", .files = &.{8} },
+        // `..` above the current directory is not dropped.
+        .{ .importer = "src/b.zig", .import = "../../a.zig", .files = &.{4} },
+        .{ .importer = "main.zig", .import = "../a.zig", .files = &.{4} },
+        .{ .importer = "main.zig", .import = "../../a.zig", .files = &.{4} },
+        .{ .importer = "../other/a.zig", .import = "../work/main.zig", .files = &.{0} },
+        // A path is not relative to the current directory of zwanzig.
+        .{ .importer = "src/b.zig", .import = "src/a.zig", .files = &.{} },
+        .{ .importer = "src/b.zig", .import = "main.zig", .files = &.{} },
+        // An absolute path is not relative to anything.
+        .{ .importer = "src/b.zig", .import = "/work/src/a.zig", .files = &.{ 1, 9 } },
+        .{ .importer = "main.zig", .import = "/src/a.zig", .files = &.{} },
+        .{ .importer = "main.zig", .import = "std", .files = &.{ 5, 6 } },
+        .{ .importer = "main.zig", .import = "std.zig", .files = &.{} },
+        .{ .importer = "main.zig", .import = "", .files = &.{} },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("importer '{s}', import '{s}'\n", .{ case.importer, case.import });
+        var actual: std.ArrayList(u32) = .empty;
+        defer actual.deinit(allocator);
+        try lookup.appendImportTargets(allocator, &actual, case.importer, case.import);
+        try std.testing.expectEqualSlices(u32, case.files, actual.items);
+        const first: ?usize = if (case.files.len > 0) case.files[0] else null;
+        try std.testing.expectEqual(first, lookup.resolveImport(case.importer, case.import));
     }
 }
 
-test "file lookup finds the first file that a path names" {
+test "paths that name one file are one file" {
     const allocator = std.testing.allocator;
-    const deep = try pathWithoutNormalForm(allocator, "");
-    defer allocator.free(deep);
-    const deep_again = try pathWithoutNormalForm(allocator, "./");
-    defer allocator.free(deep_again);
-
-    const paths = [_][]const u8{ "src/a.zig", "./src/a.zig", "src/b.zig", "src/x/../a.zig", "src/b.zig", deep, deep_again, deep };
-    const queries = [_][]const u8{ "src/a.zig", "src/./a.zig", "/src/a.zig", "src/b.zig", "b.zig", "src", deep, deep_again, "" };
-
-    var lookup = try FileLookup.init(allocator, &paths);
+    const paths = [_][]const u8{ "src/a.zig", "./src/a.zig", "src/b.zig", "src/x/../a.zig", "/work/src/b.zig", "/src/a.zig", "../src/a.zig" };
+    var lookup = try FileLookup.init(allocator, "/work/project", &paths);
     defer lookup.deinit();
+    try std.testing.expectEqual(0, lookup.findFile("/work/project/src/a.zig"));
+    try std.testing.expectEqual(4, lookup.findFile("../src/b.zig"));
+    try std.testing.expectEqual(5, lookup.findFile("/src/a.zig"));
+    try std.testing.expectEqual(null, lookup.findFile("a.zig"));
+    try std.testing.expectEqual(null, lookup.findFile("src"));
 
-    for (queries) |query| {
-        const expected: ?usize = for (paths, 0..) |path, index| {
-            if (pairwise.sameFile(path, query)) break index;
-        } else null;
-        errdefer std.debug.print("query '{s}'\n", .{query});
-        try std.testing.expectEqual(expected, lookup.findFile(query));
-    }
-
-    const unique = try uniquePaths(allocator, &paths);
+    const unique = try uniquePaths(allocator, "/work/project", &paths);
     defer allocator.free(unique);
-    // A path without a normal form equals only itself, so `deep_again` stays.
-    try std.testing.expectEqual(@as(usize, 4), unique.len);
-    try std.testing.expectEqualStrings("src/a.zig", unique[0]);
-    try std.testing.expectEqualStrings("src/b.zig", unique[1]);
-    try std.testing.expectEqualStrings(deep, unique[2]);
-    try std.testing.expectEqualStrings(deep_again, unique[3]);
+    try std.testing.expectEqual(@as(usize, 5), unique.len);
+    for ([_][]const u8{ "src/a.zig", "src/b.zig", "/work/src/b.zig", "/src/a.zig", "../src/a.zig" }, unique) |expected, actual| {
+        try std.testing.expectEqualStrings(expected, actual);
+    }
 }
 
 const TestProject = struct {
@@ -885,7 +777,7 @@ const TestProject = struct {
             .allocator = allocator,
             .trees = trees,
             .files = files,
-            .lookup = try FileLookup.init(allocator, paths),
+            .lookup = try FileLookup.init(allocator, "/work", paths),
         };
     }
 
@@ -988,4 +880,42 @@ test "re-export walks follow usingnamespace chains and end on a cycle" {
     // `a.zig` and `b.zig` re-export each other; the private imports of both stay out.
     try targets.addReexportedFiles(0, &reached);
     try expectFileSet(&.{ 0, 1, 2 }, reached);
+}
+
+test "import targets follow aliases and re-exports of any length" {
+    const allocator = std.testing.allocator;
+    const paths = [_][]const u8{ "main.zig", "root.zig", "os.zig", "windows.zig", "posix.zig" };
+    const sources = [_][:0]const u8{
+        \\const os = @import("os.zig");
+        \\const w0 = os.windows;
+        \\const w1 = w0;
+        \\const w2 = @import("root.zig").os.windows;
+        \\const w3 = (if (x) os.windows else os.posix);
+        \\const w4 = os.any;
+        \\const w5 = os.maybe;
+        \\const c0 = c1.windows;
+        \\const c1 = c0.windows;
+        \\const s0 = struct { const inner = @import("os.zig"); };
+        \\const v = .{ w0.x, w1.x, w2.x, w3.x, w4.x, w5.x, c0.x, s0.x, os.private.x };
+        ,
+        "pub const os = @import(\"os.zig\");\n",
+        \\const private = @import("posix.zig");
+        \\pub const windows = @import("windows.zig");
+        \\pub const posix = private;
+        \\pub const any = switch (x) { .windows => windows, .posix => posix, else => void };
+        \\pub const maybe = if (x) @import("windows.zig") else void;
+        ,
+        "pub const x = 1;\n",
+        "pub const x = 2;\n",
+    };
+    var project = try TestProject.init(allocator, &paths, &sources);
+    defer project.deinit();
+    var targets = try ImportTargets.init(allocator, project.files, &project.lookup);
+    defer targets.deinit();
+
+    const expected = [_][]const u32{ &.{3}, &.{3}, &.{3}, &.{ 3, 4 }, &.{ 3, 4 }, &.{3}, &.{}, &.{}, &.{} };
+    for (expected, 0..) |files, index| {
+        errdefer std.debug.print("receiver {d}\n", .{index});
+        try std.testing.expectEqualSlices(u32, files, try targets.nodeTargets(0, project.receiverOf("x", index)));
+    }
 }

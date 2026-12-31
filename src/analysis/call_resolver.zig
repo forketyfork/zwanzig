@@ -592,6 +592,12 @@ pub const ProjectTypeResolver = struct {
         if (isContainerTag(tags[init_index])) {
             return .{ .file_index = self.file_index, .type_name = decl_name };
         }
+        switch (tags[init_index]) {
+            // `const Window = flate.Window;` names a type or a file, and a value has the type of
+            // the one that it is a copy of.
+            .identifier, .field_access => return try self.resolveTypeNode(init_index) orelse try self.resolveExprType(init_index),
+            else => {},
+        }
         if (isRootDeclNode(tree, node_index)) return null;
         return self.resolveInitializerType(init_index);
     }
@@ -997,7 +1003,7 @@ test "project type resolver picks the nearest earlier binding whose type resolve
         files[index] = .{ .path = path, .tree = &trees[index] };
     }
 
-    var lookup = try import_resolver.FileLookup.init(allocator, &paths);
+    var lookup = try import_resolver.FileLookup.init(allocator, "/work", &paths);
     defer lookup.deinit();
     var cache = try ProjectTypeCache.init(allocator, files.len);
     defer cache.deinit();
