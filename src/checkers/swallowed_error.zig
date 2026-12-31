@@ -109,7 +109,8 @@ pub const SwallowedErrorChecker = struct {
     /// 1. The catch handler is non-empty (has actual statements)
     /// 2. The handler does NOT return an error
     /// 3. The handler does NOT appear to log the error
-    /// 4. The handler completes normally (reaches merge point)
+    /// 4. The handler completes normally (reaches merge point) or goes on with a `break` or a
+    ///    `continue`
     fn isErrorSwallowed(
         cfg: *const Cfg,
         catch_node_idx: CfgNodeId,
@@ -149,6 +150,7 @@ pub const SwallowedErrorChecker = struct {
         const scan = scanHandlerTokens(tree, handler_ast);
         var has_return = scan.has_return;
         var has_call = scan.has_call;
+        var goes_on_with_jump = false;
         var current_nodes: std.ArrayList(CfgNodeId) = .empty;
         defer current_nodes.deinit(allocator);
         var visited = std.AutoHashMap(CfgNodeId, void).init(allocator);
@@ -168,6 +170,12 @@ pub const SwallowedErrorChecker = struct {
             }
 
             const cfg_node = cfg.getNode(node_idx) orelse continue;
+
+            // The code behind the jump is not a part of the handler.
+            if (isJump(tree, cfg_node.ir_node.ast_node)) {
+                goes_on_with_jump = true;
+                continue;
+            }
 
             switch (cfg_node.ir_node.tag) {
                 .ret => {
@@ -223,6 +231,7 @@ pub const SwallowedErrorChecker = struct {
         if (engine != null and !has_return and !has_call and reaches_merge_from_error) {
             return true;
         }
+        if (goes_on_with_jump and !has_return and !has_call) return true;
 
         // Also flag as swallowed if there's no return and no call even without engine check
         // This catches cases where the CFG structure shows a non-empty handler that
@@ -241,6 +250,13 @@ pub const SwallowedErrorChecker = struct {
         }
 
         return false;
+    }
+
+    fn isJump(tree: *const std.zig.Ast, ast_node: ?u32) bool {
+        return switch (tree.nodeTag(@enumFromInt(ast_node orelse return false))) {
+            .@"break", .@"continue" => true,
+            else => false,
+        };
     }
 
     const TokenScan = struct {
@@ -524,4 +540,86 @@ test "swallowed_error - detects swallowed error with assignment only" {
     // The finding marks the `catch` keyword.
     const range = diagnostics.items[0].range;
     try testing.expectEqual(range.start.column + "catch".len, range.end.column);
+}
+
+test "swallowed_error - diagnostic for a handler that goes on with a jump" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const code: [:0]const u8 =
+        \\fn foo() anyerror!i32 {
+        \\    return 1;
+        \\}
+        \\fn log(_: anyerror) void {}
+        \\fn bar() i32 {
+        \\    var sum: i32 = 0;
+        \\    for (0..10) |_| {
+        \\        sum += foo() catch {
+        \\            sum = 0;
+        \\            continue;
+        \\        };
+        \\        sum += foo() catch blk: {
+        \\            break :blk 0;
+        \\        };
+        \\        sum += foo() catch |err| {
+        \\            log(err);
+        \\            continue;
+        \\        };
+        \\    }
+        \\    return sum;
+        \\}
+    ;
+    var source = Source.init(allocator, "test.zig", code);
+    defer source.deinit();
+
+    var diagnostics: std.ArrayList(Diagnostic) = .empty;
+    defer diagnostics.deinit(allocator);
+    defer for (diagnostics.items) |diag| allocator.free(@constCast(diag.message));
+
+    const context = checker_mod.CheckerContext{ .build_metadata = null };
+    try SwallowedErrorChecker.checker.checkAst(&source, allocator, &diagnostics, context);
+
+    try testing.expectEqual(@as(usize, 2), diagnostics.items.len);
+    for (diagnostics.items, [_]u32{ 8, 12 }) |diag, line| try testing.expectEqual(line, diag.range.start.line);
+}
+
+test "swallowed_error - no diagnostic for a jump that passes the error on, nor for a later unreachable" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const code: [:0]const u8 =
+        \\fn foo() anyerror!i32 {
+        \\    return 1;
+        \\}
+        \\fn log(_: anyerror) void {}
+        \\fn bar() anyerror!i32 {
+        \\    const result = blk: {
+        \\        const x = foo() catch |err| break :blk err;
+        \\        break :blk x;
+        \\    };
+        \\    const other = blk: {
+        \\        break :blk foo() catch |err| {
+        \\            log(err);
+        \\            break :blk 0;
+        \\        };
+        \\    };
+        \\    const last = other + (foo() catch unreachable);
+        \\    const translated = blk: {
+        \\        break :blk foo() catch break :blk error.Other;
+        \\    };
+        \\    _ = translated catch |err| return err;
+        \\    return (try result) + last;
+        \\}
+    ;
+    var source = Source.init(allocator, "test.zig", code);
+    defer source.deinit();
+
+    var diagnostics: std.ArrayList(Diagnostic) = .empty;
+    defer diagnostics.deinit(allocator);
+    defer for (diagnostics.items) |diag| allocator.free(@constCast(diag.message));
+
+    const context = checker_mod.CheckerContext{ .build_metadata = null };
+    try SwallowedErrorChecker.checker.checkAst(&source, allocator, &diagnostics, context);
+
+    try testing.expectEqual(@as(usize, 0), diagnostics.items.len);
 }

@@ -300,8 +300,8 @@ const Body = struct {
                 self.visit(@intFromEnum(value), !isDiscard(tree, target));
             },
             .@"return" => {
-                const value = expr.data().opt_node.unwrap() orelse return;
-                self.visit(@intFromEnum(value), !expr.at(value).isPointerFreeRead());
+                // What the function returns goes back to the caller, which follows the result.
+                self.visit(@intFromEnum(expr.data().opt_node.unwrap() orelse return), false);
             },
             .equal_equal,
             .bang_equal,
@@ -448,9 +448,15 @@ pub fn storedOperand(tree: *const Ast, node: u32) ?u32 {
 }
 
 /// True for a read of a number or a truth value that is no descriptor.
-fn isPlainRead(expr: Expr) bool {
+pub fn isPlainRead(expr: Expr) bool {
+    if (expr.tag() == .field_access) {
+        const name = expr.file.tree.tokenSlice(expr.data().node_and_token[1]);
+        if (std.mem.eql(u8, name, "len")) return true;
+    }
     if (!expr.isPointerFreeRead()) return false;
     const declared = expr.declaredType() orelse return true;
+    // A struct of numbers can hold a descriptor.
+    if (declared.container() != null) return false;
     if (declared.tag() != .identifier) return true;
     const type_name = declared.file.tree.getNodeSource(@enumFromInt(declared.node));
     for ([_][]const u8{ "i32", "c_int" }) |number| {
@@ -515,7 +521,13 @@ test "a function that reads or fills an argument does not keep it" {
     try expectKeeps("b: []u8, w: anytype", "try w.writeAll(b[1..]);", false);
 }
 
-test "a function that stores, frees, returns or passes on an argument may keep it" {
+test "an argument that comes back in the result is still with the caller" {
+    try expectKeeps("b: []u8, h: *H", "_ = h; return b;", false);
+    try expectKeeps("b: []u8, h: *H", "return .{ .items = b[1..], .n = h.n };", false);
+    try expectKeeps("b: []u8, x: anytype", "return x.run(b);", true);
+}
+
+test "a function that stores, frees or passes on an argument may keep it" {
     try expectKeeps("b: []u8, h: *H", "h.items = b;", true);
     try expectKeeps("b: []u8, h: *H", "h.* = .{ .items = b[1..], .n = 0 };", true);
     try expectKeeps("b: []u8, h: *H", "global = b; h.n = 0;", true);

@@ -536,16 +536,18 @@ The project pass (`src/project_unused_decl.zig`) reports each public root declar
 
 The pass must stay about linear in the size of the analyzed code, in time and in memory. A project of some thousand files has tens of thousands of candidate declarations, so nothing in the pass may run per (declaration, file) pair or compare a path with every file:
 
-- `ReferenceScanner` reads each file once. For each identifier, field access and typed declaration with an implicit result method (`const list: List = .init(gpa);`) it marks the declarations that the node may name. `DeclTable` finds these by file and name.
-- `FileLookup` (`src/analysis/import_resolver.zig`) finds the files that a path or an import string may name with hash lookups: by the path as given, by its normal form, and by the file stem for a package name.
-- `ImportTargets` (`src/analysis/import_resolver.zig`) resolves an expression to the list of files it may refer to, memoized per import string, alias, public member and field-access node. Equal lists share one copy; a set with one bit per file for each answer made the memory grow with files times nodes. Testing the left side of `root.a.b` against every file at each level grew as `files^depth`.
-- `ProjectTypeCache` (`src/analysis/call_resolver.zig`) memoizes the type of each expression, type node, binding and named declaration that `ProjectTypeResolver` resolves. The nearest earlier binding of a name comes from a per-file list sorted by position, so a reference resolves only the bindings it needs instead of every earlier binding with the same name.
+- The pass uses the files of the `Project` (`src/semantic/project.zig`), which parses each file once and keeps its name bindings. It has the files that the analysis of single files already loaded for their imports.
+- `ReferenceScanner` reads each file once. For each identifier, field access and typed variable with a literal (`const list: List = .init(gpa);`) it marks the declarations that the node may name. `DeclTable` finds these by file and name.
+- `Receivers` (`src/semantic/members.zig`) answers which containers the receiver of an access can be, and whether these are all. It asks the semantic layer, which knows the scopes, and it adds what a caller must not use for the type of a value: each arm of a conditional, and the files that a package name can mean.
+- A reference counts for every declaration with the name when its receivers are not all known, or when none of them has the member. The same is true for a literal without a known type, for each declaration that can be a decl literal. A resolver that finds one type by name alone must not answer here: it can find the type of another value, and `deinit` or `close` exists in both.
+- `FileLookup` (`src/analysis/import_resolver.zig`) finds the files that a path or an import string may name with hash lookups: by the absolute path, and by the file stem for a package name. An import path is resolved against the directory of the importing file, and relative paths start at the current directory. Symbolic links are not followed.
+- `types.File` has an index of the members of its containers and one of the containers by position. A file of generated bindings can have tens of thousands of declarations, so a loop over the members for each access is too slow.
 - The references of a file that does not parse are not known. Its declarations are not candidates, and every word in its text counts as a use of each declaration with that name. When it is the root of a package, every file that it imports is public API.
 - A declaration that becomes used goes to a worklist, and its public surface is scanned once for the declarations of its file that it names.
 
-Memoization does not change results: each memoized value depends only on its file and on the node or name it is keyed by. The exceptions are a declaration that depends on itself and a chain of more than 256 steps, whose type is unknown; see [Resolvers that follow declarations](#resolvers-that-follow-declarations). New lookups in the pass should follow the same rule: resolve once per key, and find files and declarations by key instead of by a loop over all of them.
+New lookups in the pass should find files and declarations by key instead of by a loop over all of them.
 
-The pass keeps the source and the syntax tree of every analyzed file until it ends, because a reference in one file resolves through the declarations of others. Its peak memory is therefore several times the size of the sources (about 6.5 times on a corpus of 6,700 files).
+The pass keeps the source, the syntax tree and the bindings of every analyzed file until it ends, because a reference in one file resolves through the declarations of others. Its peak memory is therefore several times the size of the sources (about 6.5 times on a corpus of 6,700 files).
 
 To measure the pass, run a `ReleaseFast` build with `--do unused-decl` on file sets of several sizes, for example the standard library plus checkouts of large Zig projects, and compare the time and the peak memory per megabyte of source. `scripts/corpus-diff.sh` shows whether a change keeps the diagnostics.
 
@@ -718,21 +720,13 @@ A CFG has:
 
 ### CFG builder
 
-The `CfgBuilder` constructs CFGs from Zig AST function declarations. Supported constructs:
+The `CfgBuilder` constructs CFGs from Zig AST function declarations. The code that adds the nodes is in `src/cfg/builder/`: `flow.zig` for statements, blocks and expressions, and one file each for conditionals, loops, `switch` and errors.
 
-- Function entry/exit
-- Block statements
-- Return statements
-- Variable declarations
-- Assignment expressions
-- Function calls
-- If/else branching (with merge points)
-- While loops (with back-edges)
-- For loops (with back-edges)
-- Defer statements
-- Errdefer statements
-- Try expressions
-- Catch expressions
+The builder walks the code with a cursor: the node that control has reached and the kind of the edge that the next node gets. Each function returns the new cursor, or null when control does not get past the code. The statements behind such code have no nodes.
+
+A node stands for a statement. An expression gets nodes of its own only where control can leave it, or where a part that does not always run has statements: `try`, `catch`, `x orelse return`, `a and try b()`, an `if` or a `switch` with such a branch, a labeled block, a loop. These nodes come before the node of the statement, because the statement takes effect last. `x orelse 0` stays a part of its statement.
+
+`break` and `continue` find their target in a stack of the constructs around the code: loops, labeled blocks and labeled switches. A `comptime` block is one node with the edges of the jumps out of it, because its statements have no run-time state. Code that never returns has no edge out: `unreachable`, `@panic`, and a call of a function that is declared `noreturn` or known to be in the standard library (`Expr.isNoReturnCall` in `src/semantic/types.zig`).
 
 **Usage:**
 ```zig
@@ -747,6 +741,10 @@ for (root_decls) |decl| {
     }
 }
 ```
+
+### From an expression to its node
+
+A checker that looks at an expression, such as an unwrap or a division, takes the states from the node whose code evaluates it. `Cfg.nodeOf` finds this node through the parents of the expression. It returns null for an expression without run-time state: code that control does not reach, and code in a `comptime` block. Such an expression cannot fail at run time, so the checkers skip it. The states before the node count, because an expression runs before its statement takes effect.
 
 ### CFG traversal
 
@@ -808,11 +806,12 @@ The CFG builder supports `while` and `for` loops with back-edges:
 
 1. **Loop header**: A `loop_header` node represents the condition evaluation
 2. **Loop body**: A `loop_body` node marks entry into the body
-3. **Back-edges**: After the body completes (without terminating), a `loop_back` edge connects back to the header
-4. **Exit edge**: A `loop_exit` edge from the header leads to code after the loop
+3. **Back-edges**: After the body and the continue expression, a `loop_back` edge connects back to the header. When the condition has nodes of its own, as in `while (try it.next())`, the edge goes to the first of them
+4. **Exit edge**: A `loop_exit` edge from the header leads to the `else`, or to the code after the loop. `while (true)` has none
 5. **Termination handling**: If the body terminates (e.g., with return), no back-edge is created
-6. **Condition**: The header of a `while` holds the condition as its first operand. It holds it as the second operand too when the loop has no `break`, so that the loop ends only when the condition is false
-7. **`break` and `continue`**: The graph has no edge for them. The code after a `break` or `continue` is taken to run on, to the end of the body and back to the header
+6. **Condition**: The header of a `while` holds the condition as its first operand, which is true on the edge to the body, and as its second operand, which is false on the `loop_exit` edge
+7. **`break`**: A `jump` edge leads to the code after the loop, past the `else`
+8. **`continue`**: A `jump` edge leads to the continue expression, or a `loop_back` edge to the header when there is none
 
 **Example CFG for while loop:**
 ```
@@ -1049,7 +1048,7 @@ A resolver that goes from a name to its declaration, and from there to the names
 
 Every such resolver needs one of these guards:
 
-- `ResolutionStack` (`src/resolution_stack.zig`) holds the questions that are open. A question that is already open, or nested too deeply, has the answer "unknown". `TypeContext`, `ProjectTypeResolver` and the slice bounds evaluator enter each question here. Use it in a new resolver. The limit protects the native stack only. A resolver that can ask the same question many times also needs a memo, or its work grows exponentially with the depth.
+- `ResolutionStack` (`src/resolution_stack.zig`) holds the questions that are open. A question that is already open, or nested too deeply, has the answer "unknown". `TypeContext` and the slice bounds evaluator enter each question here. Use it in a new resolver. The limit protects the native stack only. A resolver that can ask the same question many times also needs a memo, or its work grows exponentially with the depth.
 - The questions of `src/semantic/` pass the number of steps that are left as an argument (`max_depth`). Their chains are short on purpose, because one question can ask several others at each step.
 
 "Unknown" is the only safe answer at the limit. A resolver must not return a partial answer there.

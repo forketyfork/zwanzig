@@ -139,6 +139,7 @@ pub fn mixin(comptime _Engine: type) type {
         ) EngineError!void {
             const src = self.source orelse return;
             const tree = src.ast() catch return;
+            if (argument_use.isPlainRead(carried.value)) return;
             var is_part = false;
             var node = carried.value.node;
             var addressed = carried.addressed;
@@ -501,6 +502,21 @@ pub fn mixin(comptime _Engine: type) type {
             defer carried.deinit(self.allocator);
             try carried_values.collect(self.allocator, expr, &carried);
             for (carried.items) |item| try escapeValue(self, state, item, .unless_pending, current_cfg);
+        }
+
+        /// Captures take parts of the value: the resources that a variable owns, and those that a call
+        /// gives back, as in `if (wrap(buf)) |holder|`.
+        pub fn releaseParts(self: *_Engine, state: *ProgramState, value_node: u32, current_cfg: *const Cfg) EngineError!void {
+            if (_Engine.var_resolution.resolveResourceVar(self, value_node, current_cfg)) |var_id| {
+                return state.trackEscapeOwned(var_id);
+            }
+            const expr = (try _Engine.resource_calls.exprOf(self, value_node)) orelse return;
+            var carried: std.ArrayList(carried_values.Carried) = .empty;
+            defer carried.deinit(self.allocator);
+            try carried_values.collect(self.allocator, expr, &carried);
+            for (carried.items) |item| {
+                if (item.wrapped) try escapeValue(self, state, item, .unless_pending, current_cfg);
+            }
         }
 
         /// `free(holder.items)` releases a resource that `holder` got as a part of a literal. The store

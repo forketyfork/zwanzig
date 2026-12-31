@@ -2,7 +2,6 @@
 //! `scripts/check-test-roots.sh` fails when a file with tests is missing here.
 
 test {
-    _ = @import("analysis/call_resolver.zig");
     _ = @import("analysis/type_exprs.zig");
     _ = @import("analysis/control_flow.zig");
     _ = @import("analysis/fn_results.zig");
@@ -16,6 +15,7 @@ test {
     _ = @import("cache.zig");
     _ = @import("cached_artifacts.zig");
     _ = @import("cfg/builder.zig");
+    _ = @import("cfg/builder/flow.zig");
     _ = @import("cfg/dot.zig");
     _ = @import("cfg/graph.zig");
     _ = @import("checker.zig");
@@ -71,6 +71,7 @@ test {
     _ = @import("semantic/carried_values.zig");
     _ = @import("rules/suspicious_expression.zig");
     _ = @import("semantic/comptime_known.zig");
+    _ = @import("semantic/members.zig");
     _ = @import("semantic/origins.zig");
     _ = @import("semantic/kinds.zig");
     _ = @import("semantic/project.zig");

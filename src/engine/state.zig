@@ -599,8 +599,11 @@ pub const ProgramState = struct {
         errdefer new_store.deinit();
 
         // Error state join: if different, set to .error_active (conservative)
-        const new_error_state = if (self.error_state == other.error_state)
+        const new_error_state: ErrorState = if (self.error_state == other.error_state)
             self.error_state
+        else if (self.error_state != .error_active and other.error_state != .error_active)
+            // One path handled an error, so none of them returns one.
+            .normal
         else
             .error_active;
 

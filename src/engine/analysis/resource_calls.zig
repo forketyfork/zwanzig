@@ -242,19 +242,25 @@ pub fn mixin(comptime _Engine: type) type {
             const src = self.source orelse return;
             const tree = src.ast() catch return;
             const node: std.zig.Ast.Node.Index = @enumFromInt(branch_node);
-            const condition = switch (tree.nodeTag(node)) {
-                .@"if", .if_simple => (tree.fullIf(node) orelse return).ast.cond_expr,
-                .@"while", .while_simple, .while_cont => (tree.fullWhile(node) orelse return).ast.cond_expr,
-                .@"switch", .switch_comma => tree.switchFull(node).ast.condition,
+            var condition: std.zig.Ast.Node.Index = undefined;
+            var has_capture = true;
+            switch (tree.nodeTag(node)) {
+                .@"if", .if_simple => {
+                    const full = tree.fullIf(node) orelse return;
+                    condition = full.ast.cond_expr;
+                    has_capture = full.payload_token != null;
+                },
+                .@"while", .while_simple, .while_cont => {
+                    const full = tree.fullWhile(node) orelse return;
+                    condition = full.ast.cond_expr;
+                    has_capture = full.payload_token != null;
+                },
+                .@"switch", .switch_comma => condition = tree.switchFull(node).ast.condition,
                 else => return,
-            };
+            }
             try _Engine.regions.applyCalls(self, state, @intFromEnum(condition), current_cfg);
             // The arms capture parts of the value, and the engine does not follow which.
-            if (tree.nodeTag(node) == .@"switch" or tree.nodeTag(node) == .switch_comma) {
-                if (_Engine.var_resolution.resolveResourceVar(self, @intFromEnum(condition), current_cfg)) |var_id| {
-                    try state.trackEscapeOwned(var_id);
-                }
-            }
+            if (has_capture) try _Engine.ownership.releaseParts(self, state, @intFromEnum(condition), current_cfg);
             const calls = try releasesIn(self, @intFromEnum(condition));
             defer self.allocator.free(calls);
             for (calls) |call_node| try releaseOrUse(self, state, call_node, current_cfg);
