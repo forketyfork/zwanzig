@@ -84,7 +84,7 @@
           "$ref": "#/definitions/ruleSettings"
         },
         "swallowed-error": {
-          "$ref": "#/definitions/ruleSettings"
+          "$ref": "#/definitions/swallowedErrorSettings"
         },
         "todo": {
           "$ref": "#/definitions/ruleSettings"
@@ -222,6 +222,25 @@
             "hint",
             "off"
           ]
+        }
+      }
+    },
+    "swallowedErrorSettings": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "severity": {
+          "description": "The severity of the findings of the rule.",
+          "enum": [
+            "error",
+            "warning",
+            "hint"
+          ]
+        },
+        "report_defaults": {
+          "description": "Also report a handler that is one value or one jump, such as \"catch null\" or \"catch continue\".",
+          "type": "boolean",
+          "default": false
         }
       }
     },

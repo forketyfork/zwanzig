@@ -34,6 +34,63 @@ pub fn isHandledOnPurpose(
     return usesError(allocator, tree, bindings, catch_token, handler);
 }
 
+/// True for a handler that is one value or one jump, such as `null`, `0` or `continue`, which
+/// states the outcome where the call is. A `switch` or an `if` is one when each of its branches
+/// is, or ends in a failure. A block, an assignment and a loop are statements.
+pub fn isStatedDefault(tree: *const Ast, node: Ast.Node.Index) bool {
+    switch (tree.nodeTag(node)) {
+        .block,
+        .block_semicolon,
+        .block_two,
+        .block_two_semicolon,
+        .assign,
+        .assign_mul,
+        .assign_div,
+        .assign_mod,
+        .assign_add,
+        .assign_sub,
+        .assign_shl,
+        .assign_shl_sat,
+        .assign_shr,
+        .assign_bit_and,
+        .assign_bit_xor,
+        .assign_bit_or,
+        .assign_mul_wrap,
+        .assign_add_wrap,
+        .assign_sub_wrap,
+        .assign_mul_sat,
+        .assign_add_sat,
+        .assign_sub_sat,
+        .assign_destructure,
+        .@"while",
+        .while_simple,
+        .while_cont,
+        .@"for",
+        .for_simple,
+        => return false,
+        .@"comptime" => return isStatedDefault(tree, tree.nodeData(node).node),
+        .grouped_expression => return isStatedDefault(tree, tree.nodeData(node).node_and_token[0]),
+        .@"if", .if_simple => {
+            const full = tree.fullIf(node) orelse return false;
+            const else_node = full.ast.else_expr.unwrap() orelse return false;
+            return isDefaultBranch(tree, full.ast.then_expr) and isDefaultBranch(tree, else_node);
+        },
+        .@"switch", .switch_comma => {
+            for (tree.switchFull(node).ast.cases) |case_node| {
+                const case = tree.fullSwitchCase(case_node) orelse return false;
+                if (!isDefaultBranch(tree, case.ast.target_expr)) return false;
+            }
+            return true;
+        },
+        else => return true,
+    }
+}
+
+fn isDefaultBranch(tree: *const Ast, node: Ast.Node.Index) bool {
+    if (control_flow.endsInFailure(tree, @intFromEnum(node)) and !jumpsOut(tree, node)) return true;
+    return isStatedDefault(tree, node);
+}
+
 /// True when a `break` or a `continue` of the handler has its target outside of it.
 fn jumpsOut(tree: *const Ast, handler: Ast.Node.Index) bool {
     const first = tree.firstToken(handler);
