@@ -365,15 +365,26 @@ fn calleeNode(call: Expr) ?Ast.Node.Index {
     return full.ast.fn_expr;
 }
 
-/// The type of `T.init(...)` and of the other constructors of the allocators and containers,
+/// True for the types of the standard library that this file knows, which are structs.
+pub fn isValueType(type_expr: Expr) bool {
+    return allocatorOf(type_expr) != null or containerOf(type_expr) != null or isAllocatingWriter(type_expr);
+}
+
+/// The type of `std.mem.zeroes(T)`, of `T.init(...)` and of the other constructors of the allocators and containers,
 /// whose return types are declared in the standard library.
 pub fn constructedType(call: Expr) ?Expr {
     const callee = call.at(calleeNode(call) orelse return null);
     if (callee.tag() != .field_access) return null;
     const base, const name_token = callee.data().node_and_token;
-    if (!isConstructorName(call.file.tree.tokenSlice(name_token))) return null;
+    const name = call.file.tree.tokenSlice(name_token);
+    for ([_][]const u8{ "zeroes", "zeroInit", "bytesToValue" }) |function| {
+        if (std.mem.eql(u8, name, function)) {
+            return if (callee.isStdPath(&.{ "mem", function })) (Operand{ .argument = 0 }).of(call) else null;
+        }
+    }
+    if (!isConstructorName(name)) return null;
     const type_expr = call.at(base);
-    return if (allocatorOf(type_expr) != null or containerOf(type_expr) != null or isAllocatingWriter(type_expr)) type_expr else null;
+    return if (isValueType(type_expr)) type_expr else null;
 }
 
 /// The name of the function that `call` calls, without what is before the dot.
