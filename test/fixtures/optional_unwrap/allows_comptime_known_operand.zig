@@ -20,11 +20,10 @@ pub fn each(comptime f: anytype) usize {
 }
 
 const Options = struct { size: ?usize = null };
-const defaults: Options = .{ .size = 1 };
 
 pub fn sized(comptime options: Options) usize {
     const n = options.size.?;
-    return n + defaults.size.?;
+    return n;
 }
 
 pub fn block() usize {

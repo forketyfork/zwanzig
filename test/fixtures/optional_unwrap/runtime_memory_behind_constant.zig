@@ -54,6 +54,34 @@ fn aliasOfWeakSymbol() u8 {
     return p.*;
 }
 
+const Options = struct { size: ?usize = null };
+const limit: ?usize = null;
+const defaults: Options = .{};
+
+// The compiler accepts these, and they panic.
+fn nullConstant() usize {
+    const v = limit.?;
+    return v + defaults.size.?;
+}
+
+// A type leads to its declarations, which can be a `var`.
+fn declarationOfType(p: anytype) u32 {
+    const T = @typeInfo(@TypeOf(p)).pointer.child;
+    const v = T.instance.?;
+    return v;
+}
+
+fn runtimeIndex(comptime T: type, i: usize) usize {
+    const v = @typeInfo(T).@"struct".field_attrs[i].@"align".?;
+    return v;
+}
+
+var other: ?u8 = null;
+fn escapedName() u8 {
+    const v = @"\x6fther".?;
+    return v;
+}
+
 // EXPECT: line=53 rule=optional-unwrap severity=warning message=forced optional unwrap
 // EXPECT: line=12 rule=optional-unwrap severity=warning message=forced optional unwrap
 // EXPECT: line=17 rule=optional-unwrap severity=warning message=forced optional unwrap
@@ -62,3 +90,8 @@ fn aliasOfWeakSymbol() u8 {
 // EXPECT: line=34 rule=optional-unwrap severity=warning message=forced optional unwrap
 // EXPECT: line=41 rule=optional-unwrap severity=warning message=forced optional unwrap
 // EXPECT: line=46 rule=optional-unwrap severity=warning message=forced optional unwrap
+// EXPECT: line=63 rule=optional-unwrap severity=warning message=forced optional unwrap
+// EXPECT: line=64 rule=optional-unwrap severity=warning message=forced optional unwrap
+// EXPECT: line=70 rule=optional-unwrap severity=warning message=forced optional unwrap
+// EXPECT: line=75 rule=optional-unwrap severity=warning message=forced optional unwrap
+// EXPECT: line=81 rule=optional-unwrap severity=warning message=forced optional unwrap

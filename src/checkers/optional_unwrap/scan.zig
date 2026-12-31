@@ -67,8 +67,9 @@ pub fn scanForUnsafeUnwraps(
         // Get the variable being unwrapped
         const unwrapped_node = @intFromEnum(datas[ast_node].node_and_token[0]);
 
-        // The compiler evaluates such an unwrap, and rejects it when the value is null
-        if (shown.isUnderComptime(ast_node) or shown.isKnown(unwrapped_node)) continue;
+        // The compiler runs the unwrap, or the value is the same in each run, so that the first
+        // call shows a null
+        if (shown.isUnderComptime(ast_node) or shown.isFixed(unwrapped_node)) continue;
 
         // Check if the unwrap is guarded by short-circuit evaluation (and/or operators)
         // or by a ternary if expression. These are AST-level guards that the CFG
@@ -188,7 +189,8 @@ fn isNullOnSomePath(
 ) CheckerError!bool {
     const var_id = engine.resolveVarIdFromExpr(unwrapped_node, cfg) orelse return false;
     for (engine.getGraph().nodes.items) |exploded_node| {
-        if (exploded_node.point.node_index != cfg_node_idx or exploded_node.point.kind != .pre) continue;
+        if (exploded_node.point.cfg != cfg or exploded_node.point.node_index != cfg_node_idx) continue;
+        if (exploded_node.point.kind != .pre) continue;
         for (cases) |facts| {
             var state = try exploded_node.state.clone(engine.allocator);
             defer state.deinit();
