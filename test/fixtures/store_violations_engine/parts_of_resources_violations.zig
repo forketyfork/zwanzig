@@ -41,6 +41,21 @@ fn fieldOfDestroyed(allocator: Allocator, node: *Node) []u8 {
     return node.name;
 }
 
+fn sameIndexTwice(allocator: Allocator, list: [][]u8, i: usize) void {
+    allocator.free(list[i]);
+    allocator.free(list[i]);
+}
+
+fn ptrOfDeclaredSlice(allocator: Allocator, buf: []u8) void {
+    allocator.free(buf.ptr[0..4]);
+    allocator.free(buf);
+}
+
+fn useInHolderOfAddress(allocator: Allocator, node: *Node) void {
+    allocator.destroy(node);
+    std.mem.doNotOptimizeAway(&node.name);
+}
+
 // CONFIG: {"use_widening": false}
 // EXPECT: line=14 rule=store-violations-engine severity=error message=double-free
 // EXPECT: line=20 rule=store-violations-engine severity=error message=double-free
@@ -48,3 +63,6 @@ fn fieldOfDestroyed(allocator: Allocator, node: *Node) []u8 {
 // EXPECT: line=30 rule=store-violations-engine severity=error message=use after free
 // EXPECT: line=36 rule=store-violations-engine severity=error message=use after free
 // EXPECT: line=41 rule=store-violations-engine severity=error message=use after free
+// EXPECT: line=46 rule=store-violations-engine severity=error message=double-free
+// EXPECT: line=51 rule=store-violations-engine severity=error message=double-free
+// EXPECT: line=56 rule=store-violations-engine severity=error message=use after free

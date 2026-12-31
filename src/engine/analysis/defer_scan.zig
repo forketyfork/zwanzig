@@ -166,7 +166,10 @@ pub fn mixin(comptime _Engine: type) type {
             const calls = try _Engine.resource_calls.releasesIn(self, expr_node);
             defer self.allocator.free(calls);
             for (calls) |call_node| {
-                const release = _Engine.resource_calls.resolveRelease(self, state, call_node, current_cfg) orelse continue;
+                const release = _Engine.resource_calls.resolveRelease(self, state, call_node, current_cfg) orelse {
+                    try _Engine.resource_calls.forgetUnresolved(self, state, call_node, current_cfg);
+                    continue;
+                };
                 const var_id = release.var_id;
                 const call_token = release.call_token;
                 switch (release.action) {

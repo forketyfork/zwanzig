@@ -79,6 +79,13 @@ pub fn mixin(comptime _Engine: type) type {
 
                 fn addHeld(collector: *@This(), walked_tree: *const std.zig.Ast, node: u32, held: ?ids.VarId) error{OutOfMemory}!void {
                     const held_var = held orelse return;
+                    if (walked_tree.nodeTag(@enumFromInt(node)) == .array_access) {
+                        // The next declaration of `i` in a loop makes `list[i]` another element.
+                        const index = walked_tree.nodeData(@enumFromInt(node)).node_and_node[1];
+                        if (fixedIndexVar(collector.engine, @intFromEnum(index))) |index_var| {
+                            try collector.field_vars.add(collector.engine.allocator, index_var, held_var);
+                        }
+                    }
                     var holder_node = innerExpr(walked_tree, node);
                     while (holder_node) |holder| : (holder_node = innerExpr(walked_tree, holder)) {
                         const holder_var = resolveResourceVar(collector.engine, holder, collector.cfg) orelse continue;
@@ -228,8 +235,11 @@ pub fn mixin(comptime _Engine: type) type {
                     const holder = if (tree.nodeTag(base) == .deref) tree.nodeData(base).node else base;
                     const holder_var = resolveResourceVar(self, @intFromEnum(holder), current_cfg) orelse return null;
                     const name = tree.tokenSlice(name_token);
-                    // `slice.ptr` is the memory of the slice.
-                    if (std.mem.eql(u8, name, "ptr")) return holder_var;
+                    if (std.mem.eql(u8, name, "ptr")) {
+                        // `slice.ptr` is the memory of the slice, `node.ptr` a field like others.
+                        const holder_type = (src.semantics() catch return null).expr(@intFromEnum(holder)).declaredType() orelse return null;
+                        if (holder_type.shape() == .slice) return holder_var;
+                    }
                     return combineFieldAccessId(holder_var, hashFieldName(name));
                 },
                 .deref => {
@@ -238,12 +248,35 @@ pub fn mixin(comptime _Engine: type) type {
                 },
                 .array_access => {
                     const list, const index = datas[expr_node].node_and_node;
-                    if (tree.nodeTag(index) != .number_literal) return null;
+                    // `list[1..][0]` is not `list[0]`.
+                    if (tree.fullSlice(list) != null) return null;
                     const list_var = resolveResourceVar(self, @intFromEnum(list), current_cfg) orelse return null;
-                    return combineFieldAccessId(list_var, hashFieldName(tree.tokenSlice(tree.nodeMainToken(index))));
+                    if (tree.nodeTag(index) == .number_literal) {
+                        return combineFieldAccessId(list_var, hashFieldName(tree.tokenSlice(tree.nodeMainToken(index))));
+                    }
+                    return combineFieldAccessId(list_var, @intFromEnum(fixedIndexVar(self, @intFromEnum(index)) orelse return null));
                 },
                 else => return null,
             }
+        }
+
+        /// The variable that an index expression reads, when it keeps its value for as long as it is
+        /// declared: a parameter or a local `const`.
+        fn fixedIndexVar(self: *_Engine, index_node: u32) ?ids.VarId {
+            const src = self.source orelse return null;
+            const tree = src.ast() catch return null;
+            if (tree.nodeTag(@enumFromInt(index_node)) != .identifier) return null;
+            const bindings = src.bindings() catch return null;
+            const decl = bindings.decl(bindings.resolve(index_node) orelse return null);
+            switch (decl.kind) {
+                .param => {},
+                .local_var => {
+                    const full = tree.fullVarDecl(@enumFromInt(decl.node)) orelse return null;
+                    if (tree.tokenTag(full.ast.mut_token) != .keyword_const) return null;
+                },
+                .container_var, .container_fn, .capture => return null,
+            }
+            return ids.varId(decl.name_token);
         }
 
         /// The variable whose known value and path conditions an assignment to `target_node` voids.

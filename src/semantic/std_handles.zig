@@ -54,6 +54,13 @@ pub fn isHandleType(type_expr: Expr) bool {
     return false;
 }
 
+/// True when the value is a bare number that names a handle, such as a `posix.fd_t`.
+pub fn isDescriptor(value: Expr) bool {
+    const declared = value.valueType() orelse return false;
+    return declared.isStdPath(&.{ "posix", "fd_t" }) or declared.isStdPath(&.{ "posix", "socket_t" }) or
+        declared.shape() == .pointer_free;
+}
+
 /// True for a call of a standard library function that closes its first argument, such as
 /// `std.posix.close(fd)` or `std.Io.File.close(file, io)`, also through an alias.
 pub fn closesFirstArgument(call: Expr) bool {

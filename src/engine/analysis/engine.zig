@@ -11,6 +11,7 @@ const ast_walk = @import("../../ast_walk.zig");
 const call_utils = @import("../../analysis/call_utils.zig");
 const control_flow = @import("../../analysis/control_flow.zig");
 const branch_constraints_mod = @import("branch_constraints.zig");
+const resource_calls_mod = @import("resource_calls.zig");
 const var_resolution_mod = @import("var_resolution.zig");
 const Source = @import("../../source.zig").Source;
 const BuildMetadata = @import("../../build_metadata.zig").BuildMetadata;
@@ -92,6 +93,8 @@ pub const AnalysisEngine = struct {
     type_context: ?*TypeContext,
     /// Config for resource models (optional, not owned).
     config: ?*const Config,
+    /// What each call of the function does to a resource, by its AST node
+    resource_calls_by_node: std.AutoHashMap(u32, ?resource_calls_mod.ResourceCall),
     /// Whether widening is enabled.
     use_widening: bool,
     /// Cached CFG artifacts for this source (optional, not owned).
@@ -144,6 +147,7 @@ pub const AnalysisEngine = struct {
             .checker_name = null,
             .type_context = null,
             .config = null,
+            .resource_calls_by_node = std.AutoHashMap(u32, ?resource_calls_mod.ResourceCall).init(allocator),
             .use_widening = false,
             .cached_artifacts = null,
             .parent_map = null,
@@ -179,6 +183,7 @@ pub const AnalysisEngine = struct {
             field_vars.deinit(self.allocator);
         }
         self.field_vars.deinit();
+        self.resource_calls_by_node.deinit();
         if (self.parent_map) |map| {
             self.allocator.free(map);
         }
@@ -870,6 +875,7 @@ pub const AnalysisEngine = struct {
                         } else if (resource_calls.isDefinitelyNonAlloc(self, init_node)) {
                             try new_state.trackNonAllocation(var_id);
                         }
+                        try regions.forgetPointedInto(self, &new_state, init_node, current_cfg);
                         try ownership.recordOwnershipFromExpr(self, &new_state, init_node, var_id, current_cfg);
                     }
                 }
@@ -890,8 +896,12 @@ pub const AnalysisEngine = struct {
                         const var_id = var_resolution.resolveVarIdFromIdentifier(self, lhs_node, current_cfg) orelse ids.varId(lhs_node);
                         const rhs_var = if (ir_node.operand2_node) |rhs| var_resolution.resolveResourceVar(self, rhs, current_cfg) else null;
                         if (ir_node.operand2_node) |rhs| try resource_calls.releaseOrUseValue(self, &new_state, rhs, current_cfg);
-                        // `buf = buf[0..n]` keeps the resource.
-                        if (rhs_var != var_id) try regions.rebind(self, &new_state, var_id, current_cfg);
+                        if (rhs_var == var_id) {
+                            // `buf = buf[1..]` keeps the resource and moves its elements.
+                            try regions.forgetParts(self, &new_state, var_id, current_cfg);
+                        } else {
+                            try regions.rebind(self, &new_state, var_id, current_cfg);
+                        }
                         // Try to evaluate literal value from RHS, fall back to unknown
                         const rhs_value = if (ir_node.operand2_node) |rhs|
                             literals.evaluateLiteral(self, rhs)
@@ -916,6 +926,7 @@ pub const AnalysisEngine = struct {
                             } else if (resource_calls.isDefinitelyNonAlloc(self, rhs_node)) {
                                 try new_state.trackNonAllocation(var_id);
                             }
+                            try regions.forgetPointedInto(self, &new_state, rhs_node, current_cfg);
                             try ownership.recordOwnershipFromExpr(self, &new_state, rhs_node, var_id, current_cfg);
                         }
                     } else if (ir_node.operand2_node) |rhs_node| {

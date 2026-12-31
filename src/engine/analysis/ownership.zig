@@ -4,6 +4,8 @@ const ast_walk = @import("../../ast_walk.zig");
 const Cfg = @import("../../cfg.zig").Cfg;
 const ProgramState = @import("../state.zig").ProgramState;
 const EngineError = @import("../base.zig").EngineError;
+const std_handles = @import("../../semantic/std_handles.zig");
+const var_resolution_mod = @import("var_resolution.zig");
 
 pub fn mixin(comptime _Engine: type) type {
     return struct {
@@ -69,7 +71,18 @@ pub fn mixin(comptime _Engine: type) type {
                     const data = datas[expr_node].node_and_token;
                     try checkUseAfterFreeInExpr(self, state, @intFromEnum(data[0]), current_cfg);
                 },
-                .address_of, .deref, .@"try" => {
+                .address_of => {
+                    // The address of a variable that held freed memory is taken to give it a new
+                    // value; the memory that the variable itself is in must still be valid.
+                    const target = @intFromEnum(datas[expr_node].node);
+                    const target_var = _Engine.var_resolution.resolveResourceVar(self, target, current_cfg);
+                    const is_freed = if (target_var) |var_id| state.getRegionState(var_id) == .freed else false;
+                    if (!is_freed) return checkUseAfterFreeInExpr(self, state, target, current_cfg);
+                    if (var_resolution_mod.innerExpr(tree, target)) |holder| {
+                        try checkUseAfterFreeInExpr(self, state, holder, current_cfg);
+                    }
+                },
+                .deref, .@"try" => {
                     if (tags[expr_node] == .deref) try checkUseOfPart(self, state, expr_node, current_cfg);
                     const child = datas[expr_node].node;
                     try checkUseAfterFreeInExpr(self, state, @intFromEnum(child), current_cfg);
@@ -89,6 +102,11 @@ pub fn mixin(comptime _Engine: type) type {
         /// Checks an element, a pointee or a field that was released on its own.
         fn checkUseOfPart(self: *_Engine, state: *ProgramState, expr_node: u32, current_cfg: *const Cfg) EngineError!void {
             const var_id = _Engine.var_resolution.resolveResourceVar(self, expr_node, current_cfg) orelse return;
+            if (state.getRegionState(var_id) == .closed) {
+                // The number of a closed descriptor may still be a key: `map.remove(self.fd)`.
+                const value = _Engine.resource_calls.exprOf(self, expr_node) orelse return;
+                if (std_handles.isDescriptor(value)) return;
+            }
             try state.trackUse(var_id, resolveCallToken(self, expr_node));
         }
 
