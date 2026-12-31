@@ -603,6 +603,14 @@ pub const Expr = struct {
                 },
                 .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => return true,
                 .array_type, .array_type_sentinel => return true,
+                .grouped_expression => {
+                    current = current.at(current.data().node_and_token[0]);
+                    continue;
+                },
+                .builtin_call_two, .builtin_call_two_comma => {
+                    const name = type_exprs.builtinCallName(current.file.tree, current.node) orelse return false;
+                    if (std.mem.eql(u8, name, "@Vector")) return true;
+                },
                 .identifier => {
                     const name = current.file.tree.tokenSlice(current.file.tree.nodeMainToken(@enumFromInt(current.node)));
                     if (std.mem.eql(u8, name, "anyerror")) return false;

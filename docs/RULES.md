@@ -249,7 +249,7 @@ fn read(allocator: std.mem.Allocator) ?[]u8 {
 
 The rule reads the return type of the innermost function around the `errdefer`, also through aliases. It reports a scalar, a pointer, a slice, an array, `void`, `type`, a container, and an optional of one of these. It reports nothing for an error union, an error set or an optional of one, and nothing for a type that zwanzig cannot find, such as a generic `T` or a type of another package.
 
-`errdefer unreachable;` and `errdefer comptime unreachable;` are not reported: they state that no error follows. An `errdefer` in a `test` is not reported either.
+`errdefer unreachable;`, `errdefer comptime unreachable;`, and an `errdefer` with only `@compileError` or `@panic` are not reported: they state that no error follows. An `errdefer` in a `test` is not reported either.
 
 ### shadowed-variable
 

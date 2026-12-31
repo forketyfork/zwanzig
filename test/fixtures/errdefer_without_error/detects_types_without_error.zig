@@ -26,7 +26,7 @@ fn aliasOfOptional(n: *u32) Maybe {
 }
 
 fn container(n: *u32) Node {
-    errdefer |err| std.log.err("{}", .{err});
+    errdefer n.* = 0;
     n.* = 1;
     return .{ .next = null };
 }
@@ -58,6 +58,18 @@ fn blockValue(n: *u32) u8 {
     return r catch 0;
 }
 
+fn parentheses(n: *u32) ?(u8) {
+    errdefer n.* = 0;
+    return null;
+}
+
+fn vector(n: *u32) @Vector(4, u8) {
+    errdefer n.* = 0;
+    return @splat(1);
+}
+
+// EXPECT: line=62 rule=errdefer-without-error severity=warning message=never runs
+// EXPECT: line=67 rule=errdefer-without-error severity=warning message=never runs
 // EXPECT: line=8 col=5 end_col=13 rule=errdefer-without-error severity=warning message=never runs
 // EXPECT: line=14 rule=errdefer-without-error severity=warning message=never runs
 // EXPECT: line=19 rule=errdefer-without-error severity=warning message=never runs

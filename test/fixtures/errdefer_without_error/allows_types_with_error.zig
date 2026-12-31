@@ -70,3 +70,31 @@ test "a test can fail" {
     errdefer n = 1;
     try std.testing.expectEqual(0, n);
 }
+
+fn inParentheses(n: *u32) ?(Failure!u8) {
+    errdefer n.* = 0;
+    return error.A;
+}
+
+fn otherSpellings(n: *u32) void {
+    errdefer @compileError("no error may follow");
+    errdefer @panic("no error may follow");
+    errdefer {
+        comptime unreachable;
+    }
+    errdefer (unreachable);
+    n.* = 1;
+}
+
+// The code of a container runs at compile time and has no return type.
+fn withContainer(n: *u32) void {
+    const S = struct {
+        comptime {
+            errdefer unused();
+            unused();
+        }
+        fn unused() void {}
+    };
+    _ = S;
+    n.* = 1;
+}
