@@ -3,16 +3,13 @@ const cfg_mod = @import("../cfg.zig");
 const ids = @import("../ids.zig");
 const Cfg = cfg_mod.Cfg;
 const IrNode = cfg_mod.IrNode;
-const EngineError = @import("base.zig").EngineError;
+const base = @import("base.zig");
+const EngineError = base.EngineError;
+const AnalysisLimits = base.AnalysisLimits;
 const state_mod = @import("state.zig");
 const ProgramPoint = state_mod.ProgramPoint;
 const ProgramState = state_mod.ProgramState;
 const WideningKey = state_mod.WideningKey;
-
-/// Default maximum number of unique states per program point.
-/// Beyond this, new states at the same point are widened into an existing node
-/// with the same calling context (widening approximation).
-const default_max_states_per_point: u32 = 50;
 
 /// A node in the exploded graph, keyed by (ProgramPoint, ProgramState).
 pub const ExplodedNode = struct {
@@ -93,7 +90,7 @@ pub const ExplodedGraph = struct {
             .cfg = cfg,
             .point_state_counts = std.AutoHashMap(u64, u32).init(allocator),
             .point_nodes = std.AutoHashMap(u64, std.ArrayList(u32)).init(allocator),
-            .max_states_per_point = default_max_states_per_point,
+            .max_states_per_point = (AnalysisLimits{}).max_states_per_point,
             .widening_states = std.HashMap(WideningKey, ProgramState, WideningKey.HashContext, std.hash_map.default_max_load_percentage).init(allocator),
             .widening_visits = std.HashMap(WideningKey, u32, WideningKey.HashContext, std.hash_map.default_max_load_percentage).init(allocator),
             .widened_nodes = 0,
