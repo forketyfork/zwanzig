@@ -1,19 +1,21 @@
-// A slice without the sentinel certainly owns each marked allocation.
-// EXPECT: line=23 rule=sentinel-alloc severity=warning
-// EXPECT: line=28 rule=sentinel-alloc severity=warning
-// EXPECT: line=33 rule=sentinel-alloc severity=warning
-// EXPECT: line=37 rule=sentinel-alloc severity=warning
-// EXPECT: line=44 rule=sentinel-alloc severity=warning
-// EXPECT: line=51 rule=sentinel-alloc severity=warning
-// EXPECT: line=57 rule=sentinel-alloc severity=warning
-// EXPECT: line=62 rule=sentinel-alloc severity=warning
-// EXPECT: line=66 rule=sentinel-alloc severity=warning
-// EXPECT: line=71 rule=sentinel-alloc severity=warning
-// EXPECT: line=76 rule=sentinel-alloc severity=warning
-// EXPECT: line=82 rule=sentinel-alloc severity=warning
-// EXPECT: line=91 rule=sentinel-alloc severity=warning
-// EXPECT: line=98 rule=sentinel-alloc severity=warning
-// EXPECT: line=106 rule=sentinel-alloc severity=warning
+// A slice without the sentinel receives each marked allocation.
+// EXPECT: line=25 rule=sentinel-alloc severity=warning
+// EXPECT: line=30 rule=sentinel-alloc severity=warning
+// EXPECT: line=35 rule=sentinel-alloc severity=warning
+// EXPECT: line=39 rule=sentinel-alloc severity=warning
+// EXPECT: line=46 rule=sentinel-alloc severity=warning
+// EXPECT: line=53 rule=sentinel-alloc severity=warning
+// EXPECT: line=59 rule=sentinel-alloc severity=warning
+// EXPECT: line=64 rule=sentinel-alloc severity=warning
+// EXPECT: line=68 rule=sentinel-alloc severity=warning
+// EXPECT: line=73 rule=sentinel-alloc severity=warning
+// EXPECT: line=78 rule=sentinel-alloc severity=warning
+// EXPECT: line=84 rule=sentinel-alloc severity=warning
+// EXPECT: line=93 rule=sentinel-alloc severity=warning
+// EXPECT: line=100 rule=sentinel-alloc severity=warning
+// EXPECT: line=108 rule=sentinel-alloc severity=warning
+// EXPECT: line=115 rule=sentinel-alloc severity=warning
+// EXPECT: line=122 rule=sentinel-alloc severity=warning
 const std = @import("std");
 
 const Bytes = []u8;
@@ -105,4 +107,23 @@ fn release(gpa: std.mem.Allocator, bytes: []u8) void {
 test "std allocators are known" {
     const s: []u8 = try std.testing.allocator.dupeZ(u8, "a"); // lost
     std.testing.allocator.free(s);
+}
+
+extern fn openC(path: [*:0]const u8) c_int;
+
+pub fn passedToC(gpa: std.mem.Allocator) ![]const u8 {
+    const s = try gpa.dupeZ(u8, "abc"); // lost
+    _ = openC(s);
+    _ = openC(s.ptr);
+    return s;
+}
+
+pub fn readByHelper(gpa: std.mem.Allocator) ![]const u8 {
+    const s = try gpa.dupeZ(u8, "abc"); // lost
+    show(s);
+    return s;
+}
+
+fn show(s: [:0]const u8) void {
+    std.debug.print("{s}\n", .{s});
 }

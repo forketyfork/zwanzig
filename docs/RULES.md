@@ -317,13 +317,12 @@ Allocations that the rule checks:
 - `allocPrintSentinel`
 - `allocWithOptions` and `readToEndAllocOptions` with a number or a character, or a constant that is one, as the sentinel
 
-The rule reports the allocation when a slice without the sentinel certainly owns it:
+The rule reports the allocation when a slice without the sentinel receives it:
 
-- The result of the call goes directly into a variable, field, element, `@as` target or return type that is such a slice, or into a `std` container of such slices with a method like `append` or `put`. An alias and an optional of the type count too.
-- The result has the type of another branch that is such a slice, as in `a.dupeZ(u8, x) catch fallback` with `fallback: []u8`.
-- A local keeps the sentinel, but the function returns its value as such a slice, or stores it in a field, an element or a container of such slices and does not free the local.
-- A copy of the local with a type such as `[]u8` is freed.
-- The allocation is an argument of a function in the same file that frees its parameter of a type such as `[]u8`.
+- The result of the call goes into a variable, field, element, `@as` target or return type that is such a slice, or into a `std` container of such slices with a method like `append` or `put`. An alias and an optional of the type count too.
+- The result takes its type from another branch that is such a slice, as in `a.dupeZ(u8, x) catch fallback` with `fallback: []u8`.
+- A local keeps the sentinel, but the function returns its value, or a part of it, as such a slice. Or the function stores the value in a field, a global, an element or a container of such slices, and does not free the local.
+- A copy of the local with a type such as `[]u8` is freed, and the local is not. A function of the same file that always frees its parameter counts as a `free`.
 
 ```zig
 const path_z = try allocator.dupeZ(u8, path);   // not reported: the local frees it
@@ -334,13 +333,16 @@ const content = try allocator.dupeZ(u8, "hi");  // reported: the caller gets a [
 return content;
 ```
 
-Everything else is not reported, also when the sentinel is lost there:
+A use of the local that the rule does not know ends the search without a report. Known uses are the ones above, a read of `len` or of an element, a loop, a comparison, `@memcpy` and `@memset`, an argument of an `extern fn`, of a function of the same file that only reads it, and of some functions of `std`, such as `std.debug.print` and `std.mem.eql`. So `&s`, `s.ptr[0..n :0]` or `s.len += 1` give no report.
 
-- The allocator must be a value of the declared type `std.mem.Allocator`, or `std.testing.allocator` or an allocator of `std.heap`. An allocator from a call, such as `gpa.allocator()`, is not known. Memory of an arena does not need the sentinel, so an allocator with `arena` in its name is skipped.
-- A use of the local that the rule does not know ends the search, such as `s.ptr`, `&s`, a cast, or an argument of a function of another file or of a function that does more with it than read it.
-- The type of another branch counts only when the condition of the `if` or `switch` is read from a parameter or a `var`. Another condition can be known at compile time, and then the branches do not share a type.
-- Freeing a part, such as `free(s[0..n])`, is not reported.
-- A local with an explicit type such as `[:0]u8` is not followed.
+Also not reported:
+
+- An allocator that the rule does not know. It knows a parameter or a field of the type `std.mem.Allocator`, `std.testing.allocator`, and `page_allocator`, `c_allocator`, `raw_c_allocator`, `smp_allocator` and `wasm_allocator` of `std.heap`. It does not know the result of a call, such as `gpa.allocator()`.
+- An allocator with `arena` in its name or path. An arena frees all its memory at once.
+- A branch that depends on a condition which is not read from a `var` or from a parameter of a function that is not `inline`. The condition can be known at compile time, and then the branches do not share a type.
+- `free(s[0..n])`, and a local with an explicit type such as `[:0]u8`.
+
+The rule does not see code that restores the sentinel of a field or a global in another function. Suppress the report there, or give the field a type with the sentinel.
 
 Without a config file and without `--do`/`--skip`, the rule is skipped.
 

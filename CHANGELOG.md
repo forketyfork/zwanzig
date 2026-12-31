@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `sentinel-alloc` reports an allocation only when a slice without the sentinel certainly owns it, such as one that goes directly into a `[]u8` field or that a function returns as `[]u8`. Before, it reported every allocation that it could not prove safe, which was mostly wrong on real code. (#359)
+- `sentinel-alloc` reports an allocation only when it sees that a slice without the sentinel receives it, such as a `[]u8` field or a return type `[]u8`. Before, it reported every allocation that it could not prove safe, which was mostly wrong on real code. (#359)
 
 ## [0.22.0] - 2026-12-31
 
