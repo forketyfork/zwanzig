@@ -13,6 +13,7 @@ pub const DupeImportRule = struct {
     pub const rule: Rule = Rule{
         .name = "dupe-import",
         .default_severity = .warning,
+        .needs_syntax_tree = false,
         .checkFn = check,
     };
 
@@ -77,7 +78,7 @@ pub const DupeImportRule = struct {
                             allocator.free(full_key);
                         }
 
-                        const range = try src.byteRangeToSourceRange(start, start + builtin_name.len);
+                        const range = try src.tokenRange(@intCast(i));
 
                         const diag = try Diagnostic.init(
                             allocator,

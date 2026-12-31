@@ -32,6 +32,7 @@ pub const rules = struct {
     pub const sentinel_alloc = @import("rules/sentinel_alloc.zig");
     pub const unused_parameter = @import("rules/unused_parameter.zig");
     pub const deinit_lifecycle = @import("rules/deinit_lifecycle.zig");
+    pub const suspicious_expression = @import("rules/suspicious_expression.zig");
     pub const unknown_suppression = @import("rules/unknown_suppression.zig");
 };
 

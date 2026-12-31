@@ -2,6 +2,17 @@
 
 Use `--format` to choose the output style.
 
+## Positions
+
+A finding has a range: it starts at the first character that it is about, and its end is the column after the last one. A finding about a whole file has an empty range at the start of the file. Lines and columns start at 1.
+
+| Format | A column counts |
+|---|---|
+| Text, JSON | bytes, as the messages of the Zig compiler do |
+| SARIF | Unicode code points (the run has `"columnKind": "unicodeCodePoints"`) |
+
+The text output marks the range with one caret for each character on its first line. A file that is gone or cannot be read at the time of the output has no source line in the text output, and its SARIF columns count bytes; zwanzig warns about it on stderr.
+
 ## Text (default)
 
 ```bash
@@ -48,9 +59,17 @@ Example:
       }
     }
   ],
-  "total": 2
+  "total": 2,
+  "parse_failures": [
+    {"file": "src/newer.zig", "line": 4, "column": 9, "message": "expected ';' after statement"}
+  ],
+  "read_failures": [
+    {"file": "src/closed.zig", "message": "access denied"}
+  ]
 }
 ```
+
+`parse_failures` and `read_failures` list the files that the run could not check. Both are empty when there are none.
 
 JSON works well with CI pipelines and editor integrations.
 

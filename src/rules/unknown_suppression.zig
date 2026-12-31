@@ -14,6 +14,7 @@ pub const UnknownSuppressionRule = struct {
     pub const rule: Rule = Rule{
         .name = "unknown-suppression",
         .default_severity = .warning,
+        .needs_syntax_tree = false,
         .checkFn = check,
     };
 

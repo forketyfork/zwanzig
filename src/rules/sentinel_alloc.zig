@@ -138,11 +138,6 @@ pub const SentinelAllocRule = struct {
             }
 
             // Emit warning
-            const token_starts = tree.tokens.items(.start);
-            const call_token = main_tokens[callee_idx];
-            const byte_offset = token_starts[call_token];
-            const loc = try src.byteToLocation(byte_offset);
-
             const message = switch (kind) {
                 .read_to_end_alloc_options => "readToEndAllocOptions with non-null sentinel allocates len+1 bytes; if stored as []u8, freeing will cause size mismatch",
                 .alloc_with_options => "allocWithOptions with non-null sentinel allocates len+1 bytes; if stored as []T, freeing will cause size mismatch",
@@ -151,15 +146,8 @@ pub const SentinelAllocRule = struct {
                 .alloc_print_sentinel => "allocPrintSentinel allocates len+1 bytes; if stored as []u8, freeing will cause size mismatch",
             };
 
-            const diag = try Diagnostic.initAtLocation(
-                allocator,
-                src.getFilePath(),
-                rule.name,
-                .warning,
-                message,
-                loc.line,
-                loc.column,
-            );
+            const range = try src.nodeRangeOnLine(@enumFromInt(i), main_tokens[callee_idx]);
+            const diag = try Diagnostic.init(allocator, src.getFilePath(), rule.name, .warning, message, range);
             try diagnostics.append(allocator, diag);
         }
     }
