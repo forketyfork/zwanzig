@@ -585,11 +585,14 @@ pub const Expr = struct {
     /// pointer or a slice, and also when nothing tells, as for a call of a function that is not
     /// analyzed.
     pub fn isHeldByValue(self: Expr) bool {
-        return self.isHeldByValueAt(max_depth);
+        // The depth alone does not bound the work: each arm of a `switch` can name another one.
+        var steps: u32 = 256;
+        return self.isHeldByValueAt(max_depth, &steps);
     }
 
-    fn isHeldByValueAt(self: Expr, depth: u32) bool {
-        if (depth == 0) return false;
+    fn isHeldByValueAt(self: Expr, depth: u32, steps: *u32) bool {
+        if (depth == 0 or steps.* == 0) return false;
+        steps.* -= 1;
         const tree = self.file.tree;
         if (self.valueTypeAt(depth)) |value_type| {
             if (!value_type.isParameter()) return value_type.isValueType();
@@ -606,26 +609,26 @@ pub const Expr = struct {
                 const argument = target.argument(self, return_type.errorUnionPayload().parameterIndex() orelse return false) orelse return false;
                 return !argument.isParameter() and argument.isTypeValued() and argument.isValueType();
             },
-            .grouped_expression => return self.at(self.data().node_and_token[0]).isHeldByValueAt(depth - 1),
-            .@"try", .@"comptime" => return self.at(self.data().node).isHeldByValueAt(depth - 1),
+            .grouped_expression => return self.at(self.data().node_and_token[0]).isHeldByValueAt(depth - 1, steps),
+            .@"try", .@"comptime" => return self.at(self.data().node).isHeldByValueAt(depth - 1, steps),
             .identifier => {
                 const decl = self.file.varDeclOf(self.node) orelse return false;
-                return self.at(decl.ast.init_node.unwrap() orelse return false).isHeldByValueAt(depth - 1);
+                return self.at(decl.ast.init_node.unwrap() orelse return false).isHeldByValueAt(depth - 1, steps);
             },
             // Alternatives have one type in common, so one of them tells for all.
             .@"catch", .@"orelse" => {
                 const operand, const other = self.data().node_and_node;
-                return self.at(operand).isHeldByValueAt(depth - 1) or self.isAlternativeHeldByValue(other, depth);
+                return self.at(operand).isHeldByValueAt(depth - 1, steps) or self.isAlternativeHeldByValue(other, depth, steps);
             },
             .@"if", .if_simple => {
                 const full = tree.fullIf(@enumFromInt(self.node)) orelse return false;
                 const else_expr = full.ast.else_expr.unwrap() orelse return false;
-                return self.isAlternativeHeldByValue(full.ast.then_expr, depth) or self.isAlternativeHeldByValue(else_expr, depth);
+                return self.isAlternativeHeldByValue(full.ast.then_expr, depth, steps) or self.isAlternativeHeldByValue(else_expr, depth, steps);
             },
             .@"switch", .switch_comma => {
                 for (tree.switchFull(@enumFromInt(self.node)).ast.cases) |case_node| {
                     const case = tree.fullSwitchCase(case_node) orelse continue;
-                    if (self.isAlternativeHeldByValue(case.ast.target_expr, depth)) return true;
+                    if (self.isAlternativeHeldByValue(case.ast.target_expr, depth, steps)) return true;
                 }
                 return false;
             },
@@ -660,9 +663,9 @@ pub const Expr = struct {
         return null;
     }
 
-    fn isAlternativeHeldByValue(self: Expr, node: Ast.Node.Index, depth: u32) bool {
+    fn isAlternativeHeldByValue(self: Expr, node: Ast.Node.Index, depth: u32, steps: *u32) bool {
         if (control_flow.neverYieldsValue(self.file.tree, @intFromEnum(node))) return false;
-        return self.at(node).isHeldByValueAt(depth - 1);
+        return self.at(node).isHeldByValueAt(depth - 1, steps);
     }
 
     /// True when the declared type of the expression is a pointer or a slice.
