@@ -415,6 +415,25 @@ pub const Callee = struct {
     }
 };
 
+/// The functions of the standard library that never return, by their path below `std`.
+const std_noreturn_functions = [_][]const []const u8{
+    &.{ "process", "exit" },
+    &.{ "process", "abort" },
+    &.{ "process", "fatal" },
+    &.{ "debug", "panic" },
+    &.{ "debug", "panicExtra" },
+    &.{ "debug", "defaultPanic" },
+    &.{ "posix", "exit" },
+    &.{ "posix", "abort" },
+    &.{ "os", "linux", "exit" },
+    &.{ "os", "linux", "exit_group" },
+    &.{ "c", "exit" },
+    &.{ "c", "_exit" },
+    &.{ "c", "_Exit" },
+    &.{ "c", "abort" },
+    &.{ "c", "pthread_exit" },
+};
+
 pub const Shape = enum {
     pointer,
     slice,
@@ -703,6 +722,34 @@ pub const Expr = struct {
             },
             else => return null,
         }
+    }
+
+    /// True for a call that never returns: of a builtin such as `@panic`, of a function that an
+    /// analyzed file declares `noreturn`, or of one of those in the standard library.
+    pub fn isNoReturnCall(self: Expr) bool {
+        const tree = self.file.tree;
+        if (type_exprs.builtinCallName(tree, self.node)) |name| {
+            for ([_][]const u8{ "@panic", "@trap", "@compileError" }) |known| {
+                if (std.mem.eql(u8, name, known)) return true;
+            }
+            return false;
+        }
+        var buffer: [1]Ast.Node.Index = undefined;
+        const call = tree.fullCall(&buffer, @enumFromInt(self.node)) orelse return false;
+        if (self.callReturnType()) |return_type| {
+            const type_tree = return_type.file.tree;
+            // `!noreturn` returns with an error.
+            if (type_tree.tokenTag(type_tree.firstToken(@enumFromInt(return_type.node)) - 1) == .bang) return false;
+            return return_type.tag() == .identifier and
+                std.mem.eql(u8, type_tree.tokenSlice(type_tree.nodeMainToken(@enumFromInt(return_type.node))), "noreturn");
+        }
+        const function = self.at(call.ast.fn_expr);
+        for (std_noreturn_functions) |path| {
+            // A name that is not an alias gives its function away, which spares the search.
+            if (function.tag() == .field_access and !std.mem.eql(u8, tree.tokenSlice(function.data().node_and_token[1]), path[path.len - 1])) continue;
+            if (function.isStdPath(path)) return true;
+        }
+        return false;
     }
 
     /// True when a read of the expression copies only scalars, however many pointers the
@@ -1844,6 +1891,34 @@ test "a standard library path is recognized through aliases and not by its last 
     try std.testing.expect((try file.value("alias")).isStdAllocator());
     try std.testing.expect((try file.value("nested")).isStdAllocator());
     try std.testing.expect(!(try file.value("custom")).isStdAllocator());
+}
+
+test "a call that never returns is known by the declared type or the standard library path" {
+    var file = TestFile.init(
+        \\const std = @import("std");
+        \\const fatal = std.process.fatal;
+        \\const own = struct {
+        \\    fn exit() void {}
+        \\    fn stop() noreturn { unreachable; }
+        \\};
+        \\fn die() noreturn { @panic("die"); }
+        \\fn exec() !noreturn { return error.Failed; }
+        \\fn f() void {
+        \\    const a = die();
+        \\    const b = own.stop();
+        \\    const c = std.process.exit(1);
+        \\    const d = fatal("no", .{});
+        \\    const e = @panic("no");
+        \\    const g = own.exit();
+        \\    const h = exec();
+        \\    const i = std.debug.print("no", .{});
+        \\    const j = @intCast(1);
+        \\    const k = std.process;
+        \\}
+    );
+    defer file.deinit();
+    for ([_][]const u8{ "a", "b", "c", "d", "e" }) |name| try std.testing.expect((try file.value(name)).isNoReturnCall());
+    for ([_][]const u8{ "g", "h", "i", "j", "k" }) |name| try std.testing.expect(!(try file.value(name)).isNoReturnCall());
 }
 
 test "the innermost container and the members of a file come from its index" {

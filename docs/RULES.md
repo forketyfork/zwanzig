@@ -419,6 +419,8 @@ The branches of an `if`, a `switch` or a labeled block and the elements of a tup
 
 A capture can hold a type when it comes from `inline for`, `inline while`, `if`, `switch`, or a loop under `comptime`, outside functions or in a function that returns `type`. When its kind is unknown there, PascalCase is accepted too.
 
+A project that follows another convention chooses the accepted styles of a kind of name in the config file; see [CONFIG.md](CONFIG.md#identifier-style-naming-styles).
+
 **Bad:**
 ```zig
 const MaxValue = 10;
@@ -835,7 +837,7 @@ Detects catch blocks that ignore errors without rethrowing or logging. An error 
 - Has a non-empty body (not just `catch {}`)
 - Doesn't rethrow the error
 - Doesn't call any functions (potential logging)
-- Simply continues execution
+- Simply continues execution, also with a `break` or a `continue`
 
 A handler that was written on purpose is not reported:
 

@@ -60,7 +60,7 @@ pub const IrNode = struct {
     /// or of a `while` header)
     operand_node: ?u32,
     /// Second operand for tags that need two (e.g., RHS of assign). On a `while` header: the
-    /// condition again, when the loop has no `break` and so ends only when the condition is false.
+    /// condition again, which is false on the `loop_exit` edge.
     operand2_node: ?u32,
     /// Type information read from the syntax tree (when available)
     type_info: ?TypeInfo,

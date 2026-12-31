@@ -204,6 +204,7 @@ pub const CfgHandle = struct {
 
 /// Error type for checker operations
 pub const CheckerError = error{
+    TokenOutsideOfFile,
     OutOfMemory,
     Overflow,
     InvalidCharacter,

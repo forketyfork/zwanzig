@@ -10,6 +10,7 @@ const store_mod = @import("store.zig");
 const VarId = ids.VarId;
 const CfgNodeId = ids.CfgNodeId;
 const ResourceState = store_mod.ResourceState;
+const PartTokens = @import("store.zig").PartTokens;
 const Store = store_mod.Store;
 const StoreViolation = store_mod.StoreViolation;
 
@@ -373,8 +374,8 @@ pub const ProgramState = struct {
     }
 
     /// Track resource leaks in the current state.
-    pub fn trackLeaks(self: *ProgramState) !void {
-        try self.store.recordLeaks(self.isErrorPath());
+    pub fn trackLeaks(self: *ProgramState, part_tokens: *const PartTokens) !void {
+        try self.store.recordLeaks(self.isErrorPath(), part_tokens);
         self.invalidateCache();
     }
 
@@ -590,8 +591,11 @@ pub const ProgramState = struct {
         errdefer new_store.deinit();
 
         // Error state join: if different, set to .error_active (conservative)
-        const new_error_state = if (self.error_state == other.error_state)
+        const new_error_state: ErrorState = if (self.error_state == other.error_state)
             self.error_state
+        else if (self.error_state != .error_active and other.error_state != .error_active)
+            // One path handled an error, so none of them returns one.
+            .normal
         else
             .error_active;
 
