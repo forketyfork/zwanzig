@@ -91,6 +91,11 @@ const Finder = struct {
                 .field_access => try self.addNamedUse(tree.nodeData(node).node_and_token[1], callees[i]),
                 .enum_literal => try self.addNamedUse(tree.nodeMainToken(node), callees[i]),
                 .builtin_call_two, .builtin_call_two_comma => try self.addFieldBuiltin(node, callees[i]),
+                // `const run = @field(@This(), name);`
+                .global_var_decl, .local_var_decl, .aligned_var_decl, .simple_var_decl => {
+                    const init_node = (tree.fullVarDecl(node) orelse continue).ast.init_node.unwrap() orelse continue;
+                    try self.addFieldBuiltin(init_node, true);
+                },
                 else => {},
             }
         }
@@ -227,9 +232,9 @@ const Finder = struct {
         try self.addUse(named, name_token, is_call);
     }
 
-    /// `@field(Table, "make")` gives the function as a value. A call through a name that is
-    /// computed can run any function.
-    fn addFieldBuiltin(self: *Finder, node: Ast.Node.Index, is_call: bool) Error!void {
+    /// `@field(Table, "make")` gives the function as a value. When its name is computed, a
+    /// call of the result, or of a variable that keeps it, can run any function.
+    fn addFieldBuiltin(self: *Finder, node: Ast.Node.Index, is_called: bool) Error!void {
         const tree = self.file.tree;
         const name = type_exprs.builtinCallName(tree, @intFromEnum(node)) orelse return;
         if (!std.mem.eql(u8, name, "@field")) return;
@@ -237,7 +242,7 @@ const Finder = struct {
         const params = tree.builtinCallParams(&buffer, node) orelse return;
         if (params.len != 2) return;
         if (tree.nodeTag(params[1]) != .string_literal) {
-            if (!is_call) return;
+            if (!is_called) return;
             var iter = self.functions.valueIterator();
             while (iter.next()) |function| function.*.is_runtime = true;
             return;

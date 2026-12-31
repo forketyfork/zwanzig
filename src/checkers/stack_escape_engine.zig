@@ -469,24 +469,34 @@ pub const StackEscapeEngineChecker = struct {
             if (!isLoopTag(tag)) continue;
             const loop: u32 = @intCast(i);
             if (!containsNode(tree, loop, @intFromEnum(index)) or tree.firstToken(@enumFromInt(loop)) < decl.name_token) continue;
-            if (!isCounted(ctx, index, loop)) continue;
+            const node: std.zig.Ast.Node.Index = @enumFromInt(loop);
+            const first = tree.firstToken(node);
+            const last = tree.lastToken(node);
+            if (!isChanged(ctx, index, .step, first, last) or isChanged(ctx, index, .assignment, first, last)) continue;
             const outermost = found orelse loop;
             if (containsNode(tree, loop, outermost)) found = loop;
         }
         return found;
     }
 
-    /// True when `outer`, or the file when it is null, has a statement `i += 1;` or `i -= 1;` for the
-    /// variable that `ident` names.
-    fn isCounted(ctx: *AnalysisContext, ident: std.zig.Ast.Node.Index, outer: ?u32) bool {
+    /// True when a statement between the two tokens changes the variable that `ident` names: a
+    /// `.step` is `i += 1;` or `i -= 1;`, an `.assignment` gives it another value.
+    fn isChanged(ctx: *AnalysisContext, ident: std.zig.Ast.Node.Index, by: enum { step, assignment }, first: u32, last: u32) bool {
         const tree = ctx.tree;
         const id = ctx.file.bindings.resolve(@intFromEnum(ident)) orelse return false;
         for (tree.nodes.items(.tag), 0..) |tag, i| {
-            if (tag != .assign_add and tag != .assign_sub) continue;
-            if (outer) |loop| if (!containsNode(tree, loop, @intCast(i))) continue;
-            const counter, const amount = tree.nodeData(@enumFromInt(i)).node_and_node;
-            if (tree.nodeTag(counter) != .identifier or ctx.file.bindings.resolve(@intFromEnum(counter)) != id) continue;
-            if (tree.nodeTag(amount) == .number_literal and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(amount)), "1")) return true;
+            const is_kind = switch (by) {
+                .step => tag == .assign_add or tag == .assign_sub,
+                .assignment => tag == .assign,
+            };
+            if (!is_kind) continue;
+            const node: std.zig.Ast.Node.Index = @enumFromInt(i);
+            const variable, const value = tree.nodeData(node).node_and_node;
+            if (tree.nodeTag(variable) != .identifier or ctx.file.bindings.resolve(@intFromEnum(variable)) != id) continue;
+            const token = tree.nodeMainToken(node);
+            if (token < first or token > last) continue;
+            if (by == .assignment) return true;
+            if (tree.nodeTag(value) == .number_literal and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(value)), "1")) return true;
         }
         return false;
     }
@@ -499,8 +509,9 @@ pub const StackEscapeEngineChecker = struct {
     }
 
     /// True when each round of the innermost loop around `inner` runs it again without a join of
-    /// the threads of `handle` in between. A join in the loop, or a condition around `inner`, may
-    /// belong together with the round, as in `if (i > 0) t.join();`: such a loop does not count.
+    /// the threads of `handle` in between. A join in the loop, a condition around `inner`, or a
+    /// jump may belong together with the round, as in `if (i > 0) t.join();` or `catch continue`:
+    /// such a loop does not count, unless `handle` is a variable of the round itself.
     fn runsAgainUnjoined(ctx: *AnalysisContext, inner: u32, handle: ids.VarId) bool {
         const tree = ctx.tree;
         var innermost: ?u32 = null;
@@ -511,6 +522,13 @@ pub const StackEscapeEngineChecker = struct {
             if (containsNode(tree, known, loop)) innermost = loop;
         }
         const loop = innermost orelse return false;
+        const first = tree.firstToken(@enumFromInt(loop));
+        const last = tree.lastToken(@enumFromInt(loop));
+        if (ids.varIndex(handle) > first) return true;
+        for (first..last) |token| switch (tree.tokenTag(@intCast(token))) {
+            .keyword_break, .keyword_continue => return false,
+            else => {},
+        };
         for (tree.nodes.items(.tag), 0..) |tag, i| {
             const node: u32 = @intCast(i);
             switch (tag) {
@@ -645,7 +663,9 @@ pub const StackEscapeEngineChecker = struct {
             // `threads[count]` in two places, with `count += 1;` in between.
             const is_same_variable = tree.nodeTag(index) == .identifier and tree.nodeTag(other) == .identifier and
                 ctx.file.bindings.resolve(@intFromEnum(index)) == ctx.file.bindings.resolve(@intFromEnum(other));
-            if (is_same_variable and isCounted(ctx, index, null)) return false;
+            const first = @min(tree.nodeMainToken(index), tree.nodeMainToken(other));
+            const last = @max(tree.nodeMainToken(index), tree.nodeMainToken(other));
+            if (is_same_variable and isChanged(ctx, index, .step, first, last) and !isChanged(ctx, index, .assignment, first, last)) return false;
         };
         const range = elementRange(ctx, a) orelse return true;
         const other = elementRange(ctx, b) orelse return true;
@@ -3590,7 +3610,8 @@ pub const StackEscapeEngineChecker = struct {
     ) bool {
         if (join_nodes.len == 0) return false;
         // For `try spawn` and `spawn catch ...`, ignore the error edge from the spawn site: no
-        // thread is created on that path, so join isn't required there.
+        // thread is created on that path, so join isn't required there. When a round of a loop may
+        // start another thread before the join, only the first pass is without one.
         const skip_error_from = if (has_error_edge) spawn_node else null;
         // Join is guaranteed only if no path reaches exit while avoiding all join nodes.
         return !isExitReachableWithoutAnyNode(allocator, cfg, succs, spawn_node, join_nodes, skip_error_from, if (is_overwritten) .ends_search else .is_passed);
@@ -3640,7 +3661,7 @@ pub const StackEscapeEngineChecker = struct {
                 const succ_idx: usize = @intCast(ids.cfgIndex(succ.to));
                 if (blocked[succ_idx]) continue;
                 if (skip_error_from) |skip_node| {
-                    if (is_first and current == skip_node and (succ.kind == .try_error or succ.kind == .catch_error)) continue;
+                    if ((is_first or return_to_start == .is_passed) and current == skip_node and (succ.kind == .try_error or succ.kind == .catch_error)) continue;
                 }
                 if (visited[succ_idx]) continue;
                 visited[succ_idx] = true;
