@@ -10,9 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - The `suspicious-expression` rule reports code that compiles and is nearly always a typo: the same expression on both sides of an operator (`a.len == a.len`), `x != 1 or x != 2`, an assignment of a value to itself, an `if` with two equal branches, a condition that repeats an earlier one of the same `else if` chain, and `x >= 0` or `x < 0` for an unsigned value, as in `while (i >= 0) : (i -= 1)`. The rule is on by default and gives a warning; turn it off with `--skip suspicious-expression` or `disabled_rules`. (#328)
+### Changed
+
+- Every finding now has the range of the code that it is about, with the end after its last character. Before, many findings had an empty range at their first character, so the text output drew one caret and SARIF marked nothing. A finding that pointed at the `(` or `=` in the middle of a call or statement now starts where that call or statement starts on the same line, so its column can differ; its line does not. A finding about a whole file is an empty range at its start. (#293)
 
 ### Fixed
 
+- The range of an `unreachable-code-engine` finding no longer includes the blank lines after the code. (#293)
+- The text output no longer draws one caret more than the range is long, and its carets stay under the code after tabs and non-ASCII characters. (#294)
+- SARIF columns count Unicode code points, so a finding after a non-ASCII character is marked at the right place. (#294)
 - `optional-unwrap` now recognizes an assertion that is called through an alias, such as `const assert = std.debug.assert;` or `const expect = std.testing.expect;`, as a guard. (#290)
 - `stack-escape-engine` no longer reports a value whose declared type holds no pointer when that type is an enum, a union, a vector or `Self`, or has an optional or error union in it, such as `struct { mode: Mode, limit: ?u32 }`. It also no longer takes a field that a function reads through an `anytype` parameter for the pointer itself: `fn statsOf(p: anytype) Stats { return p.stats; }`. (#250)
 - `stack-escape-engine` now reports `return rawOf(&buf);` where `rawOf` returns the `ptr` of its parameter or of a slice in it. (#250)

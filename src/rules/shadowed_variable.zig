@@ -40,7 +40,6 @@ pub const ShadowedVariableRule = struct {
             if (name[0] == '_') continue;
             if (!shadowsOuterVariable(tree, bindings, id)) continue;
 
-            const loc = try src.tokenLocation(decl.name_token);
             const message = try std.fmt.allocPrint(
                 allocator,
                 "Variable '{s}' shadows a variable from an outer scope",
@@ -48,15 +47,8 @@ pub const ShadowedVariableRule = struct {
             );
             defer allocator.free(message);
 
-            const diag = try Diagnostic.initAtLocation(
-                allocator,
-                src.getFilePath(),
-                rule.name,
-                .warning,
-                message,
-                loc.line,
-                loc.column,
-            );
+            const range = try src.tokenRange(decl.name_token);
+            const diag = try Diagnostic.init(allocator, src.getFilePath(), rule.name, .warning, message, range);
             try diagnostics.append(allocator, diag);
         }
     }
