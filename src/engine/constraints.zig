@@ -4,10 +4,6 @@ const AbstractValue = @import("value.zig").AbstractValue;
 const Environment = @import("env.zig").Environment;
 const VarId = ids.VarId;
 
-/// Maximum number of constraints per state to prevent state explosion in loops.
-/// When this limit is reached, new constraints are silently dropped (over-approximation).
-const max_constraints: usize = 50;
-
 /// Comparison operator for constraints.
 pub const CompareOp = enum {
     eq, // ==
@@ -16,6 +12,73 @@ pub const CompareOp = enum {
     le, // <=
     gt, // >
     ge, // >=
+
+    /// The operator with the operands swapped: `a < b` is `b > a`.
+    pub fn flip(self: CompareOp) CompareOp {
+        return switch (self) {
+            .eq => .eq,
+            .ne => .ne,
+            .lt => .gt,
+            .le => .ge,
+            .gt => .lt,
+            .ge => .le,
+        };
+    }
+
+    pub fn negate(self: CompareOp) CompareOp {
+        return switch (self) {
+            .eq => .ne,
+            .ne => .eq,
+            .lt => .ge,
+            .le => .gt,
+            .gt => .le,
+            .ge => .lt,
+        };
+    }
+};
+
+/// The orders of two values that a set of comparisons leaves possible.
+const Order = packed struct(u3) {
+    less: bool,
+    equal: bool,
+    greater: bool,
+
+    fn of(op: CompareOp) Order {
+        return switch (op) {
+            .eq => .{ .less = false, .equal = true, .greater = false },
+            .ne => .{ .less = true, .equal = false, .greater = true },
+            .lt => .{ .less = true, .equal = false, .greater = false },
+            .le => .{ .less = true, .equal = true, .greater = false },
+            .gt => .{ .less = false, .equal = false, .greater = true },
+            .ge => .{ .less = false, .equal = true, .greater = true },
+        };
+    }
+
+    fn both(self: Order, other: Order) Order {
+        return @bitCast(@as(u3, @bitCast(self)) & @as(u3, @bitCast(other)));
+    }
+
+    fn either(self: Order, other: Order) Order {
+        return @bitCast(@as(u3, @bitCast(self)) | @as(u3, @bitCast(other)));
+    }
+
+    fn isImpossible(self: Order) bool {
+        return @as(u3, @bitCast(self)) == 0;
+    }
+
+    /// Null when every order is possible, so there is nothing to say.
+    fn toOp(self: Order) ?CompareOp {
+        return switch (@as(u3, @bitCast(self))) {
+            @as(u3, @bitCast(of(.eq))) => .eq,
+            @as(u3, @bitCast(of(.ne))) => .ne,
+            @as(u3, @bitCast(of(.lt))) => .lt,
+            @as(u3, @bitCast(of(.le))) => .le,
+            @as(u3, @bitCast(of(.gt))) => .gt,
+            @as(u3, @bitCast(of(.ge))) => .ge,
+            7 => null,
+            0 => unreachable, // the callers handle an impossible order first
+        };
+    }
 };
 
 /// A constraint on a variable's value.
@@ -32,7 +95,8 @@ pub const Constraint = union(enum) {
         var_id: VarId,
         is_null: bool, // true = var is null, false = var is non-null
         /// The check was about a value that shares its id with other values, such as an element
-        /// of an array. It counts as a guard, but it contradicts nothing.
+        /// of an array, or about a variable that can have changed since. It counts as a guard, but
+        /// it contradicts nothing. Only "not null" is kept in this way.
         weak: bool = false,
     },
     /// Variable compared to another variable: var1 <op> var2
@@ -46,11 +110,24 @@ pub const Constraint = union(enum) {
         var_id: VarId,
         expected: bool, // true = var must be true, false = var must be false
     },
+    /// Variable compared to an enum literal: var == .name or var != .name
+    tag_check: TagCheck,
     /// Literal boolean constraint: always satisfiable (true) or never satisfiable (false).
     /// Used for literal `true`/`false` conditions to enable proper branch pruning.
     literal_bool: struct {
         value: bool, // true = always satisfiable, false = never satisfiable
     },
+
+    pub const TagCheck = struct {
+        var_id: VarId,
+        /// `tagId` of the name.
+        tag: u64,
+        is: bool,
+        /// The name is a field of the enum or union that is the declared type of the variable, so
+        /// the variable cannot have another field at the same time. Two names that are not known
+        /// to be fields can stand for the same value, as with `const default: Mode = .fast;`.
+        is_field: bool,
+    };
 
     pub fn eql(self: Constraint, other: Constraint) bool {
         return switch (self) {
@@ -70,6 +147,10 @@ pub const Constraint = union(enum) {
                 .bool_check => |bc2| bc1.var_id == bc2.var_id and bc1.expected == bc2.expected,
                 else => false,
             },
+            .tag_check => |tc1| switch (other) {
+                .tag_check => |tc2| tc1.var_id == tc2.var_id and tc1.tag == tc2.tag and tc1.is == tc2.is and tc1.is_field == tc2.is_field,
+                else => false,
+            },
             .literal_bool => |lb1| switch (other) {
                 .literal_bool => |lb2| lb1.value == lb2.value,
                 else => false,
@@ -85,6 +166,7 @@ pub const Constraint = union(enum) {
             .var_compare => 2,
             .bool_check => 3,
             .literal_bool => 4,
+            .tag_check => 5,
         };
         hasher.update(&[_]u8{tag_byte});
         switch (self) {
@@ -111,6 +193,12 @@ pub const Constraint = union(enum) {
                 hasher.update(std.mem.asBytes(&var_id));
                 hasher.update(&[_]u8{if (bc.expected) 1 else 0});
             },
+            .tag_check => |tc| {
+                const var_id = ids.varIndex(tc.var_id);
+                hasher.update(std.mem.asBytes(&var_id));
+                hasher.update(std.mem.asBytes(&tc.tag));
+                hasher.update(&[_]u8{ @intFromBool(tc.is), @intFromBool(tc.is_field) });
+            },
             .literal_bool => |lb| {
                 hasher.update(&[_]u8{if (lb.value) 1 else 0});
             },
@@ -128,6 +216,11 @@ pub const Constraint = union(enum) {
         return .{ .null_check = .{ .var_id = var_id, .is_null = is_null } };
     }
 
+    /// A weak check that a variable is not null.
+    pub fn guard(var_id: VarId) Constraint {
+        return .{ .null_check = .{ .var_id = var_id, .is_null = false, .weak = true } };
+    }
+
     /// Create a variable comparison constraint.
     pub fn varCompare(var1_id: VarId, op: CompareOp, var2_id: VarId) Constraint {
         return .{ .var_compare = .{ .var1_id = var1_id, .op = op, .var2_id = var2_id } };
@@ -136,6 +229,10 @@ pub const Constraint = union(enum) {
     /// Create a boolean check constraint.
     pub fn boolCheck(var_id: VarId, expected: bool) Constraint {
         return .{ .bool_check = .{ .var_id = var_id, .expected = expected } };
+    }
+
+    pub fn tagId(name: []const u8) u64 {
+        return std.hash.Wyhash.hash(0, name);
     }
 
     /// Create a literal boolean constraint for compile-time known conditions.
@@ -151,6 +248,7 @@ pub const Constraint = union(enum) {
             .null_check => |nc| .{ nc.var_id, null },
             .var_compare => |vc| .{ vc.var1_id, vc.var2_id },
             .bool_check => |bc| .{ bc.var_id, null },
+            .tag_check => |tc| .{ tc.var_id, null },
             .literal_bool => .{ null, null },
         };
     }
@@ -163,12 +261,23 @@ pub const Constraint = union(enum) {
         return false;
     }
 
+    /// True when only a value that is not null satisfies the constraint.
+    fn impliesNonNull(self: Constraint) bool {
+        return switch (self) {
+            .int_compare => |ic| ic.op != .ne,
+            .null_check => |nc| !nc.is_null,
+            .bool_check => true,
+            .tag_check => |tc| tc.is,
+            .var_compare, .literal_bool => false,
+        };
+    }
+
     /// Get the negation of this constraint (for else branches).
     pub fn negate(self: Constraint) Constraint {
         return switch (self) {
             .int_compare => |ic| .{ .int_compare = .{
                 .var_id = ic.var_id,
-                .op = negateOp(ic.op),
+                .op = ic.op.negate(),
                 .value = ic.value,
             } },
             .null_check => |nc| .{ .null_check = .{
@@ -178,169 +287,364 @@ pub const Constraint = union(enum) {
             } },
             .var_compare => |vc| .{ .var_compare = .{
                 .var1_id = vc.var1_id,
-                .op = negateOp(vc.op),
+                .op = vc.op.negate(),
                 .var2_id = vc.var2_id,
             } },
             .bool_check => |bc| .{ .bool_check = .{
                 .var_id = bc.var_id,
                 .expected = !bc.expected,
             } },
+            .tag_check => |tc| .{ .tag_check = .{
+                .var_id = tc.var_id,
+                .tag = tc.tag,
+                .is = !tc.is,
+                .is_field = tc.is_field,
+            } },
             .literal_bool => |lb| .{ .literal_bool = .{
                 .value = !lb.value,
             } },
         };
     }
+};
 
-    fn negateOp(op: CompareOp) CompareOp {
-        return switch (op) {
-            .eq => .ne,
-            .ne => .eq,
-            .lt => .ge,
-            .le => .gt,
-            .gt => .le,
-            .ge => .lt,
+/// The limits that comparisons put on an integer. A null end has no limit.
+pub const Range = struct {
+    min: ?i64 = null,
+    max: ?i64 = null,
+
+    fn single(value: i64) Range {
+        return .{ .min = value, .max = value };
+    }
+
+    fn fromValue(value: AbstractValue) Range {
+        return switch (value) {
+            .concrete_int => |v| single(v),
+            .int_range => |r| .{ .min = r.min, .max = r.max },
+            .unknown, .null_val, .non_null, .concrete_bool => .{},
         };
+    }
+
+    pub fn isSingle(self: Range, value: i64) bool {
+        return self.min == value and self.max == value;
+    }
+
+    pub fn isEmpty(self: Range) bool {
+        return self.min != null and self.max != null and self.min.? > self.max.?;
+    }
+
+    pub fn contains(self: Range, value: i64) bool {
+        if (self.min) |min| if (value < min) return false;
+        if (self.max) |max| if (value > max) return false;
+        return true;
+    }
+
+    fn both(self: Range, other: Range) Range {
+        return .{
+            .min = if (self.min) |a| (if (other.min) |b| @max(a, b) else a) else other.min,
+            .max = if (self.max) |a| (if (other.max) |b| @min(a, b) else a) else other.max,
+        };
+    }
+
+    /// The smallest range that holds both.
+    fn hull(self: Range, other: Range) Range {
+        return .{
+            .min = if (self.min != null and other.min != null) @min(self.min.?, other.min.?) else null,
+            .max = if (self.max != null and other.max != null) @max(self.max.?, other.max.?) else null,
+        };
+    }
+
+    fn holds(self: Range, other: Range) bool {
+        if (self.min) |min| if (other.min == null or other.min.? < min) return false;
+        if (self.max) |max| if (other.max == null or other.max.? > max) return false;
+        return true;
+    }
+
+    /// The orders that a value of `self` and a value of `other` can have.
+    fn orders(self: Range, other: Range) Order {
+        return .{
+            .less = self.min == null or other.max == null or self.min.? < other.max.?,
+            .equal = !self.both(other).isEmpty(),
+            .greater = self.max == null or other.min == null or self.max.? > other.min.?,
+        };
+    }
+
+    /// The part of `self` whose values can stand in `order` to a value of `other`.
+    fn limitedBy(self: Range, order: Order, other: Range) Range {
+        var limit: Range = .{};
+        if (!order.greater) limit.max = if (other.max) |max| (if (order.equal) max else std.math.sub(i64, max, 1) catch null) else null;
+        if (!order.less) limit.min = if (other.min) |min| (if (order.equal) min else std.math.add(i64, min, 1) catch null) else null;
+        return self.both(limit);
     }
 };
 
-/// Manages path constraints for symbolic execution.
-/// Tracks a set of constraints that must all hold on a given path.
+/// The path conditions: a set of constraints that all hold on a path.
+///
+/// The set is in a canonical form, so that the same knowledge gives the same set. Each variable
+/// has at most one null check and one bool check. The comparisons of a variable with integers are
+/// one `eq`, or at most one `ge` and one `le` with an `ne` for each excluded value between them.
+/// Each pair of variables has at most one comparison. The limits in the set are limits of the
+/// source, never computed ones, so a loop cannot make new ones without end.
 pub const ConstraintManager = struct {
-    /// List of active constraints on this path
     constraints: std.ArrayList(Constraint),
     allocator: std.mem.Allocator,
-    /// Per-variable constraint lists for incremental contradiction checks
-    per_var_constraints: std.AutoHashMap(VarId, VarConstraintLists),
-    /// Whether a contradiction has been detected
+    /// Set when a constraint was added that contradicts the others.
     has_contradiction: bool,
-
-    const VarConstraintLists = struct {
-        int_constraints: std.ArrayList(Constraint) = .empty,
-        null_constraints: std.ArrayList(Constraint) = .empty,
-        bool_constraints: std.ArrayList(Constraint) = .empty,
-
-        fn clone(self: VarConstraintLists, allocator: std.mem.Allocator) !VarConstraintLists {
-            var int_constraints = try self.int_constraints.clone(allocator);
-            errdefer int_constraints.deinit(allocator);
-            var null_constraints = try self.null_constraints.clone(allocator);
-            errdefer null_constraints.deinit(allocator);
-            const bool_constraints = try self.bool_constraints.clone(allocator);
-            return .{
-                .int_constraints = int_constraints,
-                .null_constraints = null_constraints,
-                .bool_constraints = bool_constraints,
-            };
-        }
-
-        fn deinit(self: *VarConstraintLists, allocator: std.mem.Allocator) void {
-            self.int_constraints.deinit(allocator);
-            self.null_constraints.deinit(allocator);
-            self.bool_constraints.deinit(allocator);
-        }
-    };
 
     pub fn init(allocator: std.mem.Allocator) ConstraintManager {
         return .{
             .constraints = .empty,
             .allocator = allocator,
-            .per_var_constraints = std.AutoHashMap(VarId, VarConstraintLists).init(allocator),
             .has_contradiction = false,
         };
     }
 
     pub fn deinit(self: *ConstraintManager) void {
         self.constraints.deinit(self.allocator);
-        var iter = self.per_var_constraints.valueIterator();
-        while (iter.next()) |lists| {
-            lists.deinit(self.allocator);
-        }
-        self.per_var_constraints.deinit();
     }
 
-    /// Copies the constraint list and the per-variable lists as they are. The source is already
-    /// deduplicated, within the limit, and its per-variable lists match the list: `addConstraint`
-    /// and `removeConstraintsOn` are the only functions that change them, and both keep that.
     pub fn clone(self: *const ConstraintManager) !ConstraintManager {
-        var new_cm = ConstraintManager.init(self.allocator);
-        errdefer new_cm.deinit();
-        try new_cm.constraints.appendSlice(self.allocator, self.constraints.items);
-        try new_cm.per_var_constraints.ensureTotalCapacity(self.per_var_constraints.count());
-        var iter = self.per_var_constraints.iterator();
-        while (iter.next()) |entry| {
-            var lists = try entry.value_ptr.clone(self.allocator);
-            errdefer lists.deinit(self.allocator);
-            new_cm.per_var_constraints.putAssumeCapacityNoClobber(entry.key_ptr.*, lists);
-        }
-        new_cm.has_contradiction = self.has_contradiction;
-        return new_cm;
+        return .{
+            .constraints = try self.constraints.clone(self.allocator),
+            .allocator = self.allocator,
+            .has_contradiction = self.has_contradiction,
+        };
     }
 
-    /// Add a constraint to the manager.
-    /// If the maximum constraint limit is reached, the constraint is silently dropped
-    /// to prevent state explosion in loops (safe over-approximation).
     pub fn addConstraint(self: *ConstraintManager, constraint: Constraint) !void {
-        if (constraint == .null_check and constraint.null_check.weak) {
-            return self.addWeakNullCheck(constraint.null_check.var_id, constraint.null_check.is_null);
+        switch (constraint) {
+            .literal_bool => |literal| if (!literal.value) {
+                self.has_contradiction = true;
+            },
+            .null_check => |check| try self.addNullCheck(check),
+            .bool_check => |check| {
+                for (self.constraints.items) |existing| switch (existing) {
+                    .bool_check => |known| if (known.var_id == check.var_id) {
+                        if (known.expected != check.expected) self.has_contradiction = true;
+                        return;
+                    },
+                    else => {},
+                };
+                try self.addValueConstraint(check.var_id, constraint);
+            },
+            .tag_check => |check| try self.addTagCheck(check),
+            .int_compare => |comparison| try self.addIntCompare(comparison.var_id, comparison.op, comparison.value),
+            .var_compare => |comparison| try self.addVarCompare(comparison.var1_id, comparison.op, comparison.var2_id),
         }
-        if (constraint == .null_check and constraint.null_check.is_null) {
-            // The variable is null now, whatever an older check says.
-            const guard: Constraint = .{ .null_check = .{ .var_id = constraint.null_check.var_id, .is_null = false, .weak = true } };
-            for (self.constraints.items, 0..) |existing, i| {
-                if (!existing.eql(guard)) continue;
-                _ = self.constraints.orderedRemove(i);
-                break;
+    }
+
+    fn addNullCheck(self: *ConstraintManager, check: @FieldType(Constraint, "null_check")) !void {
+        // That one of several values with the same id is null says nothing about the others.
+        if (check.weak and check.is_null) return;
+        for (self.constraints.items) |*existing| {
+            if (!existing.mentions(check.var_id)) continue;
+            if (existing.* == .null_check) {
+                const known = &existing.null_check;
+                if (check.weak) return;
+                if (!known.weak and known.is_null != check.is_null) self.has_contradiction = true;
+                known.* = check;
+                return;
+            }
+            if (existing.impliesNonNull()) {
+                if (check.is_null) self.has_contradiction = true;
+                return;
             }
         }
-        // Limit constraints to prevent state explosion
-        if (self.constraints.items.len >= max_constraints) {
-            return;
+        try self.constraints.append(self.allocator, .{ .null_check = check });
+    }
+
+    /// Appends a constraint on the value of a variable. When only a value that is not null
+    /// satisfies it, a null check of the variable says nothing more.
+    fn addValueConstraint(self: *ConstraintManager, var_id: VarId, constraint: Constraint) !void {
+        if (constraint.impliesNonNull()) {
+            for (self.constraints.items, 0..) |existing, i| switch (existing) {
+                .null_check => |known| if (known.var_id == var_id) {
+                    if (known.is_null) self.has_contradiction = true;
+                    _ = self.constraints.orderedRemove(i);
+                    break;
+                },
+                else => {},
+            };
         }
-        // Check for duplicate before adding
-        for (self.constraints.items) |c| {
-            if (c.eql(constraint)) return;
-        }
-        try self.updateContradictionState(constraint);
         try self.constraints.append(self.allocator, constraint);
     }
 
-    /// Adds that a value which shares the id of others is not null. That such a value is null says
-    /// nothing about the others, so it is not a constraint.
-    fn addWeakNullCheck(self: *ConstraintManager, var_id: VarId, is_null: bool) !void {
-        if (is_null or self.constraints.items.len >= max_constraints) return;
-        const guard: Constraint = .{ .null_check = .{ .var_id = var_id, .is_null = false, .weak = true } };
-        for (self.constraints.items) |existing| {
-            if (existing.eql(guard)) return;
-        }
-        try self.constraints.append(self.allocator, guard);
-    }
-
-    /// Removes what the constraints say about the variables of `changed`, which can have new
-    /// values. That a variable is not null stays as a weak check: most code between a check and
-    /// an unwrap leaves the optional as it is.
-    pub fn weakenConstraintsOn(self: *ConstraintManager, changed: *const std.AutoHashMapUnmanaged(VarId, void)) void {
-        var kept: usize = 0;
-        for (self.constraints.items) |constraint| {
-            const is_changed = for (constraint.variables()) |variable| {
-                if (changed.contains(variable orelse continue)) break true;
-            } else false;
-            if (is_changed and (constraint != .null_check or constraint.null_check.is_null)) continue;
-            const left = if (is_changed) weakened(constraint) else constraint;
-            for (self.constraints.items[0..kept]) |existing| {
-                if (existing.eql(left)) break;
-            } else {
-                self.constraints.items[kept] = left;
+    fn addTagCheck(self: *ConstraintManager, check: Constraint.TagCheck) !void {
+        for (self.constraints.items) |existing| switch (existing) {
+            .tag_check => |known| {
+                if (known.var_id != check.var_id) continue;
+                if (known.tag == check.tag) {
+                    if (known.is != check.is) self.has_contradiction = true;
+                    return;
+                }
+                if (!known.is or !known.is_field or !check.is_field) continue;
+                if (check.is) self.has_contradiction = true;
+                return;
+            },
+            else => {},
+        };
+        if (check.is and check.is_field) {
+            var kept: usize = 0;
+            for (self.constraints.items) |existing| {
+                if (existing == .tag_check and existing.tag_check.var_id == check.var_id and existing.tag_check.is_field) continue;
+                self.constraints.items[kept] = existing;
                 kept += 1;
             }
+            self.constraints.shrinkRetainingCapacity(kept);
+        }
+        try self.addValueConstraint(check.var_id, .{ .tag_check = check });
+    }
+
+    fn addIntCompare(self: *ConstraintManager, var_id: VarId, op: CompareOp, value: i64) !void {
+        var range = self.rangeOf(var_id);
+        switch (op) {
+            .eq => range = range.both(.single(value)),
+            .ne => {
+                if (!range.contains(value) or self.excludes(var_id, value)) return;
+                if (range.min != null and range.max != null and range.min.? == range.max.?) {
+                    self.has_contradiction = true;
+                    return;
+                }
+            },
+            // A limit beyond 64 bits cannot be written down; a `u64` can pass it.
+            .gt => range = range.both(.{ .min = std.math.add(i64, value, 1) catch return }),
+            .ge => range = range.both(.{ .min = value }),
+            .lt => range = range.both(.{ .max = std.math.sub(i64, value, 1) catch return }),
+            .le => range = range.both(.{ .max = value }),
+        }
+
+        // An excluded value at the end of the range moves the end.
+        const is_new_exclusion = op == .ne;
+        while (range.min) |min| {
+            const excluded = self.excludes(var_id, min) or (is_new_exclusion and min == value);
+            if (!excluded or range.isEmpty()) break;
+            range.min = std.math.add(i64, min, 1) catch break;
+        }
+        while (range.max) |max| {
+            const excluded = self.excludes(var_id, max) or (is_new_exclusion and max == value);
+            if (!excluded or range.isEmpty()) break;
+            range.max = std.math.sub(i64, max, 1) catch break;
+        }
+        if (range.isEmpty()) {
+            self.has_contradiction = true;
+            return;
+        }
+
+        const is_single = range.min != null and range.max != null and range.min.? == range.max.?;
+        var kept: usize = 0;
+        for (self.constraints.items) |existing| {
+            if (existing == .int_compare and existing.int_compare.var_id == var_id) {
+                const comparison = existing.int_compare;
+                if (comparison.op != .ne or is_single or !range.contains(comparison.value)) continue;
+            }
+            self.constraints.items[kept] = existing;
+            kept += 1;
         }
         self.constraints.shrinkRetainingCapacity(kept);
 
-        var lists = self.per_var_constraints.iterator();
-        while (lists.next()) |entry| {
-            if (!changed.contains(entry.key_ptr.*)) continue;
-            entry.value_ptr.int_constraints.clearRetainingCapacity();
-            entry.value_ptr.null_constraints.clearRetainingCapacity();
-            entry.value_ptr.bool_constraints.clearRetainingCapacity();
+        if (is_single) {
+            return self.addValueConstraint(var_id, Constraint.intCompare(var_id, .eq, range.min.?));
         }
+        if (range.min) |min| try self.addValueConstraint(var_id, Constraint.intCompare(var_id, .ge, min));
+        if (range.max) |max| try self.addValueConstraint(var_id, Constraint.intCompare(var_id, .le, max));
+        if (is_new_exclusion and range.contains(value)) {
+            try self.constraints.append(self.allocator, Constraint.intCompare(var_id, .ne, value));
+        }
+    }
+
+    fn addVarCompare(self: *ConstraintManager, var1_id: VarId, op: CompareOp, var2_id: VarId) !void {
+        if (var1_id == var2_id) {
+            if (!Order.of(op).equal) self.has_contradiction = true;
+            return;
+        }
+        const in_order = ids.varIndex(var1_id) < ids.varIndex(var2_id);
+        const first = if (in_order) var1_id else var2_id;
+        const second = if (in_order) var2_id else var1_id;
+        const order = Order.of(if (in_order) op else op.flip());
+
+        for (self.constraints.items) |*existing| switch (existing.*) {
+            .var_compare => |*known| if (known.var1_id == first and known.var2_id == second) {
+                const combined = Order.of(known.op).both(order);
+                if (combined.isImpossible()) {
+                    self.has_contradiction = true;
+                } else {
+                    known.op = combined.toOp() orelse unreachable; // `both` never allows more
+                }
+                return;
+            },
+            else => {},
+        };
+        const canonical_op = order.toOp() orelse unreachable; // every operator rules out an order
+        try self.constraints.append(self.allocator, Constraint.varCompare(first, canonical_op, second));
+    }
+
+    /// The limits that the comparisons with integers put on the variable.
+    pub fn rangeOf(self: *const ConstraintManager, var_id: VarId) Range {
+        var range: Range = .{};
+        for (self.constraints.items) |constraint| switch (constraint) {
+            .int_compare => |comparison| {
+                if (comparison.var_id != var_id) continue;
+                switch (comparison.op) {
+                    .eq => return .single(comparison.value),
+                    .ge => range.min = comparison.value,
+                    .le => range.max = comparison.value,
+                    .ne => {},
+                    .gt, .lt => unreachable, // stored as `ge` and `le`
+                }
+            },
+            else => {},
+        };
+        return range;
+    }
+
+    /// True when the variable is known not to be `value`, though its range holds it.
+    pub fn excludes(self: *const ConstraintManager, var_id: VarId, value: i64) bool {
+        for (self.constraints.items) |constraint| {
+            if (constraint.eql(Constraint.intCompare(var_id, .ne, value))) return true;
+        }
+        return false;
+    }
+
+    /// The limits of the variable from its value in `env`, from its comparisons with integers and,
+    /// one step away, from its comparisons with other variables.
+    pub fn knownRange(self: *const ConstraintManager, var_id: VarId, env: *const Environment) Range {
+        var range = self.directRange(var_id, env);
+        for (self.constraints.items) |constraint| switch (constraint) {
+            .var_compare => |comparison| {
+                if (comparison.var1_id == var_id) {
+                    range = range.limitedBy(.of(comparison.op), self.directRange(comparison.var2_id, env));
+                } else if (comparison.var2_id == var_id) {
+                    range = range.limitedBy(.of(comparison.op.flip()), self.directRange(comparison.var1_id, env));
+                }
+            },
+            else => {},
+        };
+        return range;
+    }
+
+    fn directRange(self: *const ConstraintManager, var_id: VarId, env: *const Environment) Range {
+        const from_value: Range = if (env.get(var_id)) |value| .fromValue(value) else .{};
+        return from_value.both(self.rangeOf(var_id));
+    }
+
+    /// How the value of `var1_id` relates to that of `var2_id`; null when nothing is known.
+    pub fn relation(self: *const ConstraintManager, var1_id: VarId, var2_id: VarId) ?CompareOp {
+        if (var1_id == var2_id) return .eq;
+        for (self.constraints.items) |constraint| switch (constraint) {
+            .var_compare => |comparison| {
+                if (comparison.var1_id == var1_id and comparison.var2_id == var2_id) return comparison.op;
+                if (comparison.var1_id == var2_id and comparison.var2_id == var1_id) return comparison.op.flip();
+            },
+            else => {},
+        };
+        return null;
+    }
+
+    /// True when a check proved that the variable is not null, also when the check is weak.
+    pub fn provesNonNull(self: *const ConstraintManager, var_id: VarId) bool {
+        for (self.constraints.items) |constraint| {
+            if (constraint.mentions(var_id) and constraint.impliesNonNull()) return true;
+        }
+        return false;
     }
 
     /// Removes the constraints that mention the variable. A constraint describes the value that
@@ -355,175 +659,124 @@ pub const ConstraintManager = struct {
             kept += 1;
         }
         self.constraints.shrinkRetainingCapacity(kept);
-        if (self.per_var_constraints.fetchRemove(var_id)) |removed| {
-            var lists = removed.value;
-            lists.deinit(self.allocator);
+    }
+
+    /// Removes what the constraints say about the variables of `changed`, which can have new
+    /// values. That a variable is not null stays as a weak check: most code between a check and
+    /// an unwrap leaves the optional as it is.
+    pub fn weakenConstraintsOn(self: *ConstraintManager, changed: *const std.AutoHashMapUnmanaged(VarId, void)) void {
+        var kept: usize = 0;
+        for (self.constraints.items) |constraint| {
+            const changed_var = for (constraint.variables()) |variable| {
+                const var_id = variable orelse continue;
+                if (changed.contains(var_id)) break var_id;
+            } else {
+                self.constraints.items[kept] = constraint;
+                kept += 1;
+                continue;
+            };
+            if (!constraint.impliesNonNull()) continue;
+            const guard = Constraint.guard(changed_var);
+            for (self.constraints.items[0..kept]) |existing| {
+                if (existing.eql(guard)) break;
+            } else {
+                self.constraints.items[kept] = guard;
+                kept += 1;
+            }
         }
+        self.constraints.shrinkRetainingCapacity(kept);
+    }
+
+    /// True when no value that the current constraints and `env` allow satisfies `constraint`.
+    pub fn contradicts(self: *const ConstraintManager, constraint: Constraint, env: *const Environment) bool {
+        if (!self.agreesWithValues(constraint, env)) return true;
+        switch (constraint) {
+            .int_compare => |ic| {
+                if (constraint.impliesNonNull() and self.isKnownNull(ic.var_id)) return true;
+                const range = self.knownRange(ic.var_id, env);
+                return switch (ic.op) {
+                    .eq => !range.contains(ic.value) or self.excludes(ic.var_id, ic.value),
+                    .ne => range.isSingle(ic.value),
+                    .lt => !range.orders(.single(ic.value)).less,
+                    .gt => !range.orders(.single(ic.value)).greater,
+                    .le => range.both(.{ .max = ic.value }).isEmpty(),
+                    .ge => range.both(.{ .min = ic.value }).isEmpty(),
+                };
+            },
+            .null_check => |nc| {
+                if (nc.weak) return false;
+                for (self.constraints.items) |known| {
+                    if (!known.mentions(nc.var_id)) continue;
+                    if (known == .null_check and known.null_check.weak) continue;
+                    if (nc.is_null and known.impliesNonNull()) return true;
+                    if (!nc.is_null and known == .null_check and known.null_check.is_null) return true;
+                }
+                return false;
+            },
+            .bool_check => |bc| {
+                for (self.constraints.items) |known| {
+                    if (known == .bool_check and known.bool_check.var_id == bc.var_id and known.bool_check.expected != bc.expected) return true;
+                }
+                return self.isKnownNull(bc.var_id);
+            },
+            .tag_check => |tc| {
+                for (self.constraints.items) |known| {
+                    if (known != .tag_check or known.tag_check.var_id != tc.var_id) continue;
+                    const check = known.tag_check;
+                    if (check.tag == tc.tag and check.is != tc.is) return true;
+                    if (check.tag != tc.tag and check.is and tc.is and check.is_field and tc.is_field) return true;
+                }
+                return tc.is and self.isKnownNull(tc.var_id);
+            },
+            .var_compare => |vc| {
+                const known = self.relation(vc.var1_id, vc.var2_id) orelse return false;
+                return Order.of(known).both(.of(vc.op)).isImpossible();
+            },
+            .literal_bool => return false,
+        }
+    }
+
+    fn isKnownNull(self: *const ConstraintManager, var_id: VarId) bool {
+        for (self.constraints.items) |known| {
+            if (known.eql(Constraint.nullCheck(var_id, true))) return true;
+        }
+        return false;
     }
 
     /// Check if the current constraint set is satisfiable.
     /// Returns false if there's a definite contradiction.
     pub fn isSatisfiable(self: *const ConstraintManager, env: *const Environment) bool {
-        if (self.has_contradiction) {
-            return false;
-        }
-        // Check each constraint against the environment
+        if (self.has_contradiction) return false;
         for (self.constraints.items) |constraint| {
-            if (!self.isConstraintSatisfiable(constraint, env)) {
-                return false;
-            }
+            if (!self.agreesWithValues(constraint, env)) return false;
         }
-
         return true;
     }
 
-    /// True when no value of the variable that the current constraints and `env` allow satisfies
-    /// `constraint`.
-    pub fn contradicts(self: *const ConstraintManager, constraint: Constraint, env: *const Environment) bool {
-        if (!self.isConstraintSatisfiable(constraint, env)) return true;
-        for (self.constraints.items) |existing| {
-            if (self.areContradictory(existing, constraint)) return true;
-        }
-        return false;
-    }
-
-    fn updateContradictionState(self: *ConstraintManager, constraint: Constraint) !void {
-        if (self.has_contradiction) return;
+    fn agreesWithValues(self: *const ConstraintManager, constraint: Constraint, env: *const Environment) bool {
         switch (constraint) {
             .int_compare => |ic| {
-                const entry = try self.per_var_constraints.getOrPut(ic.var_id);
-                if (!entry.found_existing) {
-                    entry.value_ptr.* = .{};
-                }
-                var contradiction = false;
-                for (entry.value_ptr.int_constraints.items) |existing| {
-                    if (self.areContradictory(existing, constraint)) {
-                        contradiction = true;
-                        break;
-                    }
-                }
-                try entry.value_ptr.int_constraints.append(self.allocator, constraint);
-                if (contradiction) {
-                    self.has_contradiction = true;
-                }
-            },
-            .null_check => |nc| {
-                const entry = try self.per_var_constraints.getOrPut(nc.var_id);
-                if (!entry.found_existing) {
-                    entry.value_ptr.* = .{};
-                }
-                var contradiction = false;
-                for (entry.value_ptr.null_constraints.items) |existing| {
-                    if (self.areContradictory(existing, constraint)) {
-                        contradiction = true;
-                        break;
-                    }
-                }
-                try entry.value_ptr.null_constraints.append(self.allocator, constraint);
-                if (contradiction) {
-                    self.has_contradiction = true;
-                }
-            },
-            .bool_check => |bc| {
-                const entry = try self.per_var_constraints.getOrPut(bc.var_id);
-                if (!entry.found_existing) {
-                    entry.value_ptr.* = .{};
-                }
-                var contradiction = false;
-                for (entry.value_ptr.bool_constraints.items) |existing| {
-                    if (self.areContradictory(existing, constraint)) {
-                        contradiction = true;
-                        break;
-                    }
-                }
-                try entry.value_ptr.bool_constraints.append(self.allocator, constraint);
-                if (contradiction) {
-                    self.has_contradiction = true;
-                }
-            },
-            .var_compare => {},
-            .literal_bool => |lb| {
-                // literal_bool(false) is a contradiction by itself
-                if (!lb.value) {
-                    self.has_contradiction = true;
-                }
-            },
-        }
-    }
-
-    fn isConstraintSatisfiable(self: *const ConstraintManager, constraint: Constraint, env: *const Environment) bool {
-        _ = self;
-        switch (constraint) {
-            .int_compare => |ic| {
-                if (env.get(ic.var_id)) |val| {
-                    return isValueCompatibleWithIntConstraint(val, ic.op, ic.value);
-                }
-                return true; // Unknown variable, constraint might be satisfiable
+                const value = env.get(ic.var_id) orelse return true;
+                return isValueCompatibleWithIntConstraint(value, ic.op, ic.value);
             },
             .null_check => |nc| {
                 if (nc.weak) return true;
-                if (env.get(nc.var_id)) |val| {
-                    return isValueCompatibleWithNullCheck(val, nc.is_null);
-                }
-                return true;
+                const value = env.get(nc.var_id) orelse return true;
+                return isValueCompatibleWithNullCheck(value, nc.is_null);
             },
             .bool_check => |bc| {
-                if (env.get(bc.var_id)) |val| {
-                    return isValueCompatibleWithBoolCheck(val, bc.expected);
-                }
-                return true;
+                const value = env.get(bc.var_id) orelse return true;
+                return isValueCompatibleWithBoolCheck(value, bc.expected);
             },
-            .var_compare => {
-                // Variable comparisons are conservatively satisfiable unless we have concrete values
-                return true;
+            .tag_check => |tc| {
+                const value = env.get(tc.var_id) orelse return true;
+                return !tc.is or value != .null_val;
             },
-            .literal_bool => |lb| {
-                // Literal boolean constraints are definitively satisfiable or not
-                return lb.value;
+            .var_compare => |vc| {
+                const possible = self.directRange(vc.var1_id, env).orders(self.directRange(vc.var2_id, env));
+                return !possible.both(.of(vc.op)).isImpossible();
             },
-        }
-    }
-
-    fn areContradictory(self: *const ConstraintManager, c1: Constraint, c2: Constraint) bool {
-        _ = self;
-        switch (c1) {
-            .int_compare => |ic1| {
-                switch (c2) {
-                    .int_compare => |ic2| {
-                        if (ic1.var_id != ic2.var_id) return false;
-                        return areIntConstraintsContradictory(ic1.op, ic1.value, ic2.op, ic2.value);
-                    },
-                    else => return false,
-                }
-            },
-            .null_check => |nc1| {
-                switch (c2) {
-                    .null_check => |nc2| {
-                        // x == null AND x != null is contradictory
-                        return nc1.var_id == nc2.var_id and nc1.is_null != nc2.is_null and !nc1.weak and !nc2.weak;
-                    },
-                    else => return false,
-                }
-            },
-            .bool_check => |bc1| {
-                switch (c2) {
-                    .bool_check => |bc2| {
-                        // x == true AND x == false is contradictory
-                        return bc1.var_id == bc2.var_id and bc1.expected != bc2.expected;
-                    },
-                    else => return false,
-                }
-            },
-            .var_compare => return false,
-            .literal_bool => |lb1| {
-                switch (c2) {
-                    .literal_bool => |lb2| {
-                        // literal_bool(true) AND literal_bool(false) is contradictory
-                        return lb1.value != lb2.value;
-                    },
-                    else => return false,
-                }
-            },
+            .literal_bool => |lb| return lb.value,
         }
     }
 
@@ -532,16 +785,12 @@ pub const ConstraintManager = struct {
     }
 
     pub fn eql(self: *const ConstraintManager, other: *const ConstraintManager) bool {
+        if (self.has_contradiction != other.has_contradiction) return false;
         if (self.constraints.items.len != other.constraints.items.len) return false;
         for (self.constraints.items) |c1| {
-            var found = false;
             for (other.constraints.items) |c2| {
-                if (c1.eql(c2)) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) return false;
+                if (c1.eql(c2)) break;
+            } else return false;
         }
         return true;
     }
@@ -554,9 +803,8 @@ pub const ConstraintManager = struct {
         return combined_hash;
     }
 
-    /// Returns true if `self` is at least as general as `other`.
-    /// For constraints, fewer constraints means more general, so we require
-    /// that `other` implies every constraint in `self`.
+    /// True when every constraint of `self` holds wherever the constraints of `other` hold, so
+    /// `self` is at least as general.
     pub fn subsumes(self: *const ConstraintManager, other: *const ConstraintManager) bool {
         for (self.constraints.items) |constraint| {
             if (!other.implies(constraint)) return false;
@@ -564,37 +812,87 @@ pub const ConstraintManager = struct {
         return true;
     }
 
-    /// True when the constraint is in the set, or is a weak null check and the set has the
-    /// strong one.
     fn implies(self: *const ConstraintManager, constraint: Constraint) bool {
-        for (self.constraints.items) |known| {
-            if (known.eql(constraint) or weakened(known).eql(constraint)) return true;
+        switch (constraint) {
+            .int_compare => |ic| {
+                const range = self.rangeOf(ic.var_id);
+                return switch (ic.op) {
+                    .eq => Range.single(ic.value).holds(range),
+                    .ne => !range.contains(ic.value) or self.excludes(ic.var_id, ic.value),
+                    .ge => (Range{ .min = ic.value }).holds(range),
+                    .le => (Range{ .max = ic.value }).holds(range),
+                    .gt, .lt => unreachable, // stored as `ge` and `le`
+                };
+            },
+            .null_check => |nc| {
+                for (self.constraints.items) |known| {
+                    if (!known.mentions(nc.var_id)) continue;
+                    if (nc.is_null) {
+                        if (known.eql(constraint)) return true;
+                    } else if (known.impliesNonNull()) {
+                        return nc.weak or known != .null_check or !known.null_check.weak;
+                    }
+                }
+                return false;
+            },
+            .tag_check => |tc| {
+                for (self.constraints.items) |known| {
+                    if (known != .tag_check or known.tag_check.var_id != tc.var_id) continue;
+                    const check = known.tag_check;
+                    if (check.tag == tc.tag) return check.is == tc.is;
+                    if (!tc.is and check.is and check.is_field and tc.is_field) return true;
+                }
+                return false;
+            },
+            .var_compare => |vc| {
+                const known = self.relation(vc.var1_id, vc.var2_id) orelse return false;
+                return Order.of(known).both(.of(vc.op)) == Order.of(known);
+            },
+            .bool_check, .literal_bool => {
+                for (self.constraints.items) |known| {
+                    if (known.eql(constraint)) return true;
+                }
+                return false;
+            },
         }
-        return false;
     }
 
-    fn weakened(constraint: Constraint) Constraint {
-        var result = constraint;
-        if (constraint == .null_check and !constraint.null_check.is_null) result.null_check.weak = true;
-        return result;
-    }
-
-    /// Widening operator for constraint managers.
-    /// Used at widening points to ensure convergence.
-    /// This implements a sound but simple policy: keep only constraints that hold in both.
-    /// This is the intersection of constraints, which is sound (over-approximation).
+    /// The constraints that hold on both of two paths. A widening point uses it as well: the
+    /// limits come from the source, so they cannot grow without end.
     pub fn widen(self: *const ConstraintManager, other: *const ConstraintManager) !ConstraintManager {
         var result = ConstraintManager.init(self.allocator);
         errdefer result.deinit();
 
-        for (self.constraints.items) |constraint| {
-            if (other.implies(constraint)) {
-                try result.addConstraint(constraint);
-            } else if (other.implies(weakened(constraint))) {
-                try result.addConstraint(weakened(constraint));
+        for ([_][2]*const ConstraintManager{ .{ self, other }, .{ other, self } }) |pair| {
+            for (pair[0].constraints.items) |constraint| {
+                if (pair[1].implies(constraint)) {
+                    try result.addConstraint(constraint);
+                    continue;
+                }
+                switch (constraint) {
+                    .int_compare => |ic| {
+                        const common = pair[0].rangeOf(ic.var_id).hull(pair[1].rangeOf(ic.var_id));
+                        if (common.min) |min| try result.addConstraint(Constraint.intCompare(ic.var_id, .ge, min));
+                        if (common.max) |max| try result.addConstraint(Constraint.intCompare(ic.var_id, .le, max));
+                    },
+                    .var_compare => |vc| {
+                        const other_op = pair[1].relation(vc.var1_id, vc.var2_id) orelse continue;
+                        const op = Order.of(vc.op).either(.of(other_op)).toOp() orelse continue;
+                        try result.addConstraint(Constraint.varCompare(vc.var1_id, op, vc.var2_id));
+                    },
+                    .null_check, .bool_check, .tag_check, .literal_bool => {},
+                }
+                // Two different values that are not null still have that in common.
+                if (constraint.impliesNonNull()) {
+                    const var_id = constraint.variables()[0] orelse unreachable;
+                    for ([_]Constraint{ Constraint.nullCheck(var_id, false), Constraint.guard(var_id) }) |check| {
+                        if (!pair[0].implies(check) or !pair[1].implies(check)) continue;
+                        try result.addConstraint(check);
+                        break;
+                    }
+                }
             }
         }
-
         return result;
     }
 
@@ -606,6 +904,7 @@ pub const ConstraintManager = struct {
                 return refineValueWithIntConstraint(value, ic.op, ic.value);
             },
             .null_check => |nc| {
+                if (nc.weak) return value;
                 if (nc.is_null) {
                     // Constraint: variable is null
                     return switch (value) {
@@ -627,7 +926,9 @@ pub const ConstraintManager = struct {
             .bool_check => |bc| {
                 return refineValueWithBoolCheck(value, bc.expected);
             },
-            .var_compare => return value, // No refinement for var-var comparisons yet
+            // The range of the other variable limits this one where a checker asks for it.
+            .var_compare => return value,
+            .tag_check => |tc| return if (tc.is and value == .null_val) null else value,
             .literal_bool => |lb| {
                 // Literal bool constraints don't refine variable values;
                 // they only affect path satisfiability
@@ -699,59 +1000,10 @@ fn refineValueWithBoolCheck(value: AbstractValue, expected: bool) ?AbstractValue
     };
 }
 
-fn areIntConstraintsContradictory(op1: CompareOp, val1: i64, op2: CompareOp, val2: i64) bool {
-    // Check for obvious contradictions
-    // x == 5 AND x == 6 is contradictory
-    if (op1 == .eq and op2 == .eq and val1 != val2) return true;
-
-    // x == 5 AND x != 5 is contradictory
-    if (op1 == .eq and op2 == .ne and val1 == val2) return true;
-    if (op1 == .ne and op2 == .eq and val1 == val2) return true;
-
-    // x < 5 AND x > 10 is contradictory (or x > 5 AND x < 5)
-    if (op1 == .lt and op2 == .gt and val1 <= val2) return true;
-    if (op1 == .gt and op2 == .lt and val1 >= val2) return true;
-
-    // x < 5 AND x >= 5 is contradictory
-    if (op1 == .lt and op2 == .ge and val1 <= val2) return true;
-    if (op1 == .ge and op2 == .lt and val1 >= val2) return true;
-
-    // x <= 5 AND x > 5 is contradictory
-    if (op1 == .le and op2 == .gt and val1 == val2) return true;
-    if (op1 == .gt and op2 == .le and val1 == val2) return true;
-
-    // x == 5 AND x < 5 is contradictory
-    if (op1 == .eq and op2 == .lt and val1 >= val2) return true;
-    if (op1 == .lt and op2 == .eq and val1 <= val2) return true;
-
-    // x == 5 AND x > 5 is contradictory
-    if (op1 == .eq and op2 == .gt and val1 <= val2) return true;
-    if (op1 == .gt and op2 == .eq and val1 >= val2) return true;
-
-    return false;
-}
-
 fn refineValueWithIntConstraint(value: AbstractValue, op: CompareOp, constraint_val: i64) ?AbstractValue {
     switch (value) {
-        .unknown => {
-            // Refine unknown based on constraint
-            return switch (op) {
-                .eq => .{ .concrete_int = constraint_val },
-                .ne => .unknown, // Still unknown, just not equal to one value
-                .lt => blk: {
-                    // x < minInt is unsatisfiable
-                    if (constraint_val == std.math.minInt(i64)) return null;
-                    break :blk .{ .int_range = AbstractValue.IntRange.init(std.math.minInt(i64), constraint_val - 1) };
-                },
-                .le => .{ .int_range = AbstractValue.IntRange.init(std.math.minInt(i64), constraint_val) },
-                .gt => blk: {
-                    // x > maxInt is unsatisfiable
-                    if (constraint_val == std.math.maxInt(i64)) return null;
-                    break :blk .{ .int_range = AbstractValue.IntRange.init(constraint_val + 1, std.math.maxInt(i64)) };
-                },
-                .ge => .{ .int_range = AbstractValue.IntRange.init(constraint_val, std.math.maxInt(i64)) },
-            };
-        },
+        // A limit is not a value that the variable had, so it stays a constraint.
+        .unknown, .non_null => return if (op == .eq) .{ .concrete_int = constraint_val } else value,
         .concrete_int => |v| {
             const satisfies = switch (op) {
                 .eq => v == constraint_val,
@@ -790,7 +1042,7 @@ fn refineValueWithIntConstraint(value: AbstractValue, op: CompareOp, constraint_
             };
             return .{ .int_range = new_range };
         },
-        .null_val, .non_null, .concrete_bool => return value,
+        .null_val, .concrete_bool => return value,
     }
 }
 
@@ -915,7 +1167,7 @@ test "ConstraintManager cloning" {
     try testing.expect(cm.eql(&cm2));
 }
 
-test "ConstraintManager clone keeps the per-variable lists and is independent of the source" {
+test "ConstraintManager clone is independent of the source" {
     const testing = std.testing;
     const allocator = testing.allocator;
 
@@ -929,8 +1181,6 @@ test "ConstraintManager clone keeps the per-variable lists and is independent of
     defer copy.deinit();
     try testing.expect(!copy.has_contradiction);
 
-    // A constraint that contradicts one of the copied per-variable entries is detected by the
-    // copy, and only by the copy.
     try copy.addConstraint(Constraint.intCompare(ids.varId(1), .eq, 43));
     try testing.expect(copy.has_contradiction);
     try testing.expect(!cm.has_contradiction);
@@ -1017,8 +1267,8 @@ test "ConstraintManager removeConstraintsOn drops every constraint on the variab
     try cm.addConstraint(Constraint.nullCheck(assigned, false));
     try cm.addConstraint(Constraint.intCompare(assigned, .gt, 3));
     try cm.addConstraint(Constraint.boolCheck(assigned, true));
-    try cm.addConstraint(Constraint.varCompare(assigned, .lt, other));
-    try cm.addConstraint(Constraint.varCompare(other, .lt, assigned));
+    try cm.addConstraint(Constraint.varCompare(assigned, .le, other));
+    try cm.addConstraint(Constraint.varCompare(other, .le, assigned));
     try cm.addConstraint(Constraint.nullCheck(other, false));
 
     cm.removeConstraintsOn(assigned);
@@ -1027,8 +1277,8 @@ test "ConstraintManager removeConstraintsOn drops every constraint on the variab
     try testing.expect(cm.constraints.items[0].eql(Constraint.nullCheck(other, false)));
 
     // The opposite of a removed constraint does not contradict anything, the opposite of a kept one does.
-    try cm.addConstraint(Constraint.nullCheck(assigned, true));
     try cm.addConstraint(Constraint.intCompare(assigned, .lt, 0));
+    try cm.addConstraint(Constraint.varCompare(assigned, .gt, other));
     try testing.expect(cm.isSatisfiable(&env));
     try cm.addConstraint(Constraint.nullCheck(other, true));
     try testing.expect(!cm.isSatisfiable(&env));
@@ -1048,15 +1298,6 @@ test "ConstraintManager refineValue for null constraint" {
     const refined = ConstraintManager.refineValue(.unknown, Constraint.nullCheck(ids.varId(1), true));
     try testing.expect(refined != null);
     try testing.expect(refined.?.eql(.null_val));
-}
-
-test "areIntConstraintsContradictory" {
-    const testing = std.testing;
-
-    try testing.expect(areIntConstraintsContradictory(.eq, 5, .eq, 6));
-    try testing.expect(areIntConstraintsContradictory(.eq, 5, .ne, 5));
-    try testing.expect(areIntConstraintsContradictory(.lt, 5, .ge, 5));
-    try testing.expect(!areIntConstraintsContradictory(.lt, 5, .gt, 1));
 }
 
 test "isValueCompatibleWithIntConstraint" {
@@ -1373,4 +1614,199 @@ test "literal_bool refineValue behavior" {
 
     const concrete_pruned = ConstraintManager.refineValue(.{ .concrete_int = 42 }, Constraint.literalBool(false));
     try testing.expect(concrete_pruned == null);
+}
+
+const TestSet = struct {
+    manager: ConstraintManager,
+    env: Environment,
+
+    const x = ids.varId(1);
+    const y = ids.varId(2);
+
+    fn init(constraints: []const Constraint) !TestSet {
+        var self: TestSet = .{ .manager = .init(std.testing.allocator), .env = .init(std.testing.allocator) };
+        errdefer self.deinit();
+        for (constraints) |constraint| try self.manager.addConstraint(constraint);
+        return self;
+    }
+
+    fn deinit(self: *TestSet) void {
+        self.manager.deinit();
+        self.env.deinit();
+    }
+
+    fn expectSet(manager: *const ConstraintManager, expected: []const Constraint) !void {
+        errdefer std.debug.print("constraints: {any}\n", .{manager.constraints.items});
+        try std.testing.expectEqual(expected.len, manager.size());
+        for (expected) |constraint| {
+            for (manager.constraints.items) |existing| {
+                if (existing.eql(constraint)) break;
+            } else return error.TestExpectedEqual;
+        }
+    }
+};
+
+fn xIs(op: CompareOp, value: i64) Constraint {
+    return Constraint.intCompare(TestSet.x, op, value);
+}
+
+fn xIsY(op: CompareOp) Constraint {
+    return Constraint.varCompare(TestSet.x, op, TestSet.y);
+}
+
+fn tagIs(name: []const u8, is: bool, is_field: bool) Constraint {
+    return .{ .tag_check = .{ .var_id = TestSet.x, .tag = Constraint.tagId(name), .is = is, .is_field = is_field } };
+}
+
+test "the same limits give the same set, in any order and form" {
+    const cases = [_]struct { []const Constraint, []const Constraint }{
+        .{ &.{ xIs(.gt, 3), xIs(.lt, 9), xIs(.ge, 2), xIs(.le, 20) }, &.{ xIs(.ge, 4), xIs(.le, 8) } },
+        .{ &.{ xIs(.le, 8), xIs(.ge, 4), xIs(.gt, 3) }, &.{ xIs(.ge, 4), xIs(.le, 8) } },
+        .{ &.{ xIs(.ge, 5), xIs(.le, 5) }, &.{xIs(.eq, 5)} },
+        .{ &.{ xIs(.ge, 0), xIs(.ne, 0) }, &.{xIs(.ge, 1)} },
+        .{ &.{ xIs(.ne, 1), xIs(.ne, 0), xIs(.ge, 0) }, &.{xIs(.ge, 2)} },
+        .{ &.{ xIs(.ne, 9), xIs(.ge, 4), xIs(.le, 9) }, &.{ xIs(.ge, 4), xIs(.le, 8) } },
+        .{ &.{ xIs(.ne, 6), xIs(.ne, 30), xIs(.ne, 6), xIs(.le, 9) }, &.{ xIs(.ne, 6), xIs(.le, 9) } },
+        .{ &.{ xIs(.ne, 6), xIs(.eq, 7) }, &.{xIs(.eq, 7)} },
+        .{ &.{ xIs(.eq, 7), xIs(.ne, 6), xIs(.ge, 1) }, &.{xIs(.eq, 7)} },
+        .{ &.{ xIsY(.le), xIsY(.ne) }, &.{xIsY(.lt)} },
+        .{ &.{ xIsY(.le), xIsY(.ge) }, &.{xIsY(.eq)} },
+        .{ &.{Constraint.varCompare(TestSet.y, .lt, TestSet.x)}, &.{xIsY(.gt)} },
+        .{ &.{ Constraint.nullCheck(TestSet.x, false), xIs(.eq, 5) }, &.{xIs(.eq, 5)} },
+        .{ &.{ xIs(.ge, 5), Constraint.nullCheck(TestSet.x, false) }, &.{xIs(.ge, 5)} },
+        .{ &.{ xIs(.ne, 5), Constraint.nullCheck(TestSet.x, false) }, &.{ xIs(.ne, 5), Constraint.nullCheck(TestSet.x, false) } },
+        .{ &.{ tagIs("a", false, true), tagIs("b", true, true) }, &.{tagIs("b", true, true)} },
+        .{ &.{ tagIs("b", true, true), tagIs("a", false, true) }, &.{tagIs("b", true, true)} },
+    };
+    for (cases) |case| {
+        var set = try TestSet.init(case[0]);
+        defer set.deinit();
+        try TestSet.expectSet(&set.manager, case[1]);
+        try std.testing.expect(set.manager.isSatisfiable(&set.env));
+    }
+}
+
+test "constraints that cannot hold together" {
+    const cases = [_][]const Constraint{
+        &.{ xIs(.lt, 4), xIs(.gt, 4) },
+        &.{ xIs(.lt, 5), xIs(.gt, 4) },
+        &.{ xIs(.ge, 4), xIs(.le, 5), xIs(.ne, 4), xIs(.ne, 5) },
+        &.{ xIs(.ne, 4), xIs(.eq, 4) },
+        &.{ xIs(.eq, 4), xIs(.eq, 5) },
+        &.{ xIsY(.lt), xIsY(.ge) },
+        &.{ xIsY(.lt), Constraint.varCompare(TestSet.y, .le, TestSet.x) },
+        &.{ xIsY(.eq), xIs(.le, 3), Constraint.intCompare(TestSet.y, .ge, 4) },
+        &.{ xIsY(.gt), xIs(.le, 3), Constraint.intCompare(TestSet.y, .ge, 3) },
+        &.{ Constraint.nullCheck(TestSet.x, true), xIs(.eq, 5) },
+        &.{ xIs(.eq, 5), Constraint.nullCheck(TestSet.x, true) },
+        &.{ tagIs("a", true, true), tagIs("b", true, true) },
+        &.{ tagIs("a", true, false), tagIs("a", false, false) },
+        &.{ tagIs("a", true, true), Constraint.nullCheck(TestSet.x, true) },
+        &.{Constraint.varCompare(TestSet.x, .lt, TestSet.x)},
+    };
+    for (cases) |constraints| {
+        var set = try TestSet.init(constraints);
+        defer set.deinit();
+        std.testing.expect(!set.manager.isSatisfiable(&set.env)) catch |err| {
+            std.debug.print("constraints: {any}\n", .{constraints});
+            return err;
+        };
+
+        var without_last = try TestSet.init(constraints[0 .. constraints.len - 1]);
+        defer without_last.deinit();
+        if (constraints.len > 1 and constraints[constraints.len - 1] != .var_compare) {
+            try std.testing.expect(without_last.manager.contradicts(constraints[constraints.len - 1], &without_last.env));
+        }
+    }
+}
+
+test "constraints that can hold together" {
+    const max = std.math.maxInt(i64);
+    const min = std.math.minInt(i64);
+    const cases = [_][]const Constraint{
+        // A `u64` can be larger than any limit that can be written down here.
+        &.{ xIs(.gt, max), xIs(.ne, 0) },
+        &.{ xIs(.ge, max), xIs(.ne, max) },
+        &.{ xIs(.lt, min), xIs(.ne, 0) },
+        &.{ xIs(.le, min), xIs(.ne, min) },
+        // Two names can stand for one value unless both are fields.
+        &.{ tagIs("default", true, false), tagIs("fast", true, true) },
+        &.{ tagIs("a", false, true), tagIs("b", false, true) },
+        &.{ Constraint.guard(TestSet.x), Constraint.nullCheck(TestSet.x, true) },
+        &.{ xIsY(.le), xIs(.ge, 3), Constraint.intCompare(TestSet.y, .le, 3) },
+        &.{Constraint.varCompare(TestSet.x, .le, TestSet.x)},
+    };
+    for (cases) |constraints| {
+        var set = try TestSet.init(constraints);
+        defer set.deinit();
+        std.testing.expect(set.manager.isSatisfiable(&set.env)) catch |err| {
+            std.debug.print("constraints: {any}\n", .{constraints});
+            return err;
+        };
+    }
+}
+
+test "the known range of a variable" {
+    var set = try TestSet.init(&.{ xIs(.ge, 2), xIsY(.lt) });
+    defer set.deinit();
+    try std.testing.expectEqual(Range{ .min = 2 }, set.manager.knownRange(TestSet.x, &set.env));
+    try std.testing.expectEqual(Range{ .min = 3 }, set.manager.knownRange(TestSet.y, &set.env));
+
+    try set.env.set(TestSet.y, .{ .concrete_int = 6 });
+    try std.testing.expectEqual(Range{ .min = 2, .max = 5 }, set.manager.knownRange(TestSet.x, &set.env));
+
+    try set.env.set(TestSet.y, .{ .concrete_int = 2 });
+    try std.testing.expect(!set.manager.isSatisfiable(&set.env));
+
+    set.manager.removeConstraintsOn(TestSet.y);
+    try std.testing.expectEqual(Range{ .min = 2 }, set.manager.knownRange(TestSet.x, &set.env));
+    try std.testing.expectEqual(@as(?CompareOp, null), set.manager.relation(TestSet.x, TestSet.y));
+}
+
+test "what two sets have in common" {
+    const non_null = Constraint.nullCheck(TestSet.x, false);
+    const cases = [_]struct { []const Constraint, []const Constraint, []const Constraint }{
+        .{ &.{xIs(.eq, 1)}, &.{xIs(.eq, 5)}, &.{ xIs(.ge, 1), xIs(.le, 5) } },
+        .{ &.{xIs(.ge, 1)}, &.{xIs(.eq, 5)}, &.{xIs(.ge, 1)} },
+        .{ &.{xIs(.ge, 1)}, &.{xIs(.le, 5)}, &.{non_null} },
+        .{ &.{xIs(.ne, 0)}, &.{xIs(.ge, 3)}, &.{xIs(.ne, 0)} },
+        .{ &.{xIs(.ne, 0)}, &.{xIs(.ne, 1)}, &.{} },
+        .{ &.{ xIs(.ge, 1), xIs(.ne, 4) }, &.{xIs(.ge, 2)}, &.{xIs(.ge, 1)} },
+        .{ &.{xIsY(.lt)}, &.{xIsY(.eq)}, &.{xIsY(.le)} },
+        .{ &.{xIsY(.lt)}, &.{xIsY(.ge)}, &.{} },
+        .{ &.{xIs(.eq, 1)}, &.{Constraint.guard(TestSet.x)}, &.{Constraint.guard(TestSet.x)} },
+        .{ &.{non_null}, &.{Constraint.guard(TestSet.x)}, &.{Constraint.guard(TestSet.x)} },
+        .{ &.{Constraint.boolCheck(TestSet.x, true)}, &.{Constraint.boolCheck(TestSet.x, false)}, &.{non_null} },
+        .{ &.{tagIs("a", true, true)}, &.{tagIs("b", false, true)}, &.{tagIs("b", false, true)} },
+        .{ &.{tagIs("a", true, true)}, &.{}, &.{} },
+    };
+    for (cases) |case| {
+        var first = try TestSet.init(case[0]);
+        defer first.deinit();
+        var second = try TestSet.init(case[1]);
+        defer second.deinit();
+        for ([_][2]*const ConstraintManager{ .{ &first.manager, &second.manager }, .{ &second.manager, &first.manager } }) |pair| {
+            var common = try pair[0].widen(pair[1]);
+            defer common.deinit();
+            try TestSet.expectSet(&common, case[2]);
+            try std.testing.expect(common.subsumes(pair[0]));
+            try std.testing.expect(common.subsumes(pair[1]));
+        }
+    }
+}
+
+test "weakenConstraintsOn keeps only that a variable was not null" {
+    var changed: std.AutoHashMapUnmanaged(VarId, void) = .empty;
+    defer changed.deinit(std.testing.allocator);
+    try changed.put(std.testing.allocator, TestSet.x, {});
+
+    var set = try TestSet.init(&.{ xIs(.ge, 1), xIs(.le, 5), xIsY(.lt), Constraint.boolCheck(TestSet.y, true) });
+    defer set.deinit();
+    set.manager.weakenConstraintsOn(&changed);
+    try TestSet.expectSet(&set.manager, &.{ Constraint.guard(TestSet.x), Constraint.boolCheck(TestSet.y, true) });
+
+    var null_set = try TestSet.init(&.{Constraint.nullCheck(TestSet.x, true)});
+    defer null_set.deinit();
+    null_set.manager.weakenConstraintsOn(&changed);
+    try TestSet.expectSet(&null_set.manager, &.{});
 }

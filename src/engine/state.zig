@@ -387,7 +387,7 @@ pub const ProgramState = struct {
             .int_compare => |ic| ic.var_id,
             .null_check => |nc| if (nc.weak) null else nc.var_id,
             .bool_check => |bc| bc.var_id,
-            .var_compare => |vc| vc.var1_id,
+            .tag_check, .var_compare => null, // The value of the variable does not show it
             .literal_bool => null, // No variable to refine for literal bool constraints
         };
 
@@ -477,17 +477,7 @@ pub const ProgramState = struct {
 
     /// Check if there's a constraint proving a variable is non-null.
     pub fn hasNonNullConstraint(self: *const ProgramState, var_id: VarId) bool {
-        for (self.constraints.constraints.items) |constraint| {
-            switch (constraint) {
-                .null_check => |nc| {
-                    if (nc.var_id == var_id and !nc.is_null) {
-                        return true;
-                    }
-                },
-                else => {},
-            }
-        }
-        return false;
+        return self.constraints.provesNonNull(var_id);
     }
 
     /// Set the error state of this program state.
@@ -712,7 +702,6 @@ test "ProgramState with constraints" {
     try testing.expect(state.isSatisfiable());
 
     try state.addConstraint(Constraint.intCompare(ids.varId(1), .eq, 43));
-    try testing.expectEqual(@as(usize, 2), state.constraintCount());
     try testing.expect(!state.isSatisfiable());
 }
 
@@ -1362,5 +1351,7 @@ test "ProgramState.assumeProven keeps what it agrees with and voids what it cont
     try state.setVar(known, .{ .concrete_int = 5 });
     try state.assumeProven(&.{ Constraint.intCompare(known, .gt, 6), Constraint.intCompare(known, .lt, 9) });
     try testing.expect(state.isSatisfiable());
-    try testing.expect(state.getVar(known).?.eql(.{ .int_range = .{ .min = 7, .max = 8 } }));
+    try testing.expect(state.getVar(known).?.isUnknown());
+    try testing.expectEqual(7, state.constraints.rangeOf(known).min);
+    try testing.expectEqual(8, state.constraints.rangeOf(known).max);
 }
