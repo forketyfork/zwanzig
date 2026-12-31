@@ -23,16 +23,18 @@ pub fn addSwitch(self: *FlowBuilder, node: u32, at: Cursor) Error!?Cursor {
 
     const merge = try self.addMerge();
     const label_token = full.label_token orelse {
-        for (full.ast.cases) |case_node| try addProng(self, case_node, branch, merge);
+        for (full.ast.cases) |case_node| {
+            try addProng(self, case_node, .{ .node = branch.node, .prong = @intFromEnum(case_node) }, merge);
+        }
         return self.behind(merge);
     };
 
     // A `continue` can enter a prong before the prong is in the graph.
     var dispatch: Dispatch = .{ .node = node, .cases = full.ast.cases, .prongs = try self.allocator.alloc(CfgNodeId, full.ast.cases.len) };
     defer self.allocator.free(dispatch.prongs);
-    for (dispatch.prongs) |*prong| {
+    for (full.ast.cases, dispatch.prongs) |case_node, *prong| {
         prong.* = try self.addMerge();
-        try self.connect(branch, prong.*);
+        try self.connect(.{ .node = branch.node, .prong = @intFromEnum(case_node) }, prong.*);
     }
 
     try self.pushTarget(.{ .label = self.labelName(label_token), .kind = .{ .@"switch" = &dispatch }, .exit = merge });

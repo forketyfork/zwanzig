@@ -16,7 +16,7 @@ const magic: [4]u8 = .{ 'Z', 'W', 'C', 'A' };
 
 /// Current format version for cached artifacts.
 /// Increment when the serialization format changes.
-const format_version: u32 = 2;
+const format_version: u32 = 3;
 
 /// Cached intermediate artifacts for a source file.
 /// Contains CFGs for all functions and any other precomputed analysis data.
@@ -240,10 +240,12 @@ fn serializeSourceRange(range: *const SourceRange, allocator: std.mem.Allocator,
 }
 
 fn serializeEdge(edge: *const CfgEdge, allocator: std.mem.Allocator, buffer: *std.ArrayList(u8)) !void {
-    var bytes: [9]u8 = undefined;
+    var bytes: [13]u8 = undefined;
     std.mem.writeInt(u32, bytes[0..4], ids.cfgIndex(edge.from), .little);
     std.mem.writeInt(u32, bytes[4..8], ids.cfgIndex(edge.to), .little);
     bytes[8] = @intFromEnum(edge.kind);
+    // No case of a `switch` is the node 0, which is the file.
+    std.mem.writeInt(u32, bytes[9..13], edge.prong orelse 0, .little);
     try buffer.appendSlice(allocator, &bytes);
 }
 
@@ -297,7 +299,7 @@ fn deserializeCfg(allocator: std.mem.Allocator, data: []const u8, start_offset: 
         const edge_result = try deserializeEdge(data, offset);
         offset = edge_result.new_offset;
 
-        try cfg.addEdgeWithKind(edge_result.edge.from, edge_result.edge.to, edge_result.edge.kind);
+        try cfg.edges.append(allocator, edge_result.edge);
     }
 
     if (data.len < offset + 8) {
@@ -460,17 +462,18 @@ const DeserializeEdgeResult = struct {
 };
 
 fn deserializeEdge(data: []const u8, start_offset: usize) !DeserializeEdgeResult {
-    if (data.len < start_offset + 9) {
+    if (data.len < start_offset + 13) {
         return error.InvalidFormat;
     }
 
     const from = ids.cfgId(std.mem.readInt(u32, data[start_offset..][0..4], .little));
     const to = ids.cfgId(std.mem.readInt(u32, data[start_offset + 4 ..][0..4], .little));
     const kind: EdgeKind = @enumFromInt(data[start_offset + 8]);
+    const prong = std.mem.readInt(u32, data[start_offset + 9 ..][0..4], .little);
 
     return .{
-        .edge = CfgEdge.initWithKind(from, to, kind),
-        .new_offset = start_offset + 9,
+        .edge = .{ .from = from, .to = to, .kind = kind, .prong = if (prong == 0) null else prong },
+        .new_offset = start_offset + 13,
     };
 }
 
@@ -546,6 +549,28 @@ test "CachedArtifacts: serialize and deserialize with CFG" {
     try std.testing.expect(restored_cfg != null);
     try std.testing.expectEqual(@as(usize, 2), restored_cfg.?.nodeCount());
     try std.testing.expectEqual(@as(usize, 1), restored_cfg.?.edgeCount());
+}
+
+test "CachedArtifacts: an edge keeps its kind and its prong" {
+    const allocator = std.testing.allocator;
+
+    var artifacts = CachedArtifacts.init(allocator);
+    defer artifacts.deinit();
+    const cfg = try allocator.create(Cfg);
+    cfg.* = Cfg.init(allocator);
+    const branch = try cfg.addNode(IrNode.init(.branch));
+    const prong = try cfg.addNode(IrNode.init(.expr));
+    try cfg.edges.append(allocator, .{ .from = branch, .to = prong, .kind = .branch_true, .prong = 7 });
+    try cfg.addEdge(branch, prong);
+    try artifacts.addCfg(1, cfg);
+
+    const serialized = try artifacts.serialize(allocator);
+    defer allocator.free(serialized);
+    var deserialized = try CachedArtifacts.deserialize(allocator, serialized);
+    defer deserialized.deinit();
+
+    const restored = deserialized.getCfg(1) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualSlices(@TypeOf(cfg.edges.items[0]), cfg.edges.items, restored.edges.items);
 }
 
 test "CachedArtifacts: invalid format handling" {
