@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `identifier-style` asks what a name holds instead of guessing from its spelling: captures and parameters that hold a type are PascalCase (#318), a TitleCase field or function no longer makes a constant a "type alias" (#319), an annotated constant such as `const allocator: std.mem.Allocator = ...` is not reported as a type, also in the message of `unused-decl` (#320), and names of functions may be camelCase. An underscore between two digits is accepted in a PascalCase name (`Sha3_256`).
 - `identifier-style` no longer reports names that the author cannot choose: the name of an `extern` or `export` variable, constant or function, and the root declarations that `std` looks up by a name outside the style, such as `DllMain` and `std_options_FilePermissions`. A Zig alias of such a symbol is still checked. (#281)
 
 ## [0.21.0] - 2026-12-30
