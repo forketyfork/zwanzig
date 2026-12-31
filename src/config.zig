@@ -1159,9 +1159,11 @@ test "parseConfig: the settings of rules" {
     , &diagnostic);
     defer parsed.deinit(allocator);
 
-    try std.testing.expectEqual(@as(?Severity, .err), parsed.ruleSettings("todo").?.severity);
-    try std.testing.expectEqual(@as(?Severity, null), parsed.ruleSettings("identifier-style").?.severity);
-    const divide = parsed.ruleSettings("divide-by-zero-engine").?;
+    const todo = parsed.ruleSettings("todo") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?Severity, .err), todo.severity);
+    const identifier_style = parsed.ruleSettings("identifier-style") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?Severity, null), identifier_style.severity);
+    const divide = parsed.ruleSettings("divide-by-zero-engine") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(?Severity, .warning), divide.severity);
     try std.testing.expectEqual(@as(?PossibleSeverity, .off), divide.possible);
     try std.testing.expect(parsed.ruleSettings("unused-decl") == null);
