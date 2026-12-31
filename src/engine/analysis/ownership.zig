@@ -413,8 +413,10 @@ pub fn mixin(comptime _Engine: type) type {
         pub fn passToCall(self: *_Engine, state: *ProgramState, call_node: u32, current_cfg: *const Cfg) EngineError!void {
             const src = self.source orelse return;
             const tree = src.ast() catch return;
-            // `allocator.dupe(u8, name)` and `dir.openFile(io, path, .{})` keep no argument.
-            if ((try _Engine.resource_calls.resolveResourceCall(self, call_node)) != null) return;
+            // `allocator.dupe(u8, name)` and `dir.openFile(io, path, .{})` keep no argument, but
+            // `allocator.realloc(buf, n)` takes `buf`.
+            const is_resource_call = (try _Engine.resource_calls.resolveResourceCall(self, call_node)) != null;
+            if (is_resource_call and !argument_use.isReallocation(tree, call_node)) return;
             try checkInsertion(self, state, call_node, current_cfg);
 
             var buffer: [1]std.zig.Ast.Node.Index = undefined;
@@ -467,7 +469,8 @@ pub fn mixin(comptime _Engine: type) type {
 
         /// The variable `container_var` got the value of the expression. It holds the resources that
         /// are parts of the value, as in `.{ .items = buf }` and `wrap(buf)`. When the value is one
-        /// of several resources, it is not known which of them the variable names.
+        /// of several resources, it is not known which of them the variable names, and a pointer
+        /// that is computed from a resource is not followed.
         pub fn recordOwnershipFromExpr(
             self: *_Engine,
             state: *ProgramState,
@@ -481,12 +484,24 @@ pub fn mixin(comptime _Engine: type) type {
             try carried_values.collect(self.allocator, expr, &carried);
             for (carried.items) |item| {
                 if (item.wrapped) {
-                    const var_id = _Engine.var_resolution.resolveResourceVar(self, item.value.node, current_cfg) orelse continue;
+                    const var_id = heldVar(self, item.value.node, current_cfg) orelse continue;
                     try state.trackOwnership(var_id, container_var);
-                } else if (item.conditional) {
+                } else if (item.conditional or item.computed) {
                     try escapeValue(self, state, item, current_cfg);
                 }
             }
+        }
+
+        /// The resource that the value is, also as `bytes.ptr` when the type of `bytes` is not known.
+        fn heldVar(self: *_Engine, value_node: u32, current_cfg: *const Cfg) ?ids.VarId {
+            if (_Engine.var_resolution.resolveResourceVar(self, value_node, current_cfg)) |var_id| return var_id;
+            const src = self.source orelse return null;
+            const tree = src.ast() catch return null;
+            const node: std.zig.Ast.Node.Index = @enumFromInt(value_node);
+            if (tree.nodeTag(node) != .field_access) return null;
+            const holder, const name_token = tree.nodeData(node).node_and_token;
+            if (!std.mem.eql(u8, tree.tokenSlice(name_token), "ptr")) return null;
+            return _Engine.var_resolution.resolveResourceVar(self, @intFromEnum(holder), current_cfg);
         }
 
         fn baseEscapes(

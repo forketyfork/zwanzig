@@ -1194,6 +1194,7 @@ pub const AnalysisEngine = struct {
 
         switch (tags[expr_node]) {
             .error_value => return true,
+            .field_access => return isErrorSetMember(tree, expr_node),
             .@"switch", .switch_comma => {
                 const full_switch = tree.switchFull(@enumFromInt(expr_node));
                 if (full_switch.ast.cases.len == 0) return false;
@@ -1215,6 +1216,19 @@ pub const AnalysisEngine = struct {
             },
             else => return false,
         }
+    }
+
+    /// `OpenError.NotFound`. The declaration of the set is often in another file, and by convention
+    /// the name of an error set ends with "Error" and the names in it start with a capital.
+    fn isErrorSetMember(tree: *const std.zig.Ast, expr_node: u32) bool {
+        const error_set, const name_token = tree.nodeData(@enumFromInt(expr_node)).node_and_token;
+        const set_name = switch (tree.nodeTag(error_set)) {
+            .identifier => tree.tokenSlice(tree.nodeMainToken(error_set)),
+            .field_access => tree.tokenSlice(tree.nodeData(error_set).node_and_token[1]),
+            else => return false,
+        };
+        return std.mem.endsWith(u8, set_name, "Error") and std.ascii.isUpper(set_name[0]) and
+            std.ascii.isUpper(tree.tokenSlice(name_token)[0]);
     }
 
     fn declErrorUnionInfo(tree: *const std.zig.Ast, decl_node: u32) DeclErrorUnionInfo {
@@ -1273,13 +1287,7 @@ pub const AnalysisEngine = struct {
     fn initNodeImpliesErrorUnion(tree: *const std.zig.Ast, init_node: u32) bool {
         const tags = tree.nodes.items(.tag);
         if (init_node >= tags.len) return false;
-        return switch (tags[init_node]) {
-            .error_value,
-            .@"try",
-            .@"catch",
-            => true,
-            else => false,
-        };
+        return tags[init_node] == .error_value;
     }
 
     /// Get the count of pruned paths

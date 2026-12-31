@@ -2,11 +2,12 @@ const std = @import("std");
 const compat = @import("../../compat.zig");
 const ast_walk = @import("../../ast_walk.zig");
 const call_utils = @import("../../analysis/call_utils.zig");
-const allocator_utils = @import("../../analysis/allocator_utils.zig");
 const Config = @import("../../config.zig").Config;
 const Cfg = @import("../../cfg.zig").Cfg;
 const ids = @import("../../ids.zig");
+const acquisitions = @import("../../semantic/acquisitions.zig");
 const std_handles = @import("../../semantic/std_handles.zig");
+const std_models = @import("../../semantic/std_models.zig");
 const Expr = @import("../../semantic/types.zig").Expr;
 const var_resolution_mod = @import("var_resolution.zig");
 const ProgramState = @import("../state.zig").ProgramState;
@@ -264,20 +265,14 @@ pub fn mixin(comptime _Engine: type) type {
         }
 
         /// Like `releaseOrUse`, for the value of a declaration, an assignment or a `return`. The
-        /// graph evaluates a `try`, a `catch` or a `switch` there in a node of its own, which
-        /// applies the releases.
+        /// graph evaluates a `try` or a `catch` there in a node of its own, before the handler.
         pub fn releaseOrUseValue(self: *_Engine, state: *ProgramState, value_node: u32, current_cfg: *const Cfg) EngineError!void {
             const src = self.source orelse return;
             const tree = src.ast() catch return;
             switch (tree.nodeTag(@enumFromInt(value_node))) {
-                .@"try", .@"catch" => {
-                    const calls = try releasesIn(self, value_node);
-                    defer self.allocator.free(calls);
-                    if (calls.len != 0) return;
-                },
-                else => {},
+                .@"try", .@"catch" => {},
+                else => try releaseOrUse(self, state, value_node, current_cfg),
             }
-            try releaseOrUse(self, state, value_node, current_cfg);
         }
 
         pub fn resolveResourceCall(self: *_Engine, expr_node: u32) EngineError!?ResourceCall {
@@ -326,9 +321,7 @@ pub fn mixin(comptime _Engine: type) type {
         }
 
         fn classifyCall(self: *_Engine, tree: *const std.zig.Ast, call_ast_node: u32) EngineError!?ResourceCall {
-            const tags = tree.nodes.items(.tag);
-
-            if (call_ast_node >= tags.len) return null;
+            const src = self.source orelse return null;
             const call_info = call_utils.resolveCall(tree, call_ast_node, &self.fqn_buffer) orelse return null;
 
             const first_arg: ?u32 = if (call_info.param_count > 0)
@@ -364,54 +357,24 @@ pub fn mixin(comptime _Engine: type) type {
                 }
             }
 
-            // Priority 2: Built-in heuristics (allocator methods)
-            if (call_info.base_node) |base_node| {
-                if (allocator_utils.isAllocatorExpr(tree, self.type_context, base_node)) {
-                    if (std.mem.eql(u8, call_info.method_name, "alloc") or
-                        std.mem.eql(u8, call_info.method_name, "dupe") or
-                        std.mem.eql(u8, call_info.method_name, "create"))
-                    {
-                        return .{ .kind = .alloc, .target_expr = null, .call_node = call_ast_node };
-                    }
-                    if (std.mem.eql(u8, call_info.method_name, "free") or std.mem.eql(u8, call_info.method_name, "destroy")) {
+            const call = (try exprOf(self, call_ast_node)) orelse return null;
+            if (std.mem.eql(u8, call_info.method_name, "free") or std.mem.eql(u8, call_info.method_name, "destroy")) {
+                if (call_info.base_node) |base_node| {
+                    const receiver = call.at(base_node);
+                    if (std_models.isAllocator(receiver) or acquisitions.isNamedAllocator(receiver)) {
                         return .{ .kind = .free, .target_expr = first_arg, .call_node = call_ast_node };
                     }
                 }
             }
-
-            if (std.mem.eql(u8, call_info.method_name, "allocPrint")) {
-                if (first_arg) |arg_node| {
-                    if (allocator_utils.isAllocatorExpr(tree, self.type_context, arg_node)) {
-                        return .{ .kind = .alloc, .target_expr = null, .call_node = call_ast_node };
-                    }
-                }
+            if (acquisitions.acquiredBy(call, try src.arenaParams())) |acquired| {
+                const kind: ResourceCallKind = switch (acquired) {
+                    .memory => .alloc,
+                    .handle => .open,
+                };
+                return .{ .kind = kind, .target_expr = null, .call_node = call_ast_node };
             }
-
-            // Priority 3: Type-based open detection with strict type info.
-            const type_status = classifyResourceReturningCall(self, call_ast_node);
-            if (type_status == .resource) {
-                return .{ .kind = .open, .target_expr = null, .call_node = call_ast_node };
-            }
-
-            // Priority 4: Name-based open detection with known base types (only when type info is missing).
-            if (type_status == .unknown) {
-                if (call_info.base_node) |base_node| {
-                    if ((std.mem.eql(u8, call_info.method_name, "open") or
-                        std.mem.eql(u8, call_info.method_name, "openFile") or
-                        std.mem.eql(u8, call_info.method_name, "openDir") or
-                        std.mem.eql(u8, call_info.method_name, "openIterableDir") or
-                        std.mem.eql(u8, call_info.method_name, "createFile")) and
-                        isKnownOpenBase(self, tree, base_node))
-                    {
-                        return .{ .kind = .open, .target_expr = null, .call_node = call_ast_node };
-                    }
-                }
-            }
-
-            if (try exprOf(self, call_ast_node)) |call| {
-                if (std_handles.closesFirstArgument(call)) {
-                    return .{ .kind = .close, .target_expr = first_arg, .call_node = call_ast_node };
-                }
+            if (std_handles.closesFirstArgument(call)) {
+                return .{ .kind = .close, .target_expr = first_arg, .call_node = call_ast_node };
             }
             if (std.mem.eql(u8, call_info.method_name, "close")) {
                 if (call_info.base_node) |base_node| {
@@ -423,87 +386,6 @@ pub fn mixin(comptime _Engine: type) type {
 
         fn receiverTypeName(self: *_Engine, base_node: ?u32) EngineError!?[]const u8 {
             return ((try exprOf(self, base_node orelse return null)) orelse return null).receiverTypeName();
-        }
-
-        const ResourceReturnStatus = enum {
-            unknown,
-            resource,
-            non_resource,
-        };
-
-        /// Classify whether a call returns a known resource type.
-        /// Uses strict type information and avoids name-only heuristics.
-        pub fn classifyResourceReturningCall(self: *_Engine, call_ast_node: u32) ResourceReturnStatus {
-            const type_ctx = self.type_context orelse return .unknown;
-            if (type_ctx.getExpressionTypeStrict(call_ast_node)) |strict_info| {
-                if (strict_info.type_str) |type_str| {
-                    if (std.mem.eql(u8, type_str, "std.fs.File") or
-                        std.mem.eql(u8, type_str, "std.posix.fd_t") or
-                        std.mem.eql(u8, type_str, "std.fs.Dir") or
-                        std.mem.eql(u8, type_str, "std.fs.IterableDir"))
-                    {
-                        return .resource;
-                    }
-                    return .non_resource;
-                }
-
-                return switch (strict_info.kind) {
-                    .int,
-                    .uint,
-                    .float,
-                    .bool_type,
-                    .void_type,
-                    .error_union,
-                    => .non_resource,
-                    else => .unknown,
-                };
-            }
-
-            if (type_ctx.getExpressionType(call_ast_node)) |loose_info| {
-                if (loose_info.type_str) |type_str| {
-                    if (std.mem.eql(u8, type_str, "std.fs.File") or
-                        std.mem.eql(u8, type_str, "std.posix.fd_t") or
-                        std.mem.eql(u8, type_str, "std.fs.Dir") or
-                        std.mem.eql(u8, type_str, "std.fs.IterableDir"))
-                    {
-                        return .resource;
-                    }
-                }
-            }
-
-            return .unknown;
-        }
-
-        pub fn isKnownOpenBase(self: *_Engine, tree: *const std.zig.Ast, base_node: u32) bool {
-            _ = self;
-            const tags = tree.nodes.items(.tag);
-            const datas = tree.nodes.items(.data);
-            const token_tags = tree.tokens.items(.tag);
-            const main_tokens = tree.nodes.items(.main_token);
-
-            if (base_node >= tags.len) return false;
-            switch (tags[base_node]) {
-                .identifier => {
-                    const base_token = main_tokens[base_node];
-                    if (base_token >= token_tags.len or token_tags[base_token] != .identifier) return false;
-                    const base_name = tree.tokenSlice(base_token);
-                    return std.mem.eql(u8, base_name, "posix");
-                },
-                .field_access => {
-                    const field_access_data = datas[base_node].node_and_token;
-                    const base_expr = @intFromEnum(field_access_data[0]);
-                    const field_token = field_access_data[1];
-                    if (field_token >= token_tags.len or token_tags[field_token] != .identifier) return false;
-                    const field_name = tree.tokenSlice(field_token);
-                    if (!std.mem.eql(u8, field_name, "posix") and !std.mem.eql(u8, field_name, "fs")) return false;
-                    if (base_expr >= tags.len or tags[base_expr] != .identifier) return false;
-                    const base_token = main_tokens[base_expr];
-                    if (base_token >= token_tags.len or token_tags[base_token] != .identifier) return false;
-                    const base_name = tree.tokenSlice(base_token);
-                    return std.mem.eql(u8, base_name, "std");
-                },
-                else => return false,
-            }
         }
 
         /// True for `var buf: [N]u8`, which is memory of the stack frame.

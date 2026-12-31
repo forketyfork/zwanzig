@@ -103,6 +103,16 @@ fn calledName(fn_expr: Expr) ?[]const u8 {
     };
 }
 
+/// True for `allocator.realloc(buf, n)` and its variants, which take the old memory and give new
+/// memory.
+pub fn isReallocation(tree: *const Ast, call_node: u32) bool {
+    var buffer: [1]Ast.Node.Index = undefined;
+    const full = tree.fullCall(&buffer, @enumFromInt(call_node)) orelse return false;
+    if (tree.nodeTag(full.ast.fn_expr) != .field_access) return false;
+    const name = tree.tokenSlice(tree.nodeData(full.ast.fn_expr).node_and_token[1]);
+    return startsWithAny(name, &.{ "realloc", "remap" });
+}
+
 /// True for a method of the standard library whose result keeps a pointer to the receiver, such as
 /// `arena.allocator()` or `dir.iterate()`.
 pub fn returnsView(call: Expr) bool {
