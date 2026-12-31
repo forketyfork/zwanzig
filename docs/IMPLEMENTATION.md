@@ -539,7 +539,7 @@ The pass must stay about linear in the size of the analyzed code, in time and in
 - The references of a file that does not parse are not known. Its declarations are not candidates, and every identifier in its tokens counts as a use of each declaration with that name.
 - A declaration that becomes used goes to a worklist, and its public surface is scanned once for the declarations of its file that it names.
 
-Memoization does not change results: each memoized value depends only on its file and on the node or name it is keyed by. New lookups in the pass should follow the same rule: resolve once per key, and find files and declarations by key instead of by a loop over all of them.
+Memoization does not change results: each memoized value depends only on its file and on the node or name it is keyed by. The exception is a declaration that depends on itself, whose type is unknown; see [Resolvers that follow declarations](#resolvers-that-follow-declarations). New lookups in the pass should follow the same rule: resolve once per key, and find files and declarations by key instead of by a loop over all of them.
 
 The pass keeps the source and the syntax tree of every analyzed file until it ends, because a reference in one file resolves through the declarations of others. Its peak memory is therefore several times the size of the sources (about 6.5 times on a corpus of 6,700 files).
 
@@ -1038,6 +1038,17 @@ for (0..index.getDeclCount()) |i| {
 ### Integration with analysis
 
 The type information is used throughout the analysis pipeline for type-aware rules, CFG-based analysis, and IR nodes carrying `TypeInfo`.
+
+### Resolvers that follow declarations
+
+A resolver that goes from a name to its declaration, and from there to the names in the type or in the initializer, can come back to where it started: `const a: b.T = undefined; const b: a.T = undefined;`. Such code does not compile, but zwanzig analyzes it, and a resolver that matches names without their scopes can also see a cycle in code that does compile. A chain without a cycle can still be as long as the file.
+
+Every such resolver needs one of these guards:
+
+- `ResolutionStack` (`src/resolution_stack.zig`) holds the questions that are open. A question that is already open, or nested too deeply, has the answer "unknown". `TypeContext`, `ProjectTypeResolver` and the slice bounds evaluator enter each question here. Use it in a new resolver.
+- The questions of `src/semantic/` pass the number of steps that are left as an argument (`max_depth`). Their chains are short on purpose, because one question can ask several others at each step.
+
+"Unknown" is the only safe answer at the limit. A resolver must not return a partial answer there.
 
 ### TypeContext
 

@@ -1327,3 +1327,63 @@ test "project unused declarations: a file that does not parse may use every name
     try std.testing.expect(project.reports("unused"));
     try std.testing.expectEqual(@as(usize, 1), project.diagnostics.items.len);
 }
+
+/// Analyzes the files, which must end, and checks which declarations are reported.
+fn expectReportsOf(files: []const [2][]const u8, reported: []const []const u8, used: []const []const u8) !void {
+    var project = try GeneratedProject.init(std.testing.allocator);
+    defer project.deinit();
+    for (files) |file| try project.addFile(file[0], file[1]);
+    try project.analyzeProject();
+    for (reported) |name| {
+        errdefer std.debug.print("'{s}' is not reported\n", .{name});
+        try std.testing.expect(project.reports(name));
+    }
+    for (used) |name| {
+        errdefer std.debug.print("'{s}' is reported\n", .{name});
+        try std.testing.expect(!project.reports(name));
+    }
+}
+
+test "project unused declarations: a type that depends on itself is unknown" {
+    const read_value = "pub fn read() void {\n    _ = a.value;\n}\n";
+    const cycles = [_][]const u8{
+        "const a: a.T = undefined;\n" ++ read_value,
+        "const a: *a = undefined;\n" ++ read_value,
+        "const a: b = undefined;\nconst b: a = undefined;\n" ++ read_value,
+        "const a: b.T = undefined;\nconst b: a.T = undefined;\n" ++ read_value,
+        "const a: b.T = undefined;\nconst b: c.T = undefined;\nconst c: a.T = undefined;\n" ++ read_value,
+        "pub fn read(a: a) void {\n    _ = a.value;\n}\n",
+        "const S = struct { p: S.p };\npub fn read(s: S) void {\n    _ = s.p.value;\n}\n",
+        "const S = struct { p = S.p.call() };\npub fn read(s: S) void {\n    _ = s.p.value;\n}\n",
+        "const Self = @This();\np: Self.q,\nq: Self.p,\npub fn read(self: Self) void {\n    _ = self.p.value;\n}\n",
+    };
+    for (cycles) |cycle| {
+        errdefer std.debug.print("in the file:\n{s}\n", .{cycle});
+        try expectReportsOf(&.{
+            .{ "x.zig", cycle },
+            .{ "y.zig", "pub const value = 1;\n" },
+        }, &.{ "read", "value" }, &.{});
+    }
+}
+
+test "project unused declarations: a type that depends on itself through other files is unknown" {
+    try expectReportsOf(&.{
+        .{ "x.zig", "const y = @import(\"y.zig\");\nt: y.t,\npub fn read(s: y) void {\n    _ = s.t.value;\n    _ = y.used;\n}\n" },
+        .{ "y.zig", "const z = @import(\"z.zig\");\npub const value = 1;\npub const used = 2;\nt: z.t,\n" },
+        .{ "z.zig", "const x = @import(\"x.zig\");\nt: x.t,\n" },
+    }, &.{ "read", "value" }, &.{"used"});
+}
+
+test "project unused declarations: a chain of declarations as long as the file ends" {
+    const allocator = std.testing.allocator;
+    const link_count = 20_000;
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(allocator);
+    for (0..link_count) |i| try content.print(allocator, "const a{d}: a{d}.T = undefined;\n", .{ i, i + 1 });
+    try content.print(allocator, "const a{d} = @import(\"y.zig\");\npub fn read() void {{\n    _ = a0.value;\n    _ = a{d}.used;\n}}\n", .{ link_count, link_count });
+
+    try expectReportsOf(&.{
+        .{ "x.zig", content.items },
+        .{ "y.zig", "pub const value = 1;\npub const used = 2;\n" },
+    }, &.{"value"}, &.{"used"});
+}
