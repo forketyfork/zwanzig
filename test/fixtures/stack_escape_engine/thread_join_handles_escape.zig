@@ -59,6 +59,76 @@ fn otherArray() !void {
 
 var global: u32 = 0;
 
+fn laterRoundFails() !void {
+    var n: u32 = 0;
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, work, .{&n});
+    for (threads) |t| t.join();
+}
+
+fn laterSpawnFails() void {
+    var n: u32 = 0;
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = std.Thread.spawn(.{}, work, .{&n}) catch return;
+    for (threads) |t| t.join();
+}
+
+fn roundWithoutJoin(skip: bool) void {
+    var n: u32 = 0;
+    while (true) {
+        const t = std.Thread.spawn(.{}, work, .{&n}) catch return;
+        if (!skip) t.join();
+    }
+}
+
+fn overwrittenHandle() void {
+    var n: u32 = 0;
+    var t: std.Thread = undefined;
+    for (0..3) |_| t = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+    t.join();
+}
+
+fn oneDetached() void {
+    var n: u32 = 0;
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+    threads[0].detach();
+    for (threads[1..]) |t| t.join();
+}
+
+const Pools = struct { a: [2]std.Thread, b: [2]std.Thread };
+
+fn otherField() void {
+    var n: u32 = 0;
+    var pools: Pools = undefined;
+    for (&pools.a) |*t| t.* = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+    for (pools.b) |t| t.join();
+}
+
+fn filledTwice() void {
+    var n: u32 = 0;
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+    for (&threads) |*t| t.* = std.Thread.spawn(.{}, work, .{&global}) catch @panic("no thread");
+    for (threads) |t| t.join();
+}
+
+fn refilledInOuterLoop() void {
+    var n: u32 = 0;
+    var threads: [4]std.Thread = undefined;
+    defer for (threads) |t| t.join();
+    for (0..2) |_| {
+        for (&threads) |*t| t.* = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+    }
+}
+
+fn fixedElementInLoop() void {
+    var n: u32 = 0;
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+    for (0..1) |_| threads[0].join();
+}
+
 // EXPECT: line=10 rule=stack-escape-engine severity=error
 // EXPECT: line=17 rule=stack-escape-engine severity=error
 // EXPECT: line=24 rule=stack-escape-engine severity=error
@@ -66,3 +136,12 @@ var global: u32 = 0;
 // EXPECT: line=37 rule=stack-escape-engine severity=error
 // EXPECT: line=44 rule=stack-escape-engine severity=error
 // EXPECT: line=55 rule=stack-escape-engine severity=error
+// EXPECT: line=65 rule=stack-escape-engine severity=error
+// EXPECT: line=72 rule=stack-escape-engine severity=error
+// EXPECT: line=79 rule=stack-escape-engine severity=error
+// EXPECT: line=87 rule=stack-escape-engine severity=error
+// EXPECT: line=94 rule=stack-escape-engine severity=error
+// EXPECT: line=104 rule=stack-escape-engine severity=error
+// EXPECT: line=111 rule=stack-escape-engine severity=error
+// EXPECT: line=121 rule=stack-escape-engine severity=error
+// EXPECT: line=128 rule=stack-escape-engine severity=error
