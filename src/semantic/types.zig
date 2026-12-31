@@ -902,9 +902,14 @@ pub const Expr = struct {
         return payload.optionalChild() orelse payload;
     }
 
+    /// `T` for `?T`, also through aliases (`const Maybe = ?T;`).
     fn optionalChild(self: Expr) ?Expr {
-        if (self.tag() != .optional_type) return null;
-        return self.at(self.data().node);
+        var current = self;
+        for (0..max_depth) |_| {
+            if (current.tag() == .optional_type) return current.at(current.data().node);
+            current = current.aliasTargetAt(max_depth) orelse return null;
+        }
+        return null;
     }
 
     /// `fn f() !T` declares `T` as its return type; only `E!T` has an error union node.
