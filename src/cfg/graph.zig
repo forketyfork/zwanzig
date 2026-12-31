@@ -47,6 +47,8 @@ pub const CfgEdge = struct {
     to: CfgNodeId,
     /// Kind of edge
     kind: EdgeKind,
+    /// The case of a `switch` that the edge enters, for an edge from the branch node of the switch.
+    prong: ?u32 = null,
 
     pub fn init(from: CfgNodeId, to: CfgNodeId) CfgEdge {
         return .{
@@ -170,6 +172,10 @@ pub const Cfg = struct {
 
     pub fn addEdgeWithKind(self: *Cfg, from: CfgNodeId, to: CfgNodeId, kind: EdgeKind) !void {
         try self.edges.append(self.allocator, CfgEdge.initWithKind(from, to, kind));
+    }
+
+    pub fn addProngEdge(self: *Cfg, from: CfgNodeId, to: CfgNodeId, prong: u32) !void {
+        try self.edges.append(self.allocator, .{ .from = from, .to = to, .kind = .normal, .prong = prong });
     }
 
     pub fn nodeCount(self: *const Cfg) usize {

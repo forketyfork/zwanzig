@@ -9,7 +9,10 @@ const cfg_mod = @import("../../cfg.zig");
 const Cfg = cfg_mod.Cfg;
 const engine_mod = @import("../../engine.zig");
 const AnalysisEngine = engine_mod.AnalysisEngine;
-const evaluator = @import("evaluator.zig");
+const ProgramState = @import("../../engine/state.zig").ProgramState;
+const semantic_types = @import("../../semantic/types.zig");
+const Evaluator = @import("../path_values.zig").Evaluator;
+const path_verdict = @import("../path_verdict.zig");
 
 const SiteKind = enum {
     division,
@@ -18,14 +21,31 @@ const SiteKind = enum {
 
 const Site = struct {
     ast_node: u32,
+    numerator_node: u32,
     denominator_node: u32,
     kind: SiteKind,
 };
 
-const SiteOutcome = enum {
-    none,
-    definite,
-    possible,
+/// What a state says about the divisor of a site.
+const DivisorCheck = struct {
+    engine: *AnalysisEngine,
+    file: *const semantic_types.File,
+    cfg: *const Cfg,
+    divisor: u32,
+
+    pub fn outcome(self: DivisorCheck, state: ?*const ProgramState) std.mem.Allocator.Error!path_verdict.Outcome {
+        var evaluator: Evaluator = .{ .engine = self.engine, .file = self.file, .cfg = self.cfg, .state = state };
+        defer evaluator.deinit();
+        const divisor = try evaluator.valueOf(self.divisor);
+        if (divisor.value() == 0) return .wrong;
+        if (divisor.is_not_zero or !divisor.range.contains(0)) return .right;
+        if (divisor.is_attained or divisor.fallback == 0) return .can_go_wrong;
+        if (divisor.is_derived or divisor.is_combined) return .unknown;
+        // A check that stops at zero allows it. `n < 10` says nothing about zero, and neither do
+        // `n > -5` and `n < 5` together: another condition can rule out the value between them.
+        const allows_zero = divisor.range.min == 0 or divisor.range.max == 0;
+        return if (allows_zero) .can_go_wrong else .unknown;
+    }
 };
 
 pub fn scanForZeroDivisors(
@@ -38,8 +58,7 @@ pub fn scanForZeroDivisors(
     fn_node: ids.AstNodeId,
     reported: *std.AutoHashMap(u32, void),
 ) CheckerError!void {
-    _ = engine.getGraph();
-
+    const file = try src.semantics();
     const tags = tree.nodes.items(.tag);
     const datas = tree.nodes.items(.data);
 
@@ -64,6 +83,7 @@ pub fn scanForZeroDivisors(
                 const pair = datas[i].node_and_node;
                 try sites.append(allocator, .{
                     .ast_node = node,
+                    .numerator_node = @intFromEnum(pair[0]),
                     .denominator_node = @intFromEnum(pair[1]),
                     .kind = if (tags[i] == .mod) .modulo else .division,
                 });
@@ -79,6 +99,7 @@ pub fn scanForZeroDivisors(
                 if (params.len < 2) continue;
                 try sites.append(allocator, .{
                     .ast_node = node,
+                    .numerator_node = @intFromEnum(params[0]),
                     .denominator_node = @intFromEnum(params[1]),
                     .kind = builtin_kind,
                 });
@@ -90,13 +111,23 @@ pub fn scanForZeroDivisors(
     for (sites.items) |site| {
         if (reported.contains(site.ast_node)) continue;
 
-        const cfg_node = cfg.nodeOf(tree, parent_map, site.ast_node) orelse continue;
-        const outcome = assessWithCfg(tree, engine, cfg, cfg_node, site.denominator_node);
-
-        if (outcome == .none) continue;
-        try emitDiagnostic(src, allocator, diagnostics, tree, site, outcome);
+        if (try isFloatDivision(engine, file, site)) continue;
+        const verdict = try path_verdict.judge(engine, tree, parent_map, cfg, site.denominator_node, DivisorCheck{
+            .engine = engine,
+            .file = file,
+            .cfg = cfg,
+            .divisor = site.denominator_node,
+        });
+        if (verdict == .none) continue;
+        try emitDiagnostic(src, allocator, diagnostics, tree, site, verdict == .definite);
         try reported.put(site.ast_node, {});
     }
+}
+
+/// A float divided by zero is not an error. An integer literal in a division with a float is one.
+fn isFloatDivision(engine: *AnalysisEngine, file: *const semantic_types.File, site: Site) std.mem.Allocator.Error!bool {
+    if (try engine.numbers.kindOf(file.expr(site.denominator_node)) == .float) return true;
+    return try engine.numbers.kindOf(file.expr(site.numerator_node)) == .float;
 }
 
 fn isInFunctionSubtree(node: u32, fn_index: u32, parent_map: []const u32) bool {
@@ -135,103 +166,21 @@ fn builtinKind(tree: *const std.zig.Ast, node: u32) ?SiteKind {
     return null;
 }
 
-fn assessWithCfg(
-    tree: *const std.zig.Ast,
-    engine: *AnalysisEngine,
-    cfg: *const Cfg,
-    cfg_node_idx: ids.CfgNodeId,
-    denominator_node: u32,
-) SiteOutcome {
-    const graph = engine.getGraph();
-
-    var reached_paths: usize = 0;
-    var saw_definite_zero = false;
-    var saw_maybe_zero = false;
-    var saw_definite_non_zero = false;
-    var informative_paths: usize = 0;
-
-    for (graph.nodes.items) |exploded_node| {
-        if (exploded_node.point.cfg != cfg) continue;
-        if (exploded_node.point.kind != .pre) continue;
-        if (exploded_node.point.node_index != cfg_node_idx) continue;
-
-        reached_paths += 1;
-        const risk = evaluator.riskWithState(tree, denominator_node, &exploded_node.state, engine, cfg);
-        switch (risk) {
-            .definitely_zero => {
-                saw_definite_zero = true;
-                informative_paths += 1;
-            },
-            .maybe_zero => {
-                saw_maybe_zero = true;
-                informative_paths += 1;
-            },
-            .definitely_non_zero => {
-                saw_definite_non_zero = true;
-                informative_paths += 1;
-            },
-            .unknown => {},
-        }
-    }
-
-    if (reached_paths == 0) {
-        return .none;
-    }
-    if (informative_paths == 0) {
-        return assessWithoutCfg(tree, denominator_node);
-    }
-    if (saw_definite_zero and !saw_maybe_zero and !saw_definite_non_zero) {
-        return .definite;
-    }
-    if (saw_definite_zero or saw_maybe_zero) {
-        return .possible;
-    }
-    return .none;
-}
-
-fn assessWithoutCfg(tree: *const std.zig.Ast, denominator_node: u32) SiteOutcome {
-    return switch (evaluator.riskWithoutState(tree, denominator_node)) {
-        .definitely_zero => .definite,
-        .maybe_zero => .possible,
-        else => .none,
-    };
-}
-
 fn emitDiagnostic(
     src: *Source,
     allocator: std.mem.Allocator,
     diagnostics: *std.ArrayList(Diagnostic),
     tree: *const std.zig.Ast,
     site: Site,
-    outcome: SiteOutcome,
+    is_definite: bool,
 ) CheckerError!void {
-    const main_tokens = tree.nodes.items(.main_token);
-
-    if (site.ast_node >= main_tokens.len) return;
-    const token = main_tokens[site.ast_node];
-    if (token >= tree.tokens.len) return;
-
-    const range = src.tokenRange(token) catch return;
-
-    const severity: checker_mod.Severity = switch (outcome) {
-        .definite => .err,
-        .possible => .warning,
-        .none => return,
-    };
+    const range = src.tokenRange(tree.nodes.items(.main_token)[site.ast_node]) catch return;
+    const severity: checker_mod.Severity = if (is_definite) .err else .warning;
     const message: []const u8 = switch (site.kind) {
-        .division => switch (outcome) {
-            .definite => "division by zero can panic at runtime",
-            .possible => "possible division by zero can panic at runtime",
-            .none => return,
-        },
-        .modulo => switch (outcome) {
-            .definite => "modulo by zero can panic at runtime",
-            .possible => "possible modulo by zero can panic at runtime",
-            .none => return,
-        },
+        .division => if (is_definite) "division by zero can panic at runtime" else "possible division by zero can panic at runtime",
+        .modulo => if (is_definite) "modulo by zero can panic at runtime" else "possible modulo by zero can panic at runtime",
     };
-
     var diagnostic = Diagnostic.init(allocator, src.getFilePath(), "divide-by-zero-engine", severity, message, range) catch return;
-    if (outcome == .possible) diagnostic.confidence = .possible;
+    if (!is_definite) diagnostic.confidence = .possible;
     try diagnostics.append(allocator, diagnostic);
 }

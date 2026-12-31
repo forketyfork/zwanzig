@@ -331,6 +331,12 @@ pub const Container = struct {
         return self.file.expr(@intFromEnum(field.ast.type_expr.unwrap() orelse return null));
     }
 
+    /// True when the container has a field named `name`, also for a field without a type, as in an
+    /// enum.
+    pub fn hasField(self: Container, name: []const u8) bool {
+        return self.member(name).field != 0;
+    }
+
     /// The `const` or `var` named `name` that the container declares.
     pub fn varDecl(self: Container, name: []const u8) ?Ast.full.VarDecl {
         const node = self.member(name).declaration;

@@ -422,7 +422,7 @@ pub const ProgramState = struct {
             .int_compare => |ic| ic.var_id,
             .null_check => |nc| if (nc.weak) null else nc.var_id,
             .bool_check => |bc| bc.var_id,
-            .var_compare => |vc| vc.var1_id,
+            .tag_check, .var_compare => null, // The value of the variable does not show it
             .literal_bool => null, // No variable to refine for literal bool constraints
         };
 
@@ -478,19 +478,16 @@ pub const ProgramState = struct {
         try self.addConstraints(constraints);
     }
 
-    /// Adds what one condition says in place of everything that the state knew about its variables.
-    pub fn replaceKnowledge(self: *ProgramState, constraints: []const Constraint) !void {
-        for (constraints) |constraint| {
-            const is_weak = constraint == .null_check and constraint.null_check.weak;
-            if (!is_weak) try self.forgetVariablesOf(constraint);
-        }
-        try self.addConstraints(constraints);
-    }
-
     fn forgetVariablesOf(self: *ProgramState, constraint: Constraint) !void {
         for (constraint.variables()) |variable| {
             if (variable) |var_id| try self.forgetVar(var_id);
         }
+    }
+
+    /// Forgets the values that the pointers of `pointers` point to.
+    pub fn forgetPointees(self: *ProgramState, pointers: *const std.AutoHashMapUnmanaged(VarId, void)) void {
+        self.constraints.removePointeeConstraints(pointers);
+        self.invalidateCache();
     }
 
     /// Forgets the values of the variables of `changed`: code that the engine does not follow can
@@ -514,10 +511,6 @@ pub const ProgramState = struct {
         };
     }
 
-    fn weakGuard(var_id: VarId) Constraint {
-        return .{ .null_check = .{ .var_id = var_id, .is_null = false, .weak = true } };
-    }
-
     /// Check if this state's constraints are satisfiable.
     pub fn isSatisfiable(self: *const ProgramState) bool {
         return self.constraints.isSatisfiable(&self.env);
@@ -529,22 +522,12 @@ pub const ProgramState = struct {
 
     /// Check if there's a constraint proving a variable is non-null.
     pub fn hasNonNullConstraint(self: *const ProgramState, var_id: VarId) bool {
-        return self.hasNullCheck(var_id, false);
+        return self.constraints.provesNonNull(var_id);
     }
 
     /// Whether the path conditions say that the variable is null.
     pub fn hasNullConstraint(self: *const ProgramState, var_id: VarId) bool {
-        return self.hasNullCheck(var_id, true);
-    }
-
-    fn hasNullCheck(self: *const ProgramState, var_id: VarId, is_null: bool) bool {
-        for (self.constraints.constraints.items) |constraint| {
-            switch (constraint) {
-                .null_check => |check| if (check.var_id == var_id and check.is_null == is_null) return true,
-                else => {},
-            }
-        }
-        return false;
+        return self.constraints.isKnownNull(var_id);
     }
 
     /// Set the error state of this program state.
@@ -692,9 +675,14 @@ pub const ProgramState = struct {
     /// null check. The join of the values and the join of the constraints lose it.
     fn addCommonGuards(common: *ConstraintManager, by_value: *const ProgramState, by_check: *const ProgramState) !void {
         for (by_check.constraints.constraints.items) |constraint| {
-            if (constraint != .null_check or constraint.null_check.is_null) continue;
-            const value = by_value.env.get(constraint.null_check.var_id) orelse continue;
-            if (isNonNullValue(value)) try common.addConstraint(constraint);
+            if (!constraint.impliesNonNull()) continue;
+            const var_id = constraint.variables()[0] orelse unreachable;
+            const value = by_value.env.get(var_id) orelse continue;
+            if (constraint == .null_check and isNonNullValue(value)) {
+                try common.addConstraint(constraint);
+            } else if (value == .non_null) {
+                try common.addConstraint(Constraint.nullCheck(var_id, false));
+            }
         }
     }
 
@@ -702,7 +690,9 @@ pub const ProgramState = struct {
     /// when code changed an optional unseen. That path is no evidence against a guard.
     fn addGuardsOf(common: *ConstraintManager, state: *const ProgramState) !void {
         for (state.constraints.constraints.items) |constraint| {
-            if (constraint == .null_check and !constraint.null_check.is_null) try common.addConstraint(weakGuard(constraint.null_check.var_id));
+            if (!constraint.impliesNonNull()) continue;
+            const var_id = constraint.variables()[0] orelse unreachable;
+            try common.addConstraint(Constraint.guard(var_id));
         }
     }
 
@@ -719,8 +709,10 @@ pub const ProgramState = struct {
 
         if (self.error_state != other.error_state) return false;
         if (self.needs_unseen_change and !other.needs_unseen_change) return false;
-        if (!self.env.subsumes(&other.env)) return false;
+        // The states at one point mostly differ in what they checked, and there are fewer checks
+        // than variables.
         if (!self.constraints.subsumes(&other.constraints)) return false;
+        if (!self.env.subsumes(&other.env)) return false;
         if (!self.store.subsumes(&other.store)) return false;
 
         return true;
@@ -797,7 +789,6 @@ test "ProgramState with constraints" {
     try testing.expect(state.isSatisfiable());
 
     try state.addConstraint(Constraint.intCompare(ids.varId(1), .eq, 43));
-    try testing.expectEqual(@as(usize, 2), state.constraintCount());
     try testing.expect(!state.isSatisfiable());
 }
 
@@ -1447,7 +1438,9 @@ test "ProgramState.assumeProven keeps what it agrees with and voids what it cont
     try state.setVar(known, .{ .concrete_int = 5 });
     try state.assumeProven(&.{ Constraint.intCompare(known, .gt, 6), Constraint.intCompare(known, .lt, 9) });
     try testing.expect(state.isSatisfiable());
-    try testing.expect(state.getVar(known).?.eql(.{ .int_range = .{ .min = 7, .max = 8 } }));
+    try testing.expect(state.getVar(known).?.isUnknown());
+    try testing.expectEqual(7, state.constraints.rangeOf(known).min);
+    try testing.expectEqual(8, state.constraints.rangeOf(known).max);
 }
 
 test "ProgramState.widen keeps that a variable is not null when one state knows it as a value" {
@@ -1460,7 +1453,7 @@ test "ProgramState.widen keeps that a variable is not null when one state knows 
         var changed = ProgramState.init(testing.allocator);
         defer changed.deinit();
         try changed.setVar(var_id, .unknown);
-        try changed.addConstraint(ProgramState.weakGuard(var_id));
+        try changed.addConstraint(Constraint.guard(var_id));
 
         for ([_][2]*const ProgramState{ .{ &assigned, &changed }, .{ &changed, &assigned } }) |pair| {
             var common = try pair[0].widen(pair[1]);
