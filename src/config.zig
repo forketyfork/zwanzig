@@ -87,6 +87,23 @@ pub const PossibleSeverity = enum {
     off,
 };
 
+/// A naming style that `identifier-style` can accept.
+pub const NamingStyle = enum { PascalCase, camelCase, snake_case, SCREAMING_SNAKE_CASE };
+
+pub const NamingStyles = std.EnumSet(NamingStyle);
+
+/// The styles that `identifier-style` accepts for each kind of name. Null keeps the default of
+/// the Zig style guide, and an empty set means that the kind is not checked.
+pub const NamingOptions = struct {
+    /// Types and functions that return a type.
+    types: ?NamingStyles = null,
+    /// Functions and other callables.
+    functions: ?NamingStyles = null,
+    constants: ?NamingStyles = null,
+    /// Variables, parameters and payloads.
+    variables: ?NamingStyles = null,
+};
+
 /// The object of one rule in "rules".
 pub const RuleSettings = struct {
     rule: []const u8,
@@ -94,6 +111,8 @@ pub const RuleSettings = struct {
     possible: ?PossibleSeverity = null,
     /// `swallowed-error`: also report a handler that is one value or one jump.
     report_defaults: bool = false,
+    /// `identifier-style`: the accepted styles.
+    naming: NamingOptions = .{},
 
     /// The severity of a finding under these settings, or null when they turn it off.
     /// "severity" is about the definite findings; it can lower a possible one, but it does
@@ -118,6 +137,7 @@ pub const RuleSettings = struct {
 /// The keys that the object of each rule in "rules" can have. Every rule has "severity"; a rule
 /// with more keys is listed here.
 const rule_keys = [_]struct { rule: []const u8, keys: []const []const u8 }{
+    .{ .rule = "identifier-style", .keys = &([_][]const u8{"severity"} ++ std.meta.fieldNames(NamingOptions).*) },
     .{ .rule = "divide-by-zero-engine", .keys = &.{ "severity", "possible" } },
     .{ .rule = "slice-bounds-engine", .keys = &.{ "severity", "possible" } },
     .{ .rule = "swallowed-error", .keys = &.{ "severity", "report_defaults" } },
@@ -575,8 +595,24 @@ const Parser = struct {
             if (flag != .bool) return self.fail("{f} must be true or false", .{path.in("report_defaults")});
             settings.report_defaults = flag.bool;
         }
+        inline for (comptime std.meta.fieldNames(NamingOptions)) |name| {
+            if (obj.get(name)) |styles| {
+                @field(settings.naming, name) = try self.namingStyles(styles, path.in(name));
+            }
+        }
         settings.rule = try self.allocator.dupe(u8, rule);
         return settings;
+    }
+
+    fn namingStyles(self: *Parser, value: std.json.Value, path: KeyPath) ConfigError!NamingStyles {
+        const expected = "{f} must be an array of " ++ comptime quotedTags(NamingStyle);
+        if (value != .array) return self.fail(expected, .{path});
+        var styles: NamingStyles = .{};
+        for (value.array.items) |item| {
+            if (item != .string) return self.fail(expected, .{path});
+            styles.insert(std.meta.stringToEnum(NamingStyle, item.string) orelse return self.fail(expected, .{path}));
+        }
+        return styles;
     }
 
     fn resourceModels(self: *Parser, value: std.json.Value, path: KeyPath) ConfigError![]const ResourceModel {

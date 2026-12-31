@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `identifier-style` takes the accepted styles of types, functions, constants and variables from the config file, for C bindings and for projects with another convention. (#362)
 - A JSON Schema of the config file, `zwanzig.schema.json`, so that an editor can complete and check `.zwanzig.json`. The file can name it with the key `$schema`. (#286)
 - `rules` in the config file sets the severity of a rule, for example `"rules": { "todo": { "severity": "error" } }`. For `divide-by-zero-engine` and `slice-bounds-engine`, `possible` sets the severity of the findings that hold on some paths only, or turns them off. (#285)
 - `--fail-on <severity>` sets the lowest severity of a finding that fails the run. With `--fail-on error`, warnings and hints are reported and zwanzig exits with status 0. (#285)
