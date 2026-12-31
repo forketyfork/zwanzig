@@ -145,7 +145,6 @@ fn addCfgOracle(b: *std.Build, test_step: *std.Build.Step, target: std.Build.Res
         .optimize = optimize,
     });
     const run_compiled_check = b.addRunArtifact(compiled_check);
-    run_compiled_check.expectExitCode(0);
     b.step("cfg-oracle-compiled", "Compare the interpreter of cfg-oracle with the compiler").dependOn(&run_compiled_check.step);
 }
 

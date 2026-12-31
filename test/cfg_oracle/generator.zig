@@ -7,8 +7,9 @@
 //! - A `continue` in the continue expression of its own loop: all compilers crash.
 //! - A jump out of a `comptime` block that is taken, when a run-time jump has the same target
 //!   (all compilers crash), or when the target is outside of a run-time branch (Zig 0.15.2 and
-//!   0.16.0 crash). So such a `continue` is the last statement of a `while` body without another
-//!   `continue`, and such a `break` the last statement of a labeled block without another `break`.
+//!   0.16.0 crash). So such a `continue` is at the end of a `while` body without another
+//!   `continue`, and such a `break` at the end of a labeled block without another `break`. The
+//!   event behind the jump never runs: it shows when the graph has lost the jump.
 //! - A `continue` of an inline loop under a run-time condition: a compile error.
 //! - A run-time `break` of an inline loop out of another construct in it, such as
 //!   `l1: inline for (0..2) |_| while (true) { step(3); break :l1; }`: all compilers drop the code
@@ -274,7 +275,7 @@ const Generator = struct {
                 defer _ = self.targets.pop();
                 target.label_is_used = true;
                 const last = if (is_left_at_comptime)
-                    try self.print("const g{0d} = comptime z{0d}: {{ if (taken) break :{1s} @as(u32, 1); break :z{0d} 2; }}; break :{1s} g{0d};", .{ self.name(), target.label })
+                    try self.print("const g{0d} = comptime z{0d}: {{ if (taken) break :{1s} @as(u32, 1); break :z{0d} 2; }}; step({2d}); break :{1s} g{0d};", .{ self.name(), target.label, self.event() })
                 else
                     try self.print("break :{s} {s};", .{ target.label, try self.nodeInt(inner) });
                 return self.print("({s}: {s})", .{ target.label, try self.block(inner, "", last) });
@@ -357,7 +358,7 @@ const Generator = struct {
             .items => try self.print("_ = .{{ v{d}, w{d} }};", .{ id, id }),
             .endless => try self.print("step({d});", .{self.event()}),
         };
-        const last = if (is_continued_at_comptime) "comptime { if (taken) continue; }" else "";
+        const last = if (is_continued_at_comptime) try self.print("comptime {{ if (taken) continue; }} step({d});", .{self.event()}) else "";
         const body = try self.block(depth, first, last);
 
         // In the `else`, only the label names the loop, and only a `break` can name it.
@@ -463,7 +464,7 @@ const Generator = struct {
                 try self.targets.append(self.arena, target);
                 defer _ = self.targets.pop();
                 if (is_left_at_comptime) target.label_is_used = true;
-                const last = if (is_left_at_comptime) try self.print("comptime {{ if (taken) break :{s}; }}", .{target.label}) else "";
+                const last = if (is_left_at_comptime) try self.print("comptime {{ if (taken) break :{s}; }} step({d});", .{ target.label, self.event() }) else "";
                 const body = try self.block(depth, "", last);
                 return self.print("{s}{s}", .{ try self.labelPrefix(target), body });
             },
