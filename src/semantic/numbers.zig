@@ -126,7 +126,7 @@ pub const Numbers = struct {
     }
 
     /// The kind of `lhs + rhs`. An integer constant without a type takes the type of the other
-    /// operand, which can be a float.
+    /// operand, which can be a float, and `u8` and `i32` give `i32`.
     fn kindOfPeers(self: *Numbers, lhs: Expr, rhs: Expr) Error!Kind {
         const lhs_kind = try self.kindOf(lhs);
         const rhs_kind = try self.kindOf(rhs);
@@ -134,8 +134,14 @@ pub const Numbers = struct {
         if (lhs_kind == .float or rhs_kind == .float) return .float;
         if (lhs_kind == .int and try self.constantOf(lhs) != null) return rhs_kind;
         if (rhs_kind == .int and try self.constantOf(rhs) != null) return lhs_kind;
-        // `u8` and `i32` give `i32`.
-        return if (lhs_kind.isInt() and rhs_kind.isInt()) .int else lhs_kind;
+        if (lhs_kind.isInt() and rhs_kind.isInt()) return .int;
+        return switch (if (lhs_kind.isInt()) lhs_kind else rhs_kind) {
+            .unsigned_int => .int,
+            .signed_int => .signed_int,
+            // It can be a constant that `constantOf` does not know, such as `10 / 2`.
+            .int => .unknown,
+            .float, .other, .unknown => .unknown,
+        };
     }
 
     /// The value of an integer expression that is made of literals and of constants of containers.
@@ -308,6 +314,10 @@ test "the kind of number that an expression holds" {
         .{ "@as(i64, u)", .signed_int },      .{ "@min(u, 3)", .unsigned_int },
         .{ "changing", .unsigned_int },       .{ "loop_a", .unknown },
         .{ "1.5", .float },                   .{ "undeclared", .unknown },
+        .{ "1 - any", .unknown },             .{ "local * any", .unknown },
+        .{ "10 / 2 * any", .unknown },        .{ "any + x", .float },
+        .{ "u + any", .int },                 .{ "i + any", .signed_int },
+        .{ "@min(u, i)", .int },              .{ "@min(u, any)", .int },
     };
     for (cases) |case| try expectNumber(test_declarations, case[0], case[1], null);
 }

@@ -40,6 +40,12 @@ pub const AddressTaken = struct {
                 if (tree.nodeTag(init_node) != .address_of) continue;
                 if (!canWriteThrough(file.expr(@intFromEnum(type_node)), false)) try read_only.put(allocator, @intFromEnum(init_node), {});
             },
+            // `_ = &x;` only makes the compiler accept a `var` that never changes.
+            .assign => {
+                const target, const value = tree.nodes.items(.data)[i].node_and_node;
+                if (tree.nodeTag(value) != .address_of or tree.nodeTag(target) != .identifier) continue;
+                if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(target)), "_")) try read_only.put(allocator, @intFromEnum(value), {});
+            },
             else => {},
         };
         for (tree.nodes.items(.tag), 0..) |tag, i| {
@@ -571,6 +577,8 @@ test "the ways to take the address of a variable" {
         \\    write(&@field(by_name, "n"));
         \\    var payload: ?Box = .{};
         \\    (payload orelse return).change();
+        \\    var discarded: u8 = 0;
+        \\    _ = &discarded;
         \\    _ = .{ holder, view, constant_view };
         \\}
     , &.{ "argument", "far_argument", "stored", "field", "changed", "array", "optional", "looped", "foreign", "by_name", "payload" });
