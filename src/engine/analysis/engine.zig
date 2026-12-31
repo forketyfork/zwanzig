@@ -19,7 +19,7 @@ const Config = @import("../../config.zig").Config;
 const base = @import("../base.zig");
 const EngineError = base.EngineError;
 const default_max_inline_depth = base.default_max_inline_depth;
-const default_max_worklist_steps = base.default_max_worklist_steps;
+const AnalysisLimits = base.AnalysisLimits;
 const Constraint = @import("../constraints.zig").Constraint;
 const SummaryCache = @import("../summary.zig").SummaryCache;
 const ProgramPoint = @import("../state.zig").ProgramPoint;
@@ -120,13 +120,14 @@ pub const AnalysisEngine = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator, cfg: *const Cfg) AnalysisEngine {
+        const limits: AnalysisLimits = .{};
         return .{
             .allocator = allocator,
             .graph = ExplodedGraph.init(allocator, cfg),
             .worklist = .empty,
             .pruned_path_count = 0,
             .max_inline_depth = default_max_inline_depth,
-            .max_worklist_steps = default_max_worklist_steps,
+            .max_worklist_steps = limits.max_worklist_steps,
             .source = null,
             .function_cfgs = std.AutoHashMap(AstNodeId, FunctionCfgEntry).init(allocator),
             .function_names = std.StringHashMap(AstNodeId).init(allocator),
@@ -139,7 +140,7 @@ pub const AnalysisEngine = struct {
             .checker_name = null,
             .type_context = null,
             .config = null,
-            .use_widening = false,
+            .use_widening = limits.use_widening,
             .cached_artifacts = null,
             .parent_map = null,
         };
@@ -186,6 +187,12 @@ pub const AnalysisEngine = struct {
     /// Set the maximum inline depth for interprocedural analysis.
     pub fn setMaxInlineDepth(self: *AnalysisEngine, depth: u32) void {
         self.max_inline_depth = depth;
+    }
+
+    pub fn setAnalysisLimits(self: *AnalysisEngine, limits: AnalysisLimits) void {
+        self.setMaxWorklistSteps(limits.max_worklist_steps);
+        self.setMaxStatesPerPoint(limits.max_states_per_point);
+        self.setUseWidening(limits.use_widening);
     }
 
     /// Set the maximum number of worklist steps before aborting analysis.

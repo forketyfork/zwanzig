@@ -12,3 +12,6 @@ fn useFileWithKnownOpen() !void {
 }
 
 // EXPECT: line=9 rule=store-violations-engine severity=error message=resource leak
+// The exit of the function joins the leaking path with one that never allocated. Widening
+// merges the two and forgets the resource.
+// CONFIG: {"use_widening": false}

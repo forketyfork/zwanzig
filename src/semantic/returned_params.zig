@@ -102,7 +102,7 @@ const Body = struct {
         var buffer: [1]Ast.Node.Index = undefined;
         const proto = tree.fullFnProto(&buffer, fn_index) orelse return;
         const return_type = self.file.expr(@intFromEnum(proto.ast.return_type.unwrap() orelse return));
-        if (return_type.payloadType().shape() == .pointer_free) return;
+        if (return_type.shape() == .pointer_free) return;
         try visitReturns(tree, @intFromEnum(tree.nodeData(fn_index).node_and_node[1]), self);
     }
 
@@ -287,10 +287,12 @@ const Body = struct {
             .field_access => {
                 const base, const name_token = expr.data().node_and_token;
                 var path = self.paramPath(expr.at(base)) orelse return null;
+                const name = types.identifierName(expr.file.tree, name_token) orelse return null;
+                // `ptr` of a slice points where the slice does.
+                if (std.mem.eql(u8, name, "ptr") and isSlice(expr.at(base))) return path;
                 // `self.request.state` reads through a second pointer. The caller knows where
                 // `request` points, not what the memory there holds.
                 if (path.fields.len > 0 and expr.at(base).isIndirect()) return null;
-                const name = types.identifierName(expr.file.tree, name_token) orelse return null;
                 return if (path.fields.append(name)) path else null;
             },
             else => return null,
@@ -325,6 +327,11 @@ const Body = struct {
         return ident.at(decl.ast.init_node.unwrap() orelse return null);
     }
 };
+
+fn isSlice(expr: Expr) bool {
+    const declared = expr.declaredType() orelse return false;
+    return declared.shape() == .slice;
+}
 
 /// The pointer operand of a cast that keeps where the pointer points.
 fn castOperand(expr: Expr) ?Expr {
@@ -409,6 +416,15 @@ test "returnedParams: scalars, copies and the frame of the function are not para
     try expectReturned("fn f(gpa: A, buf: []u8) ![]u8 { return gpa.dupe(u8, buf); }", &.{});
     try expectReturned("fn f(buf: [4]u8) []const u8 { return buf[0..]; }", &.{});
     try expectReturned("fn f(buf: []u8) []const u8 { const I = struct { fn g(b: []u8) []u8 { return b; } }; _ = I; _ = buf; return \"\"; }", &.{});
+}
+
+test "returnedParams: the declared return type decides whether anything can be returned" {
+    const code = "const M = enum { a, b };\nconst S = struct { m: M, n: ?u32 };\n";
+    try expectReturned(code ++ "fn f(p: anytype) M { return p.m; }", &.{});
+    try expectReturned(code ++ "fn f(p: anytype) !?S { return p.s; }", &.{});
+    try expectReturned(code ++ "fn f(p: anytype) Unknown { return p.s; }", &.{"0.s"});
+    try expectReturned("fn f(buf: []u8) [*]u8 { return buf.ptr; }", &.{"0"});
+    try expectReturned("const H = struct { items: []u8 };\nfn f(h: *H) [*]u8 { return h.items.ptr; }", &.{"0.items"});
 }
 
 test "returnedParams: calls are followed up to the depth" {

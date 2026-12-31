@@ -70,7 +70,10 @@ its own:
   (`zig_0_15`, `zig_0_16` or `zig_0_17`). The fixture still needs an `EXPECT`
   line.
 - `// CONFIG: <json>` (checker fixtures only, at most once): the configuration
-  to run the checker with, in the format of `.zwanzig.json`.
+  to run the checker with, in the format of `.zwanzig.json`. A fixture runs with
+  the same engine limits as the command line (`AnalysisLimits` in
+  `src/engine/base.zig`); one that needs other limits sets them here and says
+  why.
 
 The parser (`test/fixture_expectations.zig`) is strict on purpose: a fixture
 without an `EXPECT` line, or a comment that starts with `EXPECT` or
