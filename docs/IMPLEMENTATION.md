@@ -1430,7 +1430,7 @@ A checker asks `AnalysisEngine.operandCases` for the facts that hold where a sta
 
 #### ConstraintManager
 
-The `ConstraintManager` tracks active constraints on a path. Operations: `addConstraint`, `removeConstraintsOn`, `isSatisfiable`, `refineValue`, `clone`.
+The `ConstraintManager` tracks active constraints on a path. Operations: `addConstraint`, `removeConstraintsOn`, `isSatisfiable`, `refineValue`, `clone`. A state holds at most 100 constraints, because each state has its own copy of them. The oldest one makes room for a new one.
 
 #### Assignments
 
@@ -1450,6 +1450,8 @@ Before the transfer function runs a node, the engine forgets the assigned variab
 - An assignment to a global changes only that global, unless it holds a struct.
 
 That a variable was not null stays as a weak null check: most code between a check and an unwrap leaves the optional as it is. A later check that finds the variable null removes it. It also stays where two paths join, when one path has the weak check and the other knows a value.
+
+A path where a later check finds the variable null exists only when the code in between changed it, and nothing in the source shows that it does. The engine follows this path, because a real problem can be there, and marks its state (`ProgramState.needs_unseen_change`). `optional-unwrap` judges an unwrap by the other paths, and by such a path only when there is no other. Without this, `if (a == null and b == null) return; log(); use(a orelse b.?);` would be reported: on the path where `a` was not null, nothing is known about `b`. Where such a path joins another one, the guards of the other one stay.
 
 #### Compound assignments
 
