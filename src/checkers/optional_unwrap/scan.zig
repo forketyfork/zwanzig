@@ -121,6 +121,7 @@ fn collectUnwrapsInSubtree(
 
 /// The unwrap runs before the statement of the node takes effect, as in `x = x.?.next`, so only the
 /// states before the node count. `cases` are the ways in which the statement gets to the unwrap.
+/// A path that exists only when code changed a checked optional unseen counts when there is no other.
 fn isProvenNonNull(
     engine: *AnalysisEngine,
     cfg_node_idx: ids.CfgNodeId,
@@ -131,25 +132,39 @@ fn isProvenNonNull(
     const var_id = engine.resolveVarIdFromExpr(unwrapped_node, cfg) orelse return false;
 
     var found_states = false;
+    var found_doubtful_states = false;
+    var holds_in_doubtful_states = true;
     for (engine.getGraph().nodes.items) |exploded_node| {
         if (exploded_node.point.cfg != cfg or exploded_node.point.node_index != cfg_node_idx) continue;
         if (exploded_node.point.kind != .pre) continue;
-        found_states = true;
-
-        for (cases) |facts| {
-            if (facts.len == 0) {
-                if (!holdsNonNull(&exploded_node.state, var_id)) return false;
-                continue;
-            }
-            var state = try exploded_node.state.clone(engine.allocator);
-            defer state.deinit();
-            try state.addConstraints(facts);
-            if (state.isSatisfiable() and !holdsNonNull(&state, var_id)) return false;
+        const holds = try holdsNonNullInCases(engine, &exploded_node.state, var_id, cases);
+        if (exploded_node.state.needs_unseen_change) {
+            found_doubtful_states = true;
+            if (!holds) holds_in_doubtful_states = false;
+            continue;
         }
+        found_states = true;
+        if (!holds) return false;
     }
 
     // If we found no states at this point, be conservative
-    return found_states;
+    return found_states or (found_doubtful_states and holds_in_doubtful_states);
+}
+
+fn holdsNonNullInCases(engine: *AnalysisEngine, before: *const ProgramState, var_id: ids.VarId, cases: AnalysisEngine.Cases) std.mem.Allocator.Error!bool {
+    for (cases) |facts| {
+        if (facts.len == 0) {
+            if (!holdsNonNull(before, var_id)) return false;
+            continue;
+        }
+        var state = try before.clone(engine.allocator);
+        defer state.deinit();
+        try state.addConstraints(facts);
+        if (!state.isSatisfiable()) continue;
+        if (state.needs_unseen_change and !before.needs_unseen_change) continue;
+        if (!holdsNonNull(&state, var_id)) return false;
+    }
+    return true;
 }
 
 fn holdsNonNull(state: *const ProgramState, var_id: ids.VarId) bool {

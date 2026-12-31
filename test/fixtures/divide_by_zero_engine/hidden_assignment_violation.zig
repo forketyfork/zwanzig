@@ -2,7 +2,7 @@
 // reachable.
 // EXPECT: line=25 rule=divide-by-zero-engine severity=error message=division by zero
 // EXPECT: line=40 rule=divide-by-zero-engine severity=error message=division by zero
-// EXPECT: line=50 rule=divide-by-zero-engine severity=error message=division by zero
+// EXPECT: line=51 rule=divide-by-zero-engine severity=error message=division by zero
 const Box = struct { flag: bool = false };
 
 extern fn next() ?u8;
@@ -44,6 +44,7 @@ pub fn inLoopCondition(d: u8) u8 {
 
 pub fn throughFieldBuiltin(d: u8) u8 {
     var box: Box = .{};
+    box.flag = false;
     set(&@field(box, "flag"));
     if (box.flag) {
         const zero: u8 = 0;

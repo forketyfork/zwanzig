@@ -5,6 +5,10 @@ const Environment = @import("env.zig").Environment;
 const Change = @import("../semantic/unseen_writes.zig").Change;
 const VarId = ids.VarId;
 
+/// Each state has its own copy of its constraints, so without a limit the work for a function would
+/// grow with the square of the number of its checks. The oldest constraint makes room for a new one.
+const max_constraints: usize = 100;
+
 /// The variables that can have new values, and how sure that is.
 pub const ChangedVars = std.AutoHashMapUnmanaged(VarId, Change);
 
@@ -258,8 +262,8 @@ pub const ConstraintManager = struct {
     }
 
     /// Copies the constraint list and the per-variable lists as they are. The source is already
-    /// deduplicated, within the limit, and its per-variable lists match the list: `addConstraint`
-    /// and `removeConstraintsOn` are the only functions that change them, and both keep that.
+    /// deduplicated, within the limit, and its per-variable lists match the list: every function
+    /// that changes them keeps that.
     pub fn clone(self: *const ConstraintManager) !ConstraintManager {
         var new_cm = ConstraintManager.init(self.allocator);
         errdefer new_cm.deinit();
@@ -293,6 +297,7 @@ pub const ConstraintManager = struct {
         for (self.constraints.items) |c| {
             if (c.eql(constraint)) return;
         }
+        self.makeRoom();
         try self.updateContradictionState(constraint);
         try self.constraints.append(self.allocator, constraint);
     }
@@ -305,7 +310,39 @@ pub const ConstraintManager = struct {
         for (self.constraints.items) |existing| {
             if (existing.eql(guard)) return;
         }
+        self.makeRoom();
         try self.constraints.append(self.allocator, guard);
+    }
+
+    fn makeRoom(self: *ConstraintManager) void {
+        if (self.constraints.items.len < max_constraints) return;
+        const oldest = self.constraints.orderedRemove(0);
+        for (oldest.variables()) |variable| {
+            const var_id = variable orelse continue;
+            const lists = self.per_var_constraints.getPtr(var_id) orelse continue;
+            var is_empty = true;
+            for ([_]*std.ArrayList(Constraint){ &lists.int_constraints, &lists.null_constraints, &lists.bool_constraints }) |list| {
+                for (list.items, 0..) |constraint, i| {
+                    if (!constraint.eql(oldest)) continue;
+                    _ = list.orderedRemove(i);
+                    break;
+                }
+                if (list.items.len > 0) is_empty = false;
+            }
+            if (!is_empty) continue;
+            lists.deinit(self.allocator);
+            _ = self.per_var_constraints.remove(var_id);
+        }
+    }
+
+    /// Whether the only thing that is known about the variable is that it was not null before code
+    /// ran that can change it.
+    pub fn hasWeakGuard(self: *const ConstraintManager, var_id: VarId) bool {
+        const guard: Constraint = .{ .null_check = .{ .var_id = var_id, .is_null = false, .weak = true } };
+        for (self.constraints.items) |existing| {
+            if (existing.eql(guard)) return true;
+        }
+        return false;
     }
 
     /// Removes what the constraints say about the variables of `changed`. That a variable is not
@@ -836,6 +873,26 @@ test "weakenConstraintsOn keeps one guard for a variable, and a later null check
     try testing.expectEqual(@as(usize, 2), cm.size());
     try testing.expect(cm.isSatisfiable(&env));
     try cm.addConstraint(Constraint.boolCheck(other, false));
+    try testing.expect(!cm.isSatisfiable(&env));
+}
+
+test "the oldest constraint goes when there are too many" {
+    const testing = std.testing;
+    var env = Environment.init(testing.allocator);
+    defer env.deinit();
+    var cm = ConstraintManager.init(testing.allocator);
+    defer cm.deinit();
+
+    const oldest = ids.varId(0);
+    try cm.addConstraint(Constraint.nullCheck(oldest, false));
+    for (1..max_constraints + 1) |i| try cm.addConstraint(Constraint.nullCheck(ids.varId(@intCast(i)), false));
+    try testing.expectEqual(max_constraints, cm.size());
+    try testing.expectEqual(max_constraints, cm.per_var_constraints.count());
+
+    // Nothing is known about the oldest variable any more, and the newest check is there.
+    try cm.addConstraint(Constraint.nullCheck(oldest, true));
+    try testing.expect(cm.isSatisfiable(&env));
+    try cm.addConstraint(Constraint.nullCheck(ids.varId(max_constraints), true));
     try testing.expect(!cm.isSatisfiable(&env));
 }
 
