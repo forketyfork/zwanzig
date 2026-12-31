@@ -159,10 +159,12 @@ pub const UnusedDeclRule = struct {
         /// The field accesses by the name of the member.
         accesses: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
         literals: std.StringHashMapUnmanaged(void) = .empty,
+        /// The file has fields, or names its own struct with `@This()`.
+        file_is_value: bool = false,
 
         fn init(allocator: std.mem.Allocator, file: *const types.File) std.mem.Allocator.Error!MemberUses {
             const tree = file.tree;
-            var self: MemberUses = .{};
+            var self: MemberUses = .{ .file_is_value = fileHasFields(file) };
             errdefer self.deinit(allocator);
             for (tree.nodes.items(.tag), 0..) |tag, node| {
                 switch (tag) {
@@ -173,6 +175,9 @@ pub const UnusedDeclRule = struct {
                         try entry.value_ptr.append(allocator, @intCast(node));
                     },
                     .enum_literal => try self.literals.put(allocator, memberName(tree, tree.nodeMainToken(@enumFromInt(node))), {}),
+                    .builtin_call_two, .builtin_call_two_comma => if (file.expr(@intCast(node)).thisContainer()) |container| {
+                        if (container.node == 0) self.file_is_value = true;
+                    },
                     else => {},
                 }
             }
@@ -190,7 +195,7 @@ pub const UnusedDeclRule = struct {
             const name = bindings_mod.normalizeName(decl.name);
             if (self.accesses.get(name)) |accesses| {
                 for (accesses.items) |access| {
-                    if (mayAccess(file, access, decl)) return true;
+                    if (mayAccess(file, self.file_is_value, access, decl)) return true;
                 }
             }
             return self.literals.contains(name) and members.mayBeDeclLiteral(decl.owner, file.bindings.decl(decl.id).node);
@@ -202,7 +207,7 @@ pub const UnusedDeclRule = struct {
     }
 
     /// True when the field access `node`, which has the name of `decl`, may name `decl`.
-    fn mayAccess(file: *const types.File, node: u32, decl: DeclInfo) bool {
+    fn mayAccess(file: *const types.File, file_is_value: bool, node: u32, decl: DeclInfo) bool {
         const base = file.expr(node).at(file.expr(node).data().node_and_token[0]);
         const accessed = if (base.declaredType()) |base_type|
             base_type.pointeeOrSelf().container()
@@ -213,9 +218,9 @@ pub const UnusedDeclRule = struct {
         }
 
         if (decl.owner.node == 0) {
-            // A value of a type that does not resolve may be an instance of the file's struct, and
-            // a type parameter may be the struct itself.
-            return accessed == null and (fileHasFields(file) or base.isTypeParameter()) and !isInImport(base);
+            // A value of a type that does not resolve may be an instance of the file's struct, or
+            // the struct itself.
+            return accessed == null and file_is_value and !base.isFromOutside() and !isInImport(base);
         }
 
         const tree = file.tree;
