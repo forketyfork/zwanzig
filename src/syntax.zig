@@ -122,10 +122,9 @@ const BlockFinder = struct {
     }
 
     fn close(self: *BlockFinder, opening: std.zig.Token.Tag) ?Bracket {
-        const index = indexOfClosed(Bracket, "tag", self.open.items, opening) orelse return null;
-        const bracket = self.open.items[index];
-        self.open.items.len = index;
-        return bracket;
+        const last_open = self.open.getLastOrNull() orelse return null;
+        if (!endsLastOpen(last_open.tag, opening)) return null;
+        return self.open.pop();
     }
 
     fn markStatement(self: *BlockFinder) void {
@@ -136,8 +135,7 @@ const BlockFinder = struct {
     fn run(self: *BlockFinder, source: [:0]const u8) Error!usize {
         var count: usize = 0;
         var tokenizer = std.zig.Tokenizer.init(source);
-        // The three tokens before the current one, the last one first.
-        var before: [3]std.zig.Token.Tag = @splat(.eof);
+        var before: TokensBefore = .{};
         while (true) {
             const tag = tokenizer.next().tag;
             switch (tag) {
@@ -154,36 +152,45 @@ const BlockFinder = struct {
                     _ = self.close(.l_bracket);
                 },
                 .r_brace => if (self.close(.l_brace)) |bracket| {
-                    self.may_be_block.items[bracket.brace] = bracket.has_statement;
+                    if (bracket.tag == .l_brace) self.may_be_block.items[bracket.brace] = bracket.has_statement;
                 },
                 .semicolon => self.markStatement(),
                 // `.name = value` in a list is not an assignment.
                 .equal => {
-                    const is_field = before[0] == .identifier and before[1] == .period and (before[2] == .l_brace or before[2] == .comma);
+                    const is_field = before.last(0) == .identifier and before.last(1) == .period and (before.last(2) == .l_brace or before.last(2) == .comma);
                     if (!is_field) self.markStatement();
                 },
                 else => if (isStructural(tag) or isPrefix(tag)) {
                     count += 1;
                 },
             }
-            before = .{ tag, before[0], before[1] };
+            before.push(tag);
         }
     }
 };
 
-/// The index of the open bracket that a closing one ends, or null when the parser skips it.
-///
-/// After a syntax error, the parser goes on in the innermost block. There, `)` and `]` end nothing
-/// but a bracket of their own kind that is open last, while `}` ends the block with all that is
-/// open in it.
-fn indexOfClosed(comptime Bracket: type, comptime field: []const u8, open: []const Bracket, opening: std.zig.Token.Tag) ?usize {
-    var index = open.len;
-    while (index > 0) {
-        index -= 1;
-        if (@field(open[index], field) == opening) return index;
-        if (opening != .l_brace) return null;
+/// The tokens before the current one.
+const TokensBefore = struct {
+    tags: [3]std.zig.Token.Tag = @splat(.eof),
+    count: usize = 0,
+
+    fn push(self: *TokensBefore, tag: std.zig.Token.Tag) void {
+        self.tags[self.count % self.tags.len] = tag;
+        self.count += 1;
     }
-    return null;
+
+    /// 0 is the last token.
+    fn last(self: *const TokensBefore, distance: usize) std.zig.Token.Tag {
+        if (distance >= self.count) return .eof;
+        return self.tags[(self.count - 1 - distance) % self.tags.len];
+    }
+};
+
+/// Whether a closing bracket ends the last open one. The parser skips the others after a syntax
+/// error, and goes on in the innermost block or container. In a container it counts all kinds of
+/// brackets together, so a `}` can stand for the end of a `(`, and the container stays open.
+fn endsLastOpen(last_open: std.zig.Token.Tag, opening: std.zig.Token.Tag) bool {
+    return last_open == opening or (opening == .l_brace and last_open != .eof);
 }
 
 const ConstructCounter = struct {
@@ -195,8 +202,7 @@ const ConstructCounter = struct {
     brace_count: usize = 0,
     /// The current token follows a complete operand, so an operator is a binary one.
     after_operand: bool = false,
-    /// The two tokens before the current one, the last one first.
-    before: [2]std.zig.Token.Tag = @splat(.eof),
+    before: TokensBefore = .{},
 
     const Level = struct {
         /// The opening bracket, or `.eof` for the file.
@@ -217,8 +223,8 @@ const ConstructCounter = struct {
 
     fn next(self: *ConstructCounter, tag: std.zig.Token.Tag) Error!void {
         // `}` ends a statement, unless the next token goes on with the expression.
-        if (self.before[0] == .r_brace and startsStatement(tag)) self.endElement();
-        defer self.before = .{ tag, self.before[0] };
+        if (self.before.last(0) == .r_brace and startsStatement(tag)) self.endElement();
+        defer self.before.push(tag);
 
         const level = &self.levels.items[self.levels.items.len - 1];
         switch (tag) {
@@ -248,7 +254,7 @@ const ConstructCounter = struct {
                 self.after_operand = true;
                 return;
             },
-            .question_mark => if (self.before[0] == .period) {
+            .question_mark => if (self.before.last(0) == .period) {
                 // `a.?`
                 self.after_operand = true;
                 return;
@@ -273,7 +279,7 @@ const ConstructCounter = struct {
         var opened: Level = .{ .bracket = tag, .comma_ends = true, .closes_operand = self.after_operand };
         switch (tag) {
             .l_paren => {
-                const is_header = isHeader(self.before[0]) or (self.before[0] == .identifier and self.before[1] == .keyword_fn);
+                const is_header = isHeader(self.before.last(0)) or (self.before.last(0) == .identifier and self.before.last(1) == .keyword_fn);
                 opened.closes_operand = !is_header;
             },
             .l_brace => {
@@ -291,16 +297,16 @@ const ConstructCounter = struct {
     }
 
     fn closeBracket(self: *ConstructCounter, opening: std.zig.Token.Tag) void {
-        const index = indexOfClosed(Level, "bracket", self.levels.items, opening) orelse {
+        const level = self.levels.items[self.levels.items.len - 1];
+        if (!endsLastOpen(level.bracket, opening)) {
             self.after_operand = false;
             return;
-        };
-        const closes_operand = self.levels.items[index].closes_operand;
-        for (self.levels.items[index..]) |level| self.open -= 1 + level.lasting + level.prefixes;
-        self.levels.items.len = index;
+        }
+        self.open -= 1 + level.lasting + level.prefixes;
+        self.levels.items.len -= 1;
         // The brackets of `[4]T` and `[]T` are a part of a type that goes on.
-        if (opening == .l_bracket and !closes_operand) self.addPrefix();
-        self.after_operand = closes_operand;
+        if (opening == .l_bracket and !level.closes_operand) self.addPrefix();
+        self.after_operand = level.closes_operand;
     }
 
     fn addPrefix(self: *ConstructCounter) void {
@@ -552,15 +558,24 @@ test "the chain is found in every part of the code" {
 
 test "code that would make the parser recurse too deeply is not parsed" {
     const links = [_][]const u8{
-        "(",                                 "{",                     "[",             "-",              "!",
-        "*",                                 "?",                     "&",             "try ",           "[]",
-        "[4]",                               "if (a) ",               "struct { a: ",  "return ",        "if (a) b else ",
-        "continue ",                         "continue :b ",          "break :b ",     "a!",             "for (a, b) |x, y| ",
-        "for (a, 0..) |x, y| *",             "- if (a) b + ",         "-(a) + (",      "fn (a: b, c) *", "fn f() *",
-        "for (a, b) |x, y| c else ",         "switch (a) { b, c => ", "struct {}{ - ", "a[b, ",          "a(b, ",
-        ".{ .a = 1, .b = if (a) b else c, ",
+        "(",                     "{",             "[",                                 "-",                     "!",
+        "*",                     "?",             "&",                                 "try ",                  "[]",
+        "[4]",                   "if (a) ",       "struct { a: ",                      "return ",               "if (a) b else ",
+        "continue ",             "continue :b ",  "break :b ",                         "a!",                    "for (a, b) |x, y| ",
+        "for (a, 0..) |x, y| *", "- if (a) b + ", "-(a) + (",                          "fn (a: b, c) *",        "fn f() *",
+        "fn f() []",             "fn f() [*:0]",  "for (a, b) |x, y| c else ",         "switch (a) { b, c => ", "struct {}{ - ",
+        "a[b, ",                 "a(b, ",         ".{ .a = 1, .b = if (a) b else c, ",
     };
     for (links) |link| try std.testing.expect(try isTooDeep("const x = ", link, 4 * max_depth, "b"));
+
+    // After an error in a container, the parser counts all kinds of brackets together.
+    for ([_][]const u8{ "const x = opaque { ) ( }, ", "struct { ! ( }, a: ", "const a = struct { + ( } ; " }) |link| {
+        try std.testing.expect(try isTooDeep("const S = struct { ", link, 4 * max_depth, ""));
+        try std.testing.expect(try isTooDeep("", link, 4 * max_depth, ""));
+    }
+
+    // Function types and prototypes end with a type.
+    try std.testing.expect(try isTooDeep("fn f() ", "[]", max_depth + 10, "u8 {}"));
 
     const statements = [_][]const u8{
         "{ ",                                  "{ ); ",                  "{ ]; ",                    "const a = struct { ); ",
@@ -580,6 +595,8 @@ test "wide code is not deep" {
         .{ "fn f() void {\n", "if (!a) { b(-1); } else if (b) { return; }\nwhile (&a) {}\nfor (a, b) |x, *y| {}\n", "}" },
         .{ "fn f() void {\n", "a, b = if (c) d else e;\nswitch (a) { 1, 2 => -1, else => |x| x }\n", "}" },
         .{ "const x = .{", " .{ -1, try b, *u8 }, .{ .a = -b, .c = if (d) e else f }, ", "};" },
+        .{ "const x = .{", " .a = if (c) 1 else 2, .b = switch (d) { 1 => 2, else => 3 }, ", "};" },
+        .{ "const x = T{", " .a = if (c) 1 else 2, .b = fn () void, ", "};" },
         .{ "const x = T{", " -1, if (a) b else c, [_]u8{ 1, 2 }, ", "};" },
         .{ "const x = switch (a) {", " .b, .c => -1, .d => |*y| if (y) 1 else 2, ", "};" },
         .{ "const S = struct {", " a: *?[]const u8 = &.{}, b: fn (u8) *u8, ", " const y = 1; };" },
@@ -617,4 +634,13 @@ test "parsing frees everything when the memory ends" {
     for ([_][:0]const u8{ "const a = 1;", "const a = ;" }) |source| {
         try std.testing.checkAllAllocationFailures(std.testing.allocator, parseWithFailingAllocator, .{source});
     }
+}
+
+test "the tokens before the current one come in their order" {
+    var before: TokensBefore = .{};
+    try std.testing.expectEqual(.eof, before.last(0));
+    for ([_]std.zig.Token.Tag{ .comma, .period, .identifier, .equal }) |tag| before.push(tag);
+    try std.testing.expectEqual(.equal, before.last(0));
+    try std.testing.expectEqual(.identifier, before.last(1));
+    try std.testing.expectEqual(.period, before.last(2));
 }
