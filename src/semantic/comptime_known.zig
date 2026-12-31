@@ -8,6 +8,7 @@ const ast_walk = @import("../ast_walk.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
 const types = @import("types.zig");
 const Decl = @import("../bindings.zig").Decl;
+const ComptimeFunctions = @import("comptime_functions.zig").ComptimeFunctions;
 const ResolutionStack = @import("../resolution_stack.zig").ResolutionStack;
 
 const Ast = std.zig.Ast;
@@ -15,12 +16,14 @@ const Expr = types.Expr;
 const File = types.File;
 const max_depth = types.max_depth;
 
-/// What is known about the locals of a file. A constant can name others many times, and each of
-/// these others again, so each declaration is asked once.
+/// What is known about the locals and functions of a file. A constant can name others many times,
+/// and each of these others again, so each declaration is asked once.
 pub const LocalAnswers = struct {
     /// By the index of the declaration in `Bindings`.
     answers: []Answer,
     open: ResolutionStack(u32, max_nested_locals) = .{},
+    /// The functions of the file that only the compiler runs.
+    functions: ComptimeFunctions,
 
     /// Bounds the native stack that a chain of constants takes. A longer one counts as run-time.
     const max_nested_locals = 256;
@@ -29,12 +32,14 @@ pub const LocalAnswers = struct {
 
     pub fn init(allocator: std.mem.Allocator, file: *const File) std.mem.Allocator.Error!LocalAnswers {
         const answers = try allocator.alloc(Answer, file.bindings.declCount());
+        errdefer allocator.free(answers);
         @memset(answers, .not_asked);
-        return .{ .answers = answers };
+        return .{ .answers = answers, .functions = try ComptimeFunctions.init(allocator, file) };
     }
 
     pub fn deinit(self: *LocalAnswers, allocator: std.mem.Allocator) void {
         allocator.free(self.answers);
+        self.functions.deinit(allocator);
     }
 };
 
@@ -92,13 +97,14 @@ pub const ComptimeKnown = struct {
 
     /// True when the function's local `node` is a `const` whose value is known at compile time.
     /// The language reference stores such a `const` in the global constant data section, so its
-    /// address stays valid after the function returns.
+    /// address stays valid after the function returns. The same holds for each `const` of a
+    /// function that runs at compile time only.
     pub fn isConstLocal(self: ComptimeKnown, node: u32) bool {
         if (!self.file.isLocalOf(node, self.fn_node)) return false;
         const decl = self.file.varDeclOf(node) orelse return false;
         if (!self.file.isConst(decl)) return false;
         const init_node = decl.ast.init_node.unwrap() orelse return false;
-        return !self.isRuntimeOf(node, @intFromEnum(init_node));
+        return !self.isRuntimeOf(node, @intFromEnum(init_node)) or self.locals.functions.contains(self.fn_node);
     }
 
     /// Whether `value`, which the local or capture `ident_node` gets its value from, names a

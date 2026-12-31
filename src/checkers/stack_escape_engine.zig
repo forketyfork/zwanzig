@@ -1,6 +1,7 @@
 const std = @import("std");
 const log = std.log.scoped(.stack_escape_engine);
 const checker_mod = @import("../checker.zig");
+const compat = @import("../compat.zig");
 const Checker = checker_mod.Checker;
 const CheckerError = checker_mod.CheckerError;
 const Diagnostic = checker_mod.Diagnostic;
@@ -71,6 +72,7 @@ pub const StackEscapeEngineChecker = struct {
         /// Locals whose storage may be reached through a pointer; see `collectAddressTaken`.
         address_taken: *const std.AutoHashMap(ids.VarId, void),
         call_results: *CallResults,
+        loop_joins: *std.ArrayList(LoopJoin),
     };
 
     /// What the called functions return of their parameters. The answer for a call does not
@@ -143,6 +145,9 @@ pub const StackEscapeEngineChecker = struct {
         else
             default_helper_depth;
 
+        var loop_joins: std.ArrayList(LoopJoin) = .empty;
+        defer loop_joins.deinit(allocator);
+
         var analysis_ctx = AnalysisContext{
             .src = src,
             .tree = tree,
@@ -157,6 +162,7 @@ pub const StackEscapeEngineChecker = struct {
             .field_names = &field_names,
             .address_taken = address_taken,
             .call_results = call_results,
+            .loop_joins = &loop_joins,
         };
 
         var call_cfg_map = std.AutoHashMap(u32, ids.CfgNodeId).init(allocator);
@@ -196,7 +202,7 @@ pub const StackEscapeEngineChecker = struct {
         var spawn_join_guaranteed = std.AutoHashMap(u32, bool).init(allocator);
         defer spawn_join_guaranteed.deinit();
         try computeJoinGuarantees(
-            allocator,
+            &analysis_ctx,
             cfg_handle.cfg,
             spawn_sites.items,
             &join_nodes,
@@ -205,7 +211,6 @@ pub const StackEscapeEngineChecker = struct {
             &direct_detach_spawns,
             &spawn_join_guaranteed,
         );
-
         try runDataflow(
             allocator,
             &analysis_ctx,
@@ -219,7 +224,9 @@ pub const StackEscapeEngineChecker = struct {
         call_node: u32,
         cfg_node: ids.CfgNodeId,
         thread_var: ?ids.VarId,
-        has_try_error_edge: bool,
+        has_error_edge: bool,
+        /// Set when `thread_var` is an array or list and the handle is an element of it.
+        element: ?Element = null,
     };
 
     fn buildCallCfgMap(
@@ -255,6 +262,7 @@ pub const StackEscapeEngineChecker = struct {
     ) !void {
         for (cfg.nodes.items) |node| {
             const ast_node = node.ir_node.ast_node orelse continue;
+            try collectLoopJoin(ctx, node.ir_node.tag, ast_node, node.index);
 
             switch (node.ir_node.tag) {
                 .var_decl => try handleVarDeclSpawn(ctx, ast_node, node.index, call_cfg_map, spawn_sites, spawn_seen),
@@ -334,9 +342,8 @@ pub const StackEscapeEngineChecker = struct {
         if (!isThreadSpawnCall(ctx, call_node)) return;
         const spawn_cfg = call_cfg_map.get(call_node) orelse cfg_node;
 
-        const init_tag = tags[init_idx];
-        const has_try_error_edge = init_tag == .@"try" or init_tag == .@"catch";
-        try appendSpawnSite(spawn_sites, spawn_seen, call_node, spawn_cfg, var_id, has_try_error_edge, ctx.allocator);
+        const has_error_edge = failsWithSpawn(tree, init_idx, call_node);
+        try appendSpawnSite(spawn_sites, spawn_seen, call_node, spawn_cfg, var_id, has_error_edge, ctx.allocator);
     }
 
     fn handleAssignSpawn(
@@ -362,12 +369,397 @@ pub const StackEscapeEngineChecker = struct {
         const call_node = unwrapCallNode(tree, rhs_node) orelse return;
         if (!isThreadSpawnCall(ctx, call_node)) return;
 
-        const var_id = varOf(ctx, lhs_node) orelse return;
+        const element = elementOf(ctx, lhs_node);
+        const var_id = if (element) |known| known.container else varOf(ctx, lhs_node) orelse return;
         const spawn_cfg = call_cfg_map.get(call_node) orelse cfg_node;
 
-        const rhs_tag = tags[rhs_node];
-        const has_try_error_edge = rhs_tag == .@"try" or rhs_tag == .@"catch";
-        try appendSpawnSite(spawn_sites, spawn_seen, call_node, spawn_cfg, var_id, has_try_error_edge, ctx.allocator);
+        const has_error_edge = failsWithSpawn(tree, rhs_node, call_node);
+        try appendSpawnSite(spawn_sites, spawn_seen, call_node, spawn_cfg, var_id, has_error_edge, ctx.allocator);
+        const index = spawn_seen.get(call_node) orelse unreachable;
+        spawn_sites.items[index].element = element;
+    }
+
+    /// True when `expr_node` handles the error of `spawn_call` with `try` or `catch`. A `catch`
+    /// whose handler has the spawn in it handles the error of something else.
+    fn failsWithSpawn(tree: *const std.zig.Ast, expr_node: u32, spawn_call: u32) bool {
+        const node: std.zig.Ast.Node.Index = @enumFromInt(expr_node);
+        return switch (tree.nodeTag(node)) {
+            .@"try" => true,
+            .@"catch" => unwrapCallNode(tree, @intFromEnum(tree.nodeData(node).node_and_node[0])) == spawn_call,
+            .grouped_expression => failsWithSpawn(tree, @intFromEnum(tree.nodeData(node).node_and_token[0]), spawn_call),
+            else => false,
+        };
+    }
+
+    /// An element of a local array or list that keeps a thread handle.
+    const Element = struct {
+        container: ids.VarId,
+        /// The array or list, or the part of it that a loop iterates.
+        container_node: u32,
+        /// The index in `threads[index]`; null for an element that a `for` loop gives.
+        index: ?std.zig.Ast.Node.Index = null,
+        /// The loop that takes another element in each round.
+        loop_node: ?u32,
+    };
+
+    /// `threads[i]`, or `t` and `t.*` in `for (&threads) |*t|`. Null when the container is not a
+    /// local of its own: a field or a row of one is not told apart from the others.
+    fn elementOf(ctx: *AnalysisContext, handle_node: u32) ?Element {
+        const tree = ctx.tree;
+        const node: std.zig.Ast.Node.Index = @enumFromInt(handle_node);
+        switch (tree.nodeTag(node)) {
+            .deref => return elementOf(ctx, @intFromEnum(tree.nodeData(node).node)),
+            .identifier => {
+                const decl = ctx.file.declOf(handle_node) orelse return null;
+                const input = iteratedBy(ctx, decl) orelse return null;
+                return .{ .container = localContainer(ctx, input) orelse return null, .container_node = input, .loop_node = decl.node };
+            },
+            .array_access => {
+                const container, const index = tree.nodeData(node).node_and_node;
+                const container_node: u32 = @intFromEnum(container);
+                return .{ .container = localContainer(ctx, container_node) orelse return null, .container_node = container_node, .index = index, .loop_node = loopOfIndex(ctx, index) };
+            },
+            else => return null,
+        }
+    }
+
+    fn localContainer(ctx: *AnalysisContext, container_node: u32) ?ids.VarId {
+        const tree = ctx.tree;
+        var node: std.zig.Ast.Node.Index = @enumFromInt(container_node);
+        while (true) {
+            switch (tree.nodeTag(node)) {
+                .identifier => return if (ctx.file.isLocalOf(@intFromEnum(node), ctx.fn_node)) varOf(ctx, @intFromEnum(node)) else null,
+                .grouped_expression => node = tree.nodeData(node).node_and_token[0],
+                .slice, .slice_open, .slice_sentinel => node = (tree.fullSlice(node) orelse return null).ast.sliced,
+                .field_access => {
+                    if (std_models.itemsElementType(ctx.file.expr(@intFromEnum(node)), max_type_depth) == null) return null;
+                    node = tree.nodeData(node).node_and_token[0];
+                },
+                else => return null,
+            }
+        }
+    }
+
+    /// What the `for` loop iterates that gives the capture `decl`.
+    fn iteratedBy(ctx: *AnalysisContext, decl: anytype) ?u32 {
+        const tree = ctx.tree;
+        if (decl.kind != .capture) return null;
+        const loop = tree.fullFor(@enumFromInt(decl.node)) orelse return null;
+        var index: usize = 0;
+        for (loop.payload_token..decl.name_token) |token| {
+            if (tree.tokenTag(@intCast(token)) == .comma) index += 1;
+        }
+        if (index >= loop.ast.inputs.len) return null;
+        const input = loop.ast.inputs[index];
+        return @intFromEnum(if (tree.nodeTag(input) == .address_of) tree.nodeData(input).node else input);
+    }
+
+    /// The loop that counts with `index`: `for (0..n) |i|`, or a loop that adds one to the
+    /// variable, or takes one from it, in each round. Of several loops around both, it is the
+    /// outermost one that does not start the count again.
+    fn loopOfIndex(ctx: *AnalysisContext, index: std.zig.Ast.Node.Index) ?u32 {
+        const tree = ctx.tree;
+        if (tree.nodeTag(index) != .identifier) return null;
+        const decl = ctx.file.declOf(@intFromEnum(index)) orelse return null;
+        if (iteratedBy(ctx, decl)) |input| {
+            return if (tree.nodeTag(@enumFromInt(input)) == .for_range) decl.node else null;
+        }
+        var found: ?u32 = null;
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            if (!isLoopTag(tag)) continue;
+            const loop: u32 = @intCast(i);
+            if (!containsNode(tree, loop, @intFromEnum(index)) or tree.firstToken(@enumFromInt(loop)) < decl.name_token) continue;
+            const node: std.zig.Ast.Node.Index = @enumFromInt(loop);
+            const first = tree.firstToken(node);
+            const last = tree.lastToken(node);
+            if (!isChanged(ctx, index, .step, first, last) or isChanged(ctx, index, .assignment, first, last)) continue;
+            const outermost = found orelse loop;
+            if (containsNode(tree, loop, outermost)) found = loop;
+        }
+        return found;
+    }
+
+    /// True when a statement between the two tokens changes the variable that `ident` names: a
+    /// `.step` is `i += 1;` or `i -= 1;`, an `.assignment` gives it another value.
+    fn isChanged(ctx: *AnalysisContext, ident: std.zig.Ast.Node.Index, by: enum { step, assignment }, first: u32, last: u32) bool {
+        const tree = ctx.tree;
+        const id = ctx.file.bindings.resolve(@intFromEnum(ident)) orelse return false;
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            const is_kind = switch (by) {
+                .step => tag == .assign_add or tag == .assign_sub,
+                .assignment => tag == .assign,
+            };
+            if (!is_kind) continue;
+            const node: std.zig.Ast.Node.Index = @enumFromInt(i);
+            const variable, const value = tree.nodeData(node).node_and_node;
+            if (tree.nodeTag(variable) != .identifier or ctx.file.bindings.resolve(@intFromEnum(variable)) != id) continue;
+            const token = tree.nodeMainToken(node);
+            if (token < first or token > last) continue;
+            if (by == .assignment) return true;
+            if (tree.nodeTag(value) == .number_literal and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(value)), "1")) return true;
+        }
+        return false;
+    }
+
+    fn isLoopTag(tag: std.zig.Ast.Node.Tag) bool {
+        return switch (tag) {
+            .@"for", .for_simple, .@"while", .while_simple, .while_cont => true,
+            else => false,
+        };
+    }
+
+    /// True when each round of the innermost loop around `inner` runs it again without a join of
+    /// the threads of `handle` in between. A join in the loop, a condition around `inner`, or a
+    /// jump may belong together with the round, as in `if (i > 0) t.join();` or `catch continue`:
+    /// such a loop does not count, unless `handle` is a variable of the round itself.
+    fn runsAgainUnjoined(ctx: *AnalysisContext, inner: u32, handle: ids.VarId) bool {
+        const tree = ctx.tree;
+        var innermost: ?u32 = null;
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            const loop: u32 = @intCast(i);
+            if (!isLoopTag(tag) or loop == inner or !containsNode(tree, loop, inner)) continue;
+            const known = innermost orelse loop;
+            if (containsNode(tree, known, loop)) innermost = loop;
+        }
+        const loop = innermost orelse return false;
+        const first = tree.firstToken(@enumFromInt(loop));
+        const last = tree.lastToken(@enumFromInt(loop));
+        if (ids.varIndex(handle) > first) return true;
+        for (first..last) |token| switch (tree.tokenTag(@intCast(token))) {
+            .keyword_break, .keyword_continue => return false,
+            else => {},
+        };
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            const node: u32 = @intCast(i);
+            switch (tag) {
+                .@"if", .if_simple, .@"switch", .switch_comma => {
+                    if (containsNode(tree, loop, node) and containsNode(tree, node, inner)) return false;
+                },
+                .call, .call_comma, .call_one, .call_one_comma => {
+                    if (!containsNode(tree, loop, node)) continue;
+                    const method = threadMethod(tree, node) orelse continue;
+                    if (method.kind != .join) continue;
+                    const joined = if (elementOf(ctx, method.base_node)) |element| element.container else varOf(ctx, method.base_node);
+                    if (joined == handle) return false;
+                },
+                else => {},
+            }
+        }
+        return true;
+    }
+
+    /// A loop that joins each element of a local array or list, where it stands or in a `defer`.
+    const LoopJoin = struct {
+        container: ids.VarId,
+        loop_node: u32,
+        /// The loop header, or the `defer` or `errdefer` that holds the loop.
+        cfg_node: ids.CfgNodeId,
+        deferred: ?struct { node: u32, on_error_only: bool } = null,
+    };
+
+    /// Records the containers whose elements the loop `loop_node` joins, one in each round. The
+    /// loop is taken to visit all elements that hold a thread. One that can end or skip a round
+    /// early does not count.
+    fn addLoopJoins(ctx: *AnalysisContext, loop_node: u32, cfg_node: ids.CfgNodeId, deferred: @FieldType(LoopJoin, "deferred")) !void {
+        const tree = ctx.tree;
+        const node: std.zig.Ast.Node.Index = @enumFromInt(loop_node);
+        const body = if (tree.fullFor(node)) |loop| loop.ast.then_expr else if (tree.fullWhile(node)) |loop| loop.ast.then_expr else return;
+        if (isLabeledBlock(tree, @intFromEnum(body))) return;
+        for (tree.firstToken(body)..tree.lastToken(body)) |token| {
+            switch (tree.tokenTag(@intCast(token))) {
+                .keyword_break, .keyword_continue, .keyword_return, .keyword_try => return,
+                else => {},
+            }
+        }
+        var buffer: [2]std.zig.Ast.Node.Index = undefined;
+        for (tree.blockStatements(&buffer, body) orelse &.{body}) |statement| {
+            const method = threadMethod(tree, @intFromEnum(statement)) orelse continue;
+            if (method.kind != .join) continue;
+            const element = elementOf(ctx, method.base_node) orelse continue;
+            if (element.loop_node != loop_node) continue;
+            try ctx.loop_joins.append(ctx.allocator, .{ .container = element.container, .loop_node = loop_node, .cfg_node = cfg_node, .deferred = deferred });
+        }
+    }
+
+    fn collectLoopJoin(ctx: *AnalysisContext, tag: @import("../ir.zig").IrTag, ast_node: u32, cfg_node: ids.CfgNodeId) !void {
+        const tree = ctx.tree;
+        const node: std.zig.Ast.Node.Index = @enumFromInt(ast_node);
+        const body = switch (tag) {
+            .loop_header => return addLoopJoins(ctx, ast_node, cfg_node, null),
+            .defer_stmt => if (tree.nodeTag(node) == .@"defer") tree.nodeData(node).node else return,
+            .errdefer_stmt => if (tree.nodeTag(node) == .@"errdefer") compat.errdeferData(tree.nodeData(node)).body_node else return,
+            else => return,
+        };
+        if (isLabeledBlock(tree, @intFromEnum(body))) return;
+        var buffer: [2]std.zig.Ast.Node.Index = undefined;
+        for (tree.blockStatements(&buffer, body) orelse &.{body}) |statement| {
+            try addLoopJoins(ctx, @intFromEnum(statement), cfg_node, .{ .node = ast_node, .on_error_only = tag == .errdefer_stmt });
+        }
+    }
+
+    /// True when a thread that `site` puts into an array or list may run on after the function,
+    /// or when its handle may be overwritten: no loop joins the elements on some path to the
+    /// exit, or on the way back to a spawn that fills the same elements again.
+    fn mayLoseElement(ctx: *AnalysisContext, cfg: *const Cfg, succs: []std.ArrayList(EdgeRef), sites: []const SpawnSite, site: SpawnSite, element: Element) !bool {
+        const tree = ctx.tree;
+        const allocator = ctx.allocator;
+        // By node: reached in the rounds of the loop that fills the container, or after it.
+        const visited = try allocator.alloc([2]bool, cfg.nodeCount());
+        defer allocator.free(visited);
+        @memset(visited, .{ false, false });
+        const Step = struct { node: ids.CfgNodeId, left_loop: bool };
+        var queue: std.ArrayList(Step) = .empty;
+        defer queue.deinit(allocator);
+
+        // An index that no loop counts with gives the same element in each round.
+        const is_filled_again = runsAgainUnjoined(ctx, element.loop_node orelse site.call_node, element.container);
+        var is_first = true;
+        try queue.append(allocator, .{ .node = site.cfg_node, .left_loop = element.loop_node == null });
+        while (queue.pop()) |step| {
+            const current = step.node;
+            if (current == cfg.exit) return true;
+            const node = cfg.getNode(current) orelse continue;
+            if (!is_first) {
+                if (current == site.cfg_node and step.left_loop and is_filled_again) return true;
+                for (sites) |other| {
+                    if (other.cfg_node != current or other.call_node == site.call_node) continue;
+                    const other_element = other.element orelse continue;
+                    if (other_element.container == element.container and fillSameElements(ctx, element, other_element)) return true;
+                }
+                // A loop does not join the threads that it starts itself after the join.
+                const is_joined = for (ctx.loop_joins.items) |join| {
+                    if (join.cfg_node != current or join.container != element.container) continue;
+                    if (join.deferred) |deferred| if (deferred.on_error_only) continue;
+                    if (!containsNode(tree, join.loop_node, site.call_node)) break true;
+                } else false;
+                if (is_joined) continue;
+            }
+
+            for (succs[@intCast(ids.cfgIndex(current))].items) |succ| {
+                const is_error = succ.kind == .try_error or succ.kind == .catch_error;
+                // No thread is created when the spawn itself fails. In a later round, the threads
+                // of the earlier ones exist.
+                if (is_first and site.has_error_edge and is_error) continue;
+                if (succ.to == cfg.exit) {
+                    const exit_node = node.ir_node.ast_node;
+                    const leaves_with_error = succ.kind == .try_error or (if (exit_node) |ast_node| returnsError(ctx, ast_node) else false);
+                    if (isJoinedAtExit(ctx, element, site, exit_node, leaves_with_error)) continue;
+                }
+                const left_loop = step.left_loop or (succ.kind == .loop_exit and node.ir_node.ast_node == element.loop_node);
+                const seen = &visited[@intCast(ids.cfgIndex(succ.to))][@intFromBool(left_loop)];
+                if (seen.*) continue;
+                seen.* = true;
+                try queue.append(allocator, .{ .node = succ.to, .left_loop = left_loop });
+            }
+            is_first = false;
+        }
+        return false;
+    }
+
+    /// True unless the two are known to be different elements of one container.
+    fn fillSameElements(ctx: *AnalysisContext, a: Element, b: Element) bool {
+        const tree = ctx.tree;
+        if (a.index) |index| if (b.index) |other| {
+            // `threads[count]` in two places, with `count += 1;` in between.
+            const is_same_variable = tree.nodeTag(index) == .identifier and tree.nodeTag(other) == .identifier and
+                ctx.file.bindings.resolve(@intFromEnum(index)) == ctx.file.bindings.resolve(@intFromEnum(other));
+            const first = @min(tree.nodeMainToken(index), tree.nodeMainToken(other));
+            const last = @max(tree.nodeMainToken(index), tree.nodeMainToken(other));
+            if (is_same_variable and isChanged(ctx, index, .step, first, last) and !isChanged(ctx, index, .assignment, first, last)) return false;
+        };
+        const range = elementRange(ctx, a) orelse return true;
+        const other = elementRange(ctx, b) orelse return true;
+        return !isAtMost(range.end, other.start) and !isAtMost(other.end, range.start);
+    }
+
+    /// The elements between two places in the container, when these are known.
+    fn elementRange(ctx: *AnalysisContext, element: Element) ?struct { start: Bound, end: Bound } {
+        const tree = ctx.tree;
+        const container: std.zig.Ast.Node.Index = @enumFromInt(element.container_node);
+        const index = element.index orelse {
+            const slice = tree.fullSlice(container) orelse return .{ .start = .{ .number = 0 }, .end = .last };
+            // A part of a part has its own numbers.
+            if (tree.fullSlice(slice.ast.sliced) != null) return null;
+            return .{
+                .start = Bound.of(tree, slice.ast.start) orelse return null,
+                .end = if (slice.ast.end.unwrap()) |end| Bound.of(tree, end) orelse return null else .last,
+            };
+        };
+        if (tree.fullSlice(container) != null) return null;
+        switch (Bound.of(tree, index) orelse return null) {
+            .number => |number| return .{ .start = .{ .number = number }, .end = .{ .number = number + 1 } },
+            .last => return null,
+            .spelled => {},
+        }
+        const decl = ctx.file.declOf(@intFromEnum(index)) orelse return null;
+        const input = iteratedBy(ctx, decl) orelse return null;
+        if (tree.nodeTag(@enumFromInt(input)) != .for_range) return null;
+        const start, const end = tree.nodeData(@enumFromInt(input)).node_and_opt_node;
+        return .{
+            .start = Bound.of(tree, start) orelse return null,
+            .end = if (end.unwrap()) |node| Bound.of(tree, node) orelse return null else .last,
+        };
+    }
+
+    /// A place between two elements.
+    const Bound = union(enum) {
+        number: u64,
+        /// A bound with a value that only the program knows, by its name.
+        spelled: []const u8,
+        last,
+
+        fn of(tree: *const std.zig.Ast, node: std.zig.Ast.Node.Index) ?Bound {
+            switch (tree.nodeTag(node)) {
+                .number_literal => switch (std.zig.parseNumberLiteral(tree.tokenSlice(tree.nodeMainToken(node)))) {
+                    // An index at the end of the number range has no next one.
+                    .int => |number| return if (number < std.math.maxInt(u64)) .{ .number = number } else null,
+                    else => return null,
+                },
+                .identifier => return .{ .spelled = tree.tokenSlice(tree.nodeMainToken(node)) },
+                else => return null,
+            }
+        }
+    };
+
+    fn isAtMost(a: Bound, b: Bound) bool {
+        return switch (a) {
+            .number => |number| b == .number and number <= b.number,
+            .spelled => |name| b == .spelled and std.mem.eql(u8, name, b.spelled),
+            .last => false,
+        };
+    }
+
+    /// True when a `defer` or `errdefer` joins the elements on the way out from `exit_node`. A
+    /// `defer` that comes after the spawn is met on the way.
+    fn isJoinedAtExit(ctx: *AnalysisContext, element: Element, site: SpawnSite, exit_node: ?u32, is_error: bool) bool {
+        for (ctx.loop_joins.items) |join| {
+            if (join.container != element.container) continue;
+            const deferred = join.deferred orelse continue;
+            if (deferred.on_error_only) {
+                if (is_error and deferCoversNode(ctx.tree, deferred.node, exit_node orelse continue)) return true;
+            } else {
+                // Every way to the exit leaves the block of the `defer`.
+                if (deferCoversNode(ctx.tree, deferred.node, site.call_node)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// True for `return error.Failed;` and for the `return err;` of an error that a `catch` gives.
+    fn returnsError(ctx: *AnalysisContext, ret_node: u32) bool {
+        const tree = ctx.tree;
+        const node: std.zig.Ast.Node.Index = @enumFromInt(ret_node);
+        if (tree.nodeTag(node) != .@"return") return false;
+        const value = tree.nodeData(node).opt_node.unwrap() orelse return false;
+        if (tree.nodeTag(value) == .error_value) return true;
+        if (tree.nodeTag(value) != .identifier) return false;
+        const decl = ctx.file.declOf(@intFromEnum(value)) orelse return false;
+        return decl.kind == .capture and tree.nodeTag(@enumFromInt(decl.node)) == .@"catch";
+    }
+
+    fn containsNode(tree: *const std.zig.Ast, outer: u32, inner: u32) bool {
+        const token = tree.firstToken(@enumFromInt(inner));
+        return tree.firstToken(@enumFromInt(outer)) <= token and token <= tree.lastToken(@enumFromInt(outer));
     }
 
     /// True for an expression inside another one, such as the `try` in `.{ try spawn(...) }` or in
@@ -389,7 +781,7 @@ pub const StackEscapeEngineChecker = struct {
         call_node: u32,
         cfg_node: ids.CfgNodeId,
         thread_var: ?ids.VarId,
-        has_try_error_edge: bool,
+        has_error_edge: bool,
         allocator: std.mem.Allocator,
     ) !void {
         if (spawn_seen.get(call_node)) |idx| {
@@ -397,8 +789,8 @@ pub const StackEscapeEngineChecker = struct {
             if (site.thread_var == null and thread_var != null) {
                 site.thread_var = thread_var;
             }
-            if (!site.has_try_error_edge and has_try_error_edge) {
-                site.has_try_error_edge = true;
+            if (!site.has_error_edge and has_error_edge) {
+                site.has_error_edge = true;
             }
             return;
         }
@@ -408,7 +800,7 @@ pub const StackEscapeEngineChecker = struct {
             .call_node = call_node,
             .cfg_node = cfg_node,
             .thread_var = thread_var,
-            .has_try_error_edge = has_try_error_edge,
+            .has_error_edge = has_error_edge,
         });
     }
 
@@ -426,6 +818,11 @@ pub const StackEscapeEngineChecker = struct {
         const method = threadMethod(tree, call_node) orelse return;
         const base_node = method.base_node;
 
+        if (elementOf(ctx, base_node)) |element| {
+            // One detached element is enough; a join counts in a loop only, see `LoopJoin`.
+            if (method.kind == .detach) try appendVarNode(detach_nodes, element.container, cfg_node, ctx.allocator);
+            return;
+        }
         if (base_node < tags.len and tags[base_node] == .identifier) {
             const var_id = varOf(ctx, base_node) orelse return;
             if (method.kind == .join) {
@@ -567,7 +964,7 @@ pub const StackEscapeEngineChecker = struct {
     }
 
     fn computeJoinGuarantees(
-        allocator: std.mem.Allocator,
+        ctx: *AnalysisContext,
         cfg: *const Cfg,
         spawn_sites: []const SpawnSite,
         join_nodes: *std.AutoHashMap(ids.VarId, std.ArrayList(ids.CfgNodeId)),
@@ -576,6 +973,7 @@ pub const StackEscapeEngineChecker = struct {
         direct_detach_spawns: *std.AutoHashMap(u32, void),
         results: *std.AutoHashMap(u32, bool),
     ) !void {
+        const allocator = ctx.allocator;
         var succs = try buildSuccessorLists(allocator, cfg);
         defer deinitEdgeLists(allocator, &succs);
 
@@ -587,14 +985,17 @@ pub const StackEscapeEngineChecker = struct {
                 guaranteed = true;
             } else if (site.thread_var) |var_id| {
                 if (detach_nodes.get(var_id) == null) {
-                    if (join_nodes.get(var_id)) |list| {
+                    if (site.element) |element| {
+                        guaranteed = !try mayLoseElement(ctx, cfg, succs.items, spawn_sites, site, element);
+                    } else if (join_nodes.get(var_id)) |list| {
                         guaranteed = isJoinGuaranteed(
                             allocator,
                             cfg,
                             succs.items,
                             site.cfg_node,
                             list.items,
-                            site.has_try_error_edge,
+                            site.has_error_edge,
+                            runsAgainUnjoined(ctx, site.call_node, var_id),
                         );
                     }
                 }
@@ -2243,27 +2644,11 @@ pub const StackEscapeEngineChecker = struct {
         return if (std.mem.eql(u8, name, "create") or std.mem.eql(u8, name, "alignedCreate")) .pointer else .slice;
     }
 
-    /// True when the local `ident_node` holds the result of a call whose return type is declared
-    /// in another file, such as `const keys = slice.items(.key);`. Its elements are taken to lie
-    /// outside the frame: a call that indexes into its result returns a slice or pointer far more
-    /// often than an array by value. A struct by value is as common as a pointer, so the address of
-    /// a field of such a local is still judged as frame storage.
-    fn isUnresolvedCallResult(ctx: *AnalysisContext, ident_node: u32) bool {
-        const tree = ctx.tree;
-        const full = ctx.file.varDeclOf(ident_node) orelse return false;
-        if (full.ast.type_node != .none) return false;
-        const init_node: u32 = @intFromEnum(full.ast.init_node.unwrap() orelse return false);
-        if (unwrapCallNode(tree, init_node) == null) return false;
-        // `make() catch @as([4]u8, @splat(0))` may yield the handler's array by value.
-        if (tree.nodes.items(.tag)[init_node] == .@"catch" and
-            !control_flow.neverYieldsValue(tree, @intFromEnum(tree.nodes.items(.data)[init_node].node_and_node[1]))) return false;
-        return ctx.file.expr(init_node).declaredType() == null;
-    }
-
     /// True when `expr_node` is storage in this stack frame, so that the address of one of its
     /// fields or elements points into the frame. A local, or a chain of by-value fields and array
     /// elements under one, qualifies; reaching through a pointer, a slice's elements, or a
-    /// heap-backed local does not.
+    /// heap-backed local does not. A local that nothing tells the type of may be a pointer, so its
+    /// fields and elements are not taken for storage of the frame.
     fn isFrameStorage(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, access: views.Access) bool {
         const tree = ctx.tree;
         const tags = tree.nodes.items(.tag);
@@ -2273,10 +2658,15 @@ pub const StackEscapeEngineChecker = struct {
         switch (tags[expr_node]) {
             .identifier => {
                 if (!isFrameLocal(ctx, expr_node) or isHeapBacked(ctx, state, expr_node)) return false;
-                const indirection = declaredIndirection(ctx, expr_node);
-                return switch (access) {
-                    .field => indirection != .pointer,
-                    .element => indirection == .none and !isUnresolvedCallResult(ctx, expr_node),
+                return switch (declaredIndirection(ctx, expr_node)) {
+                    .none => switch (ctx.file.expr(expr_node).holding()) {
+                        .value => true,
+                        .slice => access == .field,
+                        .pointer, .unknown => false,
+                    },
+                    // `ptr` and `len` are fields of the slice itself.
+                    .slice => access == .field,
+                    .pointer => false,
                 };
             },
             .grouped_expression => return isFrameStorage(ctx, state, @intFromEnum(datas[expr_node].node_and_token[0]), access),
@@ -2407,7 +2797,9 @@ pub const StackEscapeEngineChecker = struct {
                 }
             },
             .field_access => {
-                if (localArrayFieldOrigin(ctx, expr_node)) |origin| return origin;
+                if (localArrayFieldOrigin(ctx, state, expr_node)) |origin| return origin;
+                // The array lies where the pointer leads that it is reached through.
+                if (ctx.file.expr(expr_node).isArrayValue()) return originFromAddressOf(ctx, state, expr_node, expr_node, depth);
             },
             .array_access => {
                 // A slice in an array or list leads to memory of its own.
@@ -2424,10 +2816,10 @@ pub const StackEscapeEngineChecker = struct {
 
     /// Origin of the array that a field of a local holds by value, known from the value that the
     /// declaration of the local initializes the field with, or from the type of the field.
-    fn localArrayFieldOrigin(ctx: *AnalysisContext, expr_node: u32) ?Origin {
+    fn localArrayFieldOrigin(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32) ?Origin {
         const tree = ctx.tree;
         const base_node = @intFromEnum(tree.nodes.items(.data)[expr_node].node_and_token[0]);
-        if (!isFrameLocal(ctx, base_node)) return null;
+        if (!isFrameStorage(ctx, state, base_node, .field)) return null;
         if (fieldInitializer(ctx, expr_node)) |value_node| {
             if (localArrayOriginToken(ctx, value_node)) |token| return .{ .kind = .stack, .token = token };
             if (ctx.file.expr(value_node).isArrayValue()) return .{ .kind = .stack, .token = treeMainToken(tree, value_node) };
@@ -2929,7 +3321,7 @@ pub const StackEscapeEngineChecker = struct {
         }
         if (undo_nodes.items.len == 0) return false;
         // When the storing statement itself fails, nothing is stored on its error edge.
-        return !isExitReachableWithoutAnyNode(allocator, site.cfg, site.succs, site.cfg_node, undo_nodes.items, site.cfg_node);
+        return !isExitReachableWithoutAnyNode(allocator, site.cfg, site.succs, site.cfg_node, undo_nodes.items, site.cfg_node, .is_passed);
     }
 
     /// True when the statement `stmt_node` replaces what an assignment stored, or removes
@@ -3213,14 +3605,16 @@ pub const StackEscapeEngineChecker = struct {
         succs: []std.ArrayList(EdgeRef),
         spawn_node: ids.CfgNodeId,
         join_nodes: []const ids.CfgNodeId,
-        has_try_error_edge: bool,
+        has_error_edge: bool,
+        is_overwritten: bool,
     ) bool {
         if (join_nodes.len == 0) return false;
-        // For `try spawn`, ignore the try_error edge from the spawn site:
-        // no thread is created on that error path, so join isn't required there.
-        const skip_try_error_from = if (has_try_error_edge) spawn_node else null;
+        // For `try spawn` and `spawn catch ...`, ignore the error edge from the spawn site: no
+        // thread is created on that path, so join isn't required there. When a round of a loop may
+        // start another thread before the join, only the first pass is without one.
+        const skip_error_from = if (has_error_edge) spawn_node else null;
         // Join is guaranteed only if no path reaches exit while avoiding all join nodes.
-        return !isExitReachableWithoutAnyNode(allocator, cfg, succs, spawn_node, join_nodes, skip_try_error_from);
+        return !isExitReachableWithoutAnyNode(allocator, cfg, succs, spawn_node, join_nodes, skip_error_from, if (is_overwritten) .ends_search else .is_passed);
     }
 
     fn isExitReachableWithoutAnyNode(
@@ -3229,7 +3623,10 @@ pub const StackEscapeEngineChecker = struct {
         succs: []std.ArrayList(EdgeRef),
         start: ids.CfgNodeId,
         blocked_nodes: []const ids.CfgNodeId,
-        skip_try_error_from: ?ids.CfgNodeId,
+        skip_error_from: ?ids.CfgNodeId,
+        /// Whether a path back to `start` counts as one to the exit: a second spawn overwrites the
+        /// handle of the first thread, while a second store replaces the value of the first.
+        return_to_start: enum { ends_search, is_passed },
     ) bool {
         const node_count = cfg.nodeCount();
         var blocked = allocator.alloc(bool, node_count) catch return true;
@@ -3243,6 +3640,7 @@ pub const StackEscapeEngineChecker = struct {
         }
 
         if (blocked[@intCast(ids.cfgIndex(start))]) return false;
+        var is_first = true;
 
         var visited = allocator.alloc(bool, node_count) catch return true;
         defer allocator.free(visited);
@@ -3251,18 +3649,19 @@ pub const StackEscapeEngineChecker = struct {
         var queue: std.ArrayList(ids.CfgNodeId) = .empty;
         defer queue.deinit(allocator);
         queue.append(allocator, start) catch return true;
-        visited[@intCast(ids.cfgIndex(start))] = true;
 
         while (queue.items.len > 0) {
             const current = queue.pop() orelse break;
             if (blocked[@intCast(ids.cfgIndex(current))]) continue;
             if (current == cfg.exit) return true;
+            if (!is_first and current == start and return_to_start == .ends_search) return true;
+            defer is_first = false;
             const idx: usize = @intCast(ids.cfgIndex(current));
             for (succs[idx].items) |succ| {
                 const succ_idx: usize = @intCast(ids.cfgIndex(succ.to));
                 if (blocked[succ_idx]) continue;
-                if (skip_try_error_from) |skip_node| {
-                    if (current == skip_node and (succ.kind == .try_error or succ.kind == .catch_error)) continue;
+                if (skip_error_from) |skip_node| {
+                    if ((is_first or return_to_start == .is_passed) and current == skip_node and (succ.kind == .try_error or succ.kind == .catch_error)) continue;
                 }
                 if (visited[succ_idx]) continue;
                 visited[succ_idx] = true;
