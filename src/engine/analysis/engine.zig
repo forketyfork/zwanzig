@@ -106,6 +106,8 @@ pub const AnalysisEngine = struct {
     effects: std.AutoHashMapUnmanaged(EffectsKey, unseen_writes.Effects),
     /// Cache of the fields that each function names, by the variable that holds them
     field_vars: std.AutoHashMap(AstNodeId, var_resolution_mod.FieldVars),
+    /// By the variable of a parameter, whether its function releases it on every path.
+    released_params: std.AutoHashMap(ids.VarId, bool),
     /// Count of inlined calls (for testing/debugging)
     inlined_call_count: u32,
     /// Cache of function summaries for interprocedural analysis
@@ -178,6 +180,7 @@ pub const AnalysisEngine = struct {
             .scanned_functions = .empty,
             .effects = .empty,
             .field_vars = std.AutoHashMap(AstNodeId, var_resolution_mod.FieldVars).init(allocator),
+            .released_params = std.AutoHashMap(ids.VarId, bool).init(allocator),
             .inlined_call_count = 0,
             .summary_cache = SummaryCache.init(allocator),
             .use_summaries = true,
@@ -226,6 +229,7 @@ pub const AnalysisEngine = struct {
             field_vars.deinit(self.allocator);
         }
         self.field_vars.deinit();
+        self.released_params.deinit();
         self.resource_calls_by_node.deinit();
         self.part_tokens.deinit();
         if (self.parent_map) |map| {
@@ -439,7 +443,7 @@ pub const AnalysisEngine = struct {
 
     /// Resolve a function call to a function AST node index.
     /// Returns null for external or unresolvable calls.
-    fn resolveFunctionCall(self: *AnalysisEngine, call_ast_node: u32) ?AstNodeId {
+    pub fn resolveFunctionCall(self: *AnalysisEngine, call_ast_node: u32) ?AstNodeId {
         const src = self.source orelse return null;
         const tree = src.ast() catch return null;
         const tags = tree.nodes.items(.tag);
@@ -859,7 +863,9 @@ pub const AnalysisEngine = struct {
     }
 
     /// The parameters of a call have new values: what an earlier call of the same function left
-    /// behind is not about them. A parameter names the resource of its argument.
+    /// behind is not about them. A parameter that the function always releases names the resource of
+    /// its argument, so that the caller sees the release. Any other release depends on conditions
+    /// that the caller may know, such as a reference count, and the engine does not.
     fn bindParameters(
         self: *AnalysisEngine,
         state: *ProgramState,
@@ -882,6 +888,7 @@ pub const AnalysisEngine = struct {
             try self.forgetFieldsOf(state, param_var, callee_cfg);
             const argument = (callee orelse continue).argument(call, index) orelse continue;
             const argument_var = var_resolution.resolveResourceVar(self, argument.node, caller_cfg) orelse continue;
+            if (!try resource_calls.alwaysReleases(self, state, fn_node, param_var)) continue;
             // The use of a released resource is reported at the call, and once is enough.
             if (state.store.isReleased(argument_var)) continue;
             try state.trackAlias(param_var, argument_var);
@@ -1083,7 +1090,7 @@ pub const AnalysisEngine = struct {
                                                 const field_access_data = datas[lhs_node].node_and_token;
                                                 const base_node = @intFromEnum(field_access_data[0]);
                                                 if (var_resolution.resolveResourceVar(self, base_node, current_cfg)) |container_var| {
-                                                    try new_state.trackOwnership(field_var, container_var);
+                                                    try new_state.trackOwnership(field_var, container_var, .holds);
                                                     try ownership.escapeOwnedFromFieldBase(self, &new_state, tree, base_node, container_var, field_var);
                                                 }
                                             }

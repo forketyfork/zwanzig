@@ -243,6 +243,70 @@ pub fn mixin(comptime _Engine: type) type {
             try _Engine.regions.forgetPointedInto(self, state, target, current_cfg);
         }
 
+        /// True when no path leads through the function without a release of the parameter.
+        pub fn alwaysReleases(self: *_Engine, state: *const ProgramState, fn_node: ids.AstNodeId, param_var: ids.VarId) EngineError!bool {
+            return alwaysReleasesWithin(self, state, fn_node, param_var, 8);
+        }
+
+        fn alwaysReleasesWithin(self: *_Engine, state: *const ProgramState, fn_node: ids.AstNodeId, param_var: ids.VarId, call_depth: u32) EngineError!bool {
+            if (self.released_params.get(param_var)) |known| return known;
+            // The answer for a function that calls itself.
+            try self.released_params.put(param_var, false);
+            const result = !try hasWayWithoutRelease(self, state, fn_node, param_var, call_depth);
+            try self.released_params.put(param_var, result);
+            return result;
+        }
+
+        fn hasWayWithoutRelease(self: *_Engine, state: *const ProgramState, fn_node: ids.AstNodeId, param_var: ids.VarId, call_depth: u32) EngineError!bool {
+            const cfg = self.getOrBuildFunctionCfg(fn_node) orelse return true;
+            const visited = try self.allocator.alloc(bool, cfg.nodeCount());
+            defer self.allocator.free(visited);
+            @memset(visited, false);
+            var pending: std.ArrayList(ids.CfgNodeId) = .empty;
+            defer pending.deinit(self.allocator);
+            try pending.append(self.allocator, cfg.entry);
+            while (pending.pop()) |node| {
+                if (node == cfg.exit) return true;
+                if (visited[ids.cfgIndex(node)]) continue;
+                visited[ids.cfgIndex(node)] = true;
+                if (try nodeReleases(self, state, cfg, node, param_var, call_depth)) continue;
+                for (cfg.edges.items) |edge| {
+                    if (edge.from == node) try pending.append(self.allocator, edge.to);
+                }
+            }
+            return false;
+        }
+
+        fn nodeReleases(self: *_Engine, state: *const ProgramState, cfg: *const Cfg, node: ids.CfgNodeId, param_var: ids.VarId, call_depth: u32) EngineError!bool {
+            const ir_node = cfg.nodes.items[ids.cfgIndex(node)].ir_node;
+            const ast_node = ir_node.ast_node orelse return false;
+            // The body of a deferred statement has nodes of its own.
+            if (ir_node.tag == .defer_stmt or ir_node.tag == .errdefer_stmt) return false;
+            const calls = try releasesIn(self, ast_node);
+            defer self.allocator.free(calls);
+            for (calls) |call_node| {
+                const release = (try resolveRelease(self, state, call_node, cfg)) orelse continue;
+                if (release.var_id == param_var and release.action != .free_owned) return true;
+            }
+            if (ir_node.tag != .call or call_depth == 0) return false;
+
+            const called_fn = self.resolveFunctionCall(ast_node) orelse return false;
+            const tree = (self.source orelse return false).ast() catch return false;
+            const call = (try exprOf(self, ast_node)) orelse return false;
+            const callee = call.callee() orelse return false;
+            var buffer: [1]std.zig.Ast.Node.Index = undefined;
+            const proto = tree.fullFnProto(&buffer, @enumFromInt(ids.astIndex(called_fn))) orelse return false;
+            var params = proto.iterate(tree);
+            var index: u32 = 0;
+            while (params.next()) |param| : (index += 1) {
+                const argument = callee.argument(call, index) orelse continue;
+                if (_Engine.var_resolution.resolveResourceVar(self, argument.node, cfg) != param_var) continue;
+                const passed_var = ids.varId(param.name_token orelse continue);
+                if (try alwaysReleasesWithin(self, state, called_fn, passed_var, call_depth - 1)) return true;
+            }
+            return false;
+        }
+
         /// `free(list[0])` reads the memory of `list`.
         fn checkHolder(self: *_Engine, state: *ProgramState, release: Release, current_cfg: *const Cfg) EngineError!void {
             const src = self.source orelse return;

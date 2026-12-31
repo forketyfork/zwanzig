@@ -575,7 +575,7 @@ pub fn mixin(comptime _Engine: type) type {
                     const var_id = _Engine.var_resolution.resolveResourceVar(self, item.value.node, current_cfg) orelse continue;
                     // `const stat = try file.stat(io);` holds no handle.
                     if (item.receiver_of_std and state.getRegionState(var_id) == .open) continue;
-                    try state.trackOwnership(var_id, container_var);
+                    try state.trackOwnership(var_id, container_var, if (item.through_call) .may_hold else .holds);
                 } else if (item.conditional) {
                     try escapeValue(self, state, item, .unless_pending, current_cfg);
                 }
@@ -649,7 +649,7 @@ pub fn mixin(comptime _Engine: type) type {
             const base_node = @intFromEnum(field_access_data[0]);
             const container_var = _Engine.var_resolution.resolveResourceVar(self, base_node, current_cfg) orelse return;
             const resource_var = _Engine.var_resolution.resolveResourceVar(self, rhs_node, current_cfg) orelse return;
-            try state.trackOwnership(resource_var, container_var);
+            try state.trackOwnership(resource_var, container_var, .holds);
             try _Engine.ownership.escapeOwnedFromFieldBase(self, state, tree, base_node, container_var, resource_var);
         }
     };

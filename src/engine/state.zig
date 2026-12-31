@@ -12,6 +12,7 @@ const VarId = ids.VarId;
 const CfgNodeId = ids.CfgNodeId;
 const ResourceState = store_mod.ResourceState;
 const PartTokens = @import("store.zig").PartTokens;
+const Owner = @import("store.zig").Owner;
 const Store = store_mod.Store;
 const StoreViolation = store_mod.StoreViolation;
 
@@ -354,8 +355,8 @@ pub const ProgramState = struct {
         self.invalidateCache();
     }
 
-    pub fn trackOwnership(self: *ProgramState, resource: VarId, container: VarId) !void {
-        try self.store.recordOwnership(resource, container);
+    pub fn trackOwnership(self: *ProgramState, resource: VarId, container: VarId, how: Owner.How) !void {
+        try self.store.recordOwnership(resource, container, how);
         self.invalidateCache();
     }
 
