@@ -156,6 +156,7 @@ AST/token rules:
 - sentinel-alloc: sentinel-terminated allocations losing sentinel type
 - identifier-style: naming conventions for types/functions/values
 - deinit-lifecycle: risky cleanup/reinit lifecycle patterns around `defer`/`errdefer`
+- suspicious-expression: equal operands, conditions that are always true or false, self-assignment, equal branches
 - unknown-suppression: suppression comments that name a rule that does not exist
 
 Engine-backed checkers:

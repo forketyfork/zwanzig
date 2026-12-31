@@ -10,6 +10,12 @@ pub const VarDeclInfo = struct {
     is_top_level: bool,
 };
 
+pub const ConditionVar = struct {
+    var_id: ids.VarId,
+    /// Other values have the same id.
+    shares_id: bool,
+};
+
 /// The variable ids of the fields that a function names, under the id of each variable that holds
 /// them: `box.inner.value` puts the ids of `box.inner` and `box.inner.value` under `box`, and the
 /// id of `box.inner.value` under `box.inner`. The id of a field is a hash of the id of its base
@@ -195,6 +201,62 @@ pub fn mixin(comptime _Engine: type) type {
                 },
                 else => null,
             };
+        }
+
+        /// The variable that a condition on `expr_node` is about. An element, a pointee and a
+        /// payload have the id of their container, so what holds for `a[i]` need not hold for
+        /// another value with the same id, and `shares_id` is true. Null for an expression that
+        /// is not a variable, or that can have one of several values, such as `a catch b`.
+        pub fn resolveConditionVar(self: *_Engine, expr_node: u32, current_cfg: *const Cfg) error{OutOfMemory}!?ConditionVar {
+            const src = self.source orelse return null;
+            const tree = try src.ast();
+            const datas = tree.nodes.items(.data);
+
+            var shares_id = false;
+            var current = expr_node;
+            while (true) {
+                current = switch (tree.nodes.items(.tag)[current]) {
+                    .identifier => break,
+                    .grouped_expression => @intFromEnum(datas[current].node_and_token[0]),
+                    .field_access => blk: {
+                        // The field of a pointee or of a payload has an id of its own.
+                        var base: u32 = @intFromEnum(datas[current].node_and_token[0]);
+                        while (true) {
+                            base = switch (tree.nodes.items(.tag)[base]) {
+                                .deref => @intFromEnum(datas[base].node),
+                                .unwrap_optional, .grouped_expression => @intFromEnum(datas[base].node_and_token[0]),
+                                else => break :blk base,
+                            };
+                        }
+                    },
+                    .unwrap_optional => blk: {
+                        shares_id = true;
+                        break :blk @intFromEnum(datas[current].node_and_token[0]);
+                    },
+                    .deref, .address_of, .@"try" => blk: {
+                        shares_id = true;
+                        break :blk @intFromEnum(datas[current].node);
+                    },
+                    .array_access => blk: {
+                        shares_id = true;
+                        break :blk @intFromEnum(datas[current].node_and_node[0]);
+                    },
+                    .slice, .slice_open, .slice_sentinel => blk: {
+                        shares_id = true;
+                        const slice = tree.fullSlice(@enumFromInt(current)) orelse unreachable;
+                        break :blk @intFromEnum(slice.ast.sliced);
+                    },
+                    else => {
+                        // The field of a call result, as in `next().value`, has an id that every
+                        // field of that name on any call result shares.
+                        if (current == expr_node) return null;
+                        shares_id = true;
+                        break;
+                    },
+                };
+            }
+            const var_id = resolveVarIdFromExpr(self, expr_node, current_cfg) orelse return null;
+            return .{ .var_id = var_id, .shares_id = shares_id };
         }
 
         /// The variable whose known value and path conditions an assignment to `target_node` voids.

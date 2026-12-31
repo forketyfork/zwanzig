@@ -15,6 +15,7 @@ const IdentifierStyleRule = @import("../rules/identifier_style.zig").IdentifierS
 const SentinelAllocRule = @import("../rules/sentinel_alloc.zig").SentinelAllocRule;
 const UnusedParameterRule = @import("../rules/unused_parameter.zig").UnusedParameterRule;
 const DeinitLifecycleRule = @import("../rules/deinit_lifecycle.zig").DeinitLifecycleRule;
+const SuspiciousExpressionRule = @import("../rules/suspicious_expression.zig").SuspiciousExpressionRule;
 const UnknownSuppressionRule = @import("../rules/unknown_suppression.zig").UnknownSuppressionRule;
 const EmptyCatchEngineChecker = @import("../checkers/empty_catch_engine.zig").EmptyCatchEngineChecker;
 const OptionalUnwrapEngineChecker = @import("../checkers/optional_unwrap_engine.zig").OptionalUnwrapEngineChecker;
@@ -41,6 +42,7 @@ const rules = [_]*const Rule{
     &SentinelAllocRule.rule,
     &UnusedParameterRule.rule,
     &DeinitLifecycleRule.rule,
+    &SuspiciousExpressionRule.rule,
     &UnknownSuppressionRule.rule,
 };
 
