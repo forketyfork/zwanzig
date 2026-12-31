@@ -1361,7 +1361,6 @@ test "project unused declarations: a type that depends on itself is unknown" {
         "const a: b.T = undefined;\nconst b: c.T = undefined;\nconst c: a.T = undefined;\n" ++ read_value,
         "pub fn read(a: a) void {\n    _ = a.value;\n}\n",
         "const S = struct { p: S.p };\npub fn read(s: S) void {\n    _ = s.p.value;\n}\n",
-        "const S = struct { p = S.p.call() };\npub fn read(s: S) void {\n    _ = s.p.value;\n}\n",
         "const Self = @This();\np: Self.q,\nq: Self.p,\npub fn read(self: Self) void {\n    _ = self.p.value;\n}\n",
     };
     for (cycles) |cycle| {

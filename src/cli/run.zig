@@ -369,15 +369,7 @@ fn configureAnalyzer(analyzer: *Analyzer, cli_args: CliArgs, final_config: Merge
     try registry.registerDefaults(analyzer);
 
     analyzer.setRuleFilter(final_config.rule_filter);
-    if (final_config.max_worklist_steps) |steps| {
-        analyzer.setMaxWorklistSteps(steps);
-    }
-    if (final_config.max_states_per_point) |max| {
-        analyzer.setMaxStatesPerPoint(max);
-    }
-    if (final_config.use_widening) |use_w| {
-        analyzer.setUseWidening(use_w);
-    }
+    analyzer.setAnalysisLimits(final_config.analysis_limits);
     const has_models = final_config.resource_models.len > 0 or final_config.escape_models.len > 0 or final_config.escape_max_depth != null;
     if (has_models) {
         analyzer.setConfig(.{

@@ -770,13 +770,8 @@ pub const ProjectTypeResolver = struct {
         if (!std.mem.eql(u8, import_resolver.normalizeIdentifier(tree.tokenSlice(name_token)), field_name)) return null;
 
         const nested_resolver = self.forFile(file_index);
-        if (field.ast.type_expr.unwrap()) |type_node| {
-            return nested_resolver.resolveTypeNode(@intFromEnum(type_node));
-        }
-        if (field.ast.value_expr.unwrap()) |value_node| {
-            return nested_resolver.resolveInitializerType(@intFromEnum(value_node));
-        }
-        return null;
+        // The parser takes a field without a type for a tuple field.
+        return nested_resolver.resolveTypeNode(@intFromEnum(field.ast.type_expr.unwrap() orelse return null));
     }
 };
 
