@@ -121,6 +121,9 @@ const CacheEntry = struct {
 };
 
 pub const Cache = struct {
+    /// A source file can have any size that the parser takes, and so can its artifacts.
+    const max_file_size = std.math.maxInt(u32);
+
     allocator: std.mem.Allocator,
     io_context: *compat.Context,
     cache_dir: ?[]u8,
@@ -187,7 +190,7 @@ pub const Cache = struct {
         var full_path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const full_path = try std.fmt.bufPrint(&full_path_buf, "{s}/{s}", .{ self.cache_dir.?, cache_path });
 
-        const contents = compat.readFileAlloc(self.io_context, self.allocator, full_path, 10 * 1024 * 1024) catch |err| {
+        const contents = compat.readFileAlloc(self.io_context, self.allocator, full_path, max_file_size) catch |err| {
             return switch (err) {
                 error.FileNotFound => null,
                 error.AccessDenied => CacheError.AccessDenied,
