@@ -25,9 +25,7 @@ pub const EdgeKind = enum {
     loop_back,
     /// Loop exit edge (when condition is false)
     loop_exit,
-    /// Defer execution edge (before return/exit)
-    defer_edge,
-    /// Errdefer execution edge (on error path)
+    /// From a `return` to the exit that also runs the `errdefer` statements: taken with an error
     errdefer_edge,
     /// Error path from try expression (propagates to caller)
     try_error,
@@ -73,6 +71,9 @@ pub const CfgNode = struct {
     ir_node: IrNode,
     /// Unique index of this node in the CFG
     index: CfgNodeId,
+    /// The node is in the body of a `defer` or an `errdefer`, where the block is left. The body has
+    /// nodes for each way out of the block, so the same code can have several of them.
+    is_deferred: bool = false,
 };
 
 /// A control-flow graph for a single function.
@@ -151,19 +152,29 @@ pub const Cfg = struct {
     /// a block that the compiler runs.
     pub fn nodeOf(self: *const Cfg, tree: *const std.zig.Ast, parent_map: []const u32, ast_node: u32) ?CfgNodeId {
         var node = ast_node;
-        var statement_has_node = true;
         while (node != 0) : (node = parent_map[node]) {
-            const is_deferred = switch (tree.nodeTag(@enumFromInt(node))) {
-                .@"defer", .@"errdefer" => true,
-                else => false,
+            // Deferred code without a node of its own never runs: control does not leave the block.
+            if (node != ast_node) switch (tree.nodeTag(@enumFromInt(node))) {
+                .@"defer", .@"errdefer" => return null,
+                else => {},
             };
-            // The body of a `defer` has no nodes of its own.
-            if (statement_has_node or is_deferred) {
-                if (self.code_nodes.get(node)) |index| return index;
-            }
-            if (ast_walk.isBlockTag(tree.nodeTag(@enumFromInt(parent_map[node])))) statement_has_node = false;
+            if (self.code_nodes.get(node)) |index| return index;
+            // The statement of a block has no node.
+            if (ast_walk.isBlockTag(tree.nodeTag(@enumFromInt(parent_map[node])))) return null;
         }
         return null;
+    }
+
+    /// Whether two nodes run the same code. The body of a `defer` has a node for each way out of its
+    /// block, and `nodeOf` gives only the first one.
+    pub fn hasSameCode(self: *const Cfg, index: CfgNodeId, other: CfgNodeId) bool {
+        if (index == other) return true;
+        const node = self.nodes.items[ids.cfgIndex(index)];
+        const other_node = self.nodes.items[ids.cfgIndex(other)];
+        return node.is_deferred and other_node.is_deferred and
+            node.ir_node.tag == other_node.ir_node.tag and
+            node.ir_node.ast_node != null and node.ir_node.ast_node == other_node.ir_node.ast_node and
+            node.ir_node.operand_node == other_node.ir_node.operand_node;
     }
 
     pub fn addEdge(self: *Cfg, from: CfgNodeId, to: CfgNodeId) !void {

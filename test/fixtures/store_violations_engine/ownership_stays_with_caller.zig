@@ -121,16 +121,16 @@ fn errorInLocalConstant(allocator: Allocator, c: bool) !void {
 // CONFIG: {"use_widening": false}
 // EXPECT: line=28 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=33 rule=store-violations-engine severity=error message=resource leak
-// EXPECT: line=42 rule=store-violations-engine severity=error message=double-free
+// EXPECT: line=40 rule=store-violations-engine severity=error message=double-free
 // EXPECT: line=46 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=52 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=58 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=64 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=70 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=75 rule=store-violations-engine severity=error message=resource leak
-// EXPECT: line=84 rule=store-violations-engine severity=error message=double-free
+// EXPECT: line=81 rule=store-violations-engine severity=error message=double-free
 // EXPECT: line=88 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=94 rule=store-violations-engine severity=error message=resource leak
-// EXPECT: line=104 rule=store-violations-engine severity=error message=double-free
+// EXPECT: line=101 rule=store-violations-engine severity=error message=double-free
 // EXPECT: line=110 rule=store-violations-engine severity=error message=double-close
 // EXPECT: line=115 rule=store-violations-engine severity=error message=double-free

@@ -158,7 +158,7 @@ fn isProvenNonNull(
     var found_other_path = false;
     var holds_in_doubt = true;
     for (engine.getGraph().nodes.items) |*exploded_node| {
-        if (exploded_node.point.cfg != cfg or exploded_node.point.node_index != cfg_node_idx) continue;
+        if (exploded_node.point.cfg != cfg or !cfg.hasSameCode(exploded_node.point.node_index, cfg_node_idx)) continue;
         if (exploded_node.point.kind != .pre) continue;
         const is_in_doubt = exploded_node.state.needs_unseen_change;
         if (!is_in_doubt) found_other_path = true;
@@ -188,7 +188,7 @@ fn isNullOnSomePath(
 ) std.mem.Allocator.Error!bool {
     const var_id = engine.resolveVarIdFromExpr(unwrapped_node, cfg) orelse return false;
     for (engine.getGraph().nodes.items) |*exploded_node| {
-        if (exploded_node.point.cfg != cfg or exploded_node.point.node_index != cfg_node_idx) continue;
+        if (exploded_node.point.cfg != cfg or !cfg.hasSameCode(exploded_node.point.node_index, cfg_node_idx)) continue;
         if (exploded_node.point.kind != .pre) continue;
 
         var states = try engine.statesAtOperand(&exploded_node.state, path, cfg);

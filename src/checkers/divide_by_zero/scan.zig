@@ -33,7 +33,7 @@ const DivisorCheck = struct {
     cfg: *const Cfg,
     divisor: u32,
 
-    pub fn outcome(self: DivisorCheck, state: ?*const ProgramState) std.mem.Allocator.Error!path_verdict.Outcome {
+    pub fn outcome(self: DivisorCheck, state: *const ProgramState) std.mem.Allocator.Error!path_verdict.Outcome {
         var evaluator: Evaluator = .{ .engine = self.engine, .file = self.file, .cfg = self.cfg, .state = state };
         defer evaluator.deinit();
         const divisor = try evaluator.valueOf(self.divisor);

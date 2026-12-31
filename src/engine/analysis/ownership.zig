@@ -318,7 +318,9 @@ pub fn mixin(comptime _Engine: type) type {
                     const var_id = _Engine.var_resolution.resolveVarIdFromIdentifier(self, expr_node, current_cfg) orelse return;
                     if (seen.contains(var_id)) return;
                     try seen.put(var_id, {});
-                    const defer_scope = state.store.pendingDeferredFreeScope(var_id) orelse return;
+                    const defer_scope = state.store.pendingFreeScope(var_id) orelse return;
+                    // Behind the block, the `defer` has run.
+                    if (!ast_walk.isAncestor(defer_scope, expr_node, parent_map)) return;
                     // Same-block locals are safe (defers fire in reverse declaration
                     // order, so the container is destroyed before the resource).
                     // Parameters, top-level decls, and any container declared outside
@@ -546,7 +548,7 @@ pub fn mixin(comptime _Engine: type) type {
                 if (state.store.isOwner(var_id)) return true;
                 switch (state.getRegionState(var_id) orelse continue) {
                     .allocated, .open => return true,
-                    .unknown, .freed, .closed, .non_allocated => {},
+                    .unknown, .freed, .closed, .non_allocated, .released_on_some_path => {},
                 }
             }
             return false;
@@ -562,6 +564,8 @@ pub fn mixin(comptime _Engine: type) type {
             container_var: ids.VarId,
             current_cfg: *const Cfg,
         ) EngineError!void {
+            // `dir.openFile(io, path)` opens a handle that holds neither `dir` nor `path`.
+            if (try _Engine.resource_calls.resolveResourceCall(self, expr_node)) |call_info| if (call_info.kind == .open) return;
             const expr = (try _Engine.resource_calls.exprOf(self, expr_node)) orelse return;
             var carried: std.ArrayList(carried_values.Carried) = .empty;
             defer carried.deinit(self.allocator);

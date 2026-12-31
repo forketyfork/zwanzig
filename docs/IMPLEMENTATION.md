@@ -671,8 +671,8 @@ The IR (`src/ir.zig`) defines:
 | `branch` | Branch condition evaluation (if/else) |
 | `loop_header` | While/for loop header (condition evaluation) |
 | `loop_body` | Loop body entry point |
-| `defer_stmt` | Defer statement body |
-| `errdefer_stmt` | Errdefer statement body |
+| `defer_stmt` | `defer` statement, where it is written |
+| `errdefer_stmt` | `errdefer` statement, where it is written |
 | `try_expr` | Try expression - propagates errors to caller |
 | `catch_expr` | Catch expression - handles errors locally |
 
@@ -713,8 +713,7 @@ A CFG has:
 | `branch_false` | Edge taken when branch condition is false |
 | `loop_back` | Loop back-edge (from loop body back to condition) |
 | `loop_exit` | Loop exit edge (when condition is false) |
-| `defer_edge` | Defer execution edge (before return/exit) |
-| `errdefer_edge` | Errdefer execution edge (on error path) |
+| `errdefer_edge` | From a `return` to the way out that also runs the `errdefer` statements: taken with an error |
 | `try_error` | Error path from try expression (propagates to caller) |
 | `try_success` | Success path from try expression (continues normally) |
 | `catch_error` | Error path into catch handler |
@@ -836,25 +835,29 @@ loop_body ───────┘
 
 ### Defer/errdefer CFG
 
-The CFG builder models `defer` and `errdefer` statements:
+A deferred statement runs where control leaves its block, so that is where its nodes are:
 
-1. **Defer nodes**: A `defer_stmt` node for each `defer`, connected via `defer_edge`
-2. **Errdefer nodes**: An `errdefer_stmt` node for each `errdefer`, connected via `errdefer_edge`
-3. **Body representation**: The defer body is a `block` node following the defer/errdefer node
-4. **Execution order**: Defers are recorded in program order; actual execution is reverse order at function exit
+1. **The statement itself** has a `defer_stmt` or an `errdefer_stmt` node where it is written. This node only says that the statement is armed from here on.
+2. **The body** has nodes on each way out of the block: at the end of the block, and on the way of a `break`, a `continue`, a `return` and the error of a `try` that leave it. The bodies run in the reverse order of the statements. A statement that control has not reached at the jump does not run.
+3. **An `errdefer`** runs only on the ways out with an error: the error path of a `try`, and the `errdefer_edge` of a `return`. A `return` gets this second edge when an `errdefer` is armed; its `jump` edge is the way out without an error. The engine takes one of them. When it does not know if the value is an error, it takes the `jump` edge, and the state of the resources that an `errdefer` releases is unknown from there on.
+4. **Copies**: The same body can have nodes on several ways out. They have the flag `is_deferred`. Ways out that lead to the same place share one copy, so nested blocks with many exits do not multiply the nodes. Deferred code inside deferred code has one copy for all ways out from the second level on; otherwise each level would double the graph. The price is that such a copy can be left on a way that does not belong to the one by which it was entered. A checker that goes from an expression to its node (`Cfg.nodeOf`) gets the first copy; `Cfg.hasSameCode` tells whether another node is a copy of it.
 
-**Example CFG with defers:**
+**Example:** `{ defer a(); try b(); c(); }`
 ```
-fn_entry
+defer_stmt
     │
     ▼
-defer_stmt ──► block (defer body)
+try_expr (b) ───────────┐
+    │                   │
+    │ try_success       │ try_error
+    ▼                   ▼
+call (c)          call (a), copy
+    │                   │
+    ▼                   ▼
+call (a)             fn_exit
     │
     ▼
-errdefer_stmt ──► block (errdefer body)
-    │
-    ▼
-  fn_exit
+code after the block
 ```
 
 ### Try/catch CFG (error flow)
@@ -1622,7 +1625,15 @@ fn isErrorSwallowed(cfg: *const Cfg, catch_node_idx: u32, engine: *const Analysi
 
 The `StoreViolationsEngineChecker` (`src/checkers/store_violations_engine.zig`) reports allocator/resource misuse: double-free, free-without-alloc, close-without-open, use-after-free/close, and leaks. It runs the engine per function and scans `ProgramState` store violations.
 
-The resource call model supports config-defined `free_owned` operations (for deinit-like APIs that free owned resources without freeing the receiver) and applies errdeferred releases on error returns to surface double-free issues on error paths.
+The resource call model supports config-defined `free_owned` operations (for deinit-like APIs that free owned resources without freeing the receiver) and follows deferred releases like all other code, because the graph has them where they run.
+
+#### Releases on one of several paths
+
+Where paths meet, the widening makes a resource `unknown` when its states differ. That would hide `defer free(buf); if (done) free(buf);`. So the store keeps `released_on_some_path` for a resource that one path has released, when a deferred statement releases it again without a condition. A release under a condition, such as `defer if (owned) free(buf);`, does not count: the condition may tell the paths apart. For the same reason, a resource with any pending `defer` is not reported as a leak.
+
+#### Calls of functions in the same file
+
+When the engine goes into a called function, the parameters and their fields start without a state, so two calls with two resources do not mix. A parameter that the function releases on every path names the resource of its argument, so a release in such a helper is a release in the caller. A release on some paths only stays in the function: it can depend on a reference count or on another argument, and the engine does not follow these across the call.
 
 #### Ownership escape heuristics
 

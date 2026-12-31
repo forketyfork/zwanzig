@@ -29,8 +29,6 @@ const max_cases = 8;
 pub const OperandPath = struct {
     /// From the statement to the operand.
     steps: []const Step,
-    /// The operand is in the body of a `defer`, which does not run where the statement is.
-    is_deferred: bool = false,
 
     pub const Step = struct {
         /// The operands that run first and can change a variable.
@@ -465,8 +463,6 @@ pub fn mixin(comptime _Engine: type) type {
         ) Error!OperandPath {
             const src = self.source orelse return .{ .steps = &.{} };
             const tree = try src.ast();
-            // The body of a `defer` runs later, when the variables can have other values.
-            if (isDeferred(tree, expr_node, statement, parent_map)) return .{ .steps = &.{}, .is_deferred = true };
 
             const arena = self.condition_arena.allocator();
             var steps: std.ArrayList(OperandPath.Step) = .empty;
@@ -536,19 +532,6 @@ pub fn mixin(comptime _Engine: type) type {
             var collector: Collector = .{ .engine = self, .cfg = current_cfg, .arena = arena, .end = tree.firstToken(@enumFromInt(child)) };
             try ast_walk.walkChildren(Collector, tree, parent, &collector, Collector.visitChild);
             return collector.found.items;
-        }
-
-        /// True when a `defer` or `errdefer` that is `statement`, or inside it, holds the node.
-        fn isDeferred(tree: *const std.zig.Ast, node: u32, statement: u32, parent_map: []const u32) bool {
-            var current = node;
-            while (true) {
-                switch (tree.nodes.items(.tag)[current]) {
-                    .@"defer", .@"errdefer" => return true,
-                    else => {},
-                }
-                if (current == statement or parent_map[current] == 0) return false;
-                current = parent_map[current];
-            }
         }
     };
 }
