@@ -2,6 +2,7 @@ const std = @import("std");
 const ast_walk = @import("../../ast_walk.zig");
 const ids = @import("../../ids.zig");
 const Cfg = @import("../../cfg.zig").Cfg;
+const control_flow = @import("../../analysis/control_flow.zig");
 
 /// The declaration of a `const` or `var`.
 pub const VarDeclInfo = struct {
@@ -10,10 +11,11 @@ pub const VarDeclInfo = struct {
     is_top_level: bool,
 };
 
-/// The variable ids of the fields that a function names, under the id of each variable that holds
-/// them: `box.inner.value` puts the ids of `box.inner` and `box.inner.value` under `box`, and the
-/// id of `box.inner.value` under `box.inner`. The id of a field is a hash of the id of its base
-/// and its name, so this is the only way from a variable to its fields.
+/// The variable ids of the fields, elements and pointees that a function names, under the id of
+/// each variable that holds them: `box.inner.value` puts the ids of `box.inner` and
+/// `box.inner.value` under `box`, and the id of `box.inner.value` under `box.inner`. The id of a
+/// field is a hash of the id of its base and its name, so this is the only way from a variable to
+/// its fields.
 pub const FieldVars = struct {
     by_holder: std.AutoHashMapUnmanaged(ids.VarId, std.ArrayList(ids.VarId)) = .empty,
 
@@ -36,28 +38,20 @@ pub const FieldVars = struct {
     }
 };
 
-/// The expression whose field `node` is, looking through the forms that `resolveVarIdFromExpr`
-/// gives the id of their operand: `box` for `box.value`, `box.*.value` and `box[i].value`.
-fn holderOf(tree: *const std.zig.Ast, node: u32) ?u32 {
-    const tags = tree.nodes.items(.tag);
+/// The expression that `node` is read from: `box` for `box.value`, `box.*`, `box[i]` and `(box)`.
+pub fn innerExpr(tree: *const std.zig.Ast, node: u32) ?u32 {
     const datas = tree.nodes.items(.data);
-
-    var current = node;
-    while (true) {
-        current = switch (tags[current]) {
-            .field_access => return @intFromEnum(datas[current].node_and_token[0]),
-            .grouped_expression, .unwrap_optional => @intFromEnum(datas[current].node_and_token[0]),
-            .deref, .address_of, .@"try" => @intFromEnum(datas[current].node),
-            .array_access => @intFromEnum(datas[current].node_and_node[0]),
-            else => return null,
-        };
-    }
+    return switch (tree.nodes.items(.tag)[node]) {
+        .field_access, .grouped_expression, .unwrap_optional => @intFromEnum(datas[node].node_and_token[0]),
+        .deref, .address_of, .@"try" => @intFromEnum(datas[node].node),
+        .array_access => @intFromEnum(datas[node].node_and_node[0]),
+        .slice, .slice_open, .slice_sentinel => @intFromEnum((tree.fullSlice(@enumFromInt(node)) orelse return null).ast.sliced),
+        else => null,
+    };
 }
 
 pub fn mixin(comptime _Engine: type) type {
     return struct {
-        pub const holderNode = holderOf;
-
         /// The fields that the function of `current_cfg` names, by the variable that holds them.
         /// Null when the engine has no source or the graph is not that of a function.
         pub fn fieldVarsOf(self: *_Engine, current_cfg: *const Cfg) error{OutOfMemory}!?*const FieldVars {
@@ -73,14 +67,23 @@ pub fn mixin(comptime _Engine: type) type {
                 stop: bool = false,
 
                 pub fn visit(collector: *@This(), walked_tree: *const std.zig.Ast, node: u32, tag: std.zig.Ast.Node.Tag) error{OutOfMemory}!void {
-                    if (tag != .field_access) return;
-                    const field_var = resolveVarIdFromExpr(collector.engine, node, collector.cfg) orelse return;
+                    switch (tag) {
+                        .field_access => {
+                            try collector.addHeld(walked_tree, node, resolveVarIdFromExpr(collector.engine, node, collector.cfg));
+                            try collector.addHeld(walked_tree, node, resolveResourceVar(collector.engine, node, collector.cfg));
+                        },
+                        .array_access, .deref => try collector.addHeld(walked_tree, node, resolveResourceVar(collector.engine, node, collector.cfg)),
+                        else => {},
+                    }
+                }
 
-                    var holder_node = holderOf(walked_tree, node);
-                    while (holder_node) |holder| : (holder_node = holderOf(walked_tree, holder)) {
-                        const holder_var = resolveVarIdFromExpr(collector.engine, holder, collector.cfg) orelse continue;
-                        if (holder_var == field_var) continue;
-                        try collector.field_vars.add(collector.engine.allocator, holder_var, field_var);
+                fn addHeld(collector: *@This(), walked_tree: *const std.zig.Ast, node: u32, held: ?ids.VarId) error{OutOfMemory}!void {
+                    const held_var = held orelse return;
+                    var holder_node = innerExpr(walked_tree, node);
+                    while (holder_node) |holder| : (holder_node = innerExpr(walked_tree, holder)) {
+                        const holder_var = resolveResourceVar(collector.engine, holder, collector.cfg) orelse continue;
+                        if (holder_var == held_var) continue;
+                        try collector.field_vars.add(collector.engine.allocator, holder_var, held_var);
                     }
                 }
             };
@@ -197,6 +200,50 @@ pub fn mixin(comptime _Engine: type) type {
                 },
                 else => null,
             };
+        }
+
+        /// The id of the resource that an expression names. Unlike `resolveVarIdFromExpr`, this tells
+        /// an element (`list[0]`) and a pointee (`p.*`) apart from the slice or the pointer that
+        /// leads to it, because each of them can be a resource of its own. A slice of a slice
+        /// (`list[0..n]`) names the memory of its operand. Null when the source does not say which
+        /// resource it is: `list[i]`, or a field of the result of a call.
+        pub fn resolveResourceVar(self: *_Engine, expr_node: u32, current_cfg: *const Cfg) ?ids.VarId {
+            const src = self.source orelse return null;
+            const tree = src.ast() catch return null;
+            const datas = tree.nodes.items(.data);
+
+            switch (tree.nodes.items(.tag)[expr_node]) {
+                .identifier => return resolveVarIdFromIdentifier(self, expr_node, current_cfg),
+                .grouped_expression, .unwrap_optional, .address_of, .@"try", .slice, .slice_open, .slice_sentinel => {
+                    return resolveResourceVar(self, innerExpr(tree, expr_node) orelse return null, current_cfg);
+                },
+                .@"catch", .@"orelse" => {
+                    const value, const other = datas[expr_node].node_and_node;
+                    if (!control_flow.neverYieldsValue(tree, @intFromEnum(other))) return null;
+                    return resolveResourceVar(self, @intFromEnum(value), current_cfg);
+                },
+                .field_access => {
+                    const base, const name_token = datas[expr_node].node_and_token;
+                    // `p.*.name` is `p.name`.
+                    const holder = if (tree.nodeTag(base) == .deref) tree.nodeData(base).node else base;
+                    const holder_var = resolveResourceVar(self, @intFromEnum(holder), current_cfg) orelse return null;
+                    const name = tree.tokenSlice(name_token);
+                    // `slice.ptr` is the memory of the slice.
+                    if (std.mem.eql(u8, name, "ptr")) return holder_var;
+                    return combineFieldAccessId(holder_var, hashFieldName(name));
+                },
+                .deref => {
+                    const pointer_var = resolveResourceVar(self, @intFromEnum(datas[expr_node].node), current_cfg) orelse return null;
+                    return combineFieldAccessId(pointer_var, hashFieldName(".*"));
+                },
+                .array_access => {
+                    const list, const index = datas[expr_node].node_and_node;
+                    if (tree.nodeTag(index) != .number_literal) return null;
+                    const list_var = resolveResourceVar(self, @intFromEnum(list), current_cfg) orelse return null;
+                    return combineFieldAccessId(list_var, hashFieldName(tree.tokenSlice(tree.nodeMainToken(index))));
+                },
+                else => return null,
+            }
         }
 
         /// The variable whose known value and path conditions an assignment to `target_node` voids.

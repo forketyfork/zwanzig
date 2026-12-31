@@ -13,6 +13,7 @@ const handle_types = [_][]const []const u8{
     &.{ "Io", "File" },
     &.{ "Io", "Dir" },
     &.{ "Io", "net", "Stream" },
+    &.{ "Io", "net", "Socket" },
     &.{ "fs", "File" },
     &.{ "fs", "Dir" },
     &.{ "net", "Stream" },
@@ -20,15 +21,20 @@ const handle_types = [_][]const []const u8{
     &.{ "posix", "socket_t" },
 };
 
+/// The fields of these types that hold the descriptor. Closing the descriptor closes the handle.
+pub const descriptor_fields = [_][]const u8{ "handle", "fd", "socket" };
+
 /// The functions that close the handle that their first argument is.
 const close_functions = [_][]const []const u8{
     &.{ "Io", "File", "close" },
     &.{ "Io", "Dir", "close" },
     &.{ "Io", "net", "Stream", "close" },
+    &.{ "Io", "net", "Socket", "close" },
     &.{ "fs", "File", "close" },
     &.{ "fs", "Dir", "close" },
     &.{ "net", "Stream", "close" },
     &.{ "posix", "close" },
+    &.{ "posix", "system", "close" },
     &.{ "c", "close" },
     &.{ "os", "linux", "close" },
     &.{ "os", "windows", "CloseHandle" },
@@ -37,8 +43,11 @@ const close_functions = [_][]const []const u8{
 /// True when the declared type of the value is a handle of the standard library, also behind an
 /// optional, an error union or a pointer.
 pub fn isHandle(value: Expr) bool {
-    const declared = value.valueType() orelse return false;
-    const handle_type = declared.payloadType().pointeeOrSelf();
+    return isHandleType(value.valueType() orelse return false);
+}
+
+pub fn isHandleType(type_expr: Expr) bool {
+    const handle_type = type_expr.payloadType().pointeeOrSelf();
     for (handle_types) |path| {
         if (handle_type.isStdPath(path)) return true;
     }

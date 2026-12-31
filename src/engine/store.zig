@@ -369,6 +369,11 @@ pub const Store = struct {
         try self.resources.put(region, .open);
     }
 
+    /// The state of the resource is not known any more.
+    pub fn markUnknown(self: *Store, region: VarId) !void {
+        try self.resources.put(self.canonical(region), .unknown);
+    }
+
     pub fn markNonAllocated(self: *Store, region: VarId) !void {
         _ = self.aliases.remove(region);
         _ = self.deferred.remove(region);
@@ -518,7 +523,36 @@ pub const Store = struct {
             try self.resources.put(root, .closed);
         }
         _ = self.deferred.remove(root);
+        self.closeWrapped(root);
         self.removeOwnershipFor(root);
+    }
+
+    /// Closing `File{ .handle = fd }` closes `fd`.
+    fn closeWrapped(self: *Store, handle: VarId) void {
+        var iter = self.owners.iterator();
+        while (iter.next()) |entry| {
+            if (entry.value_ptr.* != handle) continue;
+            const state = self.resources.getPtr(entry.key_ptr.*) orelse continue;
+            if (state.* == .open) state.* = .closed;
+        }
+    }
+
+    /// Adds the pending releases and the violations of `other`, which ran another branch of the
+    /// same deferred code.
+    pub fn adoptDeferred(self: *Store, other: *const Store) !void {
+        var deferred = other.deferred.iterator();
+        while (deferred.next()) |entry| {
+            const slot = try self.deferred.getOrPut(entry.key_ptr.*);
+            if (!slot.found_existing) slot.value_ptr.* = entry.value_ptr.*;
+        }
+        var errdeferred = other.errdeferred.iterator();
+        while (errdeferred.next()) |entry| {
+            const slot = try self.errdeferred.getOrPut(entry.key_ptr.*);
+            if (!slot.found_existing) slot.value_ptr.* = entry.value_ptr.*;
+        }
+        for (other.violations.items) |violation| {
+            try self.recordViolation(violation.region, violation.kind, violation.call_token);
+        }
     }
 
     pub fn markUsed(self: *Store, region: VarId, call_token: ?u32) !void {
@@ -657,7 +691,7 @@ pub const Store = struct {
                     if (self.deferred.get(entry.key_ptr.*)) |deferred_entry| {
                         if (deferred_entry.action == .free) continue;
                     }
-                    if (self.ownerHasDeferredFreeOwned(entry.key_ptr.*, error_path)) {
+                    if (self.ownerHasDeferred(.free_owned, entry.key_ptr.*, error_path)) {
                         continue;
                     }
                     if (error_path) {
@@ -671,7 +705,9 @@ pub const Store = struct {
                     if (self.deferred.get(entry.key_ptr.*)) |deferred_entry| {
                         if (deferred_entry.action == .close) continue;
                     }
-                    if (self.ownerHasDeferredFreeOwned(entry.key_ptr.*, error_path)) {
+                    if (self.ownerHasDeferred(.free_owned, entry.key_ptr.*, error_path) or
+                        self.ownerHasDeferred(.close, entry.key_ptr.*, error_path))
+                    {
                         continue;
                     }
                     if (error_path) {
@@ -686,15 +722,15 @@ pub const Store = struct {
         }
     }
 
-    fn ownerHasDeferredFreeOwned(self: *const Store, region: VarId, error_path: bool) bool {
+    fn ownerHasDeferred(self: *const Store, action: DeferredAction, region: VarId, error_path: bool) bool {
         const root = self.canonical(region);
         const owner = self.owners.get(root) orelse return false;
         if (self.deferred.get(owner)) |entry| {
-            if (entry.action == .free_owned) return true;
+            if (entry.action == action) return true;
         }
         if (error_path) {
-            if (self.errdeferred.get(owner)) |action| {
-                if (action.action == .free_owned) return true;
+            if (self.errdeferred.get(owner)) |entry| {
+                if (entry.action == action) return true;
             }
         }
         return false;
