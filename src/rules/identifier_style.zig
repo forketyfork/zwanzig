@@ -884,12 +884,52 @@ pub const IdentifierStyleRule = struct {
         };
     }
 
-    /// True for a root declaration that `std` looks up under a name outside the style.
+    /// True for a declaration that `std` looks up in the root file under a name outside the
+    /// style. `std` sees only the `pub` ones.
     fn isStdRootName(tree: *const std.zig.Ast, decl_idx: u32, name: []const u8) bool {
-        const names = [_][]const u8{ "DllMain", "EfiMain", "WinMain", "WinMainCRTStartup", "std_options_FilePermissions" };
+        const node: std.zig.Ast.Node.Index = @enumFromInt(decl_idx);
+        const root_names = [_][]const u8{
+            "DllMain",
+            "EfiMain",
+            "WinMain",
+            "WinMainCRTStartup",
+            "std_options_FilePermissions",
+            "std_options_cwd",
+            "std_options_elf_debug_info_search_paths",
+        };
+        if (containsName(&root_names, name)) return isPub(tree, node) and containsNode(tree.rootDecls(), node);
+        // The members of `root.os`.
+        const os_names = [_][]const u8{ "NAME_MAX", "PATH_MAX" };
+        if (containsName(&os_names, name)) return isPub(tree, node) and isMemberOfRootOs(tree, node);
+        return false;
+    }
+
+    fn containsName(names: []const []const u8, name: []const u8) bool {
         for (names) |candidate| {
-            if (!std.mem.eql(u8, name, candidate)) continue;
-            return std.mem.indexOfScalar(std.zig.Ast.Node.Index, tree.rootDecls(), @enumFromInt(decl_idx)) != null;
+            if (std.mem.eql(u8, name, candidate)) return true;
+        }
+        return false;
+    }
+
+    fn containsNode(nodes: []const std.zig.Ast.Node.Index, node: std.zig.Ast.Node.Index) bool {
+        return std.mem.indexOfScalar(std.zig.Ast.Node.Index, nodes, node) != null;
+    }
+
+    fn isPub(tree: *const std.zig.Ast, node: std.zig.Ast.Node.Index) bool {
+        var buffer: [1]std.zig.Ast.Node.Index = undefined;
+        if (tree.fullFnProto(&buffer, node)) |proto| return proto.visib_token != null;
+        const full = tree.fullVarDecl(node) orelse return false;
+        return full.visib_token != null;
+    }
+
+    /// True when `node` is a member of a root `pub const os = struct { ... };`.
+    fn isMemberOfRootOs(tree: *const std.zig.Ast, node: std.zig.Ast.Node.Index) bool {
+        for (tree.rootDecls()) |root_decl| {
+            const full = tree.fullVarDecl(root_decl) orelse continue;
+            if (!std.mem.eql(u8, tree.tokenSlice(full.ast.mut_token + 1), "os") or !isPub(tree, root_decl)) continue;
+            var buffer: [2]std.zig.Ast.Node.Index = undefined;
+            const container = tree.fullContainerDecl(&buffer, full.ast.init_node.unwrap() orelse continue) orelse continue;
+            if (containsNode(container.ast.members, node)) return true;
         }
         return false;
     }
