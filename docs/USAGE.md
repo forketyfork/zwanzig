@@ -167,7 +167,7 @@ An excluded file is not analyzed. The project pass of [`unused-decl`](RULES.md#u
 Add zwanzig to your project:
 
 ```bash
-zig fetch --save https://github.com/forketyfork/zwanzig/archive/refs/tags/v0.21.0.tar.gz
+zig fetch --save https://github.com/forketyfork/zwanzig/archive/refs/tags/v0.22.0.tar.gz
 ```
 
 Then wire a lint step in your `build.zig`:

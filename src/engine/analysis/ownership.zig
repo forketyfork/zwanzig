@@ -126,7 +126,7 @@ pub fn mixin(comptime _Engine: type) type {
                         try state.trackEscapeOwned(var_id);
                         state.trackEscape(var_id);
                         const token = main_tokens[expr_node];
-                        if (ids.varIndex(var_id) == token and token < token_tags.len and token_tags[token] == .identifier) {
+                        if (ids.varToken(var_id) == token and token < token_tags.len and token_tags[token] == .identifier) {
                             const name = tree.tokenSlice(token);
                             try state.trackEscapeByName(tree, name);
                         }
@@ -497,8 +497,7 @@ pub fn mixin(comptime _Engine: type) type {
 
             const first_arg_is_ptr = blk: {
                 if (self.type_context) |type_ctx| {
-                    const token = ids.varIndex(first_arg_var);
-                    if (token < token_tags.len and token_tags[token] == .identifier) {
+                    if (ids.varToken(first_arg_var)) |token| {
                         const name = tree.tokenSlice(token);
                         if (type_ctx.getDeclType(name)) |type_info| {
                             if (type_info.kind == .pointer) break :blk true;
@@ -702,8 +701,7 @@ pub fn mixin(comptime _Engine: type) type {
             }
 
             if (self.type_context) |type_ctx| {
-                const token = ids.varIndex(container_var);
-                if (token < token_tags.len and token_tags[token] == .identifier) {
+                if (ids.varToken(container_var)) |token| {
                     const var_name = tree.tokenSlice(token);
                     if (type_ctx.getDeclType(var_name)) |type_info| {
                         if (type_info.kind == .pointer) {
