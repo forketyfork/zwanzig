@@ -7,7 +7,8 @@ const std = @import("std");
 const ast_walk = @import("../ast_walk.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
 const types = @import("types.zig");
-const Decl = @import("../bindings.zig").Decl;
+const bindings = @import("../bindings.zig");
+const Decl = bindings.Decl;
 const ResolutionStack = @import("../resolution_stack.zig").ResolutionStack;
 
 const Ast = std.zig.Ast;
@@ -46,6 +47,10 @@ pub const ComptimeKnown = struct {
     fn_node: u32,
     /// Shared by the functions of the file. A local has one answer, which is about its own function.
     locals: *LocalAnswers,
+    /// What a member of an import counts as when zwanzig does not see its declaration, such as
+    /// `value` in `@import("package").value`: a constant, which it nearly always is, or a `var`,
+    /// which it can be.
+    unseen_member: enum { constant, runtime } = .constant,
 
     /// A literal value name, a `const` of a container, a function, or a `comptime` parameter.
     pub fn isNamedConstant(self: ComptimeKnown, node: u32) bool {
@@ -143,6 +148,29 @@ pub const ComptimeKnown = struct {
         }
     }
 
+    /// True when the function returns a type. The compiler evaluates each call of it.
+    pub fn runsAtComptime(self: ComptimeKnown) bool {
+        const tree = self.file.tree;
+        var buffer: [1]Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, @enumFromInt(self.fn_node)) orelse return false;
+        const return_type = proto.ast.return_type.unwrap() orelse return false;
+        if (tree.tokenTag(tree.firstToken(return_type) - 1) == .bang) return false;
+        return tree.nodeTag(return_type) == .identifier and
+            std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(return_type)), "type");
+    }
+
+    /// True for a node of the function in a `comptime` block or expression.
+    pub fn isUnderComptime(self: ComptimeKnown, node: u32) bool {
+        const tree = self.file.tree;
+        const token = tree.nodeMainToken(@enumFromInt(node));
+        // A `comptime` around the function does not run the body of the function.
+        const fn_token = tree.firstToken(@enumFromInt(self.fn_node));
+        for (self.file.comptime_ranges) |range| {
+            if (range.first > fn_token and range.first <= token and token <= range.last) return true;
+        }
+        return false;
+    }
+
     /// True unless an element or a field value of the array or struct literal evaluates a
     /// run-time value. A value that cannot be classified, such as a function in a vtable literal
     /// (`&.{ .alloc = alloc, .free = free }`), does not count as one.
@@ -213,6 +241,19 @@ pub const ComptimeKnown = struct {
         }
     }
 
+    /// True when `Holder.name` reads a `var` of a container or of an imported file.
+    fn readsContainerVar(self: ComptimeKnown, field_access: u32) bool {
+        const tree = self.file.tree;
+        const base, const name_token = tree.nodeData(@enumFromInt(field_access)).node_and_token;
+        const holder = self.file.expr(@intFromEnum(base));
+        if (holder.container()) |container| {
+            const name = bindings.normalizeName(tree.tokenSlice(name_token));
+            const decl = container.varDecl(name) orelse return false;
+            return !container.file.isConst(decl);
+        }
+        return self.unseen_member == .runtime and holder.isUnseenImport();
+    }
+
     const InlineForCapture = struct {
         /// The expression the loop iterates, for this capture.
         input: u32,
@@ -280,7 +321,9 @@ const RuntimeValueFinder = struct {
                 self.found = true;
                 return;
             },
-            .field_access => if (self.known.pointsToMutableGlobal(@intFromEnum(data.node_and_token[0]), max_depth)) {
+            .field_access => if (self.known.pointsToMutableGlobal(@intFromEnum(data.node_and_token[0]), max_depth) or
+                (node != self.address_operand and self.known.readsContainerVar(node)))
+            {
                 self.found = true;
                 return;
             },

@@ -7,6 +7,7 @@ const Diagnostic = checker_mod.Diagnostic;
 const Source = @import("../source.zig").Source;
 const ids = @import("../ids.zig");
 const engine_scan = @import("engine_scan.zig");
+const LocalAnswers = @import("../semantic/comptime_known.zig").LocalAnswers;
 
 /// Engine-based checker that detects forced optional unwraps (.?) that may panic at runtime.
 /// Uses CFG analysis to track when optionals have been checked for null.
@@ -30,12 +31,15 @@ pub const OptionalUnwrapEngineChecker = struct {
 
     const State = struct {
         reported: std.AutoHashMap(u32, void),
+        /// Made for the first function that has an unwrap to judge.
+        locals: ?LocalAnswers = null,
 
         pub fn init(allocator: std.mem.Allocator) State {
             return .{ .reported = .init(allocator) };
         }
 
         pub fn deinit(self: *State) void {
+            if (self.locals) |*locals| locals.deinit(self.reported.allocator);
             self.reported.deinit();
         }
     };
@@ -60,7 +64,7 @@ pub const OptionalUnwrapEngineChecker = struct {
     ) CheckerError!void {
         if (!run.completed) return;
         const tree = src.ast() catch return;
-        try scan.scanForUnsafeUnwraps(src, allocator, diagnostics, tree, run.engine, run.cfg, &state.reported, fn_node);
+        try scan.scanForUnsafeUnwraps(src, allocator, diagnostics, tree, run.engine, run.cfg, &state.reported, &state.locals, fn_node);
     }
 };
 

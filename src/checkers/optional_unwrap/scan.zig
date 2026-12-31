@@ -12,6 +12,8 @@ const AnalysisEngine = engine_mod.AnalysisEngine;
 const ProgramState = @import("../../engine/state.zig").ProgramState;
 const cfg_mod = @import("../../cfg.zig");
 const Cfg = cfg_mod.Cfg;
+const comptime_known = @import("../../semantic/comptime_known.zig");
+const ComptimeKnown = comptime_known.ComptimeKnown;
 
 pub fn scanForUnsafeUnwraps(
     src: *Source,
@@ -21,6 +23,7 @@ pub fn scanForUnsafeUnwraps(
     engine: *AnalysisEngine,
     cfg: *const Cfg,
     reported: *std.AutoHashMap(u32, void),
+    locals: *?comptime_known.LocalAnswers,
     fn_node: ids.AstNodeId,
 ) CheckerError!void {
     const tags = tree.nodes.items(.tag);
@@ -44,6 +47,18 @@ pub fn scanForUnsafeUnwraps(
 
     try collectUnwrapsInSubtree(tree, fn_index, allocator, &unwraps);
 
+    if (unwraps.items.len == 0) return;
+
+    const file = try src.semantics();
+    if (locals.* == null) locals.* = try .init(reported.allocator, file);
+    const known: ComptimeKnown = .{
+        .file = file,
+        .fn_node = fn_index,
+        .locals = &locals.*.?,
+        .unseen_member = .runtime,
+    };
+    if (known.runsAtComptime()) return;
+
     for (unwraps.items) |ast_node| {
         // Skip if already reported
         if (reported.contains(ast_node)) continue;
@@ -58,6 +73,9 @@ pub fn scanForUnsafeUnwraps(
 
         // Get the variable being unwrapped
         const unwrapped_node = @intFromEnum(datas[ast_node].node_and_token[0]);
+
+        // The compiler evaluates such an unwrap, and rejects it when the value is null
+        if (known.isUnderComptime(ast_node) or !known.mentionsRuntimeValue(unwrapped_node)) continue;
 
         // Check if the unwrap is guarded by short-circuit evaluation (and/or operators)
         // or by a ternary if expression. These are AST-level guards that the CFG
@@ -90,6 +108,7 @@ pub fn scanForUnsafeUnwraps(
         // Find the CFG node containing this AST node
         const cfg_node_idx = findCfgNodeForAst(cfg, ast_node, tree, parent_map);
         const node_idx = cfg_node_idx orelse {
+            if (in_test) continue;
             // AST node not in CFG (possibly unreachable code) - report conservatively
             try diagnostics.reportUnsafeUnwrap(src, allocator, diagnostics_list, ast_node);
             try reported.put(ast_node, {});
@@ -102,7 +121,12 @@ pub fn scanForUnsafeUnwraps(
             try engine.operandCases(ast_node, stmt, parent_map, cfg)
         else
             &.{&.{}};
-        if (!try isProvenNonNull(engine, node_idx, unwrapped_node, cfg, statement != null, cases)) {
+        const is_unsafe = if (in_test)
+            // A panic makes the test fail, which is what an unwrap in a test is for
+            isNullOnSomePath(engine, node_idx, unwrapped_node, cfg, statement != null)
+        else
+            !try isProvenNonNull(engine, node_idx, unwrapped_node, cfg, statement != null, cases);
+        if (is_unsafe) {
             try diagnostics.reportUnsafeUnwrap(src, allocator, diagnostics_list, ast_node);
             try reported.put(ast_node, {});
         }
@@ -223,6 +247,26 @@ fn isProvenNonNull(
 
     // If we found no states at this point, be conservative
     return found_states;
+}
+
+/// Whether the engine reaches the unwrap in a state where the value is known to be null.
+fn isNullOnSomePath(
+    engine: *AnalysisEngine,
+    cfg_node_idx: ids.CfgNodeId,
+    unwrapped_node: u32,
+    cfg: *const Cfg,
+    unwrap_in_node: bool,
+) bool {
+    const var_id = engine.resolveVarIdFromExpr(unwrapped_node, cfg) orelse return false;
+    for (engine.getGraph().nodes.items) |exploded_node| {
+        if (exploded_node.point.node_index != cfg_node_idx) continue;
+        if (exploded_node.point.kind != (if (unwrap_in_node) @TypeOf(exploded_node.point.kind).pre else .post)) continue;
+        if (exploded_node.state.getVar(var_id)) |value| {
+            if (value == .null_val) return true;
+        }
+        if (exploded_node.state.hasNullConstraint(var_id)) return true;
+    }
+    return false;
 }
 
 fn holdsNonNull(state: *const ProgramState, var_id: ids.VarId) bool {
