@@ -118,7 +118,7 @@ pub const StackEscapeEngineChecker = struct {
         defer locals.deinit(allocator);
         var container_uses = std.AutoHashMap(ids.VarId, ContainerUses).init(allocator);
         defer container_uses.deinit();
-        try collectContainerUses(file, &container_uses);
+        try collectContainerUses(allocator, file, &container_uses);
 
         for (0..tags.len) |i| {
             if (tags[i] == .fn_decl) {
@@ -596,7 +596,12 @@ pub const StackEscapeEngineChecker = struct {
     }
 
     /// A `defer` that frees the memory of a local owner on every exit after it.
-    const DeferredFree = struct { owner: ids.VarId, defer_node: u32 };
+    const DeferredFree = struct {
+        owner: ids.VarId,
+        defer_node: u32,
+        /// The block that the `defer` belongs to.
+        block: TokenSpan,
+    };
 
     /// Records `defer x.deinit();` and `defer _ = x.deinit();`, also as a statement of a block.
     fn collectDeferredFree(ctx: *AnalysisContext, defer_node: u32) !void {
@@ -605,13 +610,14 @@ pub const StackEscapeEngineChecker = struct {
         if (tree.nodeTag(node) != .@"defer") return;
         const body = tree.nodeData(node).node;
         if (isLabeledBlock(tree, @intFromEnum(body))) return;
+        const block = enclosingBlock(tree, defer_node) orelse return;
         var buffer: [2]std.zig.Ast.Node.Index = undefined;
         for (tree.blockStatements(&buffer, body) orelse &.{body}) |statement| {
             const call_node = if (tree.nodeTag(statement) == .assign) tree.nodeData(statement).node_and_node[1] else statement;
             const call_info = resolveCallInfo(ctx, @intFromEnum(call_node)) orelse continue;
             if (!std.mem.eql(u8, call_info.method_name, "deinit")) continue;
             const owner = localOwner(ctx, call_info.base_node orelse continue) orelse continue;
-            try ctx.deferred_frees.append(ctx.allocator, .{ .owner = owner, .defer_node = defer_node });
+            try ctx.deferred_frees.append(ctx.allocator, .{ .owner = owner, .defer_node = defer_node, .block = block });
         }
     }
 
@@ -623,10 +629,11 @@ pub const StackEscapeEngineChecker = struct {
         const owner = origin.owner orelse return null;
         for (ctx.deferred_frees.items) |free| {
             if (free.owner != owner) continue;
-            if (deferCoversNode(tree, free.defer_node, node)) return free;
-            const block = enclosingBlock(tree, free.defer_node) orelse continue;
+            const token = tree.firstToken(@enumFromInt(node));
+            const is_covered = tree.firstToken(@enumFromInt(free.defer_node)) < token and token < free.block.end;
             const declared = ids.varIndex(owner);
-            if (block.start < declared and declared < block.end and block.end < tree.firstToken(@enumFromInt(node))) return free;
+            const is_past = free.block.start < declared and declared < free.block.end and free.block.end < token;
+            if (is_covered or is_past) return free;
         }
         return null;
     }
@@ -1703,7 +1710,7 @@ pub const StackEscapeEngineChecker = struct {
                 const pair = datas[expr_node].node_and_node;
                 // New memory holds only what was stored into it, wherever it lies.
                 if (storedElement(ctx, expr_node)) |element| {
-                    return if (isOneOfSeveralElements(ctx, expr_node)) Origin.unknown() else state.storedBehind(element.path, element.outer_len);
+                    return state.storedBehind(element.path, element.outer_len);
                 }
                 // The owner of the memory does not own what an element points to.
                 var origin = try originOfExpr(ctx, state, @intFromEnum(pair[0]), depth);
@@ -2111,71 +2118,119 @@ pub const StackEscapeEngineChecker = struct {
         return uses.moves_out;
     }
 
-    /// How the methods of a container that are called in the file change its elements.
+    /// What the file does with a local that has a storing method, as standard containers have.
     const ContainerUses = struct {
         /// Calls that store an element.
         stores: u32 = 0,
-        last_store: u32 = 0,
-        /// The first `toOwnedSlice`, which leaves the container empty.
-        first_owned_slice: ?u32 = null,
-        /// An element may be taken out or replaced.
-        drops_elements: bool = false,
+        reads_element: bool = false,
+        /// Each use of the name leaves the stored elements as they are and gives no other name to
+        /// them.
+        keeps_elements: bool = true,
+        /// A method may give the memory to somebody else.
         moves_out: bool = false,
     };
 
-    /// Methods that give a pointer to an element, through which it can be replaced.
-    const element_pointer_methods = [_][]const u8{ "getPtr", "getKeyPtr", "getEntry", "getOrPut", "getOrPutValue", "iterator", "valueIterator", "keyIterator", "values", "keys", "sort", "sortUnstable" };
-
-    fn collectContainerUses(file: *const types.File, uses: *std.AutoHashMap(ids.VarId, ContainerUses)) !void {
+    fn collectContainerUses(allocator: std.mem.Allocator, file: *const types.File, all_uses: *std.AutoHashMap(ids.VarId, ContainerUses)) !void {
         const tree = file.tree;
         for (tree.nodes.items(.tag), 0..) |tag, i| {
-            const node: std.zig.Ast.Node.Index = @enumFromInt(i);
-            switch (tag) {
-                .call, .call_comma, .call_one, .call_one_comma => {
-                    var buffer: [1]std.zig.Ast.Node.Index = undefined;
-                    const call = tree.fullCall(&buffer, node) orelse continue;
-                    if (tree.nodeTag(call.ast.fn_expr) != .field_access) continue;
-                    const base, const name_token = tree.nodeData(call.ast.fn_expr).node_and_token;
-                    const use = (try usesEntry(file, uses, @intFromEnum(base))) orelse continue;
-                    recordMethod(use, tree.tokenSlice(name_token), name_token);
-                },
-                // `for (list.items) |*item|`
-                .@"for", .for_simple => {
-                    const loop = tree.fullFor(node) orelse continue;
-                    var token = loop.payload_token;
-                    for (loop.ast.inputs) |input| {
-                        const by_pointer = tree.tokenTag(token) == .asterisk;
-                        token += if (by_pointer) 3 else 2;
-                        if (!by_pointer) continue;
-                        if (try usesEntry(file, uses, @intFromEnum(input))) |use| use.drops_elements = true;
-                    }
-                },
-                else => {},
+            if (!call_utils.isCallNode(tag)) continue;
+            var buffer: [1]std.zig.Ast.Node.Index = undefined;
+            const call = tree.fullCall(&buffer, @enumFromInt(i)) orelse continue;
+            if (tree.nodeTag(call.ast.fn_expr) != .field_access) continue;
+            const base, const name_token = tree.nodeData(call.ast.fn_expr).node_and_token;
+            const decl = file.declOf(storageRoot(tree, @intFromEnum(base)) orelse continue) orelse continue;
+            if (decl.kind != .local_var) continue;
+            const uses = (try all_uses.getOrPutValue(ids.varId(decl.name_token), .{})).value_ptr;
+            const name = tree.tokenSlice(name_token);
+            if (isStoringMethod(name)) uses.stores += 1;
+            for ([_][]const u8{ "move", "swap", "toManaged", "toArrayList", "toOwnedSlice" }) |prefix| {
+                if (std.mem.startsWith(u8, name, prefix)) uses.moves_out = true;
+            }
+        }
+        if (all_uses.count() == 0) return;
+
+        const parent_map = try ast_walk.buildParentMap(allocator, tree);
+        defer allocator.free(parent_map);
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            if (tag != .identifier) continue;
+            const decl = file.declOf(@intCast(i)) orelse continue;
+            const uses = all_uses.getPtr(ids.varId(decl.name_token)) orelse continue;
+            switch (containerUse(tree, parent_map, @intCast(i))) {
+                .harmless => {},
+                .reads_element => uses.reads_element = true,
+                .unknown => uses.keeps_elements = false,
             }
         }
     }
 
-    fn usesEntry(file: *const types.File, uses: *std.AutoHashMap(ids.VarId, ContainerUses), node: u32) !?*ContainerUses {
-        const decl = file.declOf(storageRoot(file.tree, node) orelse return null) orelse return null;
-        if (decl.kind != .local_var) return null;
-        return (try uses.getOrPutValue(ids.varId(decl.name_token), .{})).value_ptr;
+    fn isStoringMethod(name: []const u8) bool {
+        for (sequence_store_methods ++ map_store_methods) |method| {
+            if (std.mem.eql(u8, name, method)) return true;
+        }
+        return false;
     }
 
-    fn recordMethod(use: *ContainerUses, name: []const u8, token: u32) void {
-        for (sequence_store_methods ++ map_store_methods) |method| {
-            if (!std.mem.eql(u8, name, method)) continue;
-            use.stores += 1;
-            use.last_store = @max(use.last_store, token);
-            return;
+    /// What the use `ident_node` of a container does with its elements. Only uses that are known
+    /// to be harmless count as such: a method that stores, `deinit`, a look at the size, a loop
+    /// over the items by value, and a `return` of the container, its items or one of them.
+    fn containerUse(tree: *const std.zig.Ast, parent_map: []const u32, ident_node: u32) enum { harmless, reads_element, unknown } {
+        const tags = tree.nodes.items(.tag);
+        const access = parent_map[ident_node];
+        if (isReturned(tree, parent_map, ident_node)) return .harmless;
+        if (tags[access] != .field_access) return .unknown;
+        const name = tree.tokenSlice(tree.nodeData(@enumFromInt(access)).node_and_token[1]);
+        const outer = parent_map[access];
+
+        if (call_utils.isCallNode(tags[outer])) {
+            var buffer: [1]std.zig.Ast.Node.Index = undefined;
+            const call = tree.fullCall(&buffer, @enumFromInt(outer)) orelse return .unknown;
+            if (@intFromEnum(call.ast.fn_expr) == access) {
+                if (isStoringMethod(name)) return .harmless;
+                for ([_][]const u8{ "deinit", "count", "ensureTotalCapacity", "ensureTotalCapacityPrecise", "ensureUnusedCapacity" }) |method| {
+                    if (std.mem.eql(u8, name, method)) return .harmless;
+                }
+                return if (std.mem.startsWith(u8, name, "toOwnedSlice") and isReturned(tree, parent_map, outer)) .harmless else .unknown;
+            }
         }
-        if (std.mem.startsWith(u8, name, "toOwnedSlice")) use.first_owned_slice = @min(use.first_owned_slice orelse token, token);
-        if (std.mem.startsWith(u8, name, "move") or std.mem.eql(u8, name, "swap") or std.mem.eql(u8, name, "toManaged") or std.mem.eql(u8, name, "toArrayList")) use.moves_out = true;
-        for (removal_method_prefixes) |prefix| {
-            if (std.mem.startsWith(u8, name, prefix) and !std.mem.eql(u8, name, "deinit")) use.drops_elements = true;
+        if (std.mem.eql(u8, name, "capacity")) return .harmless;
+        if (!std.mem.eql(u8, name, "items")) return .unknown;
+        if (isReturned(tree, parent_map, access)) return .harmless;
+        switch (tags[outer]) {
+            .field_access => return if (std.mem.eql(u8, tree.tokenSlice(tree.nodeData(@enumFromInt(outer)).node_and_token[1]), "len")) .harmless else .unknown,
+            .@"for", .for_simple => {
+                const loop = tree.fullFor(@enumFromInt(outer)) orelse return .unknown;
+                var token = loop.payload_token;
+                for (loop.ast.inputs) |input| {
+                    const by_pointer = tree.tokenTag(token) == .asterisk;
+                    if (@intFromEnum(input) == access) return if (by_pointer) .unknown else .harmless;
+                    token += if (by_pointer) 3 else 2;
+                }
+                return .unknown;
+            },
+            .array_access => {
+                if (@intFromEnum(tree.nodeData(@enumFromInt(outer)).node_and_node[0]) != access) return .unknown;
+                // `items[0]`, or a named field of it. The parts of a tuple are not told apart.
+                var element = outer;
+                while (tags[parent_map[element]] == .field_access) {
+                    element = parent_map[element];
+                    const field = types.identifierName(tree, tree.nodeData(@enumFromInt(element)).node_and_token[1]) orelse return .unknown;
+                    if (field.len == 0 or std.ascii.isDigit(field[0])) return .unknown;
+                }
+                return if (isReturned(tree, parent_map, element)) .reads_element else .unknown;
+            },
+            else => return .unknown,
         }
-        for (element_pointer_methods) |method| {
-            if (std.mem.eql(u8, name, method)) use.drops_elements = true;
-        }
+    }
+
+    /// True when `node` is what a `return` gives, or a field value of a literal that it gives.
+    fn isReturned(tree: *const std.zig.Ast, parent_map: []const u32, node: u32) bool {
+        var current = parent_map[node];
+        var buffer: [2]std.zig.Ast.Node.Index = undefined;
+        while (true) : (current = parent_map[current]) switch (tree.nodeTag(@enumFromInt(current))) {
+            .@"return" => return true,
+            .grouped_expression, .@"try" => {},
+            else => if (tree.fullStructInit(&buffer, @enumFromInt(current)) == null) return false,
+        };
     }
 
     fn usesOf(ctx: *AnalysisContext, node: u32) ?ContainerUses {
@@ -2183,21 +2238,12 @@ pub const StackEscapeEngineChecker = struct {
         return ctx.container_uses.get(ids.varId(decl.name_token));
     }
 
-    /// True when what is stored in the container stays there for as long as the function knows it.
+    /// True when what is stored in the container is known to stay in it. When several calls store
+    /// something, nothing tells which of it a read of one element gives.
     fn keepsElements(ctx: *AnalysisContext, container_node: u32) bool {
-        const root = storageRoot(ctx.tree, container_node) orelse return false;
-        const changes = ctx.file.changesOf(root) orelse return false;
-        if (changes.partly_written or changes.address_taken) return false;
-        const uses = usesOf(ctx, root) orelse return false;
-        if (uses.first_owned_slice) |token| if (token < uses.last_store) return false;
-        return !uses.drops_elements and !uses.moves_out;
-    }
-
-    /// True for a read of one element of a container that several calls store into. Nothing tells
-    /// which of the stored values it is.
-    fn isOneOfSeveralElements(ctx: *AnalysisContext, expr_node: u32) bool {
-        const uses = usesOf(ctx, expr_node) orelse return false;
-        return uses.stores > 1;
+        if (ctx.tree.nodeTag(@enumFromInt(container_node)) != .identifier) return false;
+        const uses = usesOf(ctx, container_node) orelse return false;
+        return uses.keeps_elements and !(uses.reads_element and uses.stores > 1);
     }
 
     /// Where the elements of a standard container are tracked, when it has a tracked path.
@@ -2680,7 +2726,7 @@ pub const StackEscapeEngineChecker = struct {
                 }
             },
             .array_access => {
-                if (!isPointerFree(ctx, expr_node) and !isOneOfSeveralElements(ctx, expr_node)) {
+                if (!isPointerFree(ctx, expr_node)) {
                     if (storedElement(ctx, expr_node)) |element| return state.appendStored(element.path, element.outer_len, rel, out);
                 }
                 return appendOrigin(ctx, state, expr_node, place, out);
@@ -3291,7 +3337,7 @@ pub const StackEscapeEngineChecker = struct {
         const path = readPath(ctx, expr_node) orelse return null;
         if (path.fields.len == 0) return null;
         if (innerPointerLength(ctx, expr_node)) |len| {
-            return if (isOneOfSeveralElements(ctx, expr_node)) Origin.unknown() else state.storedBehind(path, len);
+            return state.storedBehind(path, len);
         }
 
         var root = expr_node;

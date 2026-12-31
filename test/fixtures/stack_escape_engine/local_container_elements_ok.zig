@@ -101,3 +101,61 @@ fn keyReplaced(gpa: Allocator) !std.StringHashMapUnmanaged(u32) {
     map.getKeyPtr(&key).?.* = try gpa.dupe(u8, &key);
     return map;
 }
+
+fn replacedInOwnedSlice(gpa: Allocator, n: u32) ![][]const u8 {
+    var buf: [16]u8 = undefined;
+    var list: std.ArrayList([]const u8) = .empty;
+    try list.append(gpa, try std.fmt.bufPrint(&buf, "{d}", .{n}));
+    const parts = try list.toOwnedSlice(gpa);
+    for (parts) |*part| part.* = try gpa.dupe(u8, part.*);
+    return parts;
+}
+
+fn copyAll(gpa: Allocator, parts: [][]const u8) !void {
+    for (parts) |*part| part.* = try gpa.dupe(u8, part.*);
+}
+
+fn replacedByHelper(gpa: Allocator, n: u32) !std.ArrayList([]const u8) {
+    var buf: [16]u8 = undefined;
+    var list: std.ArrayList([]const u8) = .empty;
+    try list.append(gpa, try std.fmt.bufPrint(&buf, "{d}", .{n}));
+    try copyAll(gpa, list.items);
+    return list;
+}
+
+fn elementOfCaller(gpa: Allocator, n: u32, others: []const *const u32) !*const u32 {
+    var x = n;
+    x += 1;
+    var list: std.ArrayList(*const u32) = .empty;
+    try list.append(gpa, &x);
+    try list.appendSlice(gpa, others);
+    return list.items[1];
+}
+
+fn oneOfTwoStores(gpa: Allocator, n: u32, other: *const u32) !*const u32 {
+    var x = n;
+    x += 1;
+    var list: std.ArrayList(*const u32) = .empty;
+    try list.append(gpa, other);
+    try list.append(gpa, &x);
+    return list.items[0];
+}
+
+const Entry = struct { name: []const u8, count: *const u32 };
+
+fn otherFieldOfOwnedElement(gpa: Allocator, n: u32, name: []const u8) ![]const u8 {
+    var x = n;
+    x += 1;
+    var list: std.ArrayList(Entry) = .empty;
+    try list.append(gpa, .{ .name = name, .count = &x });
+    const entries = try list.toOwnedSlice(gpa);
+    return entries[0].name;
+}
+
+fn otherPartOfTuple(gpa: Allocator, n: u32, other: *const u32) !*const u32 {
+    var x = n;
+    x += 1;
+    var list: std.ArrayList(struct { *const u32, *const u32 }) = .empty;
+    try list.append(gpa, .{ other, &x });
+    return list.items[0].@"0";
+}

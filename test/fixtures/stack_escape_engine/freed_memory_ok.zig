@@ -216,3 +216,12 @@ fn copiedWhenScratch(gpa: Allocator, is_scratch: bool) ![]u8 {
     if (is_scratch) return gpa.dupe(u8, text);
     return text;
 }
+
+fn ownedAfterItems(gpa: Allocator, out: *[]u8) ![]u8 {
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    try list.appendSlice(gpa, "x");
+    const items = list.items;
+    out.* = try list.toOwnedSlice(gpa);
+    return items;
+}
