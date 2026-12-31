@@ -1687,10 +1687,10 @@ test "the innermost container and the members of a file come from its index" {
     for ([_][]const u8{ "inA", "inB", "inFile" }, found) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
 
     const root: Container = .{ .file = file, .node = 0 };
-    const a = file.expr(@intFromEnum(root.varDecl("A").?.ast.init_node.unwrap().?)).container().?;
+    const a = (root.aliasInit("A") orelse return error.TestUnexpectedResult).container() orelse return error.TestUnexpectedResult;
     try std.testing.expect(a.fieldType("a") != null and a.varDecl("a") == null);
     try std.testing.expect(a.function("proto") != null);
-    const b = file.expr(@intFromEnum(a.varDecl("B").?.ast.init_node.unwrap().?)).container().?;
+    const b = (a.aliasInit("B") orelse return error.TestUnexpectedResult).container() orelse return error.TestUnexpectedResult;
     // A field and a declaration of an enum can have the same name.
     try std.testing.expect(b.hasMember("red") and b.varDecl("red") != null and b.fieldType("red") == null);
     try std.testing.expect(!b.hasMember("a"));

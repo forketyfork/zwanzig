@@ -1503,7 +1503,7 @@ fn expectReportCount(count: usize, files: []const [2][]const u8) !void {
 
 test "project unused declarations follow an alias of a re-exported file" {
     // The names of the decoy are reported once each, so the uses reached the right file only.
-    try expectReportCount(8, &.{
+    try expectReportCount(7, &.{
         .{
             "main.zig",
             \\const os = @import("os.zig");
@@ -1570,7 +1570,9 @@ test "project unused declarations: an access through an unknown receiver may mea
             "Gl.zig",
             \\pub fn genericField() void {}
             \\pub fn anytypeParameter() void {}
-            \\pub fn resultLocation() void {}
+            \\pub fn resultLocation(_: u32) @This() {
+            \\    return .{};
+            \\}
             \\pub const typeParameter = 1;
             \\pub fn ofLocalType() void {}
             \\pub const len = 1;

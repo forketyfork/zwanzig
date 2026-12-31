@@ -1,5 +1,4 @@
 const std = @import("std");
-const import_resolver = @import("import_resolver.zig");
 const type_exprs = @import("type_exprs.zig");
 const TypeContext = @import("../type_context.zig").TypeContext;
 const TypeInfo = @import("../types.zig").TypeInfo;
@@ -261,25 +260,6 @@ pub fn isAssignTag(tag: std.zig.Ast.Node.Tag) bool {
     };
 }
 
-pub fn isContainerTag(tag: std.zig.Ast.Node.Tag) bool {
-    return switch (tag) {
-        .container_decl,
-        .container_decl_trailing,
-        .container_decl_two,
-        .container_decl_two_trailing,
-        .container_decl_arg,
-        .container_decl_arg_trailing,
-        .tagged_union,
-        .tagged_union_trailing,
-        .tagged_union_enum_tag,
-        .tagged_union_enum_tag_trailing,
-        .tagged_union_two,
-        .tagged_union_two_trailing,
-        => true,
-        else => false,
-    };
-}
-
 fn appendFqnPart(buffer: *[256]u8, part: []const u8, pos: *usize) bool {
     if (part.len == 0) return false;
     if (pos.* + part.len > buffer.len) return false;
@@ -351,21 +331,6 @@ fn withoutValueWrappers(tree: *const std.zig.Ast, expr: usize) ?usize {
         };
     }
     return null;
-}
-
-fn isRootDeclNode(tree: *const std.zig.Ast, node_index: usize) bool {
-    for (tree.rootDecls()) |decl| {
-        if (@intFromEnum(decl) == node_index) return true;
-    }
-    return false;
-}
-
-fn isThisBuiltinCall(tree: *const std.zig.Ast, node: usize) bool {
-    const main_tokens = tree.nodes.items(.main_token);
-    if (node >= main_tokens.len) return false;
-    const token = main_tokens[node];
-    if (token >= tree.tokens.len) return false;
-    return std.mem.eql(u8, tree.tokenSlice(token), "@This");
 }
 
 fn nodeIsAncestor(ancestor: u32, descendant: u32, parent_map: []const u32) bool {
