@@ -166,7 +166,8 @@ pub const EmptyCatchEngineChecker = struct {
 
         // Examine CFG nodes for catch_expr with empty handlers
         for (cfg.nodes.items) |cfg_node| {
-            if (cfg_node.ir_node.tag == .catch_expr) {
+            // A `defer` cannot pass an error on, so `defer dir.close() catch {};` is what is left.
+            if (cfg_node.ir_node.tag == .catch_expr and !cfg_node.is_deferred) {
                 if (hasEmptyHandler(cfg, cfg_node.index)) {
                     const catch_node: std.zig.Ast.Node.Index = @enumFromInt(cfg_node.ir_node.ast_node orelse continue);
                     const handler = tree.nodeData(catch_node).node_and_node[1];

@@ -1245,8 +1245,15 @@ pub const AnalysisEngine = struct {
 
         if (full_decl.ast.init_node.unwrap()) |init_node_idx| {
             const init_node = @intFromEnum(init_node_idx);
-            if (initNodeImpliesErrorUnion(tree, init_node)) {
-                return .{ .status = true, .init_node = null };
+            switch (tree.nodeTag(init_node_idx)) {
+                .error_value => return .{ .status = true, .init_node = null },
+                // Both give the value without the error, except for a handler that gives an error.
+                .@"try" => return .{ .status = false, .init_node = null },
+                .@"catch" => {
+                    const handler = tree.nodeData(init_node_idx).node_and_node[1];
+                    return .{ .status = isDefinitelyErrorExpr(tree, @intFromEnum(handler)), .init_node = null };
+                },
+                else => {},
             }
             return .{ .status = null, .init_node = init_node };
         }
@@ -1274,18 +1281,6 @@ pub const AnalysisEngine = struct {
             },
             else => return false,
         }
-    }
-
-    fn initNodeImpliesErrorUnion(tree: *const std.zig.Ast, init_node: u32) bool {
-        const tags = tree.nodes.items(.tag);
-        if (init_node >= tags.len) return false;
-        return switch (tags[init_node]) {
-            .error_value,
-            .@"try",
-            .@"catch",
-            => true,
-            else => false,
-        };
     }
 
     /// Get the count of pruned paths

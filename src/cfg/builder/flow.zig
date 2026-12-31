@@ -636,6 +636,44 @@ const TestFlow = struct {
         try std.testing.expectEqual(expected.len, actual.items.len);
     }
 
+    /// Follows the edge of `kind` behind `code`, and checks what runs from there on. No code on this
+    /// way may have a choice.
+    fn expectWayOut(self: *TestFlow, code: []const u8, kind: EdgeKind, expected: []const []const u8) !void {
+        const start = (try self.find(code)) orelse return error.NoSuchNode;
+        var actual: std.ArrayList([]const u8) = .empty;
+        defer actual.deinit(allocator);
+        var node = start;
+        var steps: usize = 0;
+        while (node != self.cfg.exit and actual.items.len <= expected.len) : (steps += 1) {
+            if (steps > self.cfg.nodeCount()) return error.EndlessWay;
+            var next: ?CfgNodeId = null;
+            for (self.cfg.edges.items) |edge| {
+                if (edge.from != node or (node == start and edge.kind != kind)) continue;
+                if (next != null) return error.WayWithAChoice;
+                next = edge.to;
+            }
+            node = next orelse break;
+            if (try self.name(self.cfg.nodes.items[ids.cfgIndex(node)])) |name_of_node| try actual.append(allocator, name_of_node);
+            if (actual.items.len == expected.len) break;
+        }
+        const matches = actual.items.len == expected.len and for (actual.items, expected) |got, wanted| {
+            if (!std.mem.eql(u8, got, wanted)) break false;
+        } else true;
+        if (matches) return;
+        std.debug.print("after {s} ({t}):", .{ code, kind });
+        for (actual.items) |got| std.debug.print(" [{s}]", .{got});
+        std.debug.print("\n", .{});
+        return error.TestExpectedEqual;
+    }
+
+    fn countNodes(self: *TestFlow, code: []const u8) !usize {
+        var count: usize = 0;
+        for (self.cfg.nodes.items) |node| {
+            if (std.mem.eql(u8, (try self.name(node)) orelse continue, code)) count += 1;
+        }
+        return count;
+    }
+
     fn expectAbsent(self: *TestFlow, code: []const u8) !void {
         try std.testing.expectEqual(null, try self.find(code));
     }
@@ -1190,4 +1228,184 @@ test "the builder reports each failed allocation and leaks nothing" {
         }
     }.run;
     try std.testing.checkAllAllocationFailures(std.testing.allocator, build, .{});
+}
+
+test "the end of a block runs its defers in reverse order" {
+    var flow = try TestFlow.init(
+        \\fn f() !void {
+        \\    {
+        \\        defer a();
+        \\        errdefer never();
+        \\        defer { b(); c(); }
+        \\        one();
+        \\    }
+        \\    two();
+        \\}
+    );
+    defer flow.deinit();
+    try flow.expectWayOut("one()", .normal, &.{ "b()", "c()", "a()", "two()", "exit" });
+    try flow.expectAbsent("never()");
+}
+
+test "each way out of a block runs the defers that are pending there" {
+    var flow = try TestFlow.init(
+        \\fn f(items: []u8) !u8 {
+        \\    defer a();
+        \\    errdefer b();
+        \\    for (items) |item| {
+        \\        if (item == 0) continue;
+        \\        defer c();
+        \\        errdefer d();
+        \\        if (item == 1) break;
+        \\        if (item == 2) return 2;
+        \\        try e();
+        \\        defer g();
+        \\        if (item == 3) { defer h(); continue; }
+        \\        one();
+        \\    }
+        \\    return 0;
+        \\}
+    );
+    defer flow.deinit();
+    try flow.expectWayOut("break", .jump, &.{ "c()", "return 0" });
+    try flow.expectWayOut("return 2", .jump, &.{ "c()", "a()", "exit" });
+    try flow.expectWayOut("return 2", .errdefer_edge, &.{ "d()", "c()", "b()", "a()", "exit" });
+    try flow.expectWayOut("return 0", .jump, &.{ "a()", "exit" });
+    try flow.expectWayOut("return 0", .errdefer_edge, &.{ "b()", "a()", "exit" });
+    try flow.expectWayOut("try e()", .try_error, &.{ "d()", "c()", "b()", "a()", "exit" });
+    try flow.expectWayOut("one()", .normal, &.{ "g()", "c()", "for" });
+}
+
+test "a continue runs no errdefer, and the defers before the continue expression" {
+    var flow = try TestFlow.init(
+        \\fn f(more: bool) !void {
+        \\    while (more) : (step()) {
+        \\        defer a();
+        \\        errdefer never();
+        \\        if (skip()) continue;
+        \\        one();
+        \\    }
+        \\}
+    );
+    defer flow.deinit();
+    try flow.expectWayOut("continue", .jump, &.{ "a()", "step()", "more" });
+    try flow.expectWayOut("one()", .normal, &.{ "a()", "step()", "more" });
+    try flow.expectAbsent("never()");
+}
+
+test "a labeled jump runs the defers of all the blocks that it leaves" {
+    var flow = try TestFlow.init(
+        \\fn f(x: State) void {
+        \\    defer a();
+        \\    outer: {
+        \\        defer b();
+        \\        while (more()) {
+        \\            defer c();
+        \\            if (stop()) break :outer;
+        \\        }
+        \\    }
+        \\    sw: switch (x) {
+        \\        .one => { defer d(); continue :sw .two; },
+        \\        .two => two(),
+        \\        else => {},
+        \\    }
+        \\}
+    );
+    defer flow.deinit();
+    try flow.expectWayOut("break :outer", .jump, &.{ "c()", "b()", "x" });
+    try flow.expectWayOut("continue :sw .two", .jump, &.{ "d()", "two()", "a()", "exit" });
+}
+
+test "the jumps to one exit share the nodes of a deferred body" {
+    var flow = try TestFlow.init(
+        \\fn f() !void {
+        \\    defer a();
+        \\    try b();
+        \\    try c();
+        \\    try d();
+        \\    if (stop()) return;
+        \\    if (late()) return;
+        \\}
+    );
+    defer flow.deinit();
+    // One for the errors, one for the returns, and one for the end of the function.
+    try std.testing.expectEqual(3, try flow.countNodes("a()"));
+}
+
+test "a deferred body can have control flow of its own" {
+    var flow = try TestFlow.init(
+        \\fn f(file: ?File) void {
+        \\    defer {
+        \\        defer last();
+        \\        while (more()) { if (stop()) break; }
+        \\        if (file) |open| open.close();
+        \\    }
+        \\    one();
+        \\}
+    );
+    defer flow.deinit();
+    try flow.expectNext("one()", &.{"defer last()"});
+    try flow.expectNext("defer last()", &.{"more()"});
+    try flow.expectNext("break", &.{"file"});
+    try flow.expectNext("file", &.{ "open.close()", "last()" });
+    try flow.expectNext("last()", &.{"exit"});
+}
+
+test "a call that never returns runs no defer, and a deferred one ends the way" {
+    var flow = try TestFlow.init(
+        \\fn f(a: bool) void {
+        \\    defer one();
+        \\    if (a) @panic("no");
+        \\    defer std.process.exit(1);
+        \\}
+        \\const std = @import("std");
+        \\fn g(a: bool) void {
+        \\    defer one();
+        \\    if (a) @panic("no");
+        \\    defer std.process.exit(1);
+        \\    two();
+        \\}
+    );
+    defer flow.deinit();
+    try flow.expectNext("@panic(\"no\")", &.{});
+    try flow.expectNext("two()", &.{"std.process.exit(1)"});
+    try flow.expectNext("std.process.exit(1)", &.{});
+    try flow.expectAbsent("one()");
+}
+
+test "a jump out of a comptime block runs the pending defers" {
+    var flow = try TestFlow.init(
+        \\fn f(comptime skip: bool) void {
+        \\    while (more()) {
+        \\        defer a();
+        \\        comptime { if (skip) break; }
+        \\        one();
+        \\    }
+        \\    two();
+        \\}
+    );
+    defer flow.deinit();
+    try flow.expectWayOut("comptime { if (skip) break; }", .jump, &.{ "a()", "two()" });
+}
+
+test "nodeOf gives a node of a deferred body, and hasSameCode finds the others" {
+    var flow = try TestFlow.init(
+        \\fn f(k: u8) !void {
+        \\    defer { a(k + 1); }
+        \\    try b();
+        \\}
+    );
+    defer flow.deinit();
+    const tree = try flow.source.ast();
+    const parent_map = try ast_walk.buildParentMap(TestFlow.allocator, tree);
+    defer TestFlow.allocator.free(parent_map);
+    const site: u32 = for (0..tree.nodes.len) |node| {
+        if (std.mem.eql(u8, tree.getNodeSource(@enumFromInt(node)), "k + 1")) break @intCast(node);
+    } else return error.NoSuchNode;
+    const first = flow.cfg.nodeOf(tree, parent_map, site) orelse return error.NoSuchNode;
+    var count: usize = 0;
+    for (flow.cfg.nodes.items) |node| {
+        if (flow.cfg.hasSameCode(node.index, first)) count += 1;
+    }
+    try std.testing.expectEqual(2, count);
 }

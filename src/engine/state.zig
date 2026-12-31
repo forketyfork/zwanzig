@@ -543,7 +543,8 @@ pub const ProgramState = struct {
     /// - Environment: widened using `Environment.widen`.
     /// - Constraints: widened using `ConstraintManager.widen` (intersection).
     /// - Store: widened using `Store.widen`.
-    /// - Error state: if equal, keep; if different, set to `.error_active` (conservative).
+    /// - Error state: if equal, keep. A handled error and a normal state give a normal one, and
+    ///   `.error_active` stays with any other.
     /// - Inline depth and call stack: preserved from `self` (same context assumption).
     /// - Cached hash: cleared after widening.
     pub fn widen(self: *const ProgramState, other: *const ProgramState) !ProgramState {
@@ -558,7 +559,6 @@ pub const ProgramState = struct {
         var new_store = try self.store.widen(&other.store, allocator);
         errdefer new_store.deinit();
 
-        // Error state join: if different, set to .error_active (conservative)
         const new_error_state: ErrorState = if (self.error_state == other.error_state)
             self.error_state
         else if (self.error_state != .error_active and other.error_state != .error_active)

@@ -132,7 +132,7 @@ fn isProvenNonNull(
 
     var found_states = false;
     for (engine.getGraph().nodes.items) |exploded_node| {
-        if (exploded_node.point.cfg != cfg or exploded_node.point.node_index != cfg_node_idx) continue;
+        if (exploded_node.point.cfg != cfg or !cfg.hasSameCode(exploded_node.point.node_index, cfg_node_idx)) continue;
         if (exploded_node.point.kind != .pre) continue;
         found_states = true;
 
