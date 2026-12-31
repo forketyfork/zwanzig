@@ -1412,7 +1412,7 @@ A condition can get its value in several ways, and each of them is a case with i
 
 - An operand that is not a null check gives no fact. A case without facts covers every other case, so the condition then has only that one.
 - A condition with more than 8 cases has one case without facts, because each case is a state of its own.
-- An operand can change what an earlier operand checked, as in `self.cur == null and self.load() and self.cur != null`. After a call, only a check against null that says "not null" stays, as a weak one. After an assignment, no earlier fact stays.
+- An operand can change what an earlier operand checked, as in `self.cur == null and self.load() and self.cur != null`. An assignment voids the facts about its target. A call leaves of the facts about a variable that it can change only "not null", as a weak check.
 - The cases depend only on the syntax tree, so the engine computes them once for each condition.
 
 On an edge of a branch, a fact that contradicts the state prunes the path.
@@ -1423,11 +1423,28 @@ A checker asks `AnalysisEngine.operandCases` for the facts that hold where a sta
 
 #### ConstraintManager
 
-The `ConstraintManager` tracks active constraints on a path. Operations: `addConstraint`, `removeConstraintsOn`, `isSatisfiable`, `refineValue`, `clone`.
+The `ConstraintManager` tracks active constraints on a path. Operations: `addConstraint`, `removeConstraintsOn`, `isSatisfiable`, `refineValue`, `clone`. A state holds at most 50 constraints, because each state has its own copy of them. A full set takes no new one. It does not drop an old one instead: a join of paths would bring that back, and a loop would not converge.
 
 #### Assignments
 
-A constraint describes the value that a variable had when the condition ran. When the transfer function gives a variable a new value, it removes the constraints that mention the variable (`ProgramState.dropConstraintsOn`, `ProgramState.forgetVar`), so a later check or branch does not use a condition on the old value. This applies to an assignment, to a compound assignment and to each target of a destructuring assignment. The new value of a local is the literal that is assigned, `non_null` for `a orelse <exit>` such as `x = next() orelse return null;`, and `unknown` otherwise. A field has its own variable id; an element `a[i]` and a pointee `p.*` share the id of `a` and `p`, so a write to them voids what is known under that id. A declaration that runs again in a loop and a call that changes a variable through a pointer do not void anything.
+A constraint describes the value that a variable had when the condition ran. When the transfer function gives a variable a new value, it removes the constraints that mention the variable (`ProgramState.dropConstraintsOn`, `ProgramState.forgetVar`), so a later check or branch does not use a condition on the old value. This applies to an assignment, to a compound assignment and to each target of a destructuring assignment. The new value of a local is the literal that is assigned, `non_null` for `a orelse <exit>` such as `x = next() orelse return null;`, and `unknown` otherwise. A field has its own variable id; an element `a[i]` and a pointee `p.*` share the id of `a` and `p`, so a write to them voids what is known under that id. A declaration or a capture that runs again in a loop makes a new variable, so what was known about the last one goes.
+
+#### Writes that no assignment shows
+
+A variable can change without an assignment that names it: through a pointer, in a call, or in assembly. `src/semantic/unseen_writes.zig` answers two questions about this from the syntax tree and the declared types:
+
+- Which variables can change this way? A global `var`, a local `var` whose address the source takes, and everything that is reached through a pointer. `&x`, a slice of an array, a method call and a capture by pointer (`|*v|`) take the address. An argument for a `*const` parameter does not. The answer holds for the whole function: a pointer that is made late in a loop exists when the loop runs again. When the source does not show the type of a value on the way to a field, such as the capture of an iterator from another package, it is not known whether the field can change. Its value then goes, but a null check of it stays as it is.
+- What does the evaluation of a statement do besides its own assignment? It can hold a call, a write through a pointer, or assignments that have no node in the graph, as in a labeled block, a `comptime` block or a condition. A part that has nodes of its own in the graph, such as the block of `orelse { x = null; return; }`, does not count here: its effects are at those nodes, and only on the paths that go through it.
+
+Before the transfer function runs a node, the engine forgets the assigned variables and what the statement can write (`AnalysisEngine.applyEffects`):
+
+- A call, a write to a pointee and assembly can change every variable that can change this way.
+- An assignment of a number, an enum, a pointer or a slice to a field through a pointer, such as `self.count = 0`, changes only fields with that name, also those of another pointer. An assignment of a whole struct can change every field.
+- An assignment to a global changes only that global, unless it holds a struct.
+
+That a variable was not null stays as a weak null check: most code between a check and an unwrap leaves the optional as it is. A later check that finds the variable null removes it. It also stays where two paths join, when one path has the weak check and the other knows a value.
+
+A path where a later check finds the variable null exists only when the code in between changed it, and nothing in the source shows that it does. The engine follows this path, because a real problem can be there, and marks its state (`ProgramState.needs_unseen_change`). `optional-unwrap` judges an unwrap by the other paths, and by such a path only when there is no other. Without this, `if (a == null and b == null) return; log(); use(a orelse b.?);` would be reported: on the path where `a` was not null, nothing is known about `b`. Where such a path joins another one, the guards of the other one stay.
 
 #### Compound assignments
 
