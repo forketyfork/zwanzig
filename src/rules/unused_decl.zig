@@ -5,7 +5,7 @@ const Diagnostic = @import("../rule.zig").Diagnostic;
 const Source = @import("../source.zig").Source;
 const bindings_mod = @import("../bindings.zig");
 const types = @import("../semantic/types.zig");
-const call_utils = @import("../analysis/call_utils.zig");
+const members = @import("../semantic/members.zig");
 
 const Ast = std.zig.Ast;
 
@@ -193,7 +193,7 @@ pub const UnusedDeclRule = struct {
                     if (mayAccess(file, access, decl)) return true;
                 }
             }
-            return self.literals.contains(name) and mayBeDeclLiteral(file, decl);
+            return self.literals.contains(name) and members.mayBeDeclLiteral(decl.owner, file.bindings.decl(decl.id).node);
         }
     };
 
@@ -213,8 +213,9 @@ pub const UnusedDeclRule = struct {
         }
 
         if (decl.owner.node == 0) {
-            // A value of a type that does not resolve may be an instance of the file's struct.
-            return accessed == null and fileHasFields(file) and !isInImport(base);
+            // A value of a type that does not resolve may be an instance of the file's struct, and
+            // a type parameter may be the struct itself.
+            return accessed == null and (fileHasFields(file) or base.isTypeParameter()) and !isInImport(base);
         }
 
         const tree = file.tree;
@@ -223,29 +224,9 @@ pub const UnusedDeclRule = struct {
         if (token >= tree.firstToken(owner) and token <= tree.lastToken(owner)) return true;
         if (decl.is_function) return true;
         // A type parameter or a value of an unknown type may stand for any container of the file.
-        if (accessed == null and !base.isFromStd() and !isInImport(base)) return true;
+        if (accessed == null and !base.isFromOutside() and !isInImport(base)) return true;
         const owner_name = containerName(file, decl.owner.node) orelse return true;
         return mentionsName(base, owner_name);
-    }
-
-    /// `.name` yields a member of the type that the context expects, so it can only name a
-    /// declaration whose value, or whose result, is an instance of the container that holds it.
-    fn mayBeDeclLiteral(file: *const types.File, decl: DeclInfo) bool {
-        const node = file.bindings.decl(decl.id).node;
-        const type_expr = if (decl.is_function) blk: {
-            var buffer: [1]Ast.Node.Index = undefined;
-            const proto = file.tree.fullFnProto(&buffer, @enumFromInt(node)) orelse return false;
-            break :blk file.expr(@intFromEnum(proto.ast.return_type.unwrap() orelse return false));
-        } else blk: {
-            const full = file.tree.fullVarDecl(@enumFromInt(node)) orelse return false;
-            if (full.ast.type_node.unwrap()) |type_node| break :blk file.expr(@intFromEnum(type_node));
-            const value = file.expr(@intFromEnum(full.ast.init_node.unwrap() orelse return false));
-            break :blk value.valueType() orelse return call_utils.isCallNode(value.tag());
-        };
-        const instance = type_expr.payloadType();
-        if (instance.container()) |container| return container.eql(decl.owner);
-        // An instance of a generic type may be the container that the generic function returns.
-        return call_utils.isCallNode(instance.tag());
     }
 
     fn fileHasFields(file: *const types.File) bool {
