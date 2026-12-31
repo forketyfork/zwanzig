@@ -172,25 +172,22 @@ fn isInSubtree(tree: *const std.zig.Ast, root_node: u32, target_node: u32) bool 
     return false;
 }
 
+/// Reports the unwrap expression `node`, from its `.` to its `?`.
 pub fn reportUnsafeUnwrap(
     src: *Source,
     allocator: std.mem.Allocator,
     diagnostics: *std.ArrayList(Diagnostic),
-    main_token: u32,
-    token_starts: []const u32,
+    node: u32,
 ) CheckerError!void {
-    if (main_token >= token_starts.len) return;
-
-    const unwrap_offset = token_starts[main_token];
-    const loc = src.byteToLocation(unwrap_offset) catch return;
-    const diag = Diagnostic.initAtLocation(
+    const tree = src.ast() catch return;
+    const range = src.tokensRange(tree.nodes.items(.main_token)[node], tree.lastToken(@enumFromInt(node))) catch return;
+    const diag = Diagnostic.init(
         allocator,
         src.getFilePath(),
         "optional-unwrap",
         .warning,
         "forced optional unwrap can panic at runtime",
-        loc.line,
-        loc.column,
+        range,
     ) catch return;
     try diagnostics.append(allocator, diag);
 }

@@ -29,7 +29,8 @@ pub const TodoCommentRule = struct {
         while (iter.next()) |comment| {
             const marker = findTodoMarker(content, comment) orelse continue;
 
-            const range = try src.byteRangeToSourceRange(marker.comment_start, comment.end);
+            const comment_end = std.mem.trimEnd(u8, content[0..comment.end], " \t\r").len;
+            const range = try src.byteRangeToSourceRange(marker.comment_start, comment_end);
             const diag = try Diagnostic.init(
                 allocator,
                 src.getFilePath(),

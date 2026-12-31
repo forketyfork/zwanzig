@@ -10,4 +10,4 @@ fn openUrlThread(child: std.process.Child) void {
     _ = child;
 }
 
-// EXPECT: line=6 rule=stack-escape-engine severity=error message=Stack-backed value escapes via thread
+// EXPECT: line=6 rule=stack-escape-engine severity=error end_col=57 message=Stack-backed value escapes via thread
