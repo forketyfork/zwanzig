@@ -312,31 +312,37 @@ fn readFileNoSentinel(allocator: std.mem.Allocator, file: std.fs.File) ![]u8 {
 }
 ```
 
-Detected functions:
-- `dupeZ` - always creates null-terminated copy
-- `allocSentinel` - always creates sentinel-terminated allocation
-- `allocPrintSentinel` - always creates sentinel-terminated string
-- `allocWithOptions` with non-null sentinel parameter
-- `readToEndAllocOptions` with non-null sentinel parameter
+Allocations that the rule checks:
+- `dupeZ` and `allocSentinel`
+- `allocPrintSentinel`
+- `allocWithOptions` and `readToEndAllocOptions` with a number or a character, or a constant that is one, as the sentinel
 
-The rule uses shared result-location resolution for casts, variable declarations, assignments, and returns, so preserving `[:sentinel]T` through common factory and wrapper patterns suppresses the diagnostic.
+The rule reports the allocation when a slice without the sentinel receives it:
 
-The rule reports at the allocation site. A declaration without a type annotation keeps the allocation's sentinel type, so the rule follows the local through the block that declares it and reports only when a use hides the sentinel:
+- The result of the call goes into a variable, field, element, `@as` target or return type that is such a slice, or into a `std` container of such slices with a method like `append` or `put`. An alias and an optional of the type count too.
+- The result takes its type from another branch that is such a slice, as in `a.dupeZ(u8, x) catch fallback` with `fallback: []u8`.
+- A local keeps the sentinel, but the function returns its value, or a part of it, as such a slice. Or the function stores the value in a field, a global, an element or a container of such slices, and does not free the local.
+- A copy of the local with a type such as `[]u8` is freed, and the local is not. A function of the same file that always frees its parameter counts as a `free`.
 
 ```zig
-const path_z = try allocator.dupeZ(u8, path);   // not reported: freed and passed as [:0]u8
+const path_z = try allocator.dupeZ(u8, path);   // not reported: the local frees it
 defer allocator.free(path_z);
-try openC(path_z);
+const view: []const u8 = path_z;
 
-const content = try allocator.dupeZ(u8, "hi");  // reported: returned from a function that returns []u8
+const content = try allocator.dupeZ(u8, "hi");  // reported: the caller gets a []u8
 return content;
 ```
 
-Uses that count as losing the sentinel: returning the local from a function whose return type has no sentinel, assigning or initialising it into a variable, field or `@as` target without a sentinel (also through an un-annotated alias), passing it to a container method that stores it (`append`, `put`, `push`, ...) or to a same-file function whose parameter is a plain `[]T`, and `@ptrCast`-style casts. A use the rule cannot classify counts as a loss, so it keeps reporting what it cannot prove safe. Reads, indexing, `for` loops, `free` and other calls (for example a `[:0]const u8` parameter in another file) do not. An explicit annotation also silences the report:
+A use of the local that the rule does not know ends the search without a report. Known uses are the ones above, a read of `len` or of an element, a loop, a comparison, `@memcpy` and `@memset`, an argument of a function of the same file that only reads it, and of some functions of `std`, such as `std.debug.print` and `std.mem.eql`. An argument of an `extern fn` counts as known only when the function also returns the value, because C code can keep or free the pointer. So `&s`, `s.ptr[0..n :0]` or `s.len += 1` give no report.
 
-```zig
-const path_z: [:0]u8 = try allocator.dupeZ(u8, path);  // not reported
-```
+Also not reported:
+
+- An allocator that the rule does not know. It knows a parameter or a field of the type `std.mem.Allocator`, `std.testing.allocator`, and `page_allocator`, `c_allocator`, `raw_c_allocator`, `smp_allocator` and `wasm_allocator` of `std.heap`. It does not know the result of a call, such as `gpa.allocator()`, or an allocator in a `var`.
+- An allocator with `arena` in its name or path. An arena frees all its memory at once.
+- A type that comes only from another branch, when the condition is not read from a `var` or from a parameter of a function that is not `inline`. The condition can be known at compile time, and then the branches do not share a type.
+- `free(s[0..n])`, and a local with an explicit type such as `[:0]u8`.
+
+The rule does not see code that restores the sentinel of a field, an element or a global before it frees the memory. Suppress the report there, or give the field a type with the sentinel.
 
 Without a config file and without `--do`/`--skip`, the rule is skipped.
 
@@ -919,7 +925,7 @@ Closing a handle that is built from literals only (for example, `std.fs.File{ .h
 
 **Free of other memory:** "free without tracked allocation" is reported for an array that is written out, such as `[_]u8{ 1, 2 }`. A buffer declared as `var buf: [16]u8 = undefined;` is not reported, because code often takes heap memory instead of it when more is needed. The free of an empty slice (`&.{}`) does nothing and is not reported, and neither is the free of memory of unknown origin, such as `(self.data - 8)[0..n]`.
 
-**Resource modeling:** Configurable `resource_models` can add project-specific APIs. Model matching uses shared call resolution for identifier calls, receiver methods, receiver types, and FQNs. `kind: "free_owned"` models APIs like `deinit` that free resources owned by a value without freeing the value itself.
+**Resource modeling:** Configurable `resource_models` can add project-specific APIs. Model matching uses shared call resolution for identifier calls, receiver methods, receiver types, and FQNs. `kind: "free_owned"` models APIs like `deinit` that free resources owned by a value without freeing the value itself. Only a resource that is still allocated or open can be owned. When the owner got it as a part of a literal or in a field, it is released with the owner. When the owner is the result of a call that got the resource, as in `format.load(gpa, file)`, it may have been lent only, so its state is not known after the release.
 
 **Defer-frees-escapee detection:** When a value with a pending `defer <allocator>.free(x)` is passed into `append`/`appendSlice`/`appendAssumeCapacity`/`appendSliceAssumeCapacity`/`insert`/`insertSlice` on a container whose declaration outlives the defer's lexical scope, the engine reports a future use-after-free. "Outlives" covers function parameters, top-level decls, `self.field` chains, and any local container declared above the defer's block. The check applies uniformly to defers in any block — `if`, `while`, `for`, `switch` arms, plain `{ ... }`, and the function body itself — because the safety question is always the same: does the container survive past the moment the defer fires? Same-block local containers are not flagged: defers fire in reverse declaration order, so the container is destroyed before the resource. A direct slice argument to `appendSlice`/`appendSliceAssumeCapacity`/`insertSlice` (e.g. `try out.appendSlice(allocator, tmp)` or `tmp[start..end]`) is treated as the byte-copy idiom and not flagged; only nested references (e.g. `&.{tmp}`) trigger the diagnostic for those methods. `errdefer` is not flagged because the canonical `errdefer free(x); try list.append(x)` ownership-transfer idiom is correct on the success path. The `put`/`putAssumeCapacity` family is not flagged because many non-container APIs (caches, writers, IO sinks) share the same names but consume their input during the call; a future type-aware extension can lift these restrictions.
 

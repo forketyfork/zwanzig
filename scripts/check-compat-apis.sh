@@ -13,6 +13,8 @@ checks=(
     '\.array_mult\b|compat.isArrayMultTag'
     'std\.meta\.fields\b|std.meta.fieldNames'
     '^[^\\]*\.dupe[SZ][a-z]*\(|allocSentinel and @memcpy'
+    'Enum[SM][ea][tp]\([^()]*\)( = )?\.empty\b|.{} for an EnumSet or an EnumMap'
+    'Enum[SM][ea][tp]\([^()]*\)( = )?\.initEmpty\b|.{} for an EnumSet or an EnumMap'
 )
 
 status=0

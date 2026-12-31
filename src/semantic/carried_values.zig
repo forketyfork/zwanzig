@@ -29,6 +29,8 @@ pub const Carried = struct {
     receiver_of_std: bool = false,
     /// The value is a part of a larger one: a field of a literal, or an argument of a call.
     wrapped: bool = false,
+    /// A call got the value, and its result may hold it.
+    through_call: bool = false,
 };
 
 /// Adds the values that `expr` may carry. The caller owns the list.
@@ -143,6 +145,7 @@ const Collector = struct {
             .conditional = carried.conditional,
             .wrapped = true,
             .receiver_of_std = carried.receiver_of_std,
+            .through_call = carried.through_call,
         });
     }
 
@@ -216,12 +219,14 @@ const Collector = struct {
         }
         if (!argument_use.returnsView(call) and argument_use.returnsNoArgument(call)) return;
         const fn_expr = call.at(full.ast.fn_expr);
+        var passed = carried;
+        passed.through_call = true;
         if (fn_expr.tag() == .field_access) {
-            var receiver = carried;
+            var receiver = passed;
             receiver.receiver_of_std = argument_use.isStdValue(fn_expr) and !argument_use.returnsView(call);
             try self.addParts(receiver, &.{fn_expr.data().node_and_token[0]});
         }
-        try self.addParts(carried, full.ast.params);
+        try self.addParts(passed, full.ast.params);
     }
 };
 
