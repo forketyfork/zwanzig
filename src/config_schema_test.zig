@@ -239,12 +239,12 @@ const Verdicts = struct {
 
 /// Values of every JSON type, and the strings that one of the keys takes.
 const probes = [_][]const u8{
-    "true",         "null",           "0",       "1",          "-1",              "4294967295",
-    "4294967296",   "1.5",            "\"\"",    "\"x\"",      "\"todo\"",        "\"error\"",
-    "\"warning\"",  "\"hint\"",       "\"off\"", "\"alloc\"",  "\"free_owned\"",  "\"return\"",
-    "\"Sink\"",     "\"std.Sink\"",   "\"*T\"",  "\"a(u8)\"",  "\"@\\\"a b\\\"\"", "[]",
-    "[1]",          "[0]",            "[-1]",    "[\"todo\"]", "[\"x\"]",         "[4294967296]",
-    "[\"todos\"]",  "[{}]",           "{}",      "{\"x\":1}",  "{\"todo\":{}}",   "[\"return-local-ptr\"]",
+    "true",        "null",         "0",       "1",          "-1",               "4294967295",
+    "4294967296",  "1.5",          "\"\"",    "\"x\"",      "\"todo\"",         "\"error\"",
+    "\"warning\"", "\"hint\"",     "\"off\"", "\"alloc\"",  "\"free_owned\"",   "\"return\"",
+    "\"Sink\"",    "\"std.Sink\"", "\"*T\"",  "\"a(u8)\"",  "\"@\\\"a b\\\"\"", "[]",
+    "[1]",         "[0]",          "[-1]",    "[\"todo\"]", "[\"x\"]",          "[4294967296]",
+    "[\"todos\"]", "[{}]",         "{}",      "{\"x\":1}",  "{\"todo\":{}}",    "[\"return-local-ptr\"]",
 };
 
 test "the schema and zwanzig accept the same config files" {
