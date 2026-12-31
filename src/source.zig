@@ -84,7 +84,8 @@ pub const Source = struct {
     /// Why the file does not have a complete syntax tree, or null when it has one.
     pub fn parseFailure(self: *Source, allocator: std.mem.Allocator) std.mem.Allocator.Error!?ParseFailure {
         const tree = try self.ast();
-        if (self.cached_syntax.?.too_deep_at) |token| return try ParseFailure.tooDeep(allocator, self.file_path, tree, token);
+        const cached = self.cached_syntax orelse unreachable;
+        if (cached.too_deep_at) |token| return try ParseFailure.tooDeep(allocator, self.file_path, tree, token);
         return ParseFailure.fromTree(allocator, self.file_path, tree);
     }
 

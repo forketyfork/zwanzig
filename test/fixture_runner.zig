@@ -134,6 +134,16 @@ fn deinitDiagnostics(allocator: std.mem.Allocator, diagnostics: *std.ArrayList(D
     diagnostics.deinit(allocator);
 }
 
+/// The analyzer does not run a rule that needs the syntax tree on a file that does not parse, so a
+/// fixture for one must parse.
+fn expectParses(source: *Source) !void {
+    const allocator = std.testing.allocator;
+    var failure = try source.parseFailure(allocator) orelse return;
+    defer failure.deinit(allocator);
+    std.debug.print("\n{s}:{d}:{d}: the fixture does not parse: {s}\n", .{ failure.file_path, failure.line, failure.column, failure.message });
+    return error.FixtureDoesNotParse;
+}
+
 /// Run a rule against a fixture file and verify expectations.
 pub fn runFixture(
     allocator: std.mem.Allocator,
@@ -151,6 +161,7 @@ pub fn runFixture(
     var diagnostics: std.ArrayList(Diagnostic) = .empty;
     defer deinitDiagnostics(allocator, &diagnostics);
 
+    if (rule.needs_syntax_tree) try expectParses(&source);
     try rule.check(&source, allocator, &diagnostics);
 
     try verifyRanges(fixture_path, fixture_content, diagnostics.items);
@@ -199,6 +210,7 @@ pub fn runCheckerFixture(
 
     var source = Source.init(allocator, fixture_path, fixture_content);
     defer source.deinit();
+    try expectParses(&source);
     var type_ctx = TypeContext.init(allocator, &source);
     defer type_ctx.deinit();
 
