@@ -81,7 +81,6 @@ pub const UnusedDeclRule = struct {
         diagnostics: *std.ArrayList(Diagnostic),
     ) RuleError!void {
         const file = try src.semantics();
-        const token_starts = file.tree.tokens.items(.start);
 
         var member_uses = try MemberUses.init(allocator, file);
         defer member_uses.deinit(allocator);
@@ -92,8 +91,7 @@ pub const UnusedDeclRule = struct {
             if (file.bindings.useCount(decl.id) > 0 or member_uses.includes(file, decl)) continue;
             if (isDefinedAgain(file, decl)) continue;
 
-            const start = token_starts[decl.name_token];
-            const range = try src.byteRangeToSourceRange(start, start + decl.name.len);
+            const range = try src.tokenRange(decl.name_token);
             const message = try std.fmt.allocPrint(
                 allocator,
                 "{s} '{s}' is never used",
