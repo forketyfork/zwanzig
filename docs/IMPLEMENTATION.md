@@ -1442,6 +1442,10 @@ A fact replaces what the state knew about the variable, and never prunes the pat
 
 The engine does not use other loop conditions, such as `i < n`.
 
+#### Assertions
+
+After a call of an assertion function of `std.debug` or `std.testing`, the engine applies what the assertion proves about `null`, such as `x != null` after `assert(x != null)`. `src/assertions.zig` recognizes the function: it follows the callee through the `const` declarations of the file with the name bindings. A fact that contradicts the state voids what the state knew about the variable, and never prunes the path: `assert(self.value == null); self.load(); assert(self.value != null);` is a normal sequence, because the call can change the field (`ProgramState.assumeProven`). A fact that agrees with the state adds to it, so a known value stays known.
+
 #### ProgramState with constraints
 
 The `ProgramState` includes a `ConstraintManager`:
