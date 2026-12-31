@@ -303,6 +303,11 @@ pub const ProgramState = struct {
         self.invalidateCache();
     }
 
+    pub fn forgetReleased(self: *ProgramState) void {
+        self.store.forgetReleased();
+        self.invalidateCache();
+    }
+
     pub fn forgetErrdeferred(self: *ProgramState) void {
         self.store.forgetErrdeferred();
         self.invalidateCache();

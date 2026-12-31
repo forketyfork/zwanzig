@@ -660,8 +660,13 @@ pub const AnalysisEngine = struct {
                                 if (!keepsReturnedError(cfg_node, &succ_state)) succ_state.setErrorState(.normal);
                             },
                             .errdefer_edge => {
-                                if (!succ_state.isErrorPath() and !try self.returnsPossibleError(cfg_node)) continue;
-                                succ_state.setErrorState(.error_active);
+                                if (!succ_state.isErrorPath()) {
+                                    if (!try self.returnsPossibleError(cfg_node)) continue;
+                                    // Maybe the `errdefer` never runs here, so a release before the
+                                    // `return` is no evidence against one in it.
+                                    succ_state.forgetReleased();
+                                    succ_state.setErrorState(.error_active);
+                                }
                             },
                             // A `return` of an error takes the errdefer edge, if there is one.
                             .jump => if (succ_state.isErrorPath() and hasErrdeferEdge(current_cfg, edge.from)) continue,
