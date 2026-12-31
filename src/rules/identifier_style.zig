@@ -43,7 +43,7 @@ pub const IdentifierStyleRule = struct {
     /// syntax does not tell them apart. `own` is the category of a value under this name. A
     /// name that the file calls is callable, whatever else is known about it.
     fn categoriesOf(kind: Kind, own: Category, is_called: bool) Categories {
-        const any = Categories.initFull();
+        const any: Categories = .initMany(&.{ .types, .functions, .constants, .variables });
         return switch (kind) {
             .type => .initMany(&.{.types}),
             .namespace => .initMany(&.{ .types, own }),

@@ -588,9 +588,9 @@ const Parser = struct {
         if (obj.get("possible") != null) {
             settings.possible = try self.enumTag(PossibleSeverity, obj, path, "possible");
         }
-        inline for (std.meta.fields(NamingOptions)) |field| {
-            if (obj.get(field.name)) |styles| {
-                @field(settings.naming, field.name) = try self.namingStyles(styles, path.in(field.name));
+        inline for (comptime std.meta.fieldNames(NamingOptions)) |name| {
+            if (obj.get(name)) |styles| {
+                @field(settings.naming, name) = try self.namingStyles(styles, path.in(name));
             }
         }
         settings.rule = try self.allocator.dupe(u8, rule);
