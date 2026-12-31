@@ -11,6 +11,7 @@ const bindings_mod = @import("../bindings.zig");
 const control_flow = @import("../analysis/control_flow.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
 const views = @import("views.zig");
+const std_models = @import("std_models.zig");
 const project_mod = @import("project.zig");
 
 const Ast = std.zig.Ast;
@@ -350,10 +351,12 @@ pub const Expr = struct {
                 const ptr = pointer_type.file.tree.fullPtrType(@enumFromInt(pointer_type.node)) orelse return null;
                 return if (ptr.size == .one) pointer_type.at(ptr.ast.child_type) else null;
             },
-            .call, .call_comma, .call_one, .call_one_comma => return self.callReturnTypeAt(depth),
+            .call, .call_comma, .call_one, .call_one_comma => return self.callReturnTypeAt(depth) orelse std_models.constructedType(self),
             .@"orelse" => {
-                const optional = self.at(self.data().node_and_node[0]).declaredTypeAt(depth - 1) orelse return null;
-                return optional.optionalChild();
+                const operand, const default = self.data().node_and_node;
+                const optional = self.at(operand).declaredTypeAt(depth - 1) orelse return null;
+                const child = optional.optionalChild() orelse return null;
+                return if (self.at(default).keepsNumberType(child, depth - 1)) child else null;
             },
             .unwrap_optional => {
                 const optional = self.at(self.data().node_and_token[0]).declaredTypeAt(depth - 1) orelse return null;
@@ -400,6 +403,17 @@ pub const Expr = struct {
             },
             else => return null,
         }
+    }
+
+    /// Whether `number_type` stays the type of `x orelse self`, where `x` holds a value of
+    /// `number_type`. Peer type resolution can widen a number: `a orelse b` is an `i64` for
+    /// `a: ?u32` and `b: i64`. A type that is not a number is not widened in this way.
+    fn keepsNumberType(self: Expr, number_type: Expr, depth: u32) bool {
+        const number = number_type.primitiveTypeName() orelse return true;
+        if (self.tag() == .number_literal or self.tag() == .char_literal) return true;
+        if (control_flow.neverYieldsValue(self.file.tree, self.node)) return true;
+        const other = self.declaredTypeAt(depth) orelse return false;
+        return std.mem.eql(u8, number, other.primitiveTypeName() orelse return false);
     }
 
     /// The type whose members `expr.name` finds: the declared type of the expression, without a
@@ -545,7 +559,7 @@ pub const Expr = struct {
     /// True when a read of the expression copies only scalars, however many pointers the
     /// container it is read from holds.
     pub fn isPointerFreeRead(self: Expr) bool {
-        if (views.isPointerFreeRead(self)) return true;
+        if (views.isPointerFreeRead(self) or std_models.isCount(self)) return true;
         if (self.tag() == .field_access) {
             const base_node, const name_token = self.data().node_and_token;
             if (std.mem.eql(u8, self.file.tree.tokenSlice(name_token), "len")) {
@@ -589,6 +603,72 @@ pub const Expr = struct {
     }
 
     // Questions about type expressions.
+
+    /// The name of the primitive type that a type expression denotes, such as `u32`, also
+    /// through aliases (`const Id = u32;`). Null for any other type and for one that is not known.
+    pub fn primitiveTypeName(self: Expr) ?[]const u8 {
+        var current = self;
+        for (0..max_depth) |_| {
+            if (current.tag() == .identifier) {
+                const name = current.file.tree.tokenSlice(current.file.tree.nodeMainToken(@enumFromInt(current.node)));
+                if (isScalarTypeName(name)) return name;
+            }
+            current = current.aliasTargetAt(max_depth) orelse return null;
+        }
+        return null;
+    }
+
+    /// True when the type is known and no value of it is a floating-point number, also not inside
+    /// an optional.
+    pub fn cannotBeFloat(self: Expr) bool {
+        var current = self;
+        for (0..max_depth) |_| {
+            if (current.primitiveTypeName()) |name| {
+                const floats = [_][]const u8{ "f16", "f32", "f64", "f80", "f128", "comptime_float", "c_longdouble" };
+                for (floats) |float| {
+                    if (std.mem.eql(u8, name, float)) return false;
+                }
+                return true;
+            }
+            switch (current.tag()) {
+                .optional_type => {
+                    current = current.at(current.data().node);
+                    continue;
+                },
+                .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range, .error_set_decl => return true,
+                .identifier => {
+                    const name = current.file.tree.tokenSlice(current.file.tree.nodeMainToken(@enumFromInt(current.node)));
+                    if (std.mem.eql(u8, name, "type") or std.mem.eql(u8, name, "anyerror")) return true;
+                },
+                else => {},
+            }
+            if (current.container() != null) return true;
+            current = current.aliasTargetAt(max_depth) orelse return false;
+        }
+        return false;
+    }
+
+    /// True for a pointer to `volatile` memory, also through aliases and inside an optional.
+    pub fn isVolatilePointer(self: Expr) bool {
+        var current = self;
+        for (0..max_depth) |_| {
+            if (current.file.tree.fullPtrType(@enumFromInt(current.node))) |pointer| return pointer.volatile_token != null;
+            current = if (current.tag() == .optional_type)
+                current.at(current.data().node)
+            else
+                current.aliasTargetAt(max_depth) orelse return false;
+        }
+        return false;
+    }
+
+    /// True for `s.len` where the declared type of `s` is an array, a slice, or a pointer to one.
+    pub fn isLengthOfSequence(self: Expr) bool {
+        if (self.tag() != .field_access) return false;
+        const base_node, const name_token = self.data().node_and_token;
+        if (!std.mem.eql(u8, self.file.tree.tokenSlice(name_token), "len")) return false;
+        const base_type = (self.at(base_node).declaredType() orelse return false).pointeeOrSelf();
+        return base_type.isArrayType() or base_type.shape() == .slice;
+    }
 
     pub fn shape(self: Expr) Shape {
         // The depth alone does not bound the work: each level can name several other types.
@@ -823,9 +903,14 @@ pub const Expr = struct {
         return payload.optionalChild() orelse payload;
     }
 
+    /// `T` for `?T`, also through aliases (`const Maybe = ?T;`).
     fn optionalChild(self: Expr) ?Expr {
-        if (self.tag() != .optional_type) return null;
-        return self.at(self.data().node);
+        var current = self;
+        for (0..max_depth) |_| {
+            if (current.tag() == .optional_type) return current.at(current.data().node);
+            current = current.aliasTargetAt(max_depth) orelse return null;
+        }
+        return null;
     }
 
     /// `fn f() !T` declares `T` as its return type; only `E!T` has an error union node.
@@ -950,15 +1035,19 @@ pub const Expr = struct {
     /// The function that a type instantiates, such as `std.ArrayList` for `std.ArrayList(u8)`,
     /// also through an alias of the type.
     pub fn genericFunction(self: Expr) ?Expr {
+        const instance = self.genericCall() orelse return null;
+        var buffer: [1]Ast.Node.Index = undefined;
+        const call = instance.file.tree.fullCall(&buffer, @enumFromInt(instance.node)) orelse return null;
+        return instance.at(call.ast.fn_expr);
+    }
+
+    /// The call that gives a type, such as `std.ArrayList(u8)`, also through an alias of the type.
+    pub fn genericCall(self: Expr) ?Expr {
         var current = self;
         for (0..max_depth) |_| {
             switch (current.tag()) {
                 .identifier, .field_access => current = current.aliasTargetAt(max_depth) orelse return null,
-                .call, .call_comma, .call_one, .call_one_comma => {
-                    var buffer: [1]Ast.Node.Index = undefined;
-                    const call = current.file.tree.fullCall(&buffer, @enumFromInt(current.node)) orelse return null;
-                    return current.at(call.ast.fn_expr);
-                },
+                .call, .call_comma, .call_one, .call_one_comma => return current,
                 else => return null,
             }
         }

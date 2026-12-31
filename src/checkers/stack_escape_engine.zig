@@ -11,8 +11,20 @@ const EscapeCapture = @import("../config.zig").EscapeCapture;
 const ids = @import("../ids.zig");
 const types = @import("../semantic/types.zig");
 const views = @import("../semantic/views.zig");
+const std_models = @import("../semantic/std_models.zig");
 const returned_params = @import("../semantic/returned_params.zig");
 const ReturnedParam = returned_params.ReturnedParam;
+const origins = @import("../semantic/origins.zig");
+const Origin = origins.Origin;
+const OriginState = origins.OriginState;
+const FieldOrigin = origins.FieldOrigin;
+const FieldChain = origins.FieldChain;
+const FieldNames = origins.FieldNames;
+const Path = origins.Path;
+const max_path_depth = origins.max_path_depth;
+const element_field = origins.element_field;
+const allocated_field = origins.allocated_field;
+const mergeOrigin = origins.mergeOrigin;
 const comptime_known = @import("../semantic/comptime_known.zig");
 const ComptimeKnown = comptime_known.ComptimeKnown;
 const identifierName = types.identifierName;
@@ -32,253 +44,6 @@ pub const StackEscapeEngineChecker = struct {
         .name = "stack-escape-engine",
         .default_severity = .err,
         .checkAstFn = checkAst,
-    };
-
-    const OriginKind = enum {
-        unknown,
-        stack,
-        static,
-        heap,
-    };
-
-    const Origin = struct {
-        kind: OriginKind,
-        token: ?u32,
-
-        fn unknown() Origin {
-            return .{ .kind = .unknown, .token = null };
-        }
-    };
-
-    /// Struct field chains longer than this are folded into their prefix of this length, which
-    /// keeps the set of tracked paths finite.
-    const max_path_depth = 4;
-
-    /// Field id of a name that no tracked path contains; a read through it sees only its prefix.
-    const untracked_field: u32 = std.math.maxInt(u32);
-
-    /// Field id that stands for every element of an array, or of the memory a slice or pointer
-    /// reaches, so that writing an element leaves the origin of the slice or pointer itself alone.
-    const element_field: u32 = std.math.maxInt(u32) - 1;
-
-    /// A chain of struct field names, each interned in `FieldNames`.
-    const FieldChain = struct {
-        len: u8 = 0,
-        names: [max_path_depth]u32 = @splat(0),
-
-        /// The chain extended by `name`, or null when it is already at `max_path_depth`.
-        fn child(self: FieldChain, name: u32) ?FieldChain {
-            if (self.len == max_path_depth) return null;
-            var out = self;
-            out.names[out.len] = name;
-            out.len += 1;
-            return out;
-        }
-
-        fn prefix(self: FieldChain, len: u8) FieldChain {
-            var out: FieldChain = .{ .len = len };
-            @memcpy(out.names[0..len], self.names[0..len]);
-            return out;
-        }
-    };
-
-    /// A storage location tracked by the dataflow: a variable (`h`) or a field chain under it
-    /// (`h.inner.ptr`). For a pointer variable, the fields are those of its pointee.
-    const Path = struct {
-        var_id: ids.VarId,
-        fields: FieldChain = .{},
-
-        fn root(var_id: ids.VarId) Path {
-            return .{ .var_id = var_id };
-        }
-
-        fn prefix(self: Path, len: u8) Path {
-            return .{ .var_id = self.var_id, .fields = self.fields.prefix(len) };
-        }
-
-        fn parent(self: Path) Path {
-            return self.prefix(self.fields.len - 1);
-        }
-
-        /// True when `self` is `ancestor` or lies under it.
-        fn isWithin(self: Path, ancestor: Path) bool {
-            if (self.var_id != ancestor.var_id) return false;
-            if (self.fields.len < ancestor.fields.len) return false;
-            const len = ancestor.fields.len;
-            return std.mem.eql(u32, self.fields.names[0..len], ancestor.fields.names[0..len]);
-        }
-
-        /// `self` extended by `rel`; `clamped` tells that the result was cut at `max_path_depth`.
-        fn concat(self: Path, rel: FieldChain) struct { path: Path, clamped: bool } {
-            var out = self;
-            for (rel.names[0..rel.len]) |name| {
-                out.fields = out.fields.child(name) orelse return .{ .path = out, .clamped = true };
-            }
-            return .{ .path = out, .clamped = false };
-        }
-    };
-
-    /// The origin of one part of a value, at `rel` below the value itself. A value is described
-    /// by its own entry (empty `rel`) first, followed by entries for the fields that differ.
-    const FieldOrigin = struct {
-        rel: FieldChain,
-        origin: Origin,
-        /// Merged into what the path already holds instead of replacing it, because the
-        /// field chain was cut at `max_path_depth`.
-        weak: bool = false,
-    };
-
-    /// Origins per storage path. The origin at a path without an entry is that of its nearest
-    /// ancestor with one (see `effective`), so an entry exists only where a field differs from
-    /// the struct that holds it. `normalize` restores that invariant, which makes the
-    /// representation canonical, so `eql` can compare entries directly.
-    const OriginState = struct {
-        allocator: std.mem.Allocator,
-        origins: std.AutoHashMap(Path, Origin),
-
-        fn init(allocator: std.mem.Allocator) OriginState {
-            return .{
-                .allocator = allocator,
-                .origins = std.AutoHashMap(Path, Origin).init(allocator),
-            };
-        }
-
-        fn deinit(self: *OriginState) void {
-            self.origins.deinit();
-        }
-
-        fn clone(self: *const OriginState) !OriginState {
-            return .{ .allocator = self.allocator, .origins = try self.origins.clone() };
-        }
-
-        fn eql(self: *const OriginState, other: *const OriginState) bool {
-            if (self.origins.count() != other.origins.count()) return false;
-            var iter = self.origins.iterator();
-            while (iter.next()) |entry| {
-                const other_origin = other.origins.get(entry.key_ptr.*) orelse return false;
-                if (!originEqual(entry.value_ptr.*, other_origin)) return false;
-            }
-            return true;
-        }
-
-        /// The origin of the pointers held directly at `path`, not counting fields with an
-        /// entry of their own.
-        fn effective(self: *const OriginState, path: Path) Origin {
-            var len = path.fields.len;
-            while (true) : (len -= 1) {
-                if (self.origins.get(path.prefix(len))) |origin| return origin;
-                if (len == 0) return Origin.unknown();
-            }
-        }
-
-        /// The origin of the whole value at `path`: its own and that of every field under it.
-        fn valueAt(self: *const OriginState, path: Path) Origin {
-            var result = self.effective(path);
-            var iter = self.origins.iterator();
-            while (iter.next()) |entry| {
-                if (entry.key_ptr.fields.len > path.fields.len and entry.key_ptr.isWithin(path)) {
-                    result = mergeOrigin(result, entry.value_ptr.*);
-                }
-            }
-            return result;
-        }
-
-        fn tracksVar(self: *const OriginState, var_id: ids.VarId) bool {
-            var iter = self.origins.keyIterator();
-            while (iter.next()) |key| {
-                if (key.var_id == var_id) return true;
-            }
-            return false;
-        }
-
-        /// Replaces the value at `path` with `value`, dropping what any field under `path` held.
-        fn assign(self: *OriginState, path: Path, value: []const FieldOrigin) !void {
-            var to_remove: std.ArrayList(Path) = .empty;
-            defer to_remove.deinit(self.allocator);
-            var iter = self.origins.keyIterator();
-            while (iter.next()) |key| {
-                if (key.isWithin(path)) try to_remove.append(self.allocator, key.*);
-            }
-            for (to_remove.items) |key| {
-                _ = self.origins.remove(key);
-            }
-
-            // Exact parts first: a part cut at `max_path_depth` can land on the path of an exact
-            // one, and must join into it rather than be replaced by it.
-            for ([_]bool{ false, true }) |joining| {
-                for (value) |part| {
-                    const target = path.concat(part.rel);
-                    if ((part.weak or target.clamped) != joining) continue;
-                    const origin = if (joining) mergeOrigin(self.effective(target.path), part.origin) else part.origin;
-                    try self.origins.put(target.path, origin);
-                }
-            }
-            try self.normalize();
-        }
-
-        /// Joins `value` into what `path` already holds: the result of an assignment that may
-        /// or may not have written this path.
-        fn assignWeak(self: *OriginState, path: Path, value: []const FieldOrigin) !void {
-            var written = try self.clone();
-            defer written.deinit();
-            try written.assign(path, value);
-            try self.mergeWith(&written);
-        }
-
-        /// Pointwise join: every path takes the merge of its effective origin on both sides.
-        fn mergeWith(self: *OriginState, other: *const OriginState) !void {
-            var merged = OriginState.init(self.allocator);
-            errdefer merged.deinit();
-
-            inline for (.{ self, other }) |side| {
-                var iter = side.origins.keyIterator();
-                while (iter.next()) |key| {
-                    if (merged.origins.contains(key.*)) continue;
-                    try merged.origins.put(key.*, mergeOrigin(self.effective(key.*), other.effective(key.*)));
-                }
-            }
-            try merged.normalize();
-
-            self.origins.deinit();
-            self.origins = merged.origins;
-        }
-
-        /// Drops entries that equal what their parent path already supplies.
-        fn normalize(self: *OriginState) !void {
-            var redundant: std.ArrayList(Path) = .empty;
-            defer redundant.deinit(self.allocator);
-
-            var iter = self.origins.iterator();
-            while (iter.next()) |entry| {
-                const key = entry.key_ptr.*;
-                const inherited = if (key.fields.len == 0) Origin.unknown() else self.effective(key.parent());
-                if (originEqual(entry.value_ptr.*, inherited)) try redundant.append(self.allocator, key);
-            }
-            for (redundant.items) |key| {
-                _ = self.origins.remove(key);
-            }
-        }
-    };
-
-    /// Interns struct field names so paths can be compared by integer.
-    const FieldNames = struct {
-        allocator: std.mem.Allocator,
-        ids: std.StringHashMapUnmanaged(u32) = .empty,
-
-        fn deinit(self: *FieldNames) void {
-            self.ids.deinit(self.allocator);
-        }
-
-        fn intern(self: *FieldNames, name: []const u8) !u32 {
-            const entry = try self.ids.getOrPut(self.allocator, name);
-            if (!entry.found_existing) entry.value_ptr.* = @intCast(self.ids.count() - 1);
-            return entry.value_ptr.*;
-        }
-
-        /// The id of `name`, or `untracked_field` when no path has used it yet.
-        fn lookup(self: *const FieldNames, name: []const u8) u32 {
-            return self.ids.get(name) orelse untracked_field;
-        }
     };
 
     const CallInfo = call_utils.CallInfo;
@@ -869,6 +634,13 @@ pub const StackEscapeEngineChecker = struct {
         const pending = try allocator.alloc(bool, node_count);
         defer allocator.free(pending);
         @memset(pending, true);
+        // The rules for addresses depend on what is known so far, so a node can take back what it
+        // gave. After some visits its result is joined with the one before, which can only move
+        // up a finite number of times.
+        const max_free_visits = 16;
+        const visits = try allocator.alloc(u32, node_count);
+        defer allocator.free(visits);
+        @memset(visits, 0);
 
         var reported: std.AutoHashMap(u64, void) = std.AutoHashMap(u64, void).init(allocator);
         defer reported.deinit();
@@ -900,6 +672,8 @@ pub const StackEscapeEngineChecker = struct {
                     .propagate,
                 );
 
+                visits[idx] +|= 1;
+                if (visits[idx] > max_free_visits) try new_out.mergeWith(&out_states[idx]);
                 if (!new_out.eql(&out_states[idx])) {
                     out_states[idx].deinit();
                     out_states[idx] = try new_out.clone();
@@ -1041,7 +815,7 @@ pub const StackEscapeEngineChecker = struct {
                 var value: std.ArrayList(FieldOrigin) = .empty;
                 defer value.deinit(allocator);
                 const declared = if (full.ast.type_node.unwrap()) |type_node| ctx.file.expr(@intFromEnum(type_node)) else null;
-                try collectValue(allocator, ctx, in_state, init_idx, declared, .{}, &value);
+                try collectValue(ctx, in_state, init_idx, .{ .result_type = declared, .depth = ctx.helper_depth }, &value);
                 try out_state.assign(Path.root(ids.varId(name_token)), value.items);
             },
             .assign => {
@@ -1051,11 +825,13 @@ pub const StackEscapeEngineChecker = struct {
                 const target = try assignTarget(ctx, lhs_node) orelse return;
                 var value: std.ArrayList(FieldOrigin) = .empty;
                 defer value.deinit(allocator);
-                try collectValue(allocator, ctx, in_state, rhs_node, ctx.file.expr(lhs_node).declaredType(), .{}, &value);
+                try collectValue(ctx, in_state, rhs_node, .{ .result_type = ctx.file.expr(lhs_node).declaredType(), .depth = ctx.helper_depth }, &value);
                 if (originOfIndirectRead(ctx, in_state, lhs_node)) |held| {
                     // The old value is what the pointee held there. The state would supply the
                     // origin of the pointer instead, in which the new value could get lost.
-                    for (value.items) |*part| part.origin = mergeOrigin(part.origin, held);
+                    for (value.items) |*part| {
+                        if (!part.rel.isAllocated()) part.origin = mergeOrigin(part.origin, held);
+                    }
                     try out_state.assign(target.path, value.items);
                 } else if (target.strong) {
                     try out_state.assign(target.path, value.items);
@@ -1064,7 +840,7 @@ pub const StackEscapeEngineChecker = struct {
                 }
             },
             .call => {
-                if (phase == .propagate) return;
+                if (phase == .propagate) return applyContainerGrowth(ctx, ast_node, in_state, out_state);
                 try checkCallEscapes(
                     allocator,
                     ctx,
@@ -1087,8 +863,8 @@ pub const StackEscapeEngineChecker = struct {
                 }
             },
             .try_expr, .catch_expr => {
-                if (phase == .propagate) return;
                 if (unwrapCallNode(tree, ast_node)) |call_node| {
+                    if (phase == .propagate) return applyContainerGrowth(ctx, call_node, in_state, out_state);
                     try checkCallEscapes(
                         allocator,
                         ctx,
@@ -1124,6 +900,18 @@ pub const StackEscapeEngineChecker = struct {
             },
             else => {},
         }
+    }
+
+    /// `list.append(fba.allocator(), x)` may leave the items of `list` in the memory of the
+    /// allocator. Only memory of the frame matters: the old origin stays possible as well.
+    fn applyContainerGrowth(ctx: *AnalysisContext, call_node: u32, in_state: *const OriginState, out_state: *OriginState) CheckerError!void {
+        const call = ctx.file.expr(call_node);
+        const container = std_models.grownContainer(call) orelse return;
+        const gpa = call_utils.callParam(ctx.tree, call_node, 0) orelse return;
+        const memory = try memoryOf(ctx, in_state, gpa, ctx.helper_depth);
+        if (memory.kind != .stack) return;
+        const target = try assignTarget(ctx, container.node) orelse return;
+        try out_state.assignWeak(target.path, &.{.{ .rel = .{}, .origin = memory }});
     }
 
     fn checkCallEscapes(
@@ -1187,11 +975,7 @@ pub const StackEscapeEngineChecker = struct {
 
         const expr_opt = datas[ret_node].opt_node.unwrap() orelse return;
         const expr_node = @intFromEnum(expr_opt);
-        var value: std.ArrayList(FieldOrigin) = .empty;
-        defer value.deinit(allocator);
-        try collectValue(allocator, ctx, state, expr_node, declaredReturnType(ctx), .{}, &value);
-        var origin = Origin.unknown();
-        for (value.items) |part| origin = mergeOrigin(origin, part.origin);
+        const origin = try mergedValue(ctx, state, expr_node, .{ .result_type = declaredReturnType(ctx), .depth = ctx.helper_depth });
         if (origin.kind != .stack) return;
 
         const origin_token = origin.token orelse treeMainToken(tree, expr_node);
@@ -1396,6 +1180,11 @@ pub const StackEscapeEngineChecker = struct {
             },
             .array_access => {
                 const pair = datas[expr_node].node_and_node;
+                // New memory holds only what was stored into it, wherever it lies.
+                if (readPath(ctx, expr_node)) |path| {
+                    if (innerPointerLength(ctx, expr_node)) |len| return state.storedBehind(path, len);
+                    if (isAllocatedSlice(ctx, @intFromEnum(pair[0]))) return state.storedBehind(path, 0);
+                }
                 return originOfExpr(ctx, state, @intFromEnum(pair[0]), depth);
             },
             .field_access => return originFromFieldAccess(ctx, state, expr_node, depth),
@@ -1423,7 +1212,7 @@ pub const StackEscapeEngineChecker = struct {
                 }
                 return Origin.unknown();
             },
-            .call, .call_comma, .call_one, .call_one_comma => return originFromCall(ctx, state, expr_node, depth),
+            .call, .call_comma, .call_one, .call_one_comma => return mergedValue(ctx, state, expr_node, .{ .depth = depth }),
             .@"switch", .switch_comma => return originFromSwitch(ctx, state, expr_node, depth),
             .@"if", .if_simple => {
                 const full_if = tree.fullIf(@enumFromInt(expr_node)) orelse return Origin.unknown();
@@ -1456,6 +1245,7 @@ pub const StackEscapeEngineChecker = struct {
     /// was stored through it.
     fn originOfReferent(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) std.mem.Allocator.Error!Origin {
         if (readPath(ctx, expr_node)) |path| {
+            if (innerPointerLength(ctx, expr_node)) |len| return state.storedBehind(path, len);
             if (state.tracksVar(path.var_id)) return state.effective(path);
         }
         return originOfExpr(ctx, state, expr_node, depth);
@@ -1645,90 +1435,258 @@ pub const StackEscapeEngineChecker = struct {
         return if (has_any) combined else Origin.unknown();
     }
 
-    fn originFromCall(ctx: *AnalysisContext, state: *const OriginState, call_node: u32, depth: u32) std.mem.Allocator.Error!Origin {
-        const call_info = resolveCallInfo(ctx, call_node) orelse return Origin.unknown();
-        const match = resolveEscapeMatch(ctx, call_info);
-        if (match) |escape| {
-            if (escape.captures_into == .@"return") {
-                return originFromCapturedArgs(ctx, state, call_info, escape.param_indices, depth);
-            }
-        }
-
-        if (try originOfAllocation(ctx, state, call_info, depth)) |origin| {
-            if (origin.kind != .heap) return origin;
-            return mergeOrigin(origin, try originOfCopiedElements(ctx, state, call_node, depth));
-        }
-
-        return originOfCallResult(ctx, state, call_node, null, depth);
+    /// The merged origin of all parts of a value.
+    fn mergedValue(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, place: Place) std.mem.Allocator.Error!Origin {
+        var parts: std.ArrayList(FieldOrigin) = .empty;
+        defer parts.deinit(ctx.allocator);
+        try collectValue(ctx, state, expr_node, place, &parts);
+        var origin = Origin.unknown();
+        for (parts.items) |part| origin = mergeOrigin(origin, part.origin);
+        return origin;
     }
 
-    /// Origin of the result of a call whose function is analyzed, or of its field `field`.
-    fn originOfCallResult(ctx: *AnalysisContext, state: *const OriginState, call_node: u32, field: ?[]const u8, depth: u32) std.mem.Allocator.Error!Origin {
-        if (depth == 0) return Origin.unknown();
+    /// Appends what the result of a call holds: of an escape model or a resource model of the
+    /// config, of a modeled function of the standard library, or as the body of the called
+    /// function tells.
+    fn collectCall(ctx: *AnalysisContext, state: *const OriginState, call_node: u32, place: Place, out: *std.ArrayList(FieldOrigin)) std.mem.Allocator.Error!void {
+        const allocator = ctx.allocator;
         const call = ctx.file.expr(call_node);
-        const callee = call.callee() orelse return Origin.unknown();
-        var combined = Origin.unknown();
-        for (try ctx.call_results.get(call_node, callee, depth - 1)) |returned| {
-            if (field) |name| {
-                if (returned.into.below(name) == null) continue;
+        if (isPointerFree(ctx, call_node)) return out.append(allocator, .{ .rel = place.rel, .origin = Origin.unknown() });
+
+        var parts = std_models.resultParts(call, place.result_type);
+        var is_heap = false;
+        var is_dupe = false;
+        if (resolveCallInfo(ctx, call_node)) |call_info| {
+            if (resolveEscapeMatch(ctx, call_info)) |escape| {
+                if (escape.captures_into == .@"return") {
+                    const origin = try originFromCapturedArgs(ctx, state, call_info, escape.param_indices, place.depth);
+                    return out.append(allocator, .{ .rel = place.rel, .origin = origin });
+                }
             }
-            combined = mergeOrigin(combined, try originOfReturnedParam(ctx, state, call, callee, returned, depth - 1));
+            is_heap = isModeledAllocation(ctx, call_info);
+            is_dupe = allocator_utils.isDupeMethod(call_info.method_name);
+            // An allocator whose type is not known is recognized by its name. That tells that the
+            // call allocates, not where the memory lies.
+            if (parts == null and allocator_utils.isAllocatingMethod(call_info.method_name)) {
+                if (call_info.base_node) |base_node| {
+                    if (isAllocator(ctx, base_node)) parts = &.{.{ .from = .receiver, .what = .memory }};
+                }
+            }
         }
-        return combined;
+
+        if (is_heap) {
+            try out.append(allocator, .{ .rel = place.rel, .origin = heapOrigin(ctx, call_node) });
+        } else if (parts) |known| {
+            try collectParts(ctx, state, call, known, place, out);
+        } else {
+            return collectCallResult(ctx, state, call, place, out);
+        }
+
+        // The copy itself is new memory; its elements may still point into the frame.
+        if (!is_dupe) return;
+        const elements = try originOfCopiedElements(ctx, state, call_node, place.depth);
+        if (elements.kind != .stack) return;
+        const element_rel = place.rel.child(element_field);
+        try out.append(allocator, .{ .rel = element_rel orelse place.rel, .origin = elements, .weak = element_rel == null });
     }
 
-    /// Origin of what `call` returns of one parameter of the function `callee`.
-    fn originOfReturnedParam(
+    fn heapOrigin(ctx: *AnalysisContext, node: u32) Origin {
+        return .{ .kind = .heap, .token = treeMainToken(ctx.tree, node) };
+    }
+
+    fn collectParts(
+        ctx: *AnalysisContext,
+        state: *const OriginState,
+        call: types.Expr,
+        parts: []const std_models.Part,
+        place: Place,
+        out: *std.ArrayList(FieldOrigin),
+    ) std.mem.Allocator.Error!void {
+        if (parts.len == 0 or parts[0].into.len != 0) try out.append(ctx.allocator, .{ .rel = place.rel, .origin = Origin.unknown() });
+        // Several parts can come from one operand, which may be a nested call.
+        var evaluated: ?struct { from: std_models.Operand, value: origins.Value } = null;
+        defer if (evaluated) |*known| known.value.deinit();
+        for (parts) |part| {
+            std.debug.assert(part.into.len <= 1);
+            const is_allocated = part.into.len == 1 and std.mem.eql(u8, part.into[0], origins.allocated_name);
+            const field_rel = if (part.into.len == 1) place.rel.child(try ctx.field_names.intern(part.into[0])) else place.rel;
+            // The memory of an allocator cannot stand for the value that holds the allocator.
+            if (field_rel == null and is_allocated) continue;
+            const rel = field_rel orelse place.rel;
+            const is_cut = field_rel == null;
+
+            const operand = part.from.of(call) orelse continue;
+            if (part.what == .address) {
+                const origin = try originOfAddress(ctx, state, operand, place.depth);
+                try out.append(ctx.allocator, .{ .rel = rel, .origin = origin, .weak = is_cut });
+                continue;
+            }
+            if (evaluated) |*known| {
+                if (!std.meta.eql(known.from, part.from)) {
+                    known.value.deinit();
+                    evaluated = null;
+                }
+            }
+            if (evaluated == null) evaluated = .{ .from = part.from, .value = try valueOf(ctx, state, operand.node, .{ .depth = place.depth }) };
+            const value = &evaluated.?.value;
+            switch (part.what) {
+                .address => unreachable,
+                .value => if (is_cut) {
+                    try out.append(ctx.allocator, .{ .rel = rel, .origin = value.part(.{}), .weak = true });
+                } else {
+                    try value.appendPart(.{}, rel, out);
+                },
+                .memory, .pointer_into_memory => {
+                    const memory = memoryOfValue(ctx, state, operand.node, value);
+                    // A list with its items on the heap is not on the heap itself.
+                    const origin: Origin = switch (memory.kind) {
+                        .stack, .static, .unknown => memory,
+                        .heap, .outliving => if (part.what == .memory) heapOrigin(ctx, call.node) else .unknown(),
+                    };
+                    try out.append(ctx.allocator, .{ .rel = rel, .origin = origin, .weak = is_cut });
+                },
+            }
+        }
+    }
+
+    /// The value of `expr_node`, which the caller owns.
+    fn valueOf(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, place: Place) std.mem.Allocator.Error!origins.Value {
+        var parts: std.ArrayList(FieldOrigin) = .empty;
+        defer parts.deinit(ctx.allocator);
+        try collectValue(ctx, state, expr_node, place, &parts);
+        var value = origins.Value.init(ctx.allocator);
+        errdefer value.deinit();
+        try value.join(parts.items);
+        return value;
+    }
+
+    /// Origin of `&operand`, or of the operand when it is a pointer already.
+    fn originOfAddress(ctx: *AnalysisContext, state: *const OriginState, operand: types.Expr, depth: u32) std.mem.Allocator.Error!Origin {
+        if (isPointer(ctx, operand)) return originOfExpr(ctx, state, operand.node, depth);
+        return originFromAddressOf(ctx, state, operand.node, operand.node, depth);
+    }
+
+    /// Origin of the memory that an allocator hands out. An allocator that the function receives,
+    /// or finds in storage that outlives it, hands out memory that outlives it too. For any
+    /// other one, only what made it tells, never its name.
+    fn memoryOf(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) std.mem.Allocator.Error!Origin {
+        var value = try valueOf(ctx, state, expr_node, .{ .depth = depth });
+        defer value.deinit();
+        return memoryOfValue(ctx, state, expr_node, &value);
+    }
+
+    /// The same for the allocator `expr_node`, whose value is known already.
+    fn memoryOfValue(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, value: *const origins.Value) Origin {
+        const memory = value.allocated();
+        if (memory.kind != .unknown) return memory;
+        if (originBehindPointer(ctx, state, expr_node, .of(allocated_field))) |behind| {
+            if (behind.kind != .unknown) return behind;
+        }
+        return if (outlivingStorage(ctx, expr_node, max_type_depth) != null) heapOrigin(ctx, expr_node) else Origin.unknown();
+    }
+
+    /// True for an expression that is an allocator, by its type or by its name, or by those of
+    /// what a variable without a type is initialized with.
+    fn isAllocator(ctx: *AnalysisContext, expr_node: u32) bool {
+        if (std_models.isAllocator(ctx.file.expr(expr_node))) return true;
+        var node = expr_node;
+        for (0..max_type_depth) |_| {
+            if (allocator_utils.isAllocatorExpr(ctx.tree, ctx.type_ctx, node)) return true;
+            if (ctx.tree.nodes.items(.tag)[node] != .identifier) return false;
+            const decl = ctx.file.varDeclOf(node) orelse return false;
+            if (decl.ast.type_node != .none) return false;
+            node = @intFromEnum(decl.ast.init_node.unwrap() orelse return false);
+        }
+        return false;
+    }
+
+    /// Appends what a call returns when the called function is analyzed, keeping the fields of
+    /// the result that hold different parameters apart.
+    fn collectCallResult(ctx: *AnalysisContext, state: *const OriginState, call: types.Expr, place: Place, out: *std.ArrayList(FieldOrigin)) std.mem.Allocator.Error!void {
+        var value = origins.Value.init(ctx.allocator);
+        defer value.deinit();
+        var parts: std.ArrayList(FieldOrigin) = .empty;
+        defer parts.deinit(ctx.allocator);
+        const unknown: FieldOrigin = .{ .rel = .{}, .origin = Origin.unknown() };
+        try value.join(&.{unknown});
+
+        if (place.depth > 0) {
+            if (call.callee()) |callee| {
+                for (try ctx.call_results.get(call.node, callee, place.depth - 1)) |returned| {
+                    var rel: FieldChain = .{};
+                    for (returned.into.slice()) |name| {
+                        rel = rel.child(try ctx.field_names.intern(name)) orelse break;
+                    }
+                    // Several returns may fill one field, so each joins what the others gave.
+                    parts.clearRetainingCapacity();
+                    if (rel.len > 0) try parts.append(ctx.allocator, unknown);
+                    try collectReturnedParam(ctx, state, call, callee, returned, .{ .rel = rel, .depth = place.depth - 1 }, &parts);
+                    try value.join(parts.items);
+                }
+            }
+        }
+        try value.appendPart(.{}, place.rel, out);
+    }
+
+    /// Appends what `call` returns of one parameter of the function `callee`.
+    fn collectReturnedParam(
         ctx: *AnalysisContext,
         state: *const OriginState,
         call: types.Expr,
         callee: types.Callee,
         returned: ReturnedParam,
-        depth: u32,
-    ) std.mem.Allocator.Error!Origin {
-        const arg = callee.argument(call, returned.index) orelse return Origin.unknown();
-        // A method that takes `*Self` gets the address of a receiver that is a value.
-        const is_implicit_address = callee.isReceiver(returned.index) and returned.is_indirect and !arg.isIndirect() and
-            (arg.tag() != .identifier or declaredIndirection(ctx, arg.node) == .none);
-        if (returned.fields.len == 0) {
-            if (is_implicit_address) return originFromAddressOf(ctx, state, arg.node, arg.node, depth);
-            return originOfExpr(ctx, state, arg.node, depth);
-        }
+        place: Place,
+        out: *std.ArrayList(FieldOrigin),
+    ) std.mem.Allocator.Error!void {
+        const depth = place.depth;
+        const single = blk: {
+            const arg = callee.argument(call, returned.index) orelse break :blk Origin.unknown();
+            // A method that takes `*Self` gets the address of a receiver that is a value.
+            const is_implicit_address = callee.isReceiver(returned.index) and returned.is_indirect and !arg.isIndirect() and
+                (arg.tag() != .identifier or declaredIndirection(ctx, arg.node) == .none);
+            const names = returned.fields.slice();
+            if (names.len == 0) {
+                if (is_implicit_address) break :blk try originFromAddressOf(ctx, state, arg.node, arg.node, depth);
+                return collectValue(ctx, state, arg.node, place, out);
+            }
 
-        const names = returned.fields.slice();
-        // The body tells that `ptr` is the one of a slice only when it knows the type of the parameter.
-        if (names.len == 1 and std.mem.eql(u8, names[0], "ptr") and isSequence(arg)) return originOfExpr(ctx, state, arg.node, depth);
+            // The body tells that `ptr` is the one of a slice only when it knows the type of the parameter.
+            if (names.len == 1 and std.mem.eql(u8, names[0], "ptr") and isSequence(arg)) break :blk try originOfExpr(ctx, state, arg.node, depth);
 
-        // The result is what a field holds. The origin of a pointer tells where the pointee
-        // lives, not what its fields hold, so only a pointee that the caller names has an answer.
-        // An `anytype` parameter does not tell that it is a pointer, but its argument does.
-        var holder = if (is_implicit_address)
-            arg
-        else if (arg.tag() == .address_of)
-            arg.at(arg.data().node)
-        else blk: {
-            var chain: FieldChain = .{};
-            for (names) |name| chain = chain.child(ctx.field_names.lookup(name)) orelse break;
-            if (originBehindPointer(ctx, state, arg.node, chain)) |origin| return origin;
-            if (returned.is_indirect or isPointer(ctx, arg)) return Origin.unknown();
-            break :blk arg;
-        };
-        // `.{ .buffer = &buf, .seed = &seed }`: only the field that the function returns counts.
-        var fields = returned.fields.slice();
-        while (fields.len > 0) : (fields = fields[1..]) {
+            var fields: FieldChain = .{};
+            for (names) |name| fields = fields.child(try ctx.field_names.intern(name)) orelse break;
+
+            // The result is what a field holds. The origin of a pointer tells where the pointee
+            // lives, not what its fields hold, so only a pointee that the caller names has an answer.
+            // An `anytype` parameter does not tell that it is a pointer, but its argument does.
+            const holder = if (is_implicit_address)
+                arg
+            else if (arg.tag() == .address_of)
+                arg.at(arg.data().node)
+            else holder: {
+                if (originBehindPointer(ctx, state, arg.node, fields)) |origin| break :blk origin;
+                if (returned.is_indirect or isPointer(ctx, arg)) break :blk Origin.unknown();
+                break :holder arg;
+            };
+            if (readPath(ctx, holder.node)) |base| {
+                if (chainHasUnion(ctx, holder.node)) break :blk state.valueAt(base);
+                const part = base.concat(fields);
+                if (part.clamped) break :blk state.partAt(base, fields);
+                return state.appendValue(part.path, place.rel, out);
+            }
             var buffer: [2]std.zig.Ast.Node.Index = undefined;
-            if (ctx.tree.fullStructInit(&buffer, @enumFromInt(holder.node)) == null) break;
-            holder = holder.at(structInitField(ctx.tree, holder.node, fields[0]) orelse return Origin.unknown());
-        }
-        if (fields.len == 0) return originOfExpr(ctx, state, holder.node, depth);
-
-        const base = readPath(ctx, holder.node) orelse {
-            return if (returned.is_indirect) Origin.unknown() else try originOfExpr(ctx, state, holder.node, depth);
+            if (returned.is_indirect and ctx.tree.fullStructInit(&buffer, @enumFromInt(holder.node)) == null) break :blk Origin.unknown();
+            // `.{ .buffer = &buf, .seed = &seed }`: only the field that the function returns counts.
+            return collectPart(ctx, state, holder.node, fields, place, out);
         };
-        if (chainHasUnion(ctx, holder.node)) return state.valueAt(base);
-        var path = base;
-        for (fields) |name| path = childPath(path, ctx.field_names.lookup(name));
-        return state.valueAt(path);
+        try out.append(ctx.allocator, .{ .rel = place.rel, .origin = single });
+    }
+
+    /// Appends the part `fields` of the value of `expr_node`.
+    fn collectPart(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, fields: FieldChain, place: Place, out: *std.ArrayList(FieldOrigin)) std.mem.Allocator.Error!void {
+        var value = try valueOf(ctx, state, expr_node, .{ .depth = place.depth });
+        defer value.deinit();
+        try value.appendPart(fields, place.rel, out);
     }
 
     /// True when the value is a slice, or a pointer to an array.
@@ -1789,22 +1747,15 @@ pub const StackEscapeEngineChecker = struct {
     fn originFromFieldAccess(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) std.mem.Allocator.Error!Origin {
         if (originOfIndirectRead(ctx, state, expr_node)) |origin| return origin;
         if (readPath(ctx, expr_node)) |path| return state.valueAt(path);
-        const base_node, const name_token = ctx.tree.nodes.items(.data)[expr_node].node_and_token;
-        if (unwrapCallNode(ctx.tree, @intFromEnum(base_node))) |call_node| {
-            if (ctx.tree.nodeTag(base_node) != .@"catch" and isFollowedCall(ctx, call_node)) {
-                return originOfCallResult(ctx, state, call_node, identifierName(ctx.tree, name_token), depth);
-            }
-        }
-        return originOfExpr(ctx, state, @intFromEnum(base_node), depth);
+        if (callOfFieldRead(ctx, expr_node) != null) return mergedValue(ctx, state, expr_node, .{ .depth = depth });
+        return originOfExpr(ctx, state, @intFromEnum(ctx.tree.nodes.items(.data)[expr_node].node_and_token[0]), depth);
     }
 
-    /// True when the body of the called function tells the origin of the result, rather than an
-    /// escape model or an allocator.
-    fn isFollowedCall(ctx: *AnalysisContext, call_node: u32) bool {
-        const call_info = resolveCallInfo(ctx, call_node) orelse return false;
-        return resolveEscapeMatch(ctx, call_info) == null and
-            !allocator_utils.isAllocatingMethod(call_info.method_name) and
-            ctx.file.expr(call_node).callee() != null;
+    /// The operand of a field read when it is a call, also with its error handled by `try`.
+    fn callOfFieldRead(ctx: *AnalysisContext, expr_node: u32) ?u32 {
+        const base: u32 = @intFromEnum(ctx.tree.nodes.items(.data)[expr_node].node_and_token[0]);
+        if (unwrapCallNode(ctx.tree, base) == null or ctx.tree.nodes.items(.tag)[base] == .@"catch") return null;
+        return base;
     }
 
     /// The tracked path that a variable or field chain such as `h.inner.ptr` reads from.
@@ -1944,35 +1895,43 @@ pub const StackEscapeEngineChecker = struct {
         }
     }
 
-    /// Appends the origins of the value of `expr_node`, placed at `rel`, keeping the struct
-    /// fields of initializers and of tracked paths apart. `result_type` is the type that the place
-    /// of the expression asks for, if that is known; a literal without a type takes it.
+    /// Where the value of an expression goes.
+    const Place = struct {
+        /// The part of the collected value that the expression gives.
+        rel: FieldChain = .{},
+        /// The type that the place asks for, if that is known; a literal without a type takes it.
+        result_type: ?types.Expr = null,
+        /// Bounds the called functions that are followed.
+        depth: u32,
+
+        fn field(self: Place, rel: FieldChain, field_type: ?types.Expr) Place {
+            return .{ .rel = rel, .result_type = field_type, .depth = self.depth };
+        }
+    };
+
+    /// Appends the origins of the value of `expr_node`, keeping the struct fields of initializers,
+    /// of tracked paths and of call results apart.
     fn collectValue(
-        allocator: std.mem.Allocator,
         ctx: *AnalysisContext,
         state: *const OriginState,
         expr_node: u32,
-        result_type: ?types.Expr,
-        rel: FieldChain,
+        place: Place,
         out: *std.ArrayList(FieldOrigin),
-    ) !void {
+    ) std.mem.Allocator.Error!void {
+        const allocator = ctx.allocator;
         const tree = ctx.tree;
         const tags = tree.nodes.items(.tag);
         const datas = tree.nodes.items(.data);
-        if (result_type) |type_expr| {
+        const rel = place.rel;
+        if (place.result_type) |type_expr| {
             // `const n: u32 = read(&local);`: whatever the call returns, `n` is a scalar.
-            if (type_expr.shape() == .pointer_free) {
-                try out.append(allocator, .{ .rel = rel, .origin = Origin.unknown() });
-                return;
-            }
+            if (type_expr.shape() == .pointer_free) return out.append(allocator, .{ .rel = rel, .origin = Origin.unknown() });
         }
-        if (expr_node >= tags.len) {
-            try out.append(allocator, .{ .rel = rel, .origin = Origin.unknown() });
-            return;
-        }
+        if (expr_node >= tags.len) return out.append(allocator, .{ .rel = rel, .origin = Origin.unknown() });
 
         switch (tags[expr_node]) {
-            .grouped_expression => return collectValue(allocator, ctx, state, @intFromEnum(datas[expr_node].node_and_token[0]), result_type, rel, out),
+            .grouped_expression, .unwrap_optional => return collectValue(ctx, state, @intFromEnum(datas[expr_node].node_and_token[0]), place, out),
+            .@"try" => return collectValue(ctx, state, @intFromEnum(datas[expr_node].node), place, out),
             .struct_init,
             .struct_init_comma,
             .struct_init_one,
@@ -1986,98 +1945,109 @@ pub const StackEscapeEngineChecker = struct {
                 try out.append(allocator, .{ .rel = rel, .origin = Origin.unknown() });
                 var buf: [2]std.zig.Ast.Node.Index = undefined;
                 const struct_init = tree.fullStructInit(&buf, @enumFromInt(expr_node)) orelse return;
-                const literal_type = ctx.file.expr(expr_node).valueType() orelse result_type;
+                const literal_type = ctx.file.expr(expr_node).valueType() orelse place.result_type;
                 for (struct_init.ast.fields) |value_node| {
                     const value_idx = @intFromEnum(value_node);
                     const field_type = initializedFieldType(ctx, literal_type, value_idx);
                     const name_token = types.structInitFieldNameToken(tree, value_idx);
                     const field_name = if (name_token) |token| identifierName(tree, token) else null;
-                    const name = try ctx.field_names.intern(field_name orelse {
-                        try out.append(allocator, .{ .rel = rel, .origin = try originOfExpr(ctx, state, value_idx, ctx.helper_depth), .weak = true });
-                        continue;
-                    });
-                    if (rel.child(name)) |field_rel| {
-                        try collectValue(allocator, ctx, state, value_idx, field_type, field_rel, out);
+                    const field_rel = if (field_name) |name| rel.child(try ctx.field_names.intern(name)) else null;
+                    if (field_rel) |inner| {
+                        try collectValue(ctx, state, value_idx, place.field(inner, field_type), out);
                     } else {
-                        try out.append(allocator, .{ .rel = rel, .origin = try originOfExpr(ctx, state, value_idx, ctx.helper_depth), .weak = true });
+                        const origin = try mergedValue(ctx, state, value_idx, place.field(.{}, field_type));
+                        try out.append(allocator, .{ .rel = rel, .origin = origin, .weak = true });
                     }
                 }
             },
             .identifier, .field_access => {
-                const source = readPath(ctx, expr_node) orelse return appendOrigin(allocator, ctx, state, expr_node, rel, out);
-                if (!state.tracksVar(source.var_id) or ctx.file.expr(expr_node).isPointerFreeRead() or originOfIndirectRead(ctx, state, expr_node) != null) {
-                    return appendOrigin(allocator, ctx, state, expr_node, rel, out);
+                const first = out.items.len;
+                const source = readPath(ctx, expr_node);
+                if (source == null and tags[expr_node] == .field_access and callOfFieldRead(ctx, expr_node) != null and !isPointerFree(ctx, expr_node)) {
+                    const base_node, const name_token = datas[expr_node].node_and_token;
+                    const name = identifierName(tree, name_token);
+                    const field: FieldChain = if (name) |known| .of(try ctx.field_names.intern(known)) else .{};
+                    return collectPart(ctx, state, @intFromEnum(base_node), field, place, out);
                 }
-                try out.append(allocator, .{ .rel = rel, .origin = state.effective(source) });
-                var iter = state.origins.iterator();
-                while (iter.next()) |entry| {
-                    const key = entry.key_ptr.*;
-                    if (key.fields.len <= source.fields.len or !key.isWithin(source)) continue;
-                    var field_rel = rel;
-                    var weak = false;
-                    for (key.fields.names[source.fields.len..key.fields.len]) |name| {
-                        field_rel = field_rel.child(name) orelse {
-                            weak = true;
-                            break;
-                        };
-                    }
-                    try out.append(allocator, .{ .rel = field_rel, .origin = entry.value_ptr.*, .weak = weak });
+                const is_opaque = ctx.file.expr(expr_node).isPointerFreeRead() or originOfIndirectRead(ctx, state, expr_node) != null;
+                const tracked = if (source) |path| (if (!is_opaque and state.tracksVar(path.var_id)) path else null) else null;
+                if (tracked) |path| {
+                    try state.appendValue(path, rel, out);
+                } else {
+                    try appendOrigin(ctx, state, expr_node, place, out);
+                }
+                for (out.items[first..]) |part| {
+                    if (part.rel.len == rel.len + 1 and part.rel.isAllocated()) return;
+                }
+                if (!isAllocator(ctx, expr_node) or outlivingStorage(ctx, expr_node, max_type_depth) == null) return;
+                const memory_rel = rel.child(allocated_field) orelse return;
+                try out.append(allocator, .{ .rel = memory_rel, .origin = heapOrigin(ctx, expr_node) });
+            },
+            .array_init,
+            .array_init_comma,
+            .array_init_one,
+            .array_init_one_comma,
+            .array_init_dot,
+            .array_init_dot_comma,
+            .array_init_dot_two,
+            .array_init_dot_two_comma,
+            => {
+                try out.append(allocator, .{ .rel = rel, .origin = Origin.unknown() });
+                var buf: [2]std.zig.Ast.Node.Index = undefined;
+                const array_init = tree.fullArrayInit(&buf, @enumFromInt(expr_node)) orelse return;
+                const literal_type = ctx.file.expr(expr_node).valueType() orelse place.result_type;
+                const element_type = if (literal_type) |array_type| array_type.payloadType().elementType() else null;
+                for (array_init.ast.elements) |element| {
+                    const origin = try mergedValue(ctx, state, @intFromEnum(element), place.field(.{}, element_type));
+                    try out.append(allocator, .{ .rel = rel, .origin = origin, .weak = true });
                 }
             },
-            .@"try" => return collectValue(allocator, ctx, state, @intFromEnum(datas[expr_node].node), result_type, rel, out),
-            .call, .call_comma, .call_one, .call_one_comma => {
-                const origin = try originOfExpr(ctx, state, expr_node, ctx.helper_depth);
-                const elements = try originOfCopiedElements(ctx, state, expr_node, ctx.helper_depth);
-                const element_rel = rel.child(element_field);
-                if (origin.kind == .stack and isFollowedCall(ctx, expr_node)) {
-                    return collectCallResult(allocator, ctx, state, expr_node, rel, out);
-                }
-                if (origin.kind != .stack or elements.kind != .stack or element_rel == null) {
-                    return out.append(allocator, .{ .rel = rel, .origin = origin });
-                }
-                // The copy itself is on the heap; only its elements point into the frame.
-                try out.append(allocator, .{ .rel = rel, .origin = .{ .kind = .heap, .token = treeMainToken(tree, expr_node) } });
-                try out.append(allocator, .{ .rel = element_rel.?, .origin = elements });
+            .call, .call_comma, .call_one, .call_one_comma => return collectCall(ctx, state, expr_node, place, out),
+            .@"catch", .@"orelse" => {
+                const value, const other = datas[expr_node].node_and_node;
+                return collectAlternatives(ctx, state, &.{ value, other }, place, out);
             },
-            else => return appendOrigin(allocator, ctx, state, expr_node, rel, out),
+            .@"if", .if_simple => {
+                const full = tree.fullIf(@enumFromInt(expr_node)) orelse return appendOrigin(ctx, state, expr_node, place, out);
+                const else_expr = full.ast.else_expr.unwrap() orelse return collectValue(ctx, state, @intFromEnum(full.ast.then_expr), place, out);
+                return collectAlternatives(ctx, state, &.{ full.ast.then_expr, else_expr }, place, out);
+            },
+            .@"switch", .switch_comma => {
+                var results: std.ArrayList(std.zig.Ast.Node.Index) = .empty;
+                defer results.deinit(allocator);
+                for (tree.switchFull(@enumFromInt(expr_node)).ast.cases) |case_node| {
+                    const case = tree.fullSwitchCase(case_node) orelse continue;
+                    try results.append(allocator, case.ast.target_expr);
+                }
+                return collectAlternatives(ctx, state, results.items, place, out);
+            },
+            else => return appendOrigin(ctx, state, expr_node, place, out),
         }
     }
 
-    /// Appends what a call of an analyzed function returns, keeping the fields of the result
-    /// that hold different parameters apart.
-    fn collectCallResult(
-        allocator: std.mem.Allocator,
+    /// Appends the join of the values of which the expression gives one.
+    fn collectAlternatives(
         ctx: *AnalysisContext,
         state: *const OriginState,
-        call_node: u32,
-        rel: FieldChain,
+        nodes: []const std.zig.Ast.Node.Index,
+        place: Place,
         out: *std.ArrayList(FieldOrigin),
-    ) !void {
-        try out.append(allocator, .{ .rel = rel, .origin = Origin.unknown() });
-        const call = ctx.file.expr(call_node);
-        const callee = call.callee() orelse return;
-        const depth = ctx.helper_depth;
-        if (depth == 0) return;
-        for (try ctx.call_results.get(call_node, callee, depth - 1)) |returned| {
-            var result_rel = rel;
-            for (returned.into.slice()) |name| {
-                result_rel = result_rel.child(try ctx.field_names.intern(name)) orelse break;
-            }
-            const origin = try originOfReturnedParam(ctx, state, call, callee, returned, depth - 1);
-            // Several returns may fill one field, so each joins what the others gave.
-            try out.append(allocator, .{ .rel = result_rel, .origin = origin, .weak = true });
+    ) std.mem.Allocator.Error!void {
+        var value = origins.Value.init(ctx.allocator);
+        defer value.deinit();
+        var parts: std.ArrayList(FieldOrigin) = .empty;
+        defer parts.deinit(ctx.allocator);
+        for (nodes) |node| {
+            if (control_flow.neverYieldsValue(ctx.tree, @intFromEnum(node))) continue;
+            parts.clearRetainingCapacity();
+            try collectValue(ctx, state, @intFromEnum(node), place.field(.{}, place.result_type), &parts);
+            try value.join(parts.items);
         }
+        try value.appendPart(.{}, place.rel, out);
     }
 
-    fn appendOrigin(
-        allocator: std.mem.Allocator,
-        ctx: *AnalysisContext,
-        state: *const OriginState,
-        expr_node: u32,
-        rel: FieldChain,
-        out: *std.ArrayList(FieldOrigin),
-    ) !void {
-        try out.append(allocator, .{ .rel = rel, .origin = try originOfExpr(ctx, state, expr_node, ctx.helper_depth) });
+    fn appendOrigin(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, place: Place, out: *std.ArrayList(FieldOrigin)) std.mem.Allocator.Error!void {
+        try out.append(ctx.allocator, .{ .rel = place.rel, .origin = try originOfExpr(ctx, state, expr_node, place.depth) });
     }
 
     /// Records the locals whose storage a pointer may reach: those whose address, or the
@@ -2148,7 +2118,7 @@ pub const StackEscapeEngineChecker = struct {
             .syntax_node => .none,
         };
         const init_type = ctx.file.expr(@intFromEnum(init_node)).declaredType() orelse
-            return allocationIndirection(ctx, @intFromEnum(init_node));
+            return allocationIndirection(ctx, @intFromEnum(init_node), max_type_depth);
         return switch (init_type.shape()) {
             .pointer => .pointer,
             .slice => .slice,
@@ -2156,31 +2126,57 @@ pub const StackEscapeEngineChecker = struct {
         };
     }
 
-    /// What `expr_node` yields when it is a call of an allocating method on an allocator, with
-    /// its error handled by `try` or by a `catch` that yields no value: `create` gives a pointer,
-    /// the other methods a slice.
-    fn allocationIndirection(ctx: *AnalysisContext, expr_node: u32) views.Indirection {
+    /// True for a local that is declared with new memory of an allocator.
+    fn isAllocatedSlice(ctx: *AnalysisContext, ident_node: u32) bool {
+        const full = ctx.file.varDeclOf(ident_node) orelse return false;
+        const init_node = full.ast.init_node.unwrap() orelse return false;
+        return allocationIndirection(ctx, @intFromEnum(init_node), max_type_depth) == .slice;
+    }
+
+    /// What `expr_node` yields when it is new memory of an allocator, with its error handled by
+    /// `try` or by a `catch` that yields no value, also as one of several alternatives: `create`
+    /// gives a pointer, the other functions a slice.
+    fn allocationIndirection(ctx: *AnalysisContext, expr_node: u32, depth: u32) views.Indirection {
         const tree = ctx.tree;
         const tags = tree.nodes.items(.tag);
         const datas = tree.nodes.items(.data);
-        var node = expr_node;
-        while (node < tags.len) {
-            switch (tags[node]) {
-                .@"try" => node = @intFromEnum(datas[node].node),
-                .grouped_expression => node = @intFromEnum(datas[node].node_and_token[0]),
-                .@"catch" => {
-                    if (!control_flow.neverYieldsValue(tree, @intFromEnum(datas[node].node_and_node[1]))) return .none;
-                    node = @intFromEnum(datas[node].node_and_node[0]);
-                },
-                else => break,
-            }
+        if (depth == 0) return .none;
+        switch (tags[expr_node]) {
+            .@"try" => return allocationIndirection(ctx, @intFromEnum(datas[expr_node].node), depth - 1),
+            .grouped_expression => return allocationIndirection(ctx, @intFromEnum(datas[expr_node].node_and_token[0]), depth - 1),
+            .@"catch" => {
+                const value, const handler = datas[expr_node].node_and_node;
+                if (!control_flow.neverYieldsValue(tree, @intFromEnum(handler))) return .none;
+                return allocationIndirection(ctx, @intFromEnum(value), depth - 1);
+            },
+            // The alternatives have one type, so the first one that tells is enough.
+            .@"if", .if_simple => {
+                const full = tree.fullIf(@enumFromInt(expr_node)) orelse return .none;
+                const first = allocationIndirection(ctx, @intFromEnum(full.ast.then_expr), depth - 1);
+                if (first != .none) return first;
+                return allocationIndirection(ctx, @intFromEnum(full.ast.else_expr.unwrap() orelse return .none), depth - 1);
+            },
+            .@"switch", .switch_comma => {
+                for (tree.switchFull(@enumFromInt(expr_node)).ast.cases) |case_node| {
+                    const case = tree.fullSwitchCase(case_node) orelse continue;
+                    const found = allocationIndirection(ctx, @intFromEnum(case.ast.target_expr), depth - 1);
+                    if (found != .none) return found;
+                }
+                return .none;
+            },
+            .call, .call_comma, .call_one, .call_one_comma => {},
+            else => return .none,
         }
-        const call_info = resolveCallInfo(ctx, node) orelse return .none;
-        if (!allocator_utils.isAllocatingMethod(call_info.method_name)) return .none;
-        const allocator_node = call_info.base_node orelse return .none;
-        if (allocatorMemory(ctx, allocator_node, max_type_depth) == null) return .none;
-        const makes_one = std.mem.eql(u8, call_info.method_name, "create") or std.mem.eql(u8, call_info.method_name, "alignedCreate");
-        return if (makes_one) .pointer else .slice;
+        const call_info = resolveCallInfo(ctx, expr_node);
+        const is_allocation = if (std_models.resultParts(ctx.file.expr(expr_node), null)) |parts|
+            parts.len == 1 and parts[0].what == .memory and parts[0].into.len == 0
+        else if (call_info) |info|
+            allocator_utils.isAllocatingMethod(info.method_name) and isAllocator(ctx, info.base_node orelse return .none)
+        else
+            false;
+        if (!is_allocation) return .none;
+        const name = std_models.calledName(ctx.file.expr(expr_node)) orelse return .none;
+        return if (std.mem.eql(u8, name, "create") or std.mem.eql(u8, name, "alignedCreate")) .pointer else .slice;
     }
 
     /// True when the local `ident_node` holds the result of a call whose return type is declared
@@ -2321,7 +2317,10 @@ pub const StackEscapeEngineChecker = struct {
 
     fn isHeapBacked(ctx: *AnalysisContext, state: *const OriginState, ident_node: u32) bool {
         const var_id = varOf(ctx, ident_node) orelse return false;
-        return state.effective(Path.root(var_id)).kind == .heap;
+        return switch (state.effective(Path.root(var_id)).kind) {
+            .heap, .outliving => true,
+            .unknown, .static, .stack => false,
+        };
     }
 
     /// Origin of a pointer or slice formed by borrowing from `expr_node`'s storage, as slicing does.
@@ -2458,11 +2457,12 @@ pub const StackEscapeEngineChecker = struct {
 
         var value: std.ArrayList(FieldOrigin) = .empty;
         defer value.deinit(allocator);
-        try collectValue(allocator, ctx, state, rhs_node, ctx.file.expr(lhs_node).declaredType(), .{}, &value);
+        try collectValue(ctx, state, rhs_node, .{ .result_type = ctx.file.expr(lhs_node).declaredType(), .depth = ctx.helper_depth }, &value);
 
         var storage: ?OutlivingStorage = null;
         for (value.items) |part| {
-            if (part.origin.kind != .stack) continue;
+            // An allocator that hands out memory of the frame points into the frame itself.
+            if (part.origin.kind != .stack or part.rel.isAllocated()) continue;
             if (storage == null) {
                 storage = outlivingStorage(ctx, lhs_node, max_type_depth) orelse return;
                 if (storage == .global and isInProgramEntry(tree, assign_node)) return;
@@ -2564,6 +2564,7 @@ pub const StackEscapeEngineChecker = struct {
         const datas = ctx.tree.nodes.items(.data);
         const path = readPath(ctx, expr_node) orelse return null;
         if (path.fields.len == 0) return null;
+        if (innerPointerLength(ctx, expr_node)) |len| return state.storedBehind(path, len);
 
         var root = expr_node;
         while (true) {
@@ -2574,6 +2575,39 @@ pub const StackEscapeEngineChecker = struct {
                 .deref => root = @intFromEnum(datas[root].node),
                 else => return null,
             }
+        }
+    }
+
+    /// The length of the path of the innermost field or element that `expr_node` is read through
+    /// and that is itself a pointer or slice, such as `list.items` in `list.items[0].name`. Null
+    /// when there is none; the variable at the root is judged by `originBehindPointer`.
+    fn innerPointerLength(ctx: *AnalysisContext, expr_node: u32) ?u8 {
+        const tags = ctx.tree.nodes.items(.tag);
+        const datas = ctx.tree.nodes.items(.data);
+        var node = expr_node;
+        while (true) {
+            const is_element = tags[node] == .array_access;
+            node = switch (tags[node]) {
+                .array_access => @intFromEnum(datas[node].node_and_node[0]),
+                .field_access, .grouped_expression, .unwrap_optional => @intFromEnum(datas[node].node_and_token[0]),
+                .deref => @intFromEnum(datas[node].node),
+                else => return null,
+            };
+            switch (tags[node]) {
+                .field_access, .array_access => {},
+                else => continue,
+            }
+            const base = ctx.file.expr(node);
+            const reaches_memory = if (views.viewOf(base)) |view| switch (view) {
+                // `len` and `ptr` are the fields of the slice itself.
+                .sequence => |sequence| is_element and sequence.indirection != .none and sequence.element != .reinterpreted,
+                .reinterpreted_value, .syntax_node => false,
+            } else if (base.declaredType()) |declared| switch (declared.shape()) {
+                .pointer => true,
+                .slice => is_element,
+                .pointer_free, .other => false,
+            } else false;
+            if (reaches_memory) return (readPath(ctx, node) orelse return null).fields.len;
         }
     }
 
@@ -2602,20 +2636,7 @@ pub const StackEscapeEngineChecker = struct {
             .none => if (pointee == null) return null,
         }
 
-        var origin = Origin.unknown();
-        var len = path.fields.len;
-        while (len > 0) : (len -= 1) {
-            if (state.origins.get(path.prefix(len))) |stored| {
-                origin = stored;
-                break;
-            }
-        }
-        var iter = state.origins.iterator();
-        while (iter.next()) |entry| {
-            if (entry.key_ptr.fields.len > path.fields.len and entry.key_ptr.isWithin(path)) {
-                origin = mergeOrigin(origin, entry.value_ptr.*);
-            }
-        }
+        var origin = state.storedBehind(path, 0);
         if (tree.tokenTag(full.ast.mut_token) == .keyword_const) {
             if (pointee) |held| origin = mergeOrigin(origin, held);
         }
@@ -2644,7 +2665,7 @@ pub const StackEscapeEngineChecker = struct {
             .address_of => {
                 const operand = readPath(ctx, @intFromEnum(datas[expr_node].node)) orelse return Origin.unknown();
                 if (!state.tracksVar(operand.var_id)) return Origin.unknown();
-                return state.valueAt(operand.concat(fields).path);
+                return state.partAt(operand, fields);
             },
             .grouped_expression => return pointeeOriginWithin(ctx, state, @intFromEnum(datas[expr_node].node_and_token[0]), fields, depth - 1, steps),
             .unwrap_optional => return pointeeOriginWithin(ctx, state, @intFromEnum(datas[expr_node].node_and_token[0]), fields, depth - 1, steps),
@@ -3001,53 +3022,6 @@ pub const StackEscapeEngineChecker = struct {
 
     // Built-in models of the standard containers that keep the values handed to them.
 
-    const StdContainer = enum {
-        /// Keeps the last argument of a storing method.
-        sequence,
-        /// Keeps the last two arguments of a storing method: the key and the value.
-        map,
-    };
-
-    const StdContainerName = struct {
-        /// The namespace of `std` that declares the name, or null for `std` itself.
-        namespace: ?[]const u8 = null,
-        name: []const u8,
-        kind: StdContainer,
-    };
-
-    /// The names cover the standard libraries of Zig 0.15.2, 0.16.0 and 0.17.1. The managed and
-    /// the unmanaged variant of a container differ in the allocator argument only, which comes
-    /// before the stored values.
-    const std_containers = [_]StdContainerName{
-        .{ .name = "ArrayList", .kind = .sequence },
-        .{ .name = "ArrayListUnmanaged", .kind = .sequence },
-        .{ .name = "ArrayListAligned", .kind = .sequence },
-        .{ .name = "ArrayListAlignedUnmanaged", .kind = .sequence },
-        .{ .namespace = "array_list", .name = "Managed", .kind = .sequence },
-        .{ .namespace = "array_list", .name = "AlignedManaged", .kind = .sequence },
-        .{ .namespace = "array_list", .name = "Aligned", .kind = .sequence },
-        .{ .name = "MultiArrayList", .kind = .sequence },
-        .{ .name = "SegmentedList", .kind = .sequence },
-        .{ .name = "PriorityQueue", .kind = .sequence },
-        .{ .name = "PriorityDequeue", .kind = .sequence },
-        .{ .name = "Deque", .kind = .sequence },
-        .{ .name = "HashMap", .kind = .map },
-        .{ .name = "HashMapUnmanaged", .kind = .map },
-        .{ .name = "AutoHashMap", .kind = .map },
-        .{ .name = "AutoHashMapUnmanaged", .kind = .map },
-        .{ .name = "StringHashMap", .kind = .map },
-        .{ .name = "StringHashMapUnmanaged", .kind = .map },
-        .{ .name = "ArrayHashMap", .kind = .map },
-        .{ .name = "ArrayHashMapUnmanaged", .kind = .map },
-        .{ .name = "AutoArrayHashMap", .kind = .map },
-        .{ .name = "AutoArrayHashMapUnmanaged", .kind = .map },
-        .{ .name = "StringArrayHashMap", .kind = .map },
-        .{ .name = "StringArrayHashMapUnmanaged", .kind = .map },
-        .{ .namespace = "array_hash_map", .name = "Auto", .kind = .map },
-        .{ .namespace = "array_hash_map", .name = "String", .kind = .map },
-        .{ .namespace = "array_hash_map", .name = "Custom", .kind = .map },
-    };
-
     /// Methods that copy elements out of a slice (`appendSlice`) are left out: the slice itself
     /// is not kept.
     const sequence_store_methods = [_][]const u8{
@@ -3082,7 +3056,7 @@ pub const StackEscapeEngineChecker = struct {
     fn stdContainerStoredParams(ctx: *AnalysisContext, call_info: CallInfo, buf: *[2]u32) ?[]const u32 {
         const base_node = call_info.base_node orelse return null;
         // The method name is the cheaper test, and most calls fail it.
-        const kind: StdContainer = for ([_]StdContainer{ .sequence, .map }) |candidate| {
+        const kind: std_models.Container.Kind = for ([_]std_models.Container.Kind{ .sequence, .map }) |candidate| {
             const methods: []const []const u8 = switch (candidate) {
                 .sequence => &sequence_store_methods,
                 .map => &map_store_methods,
@@ -3093,7 +3067,7 @@ pub const StackEscapeEngineChecker = struct {
             break candidate;
         } else return null;
         const type_node = ctx.file.expr(base_node).declaredType() orelse return null;
-        if (stdContainerKind(type_node) != kind) return null;
+        if ((std_models.containerOf(type_node) orelse return null).kind != kind) return null;
         const stored: usize = switch (kind) {
             .sequence => 1,
             .map => 2,
@@ -3105,47 +3079,10 @@ pub const StackEscapeEngineChecker = struct {
         return buf[0..stored];
     }
 
-    /// The kind of standard container that a type expression instantiates, such as
-    /// `*std.ArrayList(T)`, also through aliases of the type or of the container function.
-    fn stdContainerKind(type_expr: types.Expr) ?StdContainer {
-        const function = type_expr.pointeeOrSelf().genericFunction() orelse return null;
-        for (std_containers) |container| {
-            const in_std = if (container.namespace) |namespace|
-                function.isStdPath(&.{ namespace, container.name })
-            else
-                function.isStdPath(&.{container.name});
-            if (in_std) return container.kind;
-        }
-        return null;
-    }
-
     fn treeMainToken(tree: *const std.zig.Ast, node: u32) u32 {
         const main_tokens = tree.nodes.items(.main_token);
         if (node >= main_tokens.len) return 0;
         return main_tokens[node];
-    }
-
-    fn originEqual(a: Origin, b: Origin) bool {
-        return a.kind == b.kind and a.token == b.token;
-    }
-
-    /// May-escape merge: keeps any proven stack origin, otherwise preserves known safe origins.
-    /// Two origins of one kind keep the earlier token whatever their order, so that a loop which
-    /// moves origins between variables cannot alternate their tokens forever.
-    fn mergeOrigin(a: Origin, b: Origin) Origin {
-        if (a.kind == .stack and b.kind == .stack) return .{ .kind = .stack, .token = earlierToken(a.token, b.token) };
-        if (a.kind == .stack) return a;
-        if (b.kind == .stack) return b;
-        if (a.kind == .unknown) return b;
-        if (b.kind == .unknown) return a;
-        if (a.kind == b.kind) return .{ .kind = a.kind, .token = earlierToken(a.token, b.token) };
-        return Origin.unknown();
-    }
-
-    fn earlierToken(a: ?u32, b: ?u32) ?u32 {
-        const a_token = a orelse return b;
-        const b_token = b orelse return a;
-        return @min(a_token, b_token);
     }
 
     fn reportKey(call_node: u32, origin_token: u32) u64 {
@@ -3270,195 +3207,16 @@ pub const StackEscapeEngineChecker = struct {
         return false;
     }
 
-    /// Records the function's `comptime` parameters and the declared type of each parameter.
-    /// Origin of the result of a call that allocates, or null when the call is not one.
-    fn originOfAllocation(ctx: *AnalysisContext, state: *const OriginState, call_info: CallInfo, depth: u32) std.mem.Allocator.Error!?Origin {
-        const heap: Origin = .{ .kind = .heap, .token = treeMainToken(ctx.tree, call_info.call_node) };
-        if (ctx.config) |config| {
-            var return_type_str: ?[]const u8 = null;
-            if (ctx.type_ctx) |type_ctx| {
-                if (type_ctx.getExpressionType(call_info.call_node)) |ti| {
-                    return_type_str = ti.type_str;
-                }
-            }
-            if (config.matchResourceModel(call_info.method_name, receiverTypeName(ctx, config.resource_models, call_info), return_type_str, call_info.fqn)) |kind| {
-                if (kind == .alloc) return heap;
+    /// True when a resource model of the config tells that the call allocates.
+    fn isModeledAllocation(ctx: *AnalysisContext, call_info: CallInfo) bool {
+        const config = ctx.config orelse return false;
+        var return_type_str: ?[]const u8 = null;
+        if (ctx.type_ctx) |type_ctx| {
+            if (type_ctx.getExpressionType(call_info.call_node)) |ti| {
+                return_type_str = ti.type_str;
             }
         }
-
-        const allocator_node = if (allocator_utils.isAllocatingMethod(call_info.method_name))
-            call_info.base_node orelse return null
-        else if (std.mem.eql(u8, call_info.method_name, "allocPrint"))
-            call_utils.callParam(ctx.tree, call_info.call_node, 0) orelse return null
-        else
-            return null;
-        return switch (allocatorMemory(ctx, allocator_node, max_type_depth) orelse return null) {
-            .heap => heap,
-            .unknown => Origin.unknown(),
-            .buffer => |buffer_node| try originOfExpr(ctx, state, buffer_node, depth),
-        };
-    }
-
-    const AllocatorMemory = union(enum) {
-        /// Memory that outlives the function.
-        heap,
-        /// Memory of an allocator that the function made; where it lies is not known.
-        unknown,
-        /// Memory of a `FixedBufferAllocator` that the function made over this buffer expression.
-        buffer: u32,
-    };
-
-    /// Where the memory that the allocator `expr_node` hands out lies, or null when `expr_node`
-    /// is not known to be an allocator. An allocator that the function receives or finds in
-    /// longer-lived storage hands out memory that outlives the function. One obtained with
-    /// `x.allocator()` from a variable of the function may hand out memory of the frame, as a
-    /// `FixedBufferAllocator` over a local buffer does, so it is never taken for heap memory,
-    /// whatever it is named.
-    fn allocatorMemory(ctx: *AnalysisContext, expr_node: u32, depth: u32) ?AllocatorMemory {
-        if (depth == 0) return null;
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        if (expr_node >= tags.len) return null;
-
-        switch (tags[expr_node]) {
-            .grouped_expression => {
-                const inner: u32 = @intFromEnum(tree.nodes.items(.data)[expr_node].node_and_token[0]);
-                return allocatorMemory(ctx, inner, depth - 1);
-            },
-            .identifier => {
-                if (declInit(ctx, expr_node)) |init_node| {
-                    if (allocatorMemory(ctx, init_node, depth - 1)) |memory| return memory;
-                }
-            },
-            .call, .call_comma, .call_one, .call_one_comma => {
-                if (allocatorProvider(ctx, expr_node)) |provider| return providerMemory(ctx, provider);
-            },
-            else => {},
-        }
-        return if (isAllocator(ctx, expr_node)) .heap else null;
-    }
-
-    fn declInit(ctx: *AnalysisContext, ident_node: u32) ?u32 {
-        const full = ctx.file.varDeclOf(ident_node) orelse return null;
-        return @intFromEnum(full.ast.init_node.unwrap() orelse return null);
-    }
-
-    /// The `x` of `x.allocator()`, the call that the allocator implementations of `std.heap`
-    /// give out their `std.mem.Allocator` with. A method of that name which the file declares
-    /// with another return type does not count.
-    fn allocatorProvider(ctx: *AnalysisContext, call_node: u32) ?u32 {
-        const tree = ctx.tree;
-        var call_buf: [1]std.zig.Ast.Node.Index = undefined;
-        const call = tree.fullCall(&call_buf, @enumFromInt(call_node)) orelse return null;
-        if (call.ast.params.len != 0) return null;
-        const callee: u32 = @intFromEnum(call.ast.fn_expr);
-        if (tree.nodes.items(.tag)[callee] != .field_access) return null;
-        const provider, const method_token = tree.nodes.items(.data)[callee].node_and_token;
-        if (!std.mem.eql(u8, tree.tokenSlice(method_token), "allocator")) return null;
-        if (ctx.file.expr(call_node).callReturnType()) |return_type| {
-            if (!return_type.isStdAllocator()) return null;
-        }
-        return @intFromEnum(provider);
-    }
-
-    fn providerMemory(ctx: *AnalysisContext, provider_node: u32) AllocatorMemory {
-        const tree = ctx.tree;
-        const root = storageRoot(tree, provider_node) orelse return .unknown;
-        // An allocator of a parameter, of a container or of another file outlives the function.
-        const decl = ctx.file.declOf(root) orelse return .heap;
-        switch (decl.kind) {
-            .container_fn, .container_var, .param => return .heap,
-            .local_var => if (!ctx.file.isLocalOf(root, ctx.fn_node)) return .heap,
-            .capture => {},
-        }
-        if (root == provider_node) {
-            if (fixedBufferOf(ctx, root)) |buffer_node| return .{ .buffer = buffer_node };
-        }
-        return .unknown;
-    }
-
-    /// The buffer argument when the local `ident_node` is declared as
-    /// `FixedBufferAllocator.init(buffer)`, also in the decl literal form `.init(buffer)` under
-    /// a type annotation.
-    fn fixedBufferOf(ctx: *AnalysisContext, ident_node: u32) ?u32 {
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        const full = ctx.file.varDeclOf(ident_node) orelse return null;
-        const init_node = full.ast.init_node.unwrap() orelse return null;
-        var call_buf: [1]std.zig.Ast.Node.Index = undefined;
-        const call = tree.fullCall(&call_buf, init_node) orelse return null;
-        if (call.ast.params.len != 1) return null;
-        const callee: u32 = @intFromEnum(call.ast.fn_expr);
-        const type_node: u32 = switch (tags[callee]) {
-            .field_access => blk: {
-                const base, const method_token = tree.nodes.items(.data)[callee].node_and_token;
-                if (!std.mem.eql(u8, tree.tokenSlice(method_token), "init")) return null;
-                break :blk @intFromEnum(base);
-            },
-            .enum_literal => blk: {
-                if (!std.mem.eql(u8, tree.tokenSlice(tree.nodes.items(.main_token)[callee]), "init")) return null;
-                break :blk @intFromEnum(full.ast.type_node.unwrap() orelse return null);
-            },
-            else => return null,
-        };
-        const name_token = switch (tags[type_node]) {
-            .identifier => tree.nodes.items(.main_token)[type_node],
-            .field_access => tree.nodes.items(.data)[type_node].node_and_token[1],
-            else => return null,
-        };
-        if (!std.mem.eql(u8, tree.tokenSlice(name_token), "FixedBufferAllocator")) return null;
-        return @intFromEnum(call.ast.params[0]);
-    }
-
-    /// An allocator by its name or by its declared type: a parameter, field or annotated local of
-    /// type `std.mem.Allocator`, also through a file-scope alias such as
-    /// `const Allocator = std.mem.Allocator;`.
-    fn isAllocator(ctx: *AnalysisContext, expr_node: u32) bool {
-        if (allocator_utils.isAllocatorExpr(ctx.tree, ctx.type_ctx, expr_node)) return true;
-        const type_node = ctx.file.expr(expr_node).declaredType() orelse return false;
-        return type_node.isStdAllocator();
+        const kind = config.matchResourceModel(call_info.method_name, receiverTypeName(ctx, config.resource_models, call_info), return_type_str, call_info.fqn) orelse return false;
+        return kind == .alloc;
     }
 };
-
-const Engine = StackEscapeEngineChecker;
-
-test "assign joins a part cut at max_path_depth into the exact part on the same path" {
-    var state = Engine.OriginState.init(std.testing.allocator);
-    defer state.deinit();
-    const target = Engine.Path{ .var_id = ids.varId(1), .fields = .{ .len = 3, .names = .{ 0, 1, 2, 0 } } };
-    // A copy lists the parts of its source in hash-map order, so the deeper part may come first.
-    const value = [_]Engine.FieldOrigin{
-        .{ .rel = .{ .len = 2, .names = .{ 3, 4, 0, 0 } }, .origin = .{ .kind = .stack, .token = 7 } },
-        .{ .rel = .{ .len = 1, .names = .{ 3, 0, 0, 0 } }, .origin = .{ .kind = .static, .token = 8 } },
-    };
-    try state.assign(target, &value);
-    const landing = Engine.Path{ .var_id = ids.varId(1), .fields = .{ .len = 4, .names = .{ 0, 1, 2, 3 } } };
-    try std.testing.expectEqual(Engine.OriginKind.stack, state.effective(landing).kind);
-}
-
-test "mergeOrigin does not depend on the order of its operands" {
-    const pairs = [_][2]Engine.Origin{
-        .{ .{ .kind = .stack, .token = 3 }, .{ .kind = .stack, .token = 9 } },
-        .{ .{ .kind = .stack, .token = null }, .{ .kind = .stack, .token = 9 } },
-        .{ .{ .kind = .static, .token = 3 }, .{ .kind = .static, .token = 9 } },
-        .{ .{ .kind = .heap, .token = 3 }, .{ .kind = .heap, .token = 9 } },
-    };
-    for (pairs) |pair| {
-        try std.testing.expect(Engine.originEqual(Engine.mergeOrigin(pair[0], pair[1]), Engine.mergeOrigin(pair[1], pair[0])));
-    }
-}
-
-fn mergeRedundantStates(allocator: std.mem.Allocator) !void {
-    var left = Engine.OriginState.init(allocator);
-    defer left.deinit();
-    var right = Engine.OriginState.init(allocator);
-    defer right.deinit();
-    try left.origins.put(Engine.Path.root(ids.varId(1)), .{ .kind = .stack, .token = 1 });
-    // Equal to what the merged root supplies, so `normalize` has an entry to drop.
-    try right.origins.put(.{ .var_id = ids.varId(1), .fields = .{ .len = 1 } }, .{ .kind = .stack, .token = 1 });
-    try left.mergeWith(&right);
-}
-
-test "mergeWith leaves its state owning a valid map when an allocation fails" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, mergeRedundantStates, .{});
-}
