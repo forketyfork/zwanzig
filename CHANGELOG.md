@@ -7,9 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- A very deep expression, such as a chain of 20,000 operators in generated code, no longer crashes the run. Zwanzig reports a file with more than 12,000 levels as one that does not parse, and analyzes the other files. (#295)
 ### Changed
 
 - `optional-unwrap` no longer reports an unwrap in a `test`, or in a function that is declared in one, because the panic is the assertion there. It still reports one where a null check shows that the value is `null`. Helper functions outside of a test are checked as before. (#349)
@@ -21,7 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A very deep expression, such as a chain of 20,000 operators in generated code, no longer crashes the run. Zwanzig reports a file with more than 12,000 levels as one that does not parse, and analyzes the other files. (#295)
 - The engine checkers no longer keep the known value of a variable that code can change without an assignment to it: a local whose address is given to a function or stored in a pointer, a global after a call, a capture by pointer, the output of `asm`, and an assignment in a labeled block or a `comptime` block. `var x: u8 = 0; init(&x); return 10 / x;` is no longer reported as a division by zero. A branch on such a variable, such as `if (ok)` after `var ok = false; set(&ok);`, is now analyzed. (#266)
+- The release of an owner by a `free_owned` model now closes an open handle that the owner holds. It was reported as "free without tracked allocation". (#408)
 - `sentinel-alloc` reports an allocation only when it sees that a slice without the sentinel receives it, such as a `[]u8` field or a return type `[]u8`. Before, it reported every allocation that it could not prove safe, which was mostly wrong on real code. (#359)
 - `store-violations-engine` now follows who owns a resource. It no longer reports a leak for a resource that is stored in a variable of a container, also of a `struct` inside a function (#301), that is returned or passed on through a cast, a branch, a nested literal or a call (#303), or that a function may keep or free. It now reports a leak when a function only reads the resource (`return buf.len;`), passes it to functions that only read or fill it, or returns it on some paths only.
 - `store-violations-engine` no longer reports the free of an empty slice, and of memory whose origin is not known, as "free without tracked allocation". (#305)
