@@ -22,6 +22,19 @@ Or to disable specific rules:
 }
 ```
 
+## Editor support
+
+[`zwanzig.schema.json`](../zwanzig.schema.json) is the [JSON Schema](https://json-schema.org) of the config file. An editor that knows JSON Schema completes the keys and rule names and marks an unknown key or rule name and a value of the wrong type or out of range. Two things only zwanzig checks: the form of the `exclude` patterns, and that a number is written as a whole number (`5`, not `5.0`). Name the schema in the config file:
+
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/forketyfork/zwanzig/main/zwanzig.schema.json",
+  "enabled_rules": ["unused-decl"]
+}
+```
+
+The URL above describes the development version. To match a release, use its tag in place of `main`. The schema and the `$schema` key need a release after 0.21.0: an older zwanzig rejects the key as unknown. Zwanzig does not read the schema.
+
 ## Configuration precedence
 
 1. CLI flags (`--do` and `--skip`) always override config file settings
@@ -57,6 +70,7 @@ Widening is on by default. Use `--use-widening` to force it on from the CLI (ove
 
 ## Config file format
 
+- `$schema`: The JSON Schema of the file, for editors (string, see [Editor support](#editor-support))
 - `enabled_rules`: Array of rule names to run (allowlist mode)
 - `disabled_rules`: Array of rule names to skip (blocklist mode)
 - `max_worklist_steps`: Maximum worklist steps per engine run (positive integer)
