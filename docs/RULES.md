@@ -1041,6 +1041,20 @@ Memory of an allocator lies where the allocator gets it from. The checker follow
 - `x.allocator()` points to `x`, so an allocator of a local arena must not be returned or stored, not even together with the arena: `return .{ .arena = arena, .gpa = arena.allocator() };` moves the arena and leaves the pointer behind;
 - a list that is made with `initBuffer(&buf)`, or that grew with such an allocator, points to the same memory as the allocator.
 
+Memory that a local arena, standard container or `Io.Writer.Allocating` owns ends when a `defer` calls `deinit` on the owner. A result, or a value that is stored after the `defer`, is reported when it points into this memory, with the place of the `defer`:
+
+```zig
+fn describe(gpa: std.mem.Allocator, n: u32) ![]const u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    return std.fmt.allocPrint(arena.allocator(), "{d}", .{n}); // freed when `describe` returns
+}
+```
+
+Copy the value with the allocator of the caller (`gpa.dupe(u8, text)`), take it out of the list (`list.toOwnedSlice(gpa)`), or let the arena move out with it and free it with `errdefer` only. Not looked at, and so not reported: a `deinit` under a condition or in another branch than the return, an owner that an assignment changes (`list = .empty;`), whose address is taken (`std.mem.swap(List, &list, &other)`) or that a method empties (`moveToUnmanaged`), and `DebugAllocator`, whose `deinit` frees no memory in use. An element of the list or slice can point anywhere, so `return list.items[0];` is not reported for the memory of the list.
+
+A pointer to a local that a function stores in a local container leaves the function with the container: `return list;`, `return list.items;`, `return list.toOwnedSlice(gpa);`, also in a struct literal, and `return list.items[0];` when only one call stores into the container. The container is followed only when each use of it in the function is known to leave its elements as they are: a storing method such as `append` or `put`, `ensureTotalCapacity`, `deinit`, `items.len`, a loop over the items by value, and the `return` itself. With any other use, such as `pop`, `appendSlice`, `list.items[0] = x;` or `const items = list.items;`, an element may be another one by then, and nothing is reported.
+
 Memory of an allocator that the function receives outlives the function. For any other allocator, the place of the memory is not known and nothing is reported, whatever the allocator is named.
 
 The checker includes the former rule `return-local-ptr`. That name is still accepted in this release: `--do` and `enabled_rules` select `stack-escape-engine` for it, a suppression comment that has it suppresses `stack-escape-engine`, and in `--skip` and `disabled_rules` it has no effect. Zwanzig prints a warning when a flag or the config file has it.
