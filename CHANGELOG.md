@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `divide-by-zero-engine` and `slice-bounds-engine` learn from comparisons, bools, enum tags and the prongs of a `switch`, in `if`, `while`, `std.debug.assert` and inside an expression. They now report `if (x == 0) return @mod(10, x);`, `if (s.len == 0) return s[0];`, `while (i <= s.len) : (i += 1) sum += s[i];` and `s[i]` after a scan loop that can stop at the end of `s`. (#267)
 - `optional-unwrap` no longer reports an unwrap in a `test`, or in a function that is declared in one, because the panic is the assertion there. It still reports one where a null check shows that the value is `null`. Helper functions outside of a test are checked as before. (#349)
+
 ### Added
 
 - The `invalidated-pointer` rule reports a pointer or a slice into a standard list or map that is used after a call that can have moved the elements, such as `const p = &list.items[0]; try list.append(gpa, 2); p.* = 1;`. It also reports a loop over `list.items` that appends to the same list, a pointer from `map.getPtr()` or `map.getOrPut()` after a `put()`, and `list.appendSlice(gpa, list.items[a..b])`. The rule is on by default and gives a warning; turn it off with `--skip invalidated-pointer` or `disabled_rules`, or only its possible findings with the key `possible`. (#383)
