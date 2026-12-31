@@ -2381,6 +2381,8 @@ pub const StackEscapeEngineChecker = struct {
             },
             .field_access => {
                 if (localArrayFieldOrigin(ctx, state, expr_node)) |origin| return origin;
+                // The array lies where the pointer leads that it is reached through.
+                if (ctx.file.expr(expr_node).isArrayValue()) return originFromAddressOf(ctx, state, expr_node, expr_node, depth);
             },
             .array_access => {
                 // A slice in an array or list leads to memory of its own.
