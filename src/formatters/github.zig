@@ -12,6 +12,7 @@
 const std = @import("std");
 const diagnostic_mod = @import("../diagnostic.zig");
 const ParseFailure = @import("../parse_failure.zig").ParseFailure;
+const ReadFailure = @import("../read_failure.zig").ReadFailure;
 const SourceLines = @import("../source_lines.zig").SourceLines;
 const compat = @import("../compat.zig");
 
@@ -24,7 +25,9 @@ const SourceRange = diagnostic_mod.SourceRange;
 /// every command in the log.
 const annotations_per_level = 10;
 
-/// The title of the annotation of a file that does not parse.
+/// The titles of the annotations of a path that cannot be read and of a file that does not
+/// parse.
+const read_error_title = "read-error";
 const parse_error_title = "parse-error";
 
 pub const GithubFormatter = struct {
@@ -33,16 +36,20 @@ pub const GithubFormatter = struct {
     working_dir: []const u8,
     /// The analyzed files.
     lines: *SourceLines,
+    /// The paths that cannot be read.
+    read_failures: []const ReadFailure = &.{},
 
-    /// Writes nothing when there is no finding and every file parses. A file that does not
-    /// parse comes first, so that it is among the errors that GitHub annotates. When there are
-    /// more findings than annotations, the output ends with a count of the rest by rule.
+    /// Writes nothing when there is no finding and every file is read and parses. The paths
+    /// that cannot be read and the files that do not parse come first, so that they are among
+    /// the errors that GitHub annotates. When there are more findings than annotations, the
+    /// output ends with a count of the rest by rule.
     pub fn write(
         self: GithubFormatter,
         writer: *std.Io.Writer,
         diagnostics: []const Diagnostic,
         parse_failures: []const ParseFailure,
     ) !void {
+        for (self.read_failures) |failure| try self.writeReadFailure(writer, failure);
         for (parse_failures) |failure| try self.writeParseFailure(writer, failure);
         for (diagnostics) |diagnostic| try self.writeDiagnostic(writer, diagnostic);
         try self.writeSummary(writer, diagnostics, parse_failures.len);
@@ -68,15 +75,21 @@ pub const GithubFormatter = struct {
         parse_failure_count: usize,
     ) !void {
         var written = std.EnumArray(Severity, usize).initFill(0);
-        written.set(.err, parse_failure_count);
         var omitted: std.ArrayList(Omitted) = .empty;
         defer omitted.deinit(self.allocator);
-        if (parse_failure_count > annotations_per_level) {
-            try omitted.append(self.allocator, .{
-                .severity = .err,
-                .rule_id = parse_error_title,
-                .count = parse_failure_count - annotations_per_level,
-            });
+
+        // The failures are errors, in the order in which `write` puts them out.
+        const failures = [_]struct { title: []const u8, count: usize }{
+            .{ .title = read_error_title, .count = self.read_failures.len },
+            .{ .title = parse_error_title, .count = parse_failure_count },
+        };
+        for (failures) |failure| {
+            const errors = written.getPtr(.err);
+            const annotated = @min(failure.count, annotations_per_level -| errors.*);
+            errors.* += failure.count;
+            if (failure.count > annotated) {
+                try omitted.append(self.allocator, .{ .severity = .err, .rule_id = failure.title, .count = failure.count - annotated });
+            }
         }
 
         for (diagnostics) |diagnostic| {
@@ -136,6 +149,16 @@ pub const GithubFormatter = struct {
         try writer.writeByte('\n');
     }
 
+    /// Nothing of the path was read, so the annotation has no line.
+    fn writeReadFailure(self: GithubFormatter, writer: *std.Io.Writer, failure: ReadFailure) !void {
+        try self.writeFile(writer, command(.err), failure.path);
+        try writer.print(",title={s}::", .{read_error_title});
+        try writeEscaped(writer, failure.path, .data);
+        try writer.writeAll(": cannot read the file: ");
+        try writeEscaped(writer, failure.message(), .data);
+        try writer.writeByte('\n');
+    }
+
     fn writeProperties(
         self: GithubFormatter,
         writer: *std.Io.Writer,
@@ -143,12 +166,17 @@ pub const GithubFormatter = struct {
         file_path: []const u8,
         start: Location,
     ) !void {
+        try self.writeFile(writer, name, file_path);
+        try writer.print(",line={d}", .{start.line});
+    }
+
+    /// Writes the command up to and including its `file` property.
+    fn writeFile(self: GithubFormatter, writer: *std.Io.Writer, name: []const u8, file_path: []const u8) !void {
         const absolute_path = try std.fs.path.resolve(self.allocator, &.{ self.working_dir, file_path });
         defer self.allocator.free(absolute_path);
 
         try writer.print("::{s} file=", .{name});
         try writeEscaped(writer, absolute_path, .property);
-        try writer.print(",line={d}", .{start.line});
     }
 
     fn writeMessageStart(writer: *std.Io.Writer, file_path: []const u8, start: Location) std.Io.Writer.Error!void {
@@ -329,6 +357,52 @@ test "GitHub output: files that do not parse beyond the annotations are counted"
 
     try std.testing.expectStringEndsWith(output.written(),
         \\Without an annotation:
+        \\  2 error(s) of parse-error
+        \\
+    );
+}
+
+test "GitHub output: a path that cannot be read is an error annotation without a line" {
+    var path = "dir/gone.zig".*;
+    var lines = SourceLines.init(std.testing.allocator, compat.defaultContext());
+    defer lines.deinit();
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    const formatter: GithubFormatter = .{
+        .allocator = std.testing.allocator,
+        .working_dir = "/work/repo",
+        .lines = &lines,
+        .read_failures = &.{.{ .path = &path, .cause = error.FileNotFound }},
+    };
+    try formatter.write(&output.writer, &.{}, &.{});
+
+    try std.testing.expectEqualStrings(
+        \\::error file=/work/repo/dir/gone.zig,title=read-error::dir/gone.zig: cannot read the file: no such file or directory
+        \\
+    , output.written());
+}
+
+test "GitHub output: read and parse failures share the error annotations" {
+    var path = "a.zig".*;
+    var message = "expected expression".*;
+    var reads: [annotations_per_level - 1]ReadFailure = undefined;
+    for (&reads) |*failure| failure.* = .{ .path = &path, .cause = error.FileNotFound };
+    var parses: [3]ParseFailure = undefined;
+    for (&parses) |*failure| failure.* = .{ .file_path = &path, .line = 1, .column = 1, .message = &message };
+
+    var lines = SourceLines.init(std.testing.allocator, compat.defaultContext());
+    defer lines.deinit();
+    try lines.add("a.zig", "x\n");
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    const formatter: GithubFormatter = .{ .allocator = std.testing.allocator, .working_dir = "/work/repo", .lines = &lines, .read_failures = &reads };
+    const point = SourceRange.fromSingleLocation(Location.init(1, 1));
+    try formatter.write(&output.writer, &.{testDiagnostic(.err, "a.zig", "m", point)}, &parses);
+
+    try std.testing.expectStringStartsWith(output.written(), "::error file=/work/repo/a.zig,title=read-error::");
+    try std.testing.expectStringEndsWith(output.written(),
+        \\Without an annotation:
+        \\  1 error(s) of demo-rule
         \\  2 error(s) of parse-error
         \\
     );

@@ -10,6 +10,7 @@ const build_metadata = @import("../build_metadata.zig");
 const args_mod = @import("args.zig");
 const merge_mod = @import("config_merge.zig");
 const excludes_mod = @import("excludes.zig");
+const ReadFailures = @import("../read_failure.zig").ReadFailures;
 const registry = @import("registry.zig");
 const rule_names = @import("rule_names.zig");
 const RuleFilter = @import("../rule_filter.zig").RuleFilter;
@@ -91,7 +92,7 @@ fn analyzeFilesParallel(
                 first_error = err;
             }
         } else if (results[i]) |*result| {
-            try analyzer.mergeResult(result);
+            try analyzer.mergeResult(files[i], result);
         }
     }
 
@@ -103,6 +104,7 @@ fn analyzeFilesParallel(
     }
     if (analyzer.project) |*project| {
         if (project.firstFailure()) |err| return err;
+        try project.addReadFailures(allocator, &analyzer.read_failures);
     }
 }
 
@@ -314,24 +316,20 @@ fn discoverInputFiles(
     allocator: std.mem.Allocator,
     cli_args: CliArgs,
     excludes: *const excludes_mod.Excludes,
+    read_failures: *ReadFailures,
 ) []const []const u8 {
-    return file_discovery.discoverFiles(io_context, allocator, cli_args.paths, &excludes.sets()) catch |err| {
-        // zwanzig-disable: empty-catch-engine
+    return file_discovery.discoverFiles(io_context, allocator, cli_args.paths, &excludes.sets(), read_failures) catch |err| {
         switch (err) {
-            file_discovery.FileDiscoveryError.FileNotFound => {
-                writeError(io_context, "Error: File or directory not found\n");
-            },
-            file_discovery.FileDiscoveryError.AccessDenied => {
-                writeError(io_context, "Error: Access denied\n");
-            },
             file_discovery.FileDiscoveryError.CurrentDirectoryUnavailable => {
                 writeError(io_context, "Error: Cannot resolve the current directory, which the exclude patterns need\n");
             },
-            else => {
-                writeError(io_context, "Error: Failed to discover files\n");
+            file_discovery.FileDiscoveryError.OutOfMemory => {
+                writeError(io_context, "Error: Out of memory\n");
+            },
+            file_discovery.FileDiscoveryError.Canceled => {
+                writeError(io_context, "Error: The search for files was canceled\n");
             },
         }
-        // zwanzig-enable: empty-catch-engine
         std.process.exit(1);
     };
 }
@@ -350,12 +348,13 @@ fn warnOnFrontendMismatch(io_context: *compat.Context, allocator: std.mem.Alloca
     if (warnings > 0) try stderr.flush();
 }
 
-fn reportUnparsedFiles(io_context: *compat.Context, analyzer: *Analyzer) !void {
-    if (analyzer.unparsed_files.items.len == 0) return;
+fn reportIncompleteFiles(io_context: *compat.Context, analyzer: *Analyzer) !void {
+    if (analyzer.unparsed_files.items.len == 0 and analyzer.read_failures.count() == 0) return;
     var stderr: compat.OutputWriter = undefined;
     stderr.init(io_context, true);
     defer stderr.deinit();
     try analyzer.writeUnparsedFiles(stderr.writer());
+    try analyzer.writeUnreadPaths(stderr.writer());
     try stderr.flush();
 }
 
@@ -408,11 +407,14 @@ pub fn runParsed(allocator: std.mem.Allocator, cli_args: CliArgs, io_context: *c
     const excludes = buildExcludes(io_context, allocator, cli_args, final_config);
     defer excludes.deinit(allocator);
 
-    const files = discoverInputFiles(io_context, allocator, cli_args, &excludes);
+    var analyzer = Analyzer.initWithContext(allocator, io_context);
+    defer analyzer.deinit();
+
+    const files = discoverInputFiles(io_context, allocator, cli_args, &excludes, &analyzer.read_failures);
     defer file_discovery.freeDiscoveredFiles(allocator, files);
     log.info("discovered {d} file(s)", .{files.len});
 
-    if (files.len == 0) {
+    if (files.len == 0 and analyzer.read_failures.count() == 0) {
         var stderr: compat.OutputWriter = undefined;
         stderr.init(io_context, true);
         defer stderr.deinit();
@@ -422,9 +424,6 @@ pub fn runParsed(allocator: std.mem.Allocator, cli_args: CliArgs, io_context: *c
     }
 
     try warnOnFrontendMismatch(io_context, allocator, files);
-
-    var analyzer = Analyzer.initWithContext(allocator, io_context);
-    defer analyzer.deinit();
 
     try configureAnalyzer(&analyzer, cli_args, final_config);
 
@@ -436,7 +435,7 @@ pub fn runParsed(allocator: std.mem.Allocator, cli_args: CliArgs, io_context: *c
     analyzer.logAnalysisStats();
 
     try analyzer.printResults(cli_args.output_format);
-    try reportUnparsedFiles(io_context, &analyzer);
+    try reportIncompleteFiles(io_context, &analyzer);
 
     if (analyzer.hasFailures()) {
         std.process.exit(1);

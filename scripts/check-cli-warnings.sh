@@ -4,7 +4,8 @@
 # the frontend-mismatch warning and the list of unparsed files reach the file, that a
 # clean result does not claim that the unparsed file has no issues, that the run fails,
 # and that the json, sarif and github outputs carry the parse failure. A project that parses
-# completely must still exit with 0.
+# completely must still exit with 0. A path that cannot be read must be named on every
+# output and fail the run, while the other files are still analyzed.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -89,3 +90,23 @@ finding_status=0
 expect_in "$work_dir/stdout.github" "::warning file=$(cd "$work_dir" && pwd -P)/finding.zig,line=1,col="
 expect_in "$work_dir/stdout.github" "title=unused-decl::finding.zig:1:"
 echo "CLI reports a file that does not parse on every output and fails the run."
+
+printf '// TODO x\n' > "$work_dir/ok.zig"
+for format in text json sarif github; do
+    unread_status=0
+    "$zwanzig" --format "$format" "$work_dir" "$work_dir/missing.zig" > "$work_dir/stdout.txt" 2> "$work_dir/stderr.txt" || unread_status=$?
+    [ "$unread_status" -eq 1 ] || fail "$format: expected exit status 1 for a missing file, got $unread_status"
+    expect_in "$work_dir/stderr.txt" "error: 1 path(s) cannot be read and are not analyzed:"
+    expect_in "$work_dir/stderr.txt" "missing.zig: no such file or directory"
+    expect_in "$work_dir/stdout.txt" "ok.zig"
+    case "$format" in
+        json) expect_in "$work_dir/stdout.txt" '"message": "no such file or directory"' ;;
+        sarif) expect_in "$work_dir/stdout.txt" '"id": "read-error"' ;;
+        github) expect_in "$work_dir/stdout.txt" "missing.zig,title=read-error::" ;;
+    esac
+done
+unread_status=0
+"$zwanzig" "$work_dir/missing.zig" > "$work_dir/stdout.txt" 2> "$work_dir/stderr.txt" || unread_status=$?
+[ "$unread_status" -eq 1 ] || fail "expected exit status 1 when no path can be read, got $unread_status"
+expect_in "$work_dir/stdout.txt" "No issues found in the files that could be read."
+echo "CLI reports a path that cannot be read on every output and analyzes the others."

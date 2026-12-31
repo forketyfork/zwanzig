@@ -58,6 +58,7 @@ test {
     _ = @import("path_exclude.zig");
     _ = @import("sarif_uri.zig");
     _ = @import("project_unused_decl.zig");
+    _ = @import("read_failure.zig");
     _ = @import("renamed_rules.zig");
     _ = @import("resolution_stack.zig");
     _ = @import("rules/identifier_style.zig");

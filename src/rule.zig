@@ -16,6 +16,10 @@ pub const RuleError = error{
 pub const Rule = struct {
     name: []const u8,
     default_severity: Severity = .err,
+    /// False for a rule that reads only the text or the tokens. Any other rule does not run on
+    /// a file that does not parse: the recovered tree lacks parts of the file, so a name can
+    /// look unused, or a cleanup missing, only because the parser dropped it.
+    needs_syntax_tree: bool = true,
     checkFn: *const fn (
         source: *Source,
         allocator: std.mem.Allocator,
