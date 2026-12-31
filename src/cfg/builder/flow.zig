@@ -69,7 +69,15 @@ const Deferred = struct {
     /// The first node of each copy of the body, by the exit that it leads to. The jumps to one exit
     /// share a copy, so a function does not get one for each pair of a `defer` and a `try`.
     copies: std.ArrayList(struct { exit: Exit, first: CfgNodeId }) = .empty,
+    /// The only copy, for all exits, when the statement is deep in other deferred code.
+    shared: ?Copy = null,
+
+    const Copy = struct { first: CfgNodeId, end: ?Cursor };
 };
+
+/// Deferred code in deferred code has a copy for each way out of each level. Below this many levels
+/// there is one copy for all ways out, so that the graph does not double with each level.
+const max_levels_with_copies = 2;
 
 /// A block that the compiler runs, while its statements are added.
 const ComptimeBlock = struct {
@@ -92,7 +100,8 @@ pub const FlowBuilder = struct {
     /// The deferred statements of the blocks around the current code, in the order of the code.
     pending: std.ArrayList(Deferred) = .empty,
     comptime_block: ?*ComptimeBlock = null,
-    in_deferred_body: bool = false,
+    /// How many deferred bodies are around the current code.
+    deferred_level: u32 = 0,
     /// For each node of the graph, whether an edge goes to it.
     reached: std.ArrayList(bool) = .empty,
 
@@ -108,7 +117,7 @@ pub const FlowBuilder = struct {
     pub fn add(self: *FlowBuilder, ir_node: IrNode) Error!CfgNodeId {
         try self.reached.append(self.allocator, false);
         const node = try self.cfg.addNode(ir_node);
-        self.cfg.nodes.items[ids.cfgIndex(node)].is_deferred = self.in_deferred_body;
+        self.cfg.nodes.items[ids.cfgIndex(node)].is_deferred = self.deferred_level > 0;
         return node;
     }
 
@@ -260,8 +269,15 @@ pub const FlowBuilder = struct {
         var index = self.pending.items.len;
         while (index > outer) {
             index -= 1;
-            const deferred = self.pending.items[index];
-            if (!deferred.only_with_error) at = (try self.deferredBody(deferred.body, at)) orelse return null;
+            const deferred = &self.pending.items[index];
+            if (deferred.only_with_error) continue;
+            if (self.deferred_level < max_levels_with_copies) {
+                at = (try self.deferredBody(deferred.body, at)) orelse return null;
+                continue;
+            }
+            const copy = try self.sharedCopy(deferred);
+            try self.connect(at, copy.first);
+            at = copy.end orelse return null;
         }
         return at;
     }
@@ -297,16 +313,26 @@ pub const FlowBuilder = struct {
             for (deferred.copies.items) |copy| {
                 if (std.meta.eql(copy.exit, exit)) return copy.first;
             }
-            const first = try self.addMerge();
-            try deferred.copies.append(self.allocator, .{ .exit = exit, .first = first });
-            if (try self.deferredBody(deferred.body, .{ .node = first })) |end| {
+            const copy = if (self.deferred_level < max_levels_with_copies) try self.newCopy(deferred) else try self.sharedCopy(deferred);
+            try deferred.copies.append(self.allocator, .{ .exit = exit, .first = copy.first });
+            if (copy.end) |end| {
                 if (try self.deferredCopy(index, outer, exit)) |next| {
                     try self.connect(end, next);
                 } else try self.connectAs(end, exit.to, exit.kind);
             }
-            return first;
+            return copy.first;
         }
         return null;
+    }
+
+    fn newCopy(self: *FlowBuilder, deferred: *const Deferred) Error!Deferred.Copy {
+        const first = try self.addMerge();
+        return .{ .first = first, .end = try self.deferredBody(deferred.body, .{ .node = first }) };
+    }
+
+    fn sharedCopy(self: *FlowBuilder, deferred: *Deferred) Error!Deferred.Copy {
+        if (deferred.shared == null) deferred.shared = try self.newCopy(deferred);
+        return deferred.shared.?;
     }
 
     /// The compiler rejects a jump out of the body, so the body does not see the code around it.
@@ -314,11 +340,11 @@ pub const FlowBuilder = struct {
         const targets = self.targets;
         const pending = self.pending;
         const targets_outside_handler = self.targets_outside_handler;
-        const in_deferred_body = self.in_deferred_body;
+        const deferred_level = self.deferred_level;
         self.targets = .empty;
         self.targets_outside_handler = 0;
         self.pending = .empty;
-        self.in_deferred_body = true;
+        self.deferred_level += 1;
         defer {
             self.targets.deinit(self.allocator);
             self.dropPending(0);
@@ -326,7 +352,7 @@ pub const FlowBuilder = struct {
             self.targets = targets;
             self.targets_outside_handler = targets_outside_handler;
             self.pending = pending;
-            self.in_deferred_body = in_deferred_body;
+            self.deferred_level = deferred_level;
         }
         return self.statement(body, at);
     }
@@ -1408,4 +1434,21 @@ test "nodeOf gives a node of a deferred body, and hasSameCode finds the others" 
         if (flow.cfg.hasSameCode(node.index, first)) count += 1;
     }
     try std.testing.expectEqual(2, count);
+}
+
+test "deferred code in deferred code does not double the graph with each level" {
+    const levels = 12;
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(TestFlow.allocator);
+    try code.appendSlice(TestFlow.allocator, "fn f() void { ");
+    for (0..levels) |level| try code.print(TestFlow.allocator, "defer l{d}: {{ ", .{level});
+    try code.appendSlice(TestFlow.allocator, "a(); ");
+    for (0..levels) |level| try code.print(TestFlow.allocator, "if (cond()) break :l{d}; }} ", .{levels - 1 - level});
+    try code.appendSlice(TestFlow.allocator, "}");
+    const text = try code.toOwnedSliceSentinel(TestFlow.allocator, 0);
+    defer TestFlow.allocator.free(text);
+
+    var flow = try TestFlow.init(text);
+    defer flow.deinit();
+    try std.testing.expect(flow.cfg.nodeCount() < 100 * levels);
 }

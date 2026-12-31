@@ -13,6 +13,16 @@ pub const ResourceState = enum {
     non_allocated,
     open,
     closed,
+    /// Where paths meet, one of them has released the resource, and a deferred statement that always
+    /// runs releases it later. On that path it is the second release.
+    released_on_some_path,
+
+    fn isReleased(self: ResourceState) bool {
+        return switch (self) {
+            .freed, .closed, .released_on_some_path => true,
+            .unknown, .allocated, .non_allocated, .open => false,
+        };
+    }
 };
 
 pub const StoreViolationKind = enum {
@@ -56,7 +66,9 @@ pub const StoreViolation = struct {
 /// the resource in any way is `on_error`.
 pub const PendingRelease = packed struct(u64) {
     scope_node: u32,
-    action: enum(u32) { free, close, on_error },
+    action: enum(u31) { free, close, on_error },
+    /// The release is not under a condition in the deferred code.
+    is_certain: bool,
 };
 
 pub const Store = struct {
@@ -426,17 +438,13 @@ pub const Store = struct {
         const root = self.canonical(region);
         if (self.resources.get(root)) |state| {
             switch (state) {
-                .freed => try self.recordViolation(root, .double_free, call_token),
+                .freed, .released_on_some_path => try self.recordViolation(root, .double_free, call_token),
                 .non_allocated => try self.recordViolation(root, .free_without_alloc, call_token),
                 .open, .closed => try self.recordViolation(root, .free_without_alloc, call_token),
-                .allocated => {},
-                else => {},
+                .allocated, .unknown => {},
             }
-            try self.resources.put(root, .freed);
-        } else {
-            try self.resources.put(root, .freed);
         }
-        _ = self.pending_releases.remove(root);
+        try self.resources.put(root, .freed);
         self.removeOwnershipFor(root);
     }
 
@@ -444,16 +452,12 @@ pub const Store = struct {
         const root = self.canonical(region);
         if (self.resources.get(root)) |state| {
             switch (state) {
-                .closed => try self.recordViolation(root, .double_close, call_token),
-                .open => {},
+                .closed, .released_on_some_path => try self.recordViolation(root, .double_close, call_token),
+                .open, .unknown => {},
                 .non_allocated, .allocated, .freed => try self.recordViolation(root, .close_without_open, call_token),
-                else => {},
             }
-            try self.resources.put(root, .closed);
-        } else {
-            try self.resources.put(root, .closed);
         }
-        _ = self.pending_releases.remove(root);
+        try self.resources.put(root, .closed);
         self.closeWrapped(root);
         self.removeOwnershipFor(root);
     }
@@ -516,10 +520,13 @@ pub const Store = struct {
         var iter = self.resources.iterator();
         while (iter.next()) |entry| switch (entry.value_ptr.*) {
             .allocated, .open => {
+                // `defer if (buf.len > 0) free(buf);` leaves out what needs no release. The engine
+                // does not know how the condition and the resource belong together.
+                if (self.hasPendingRelease(entry.key_ptr.*)) continue;
                 const token = ids.varToken(entry.key_ptr.*) orelse part_tokens.get(entry.key_ptr.*);
                 try self.recordViolation(entry.key_ptr.*, .resource_leak, token);
             },
-            .unknown, .freed, .non_allocated, .closed => {},
+            .unknown, .freed, .non_allocated, .closed, .released_on_some_path => {},
         };
     }
 
@@ -532,14 +539,18 @@ pub const Store = struct {
     }
 
     /// It is not known whether the function returns an error here, and with it whether the
-    /// `errdefer` statements run.
+    /// `errdefer` statements run. So nothing is known about what they release.
     pub fn forgetErrdeferred(self: *Store) void {
         var iter = self.pending_releases.iterator();
         while (iter.next()) |entry| {
             if (entry.value_ptr.action != .on_error) continue;
-            const state = self.resources.getPtr(entry.key_ptr.*) orelse continue;
-            if (state.* == .allocated or state.* == .open) state.* = .unknown;
+            if (self.resources.getPtr(entry.key_ptr.*)) |state| state.* = .unknown;
         }
+    }
+
+    /// True when the region is released on some path that leads here.
+    pub fn isReleased(self: *const Store, region: VarId) bool {
+        return (self.getState(region) orelse return false).isReleased();
     }
 
     pub fn hasLiveResource(self: *const Store) bool {
@@ -548,6 +559,12 @@ pub const Store = struct {
             if (state.* == .allocated or state.* == .open) return true;
         }
         return false;
+    }
+
+    /// True when a deferred statement releases the region where its block ends, without a condition.
+    fn releasesLater(self: *const Store, region: VarId) bool {
+        const pending = self.pending_releases.get(self.canonical(region)) orelse return false;
+        return pending.is_certain;
     }
 
     /// True when a `defer` releases the region. An `errdefer` does not count: without an error, the
@@ -593,6 +610,16 @@ pub const Store = struct {
         return current;
     }
 
+    /// The variables that are declared between the tokens name no resource of another variable any
+    /// more, because their function has returned.
+    pub fn dropAliasesBetween(self: *Store, first_token: u32, last_token: u32) void {
+        var iter = self.aliases.iterator();
+        while (iter.next()) |entry| {
+            const token = ids.varToken(entry.key_ptr.*) orelse continue;
+            if (first_token <= token and token <= last_token) self.aliases.removeByPtr(entry.key_ptr);
+        }
+    }
+
     pub fn aliasRegion(self: *Store, alias: VarId, target: VarId) !void {
         const root = self.canonical(target);
         try self.aliases.put(alias, root);
@@ -610,31 +637,28 @@ pub const Store = struct {
         var result = Store.init(allocator);
         errdefer result.deinit();
 
-        // Resources: keep if both agree, else set to unknown
+        // Resources: keep if both agree, else set to unknown, or to a release on some path
         var self_res_iter = self.resources.iterator();
         while (self_res_iter.next()) |entry| {
             const region = entry.key_ptr.*;
             const self_state = entry.value_ptr.*;
 
-            if (other.resources.get(region)) |other_state| {
-                if (self_state == other_state) {
-                    try result.resources.put(region, self_state);
-                } else {
-                    try result.resources.put(region, .unknown);
-                }
-            } else {
-                // Region only in self: set to unknown
-                try result.resources.put(region, .unknown);
-            }
+            const other_state = other.resources.get(region);
+            const is_released = self_state.isReleased() or (other_state != null and other_state.?.isReleased());
+            try result.resources.put(region, if (self_state == other_state)
+                self_state
+            else if (is_released and self.releasesLater(region) and other.releasesLater(region))
+                .released_on_some_path
+            else
+                .unknown);
         }
 
-        // Add resources only in other as unknown
         var other_res_iter = other.resources.iterator();
         while (other_res_iter.next()) |entry| {
             const region = entry.key_ptr.*;
-            if (!self.resources.contains(region)) {
-                try result.resources.put(region, .unknown);
-            }
+            if (self.resources.contains(region)) continue;
+            const is_second = entry.value_ptr.isReleased() and self.releasesLater(region) and other.releasesLater(region);
+            try result.resources.put(region, if (is_second) .released_on_some_path else .unknown);
         }
 
         // Aliases: keep only if both agree
@@ -714,7 +738,19 @@ pub const Store = struct {
             const region = entry.key_ptr.*;
             const self_state = entry.value_ptr.*;
             const other_state = other.resources.get(region) orelse .unknown;
-            if (self_state != .unknown and self_state != other_state) return false;
+            switch (self_state) {
+                .unknown, .released_on_some_path => {},
+                else => if (self_state != other_state) return false,
+            }
+        }
+
+        // A release that a deferred statement repeats must not get lost.
+        var other_iter = other.resources.iterator();
+        while (other_iter.next()) |entry| {
+            const region = entry.key_ptr.*;
+            if (!entry.value_ptr.isReleased() or !other.releasesLater(region) or !self.releasesLater(region)) continue;
+            const self_state = self.resources.get(region) orelse return false;
+            if (!self_state.isReleased()) return false;
         }
 
         var alias_iter = self.aliases.iterator();
@@ -1073,7 +1109,7 @@ test "Store clone copies every component and is independent of the source" {
     try store.markFreed(b, 1);
     try store.markFreed(b, 2); // double free: one violation
     try store.markAllocated(c);
-    try store.markPendingRelease(c, .{ .scope_node = 7, .action = .free });
+    try store.markPendingRelease(c, .{ .scope_node = 7, .action = .free, .is_certain = true });
     try store.recordOwnership(a, container);
     try store.aliasRegion(alias, a);
 

@@ -530,7 +530,7 @@ pub const AnalysisEngine = struct {
                 // Check if we're at a function exit and need to return to caller
                 if (cfg_node) |node| {
                     if (node.ir_node.tag == .fn_exit and state_copy.isInlined()) {
-                        try self.handleFunctionReturn(node_index, &state_copy);
+                        try self.handleFunctionReturn(node_index, &state_copy, current_cfg);
                         return;
                     }
                 }
@@ -562,8 +562,8 @@ pub const AnalysisEngine = struct {
                                 if (!keepsReturnedError(cfg_node, &succ_state)) succ_state.setErrorState(.normal);
                             },
                             .errdefer_edge => {
-                                // Errdefer only executes on error path
-                                if (!succ_state.isErrorPath()) continue;
+                                if (!succ_state.isErrorPath() and !try self.returnsPossibleError(cfg_node)) continue;
+                                succ_state.setErrorState(.error_active);
                             },
                             // A `return` of an error takes the errdefer edge, if there is one.
                             .jump => if (succ_state.isErrorPath() and hasErrdeferEdge(current_cfg, edge.from)) continue,
@@ -792,7 +792,7 @@ pub const AnalysisEngine = struct {
         // Create a new state for the inlined call
         var inline_state = try state.clone(self.allocator);
         inline_state.incrementInlineDepth();
-        try self.forgetParameters(&inline_state, callee_fn_node);
+        try self.bindParameters(&inline_state, call_ast_node, caller_cfg, callee_fn_node, callee_cfg);
 
         // Push the call site onto the stack
         try inline_state.pushCallSite(.{
@@ -823,16 +823,31 @@ pub const AnalysisEngine = struct {
     }
 
     /// The parameters of a call have new values: what an earlier call of the same function left
-    /// behind is not about them.
-    fn forgetParameters(self: *AnalysisEngine, state: *ProgramState, fn_node: AstNodeId) EngineError!void {
+    /// behind is not about them. A parameter names the resource of its argument.
+    fn bindParameters(
+        self: *AnalysisEngine,
+        state: *ProgramState,
+        call_node: u32,
+        caller_cfg: *const Cfg,
+        fn_node: AstNodeId,
+        callee_cfg: *const Cfg,
+    ) EngineError!void {
         const tree = (try self.sourceTree()) orelse return;
+        const call = (try resource_calls.exprOf(self, call_node)) orelse return;
+        const callee = call.callee();
         var buffer: [1]std.zig.Ast.Node.Index = undefined;
         const proto = tree.fullFnProto(&buffer, @enumFromInt(ids.astIndex(fn_node))) orelse return;
         var params = proto.iterate(tree);
-        while (params.next()) |param| {
+        var index: u32 = 0;
+        while (params.next()) |param| : (index += 1) {
             const param_var = ids.varId(param.name_token orelse continue);
-            state.resetRegion(param_var);
+            try regions.rebind(self, state, param_var, callee_cfg);
             try state.forgetVar(param_var);
+            const argument = (callee orelse continue).argument(call, index) orelse continue;
+            const argument_var = var_resolution.resolveResourceVar(self, argument.node, caller_cfg) orelse continue;
+            // The use of a released resource is reported at the call, and once is enough.
+            if (state.store.isReleased(argument_var)) continue;
+            try state.trackAlias(param_var, argument_var);
         }
     }
 
@@ -841,10 +856,17 @@ pub const AnalysisEngine = struct {
         self: *AnalysisEngine,
         exploded_node_index: u32,
         state: *ProgramState,
+        callee_cfg: *const Cfg,
     ) EngineError!void {
         // Pop the call site from the stack
         const call_site = state.popCallSite() orelse return;
         state.decrementInlineDepth();
+        if (try self.sourceTree()) |tree| {
+            if (callee_cfg.fn_ast_node) |fn_node| {
+                const node: std.zig.Ast.Node.Index = @enumFromInt(ids.astIndex(fn_node));
+                state.dropAliasesBetween(tree.firstToken(node), tree.lastToken(node));
+            }
+        }
 
         // Create a state for continuing after the call
         var return_state = try state.clone(self.allocator);
@@ -865,6 +887,15 @@ pub const AnalysisEngine = struct {
         }
 
         try self.graph.addEdge(exploded_node_index, result.index);
+    }
+
+    fn returnsPossibleError(self: *AnalysisEngine, node: ?*const CfgNode) EngineError!bool {
+        const ast_node = (node orelse return false).ir_node.ast_node orelse return false;
+        const tree = (try self.sourceTree()) orelse return false;
+        const ret: std.zig.Ast.Node.Index = @enumFromInt(ast_node);
+        if (tree.nodeTag(ret) != .@"return") return false;
+        const value = tree.nodeData(ret).opt_node.unwrap() orelse return false;
+        return self.mayBeError(@intFromEnum(value), max_error_links);
     }
 
     /// A `catch` in a `defer` or an `errdefer` does not handle the error that the function returns.

@@ -108,7 +108,8 @@ pub fn scanForUnsafeUnwraps(
             // A panic makes the test fail, which is what an unwrap in a test is for
             try isNullOnSomePath(engine, node_idx, unwrapped_node, cfg, cases)
         else
-            !try isProvenNonNull(engine, node_idx, unwrapped_node, cfg, cases);
+            !(try isProvenNonNull(engine, node_idx, unwrapped_node, cfg, cases) or
+                (isInErrdefer(tree, ast_node, parent_map) and !isReached(engine, node_idx, cfg)));
         if (is_unsafe) {
             try diagnostics.reportUnsafeUnwrap(src, allocator, diagnostics_list, ast_node);
             try reported.put(ast_node, {});
@@ -179,6 +180,23 @@ fn isProvenNonNull(
     return found_states;
 }
 
+/// The engine does not reach an `errdefer` when the function returns no error behind it. Such a body
+/// never runs.
+fn isReached(engine: *AnalysisEngine, cfg_node_idx: ids.CfgNodeId, cfg: *const Cfg) bool {
+    for (engine.getGraph().nodes.items) |exploded_node| {
+        if (exploded_node.point.cfg == cfg and cfg.hasSameCode(exploded_node.point.node_index, cfg_node_idx)) return true;
+    }
+    return false;
+}
+
+fn isInErrdefer(tree: *const std.zig.Ast, node: u32, parent_map: []const u32) bool {
+    var current = node;
+    while (current != 0) : (current = parent_map[current]) {
+        if (tree.nodeTag(@enumFromInt(current)) == .@"errdefer") return true;
+    }
+    return false;
+}
+
 /// Whether the engine reaches the unwrap in a state where the value is known to be null.
 fn isNullOnSomePath(
     engine: *AnalysisEngine,
@@ -189,7 +207,7 @@ fn isNullOnSomePath(
 ) CheckerError!bool {
     const var_id = engine.resolveVarIdFromExpr(unwrapped_node, cfg) orelse return false;
     for (engine.getGraph().nodes.items) |exploded_node| {
-        if (exploded_node.point.cfg != cfg or exploded_node.point.node_index != cfg_node_idx) continue;
+        if (exploded_node.point.cfg != cfg or !cfg.hasSameCode(exploded_node.point.node_index, cfg_node_idx)) continue;
         if (exploded_node.point.kind != .pre) continue;
         for (cases) |facts| {
             var state = try exploded_node.state.clone(engine.allocator);

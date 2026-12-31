@@ -303,6 +303,11 @@ pub const ProgramState = struct {
         self.invalidateCache();
     }
 
+    pub fn dropAliasesBetween(self: *ProgramState, first_token: u32, last_token: u32) void {
+        self.store.dropAliasesBetween(first_token, last_token);
+        self.invalidateCache();
+    }
+
     pub fn resetRegion(self: *ProgramState, region: VarId) void {
         self.store.resetRegion(region);
         self.invalidateCache();
@@ -384,7 +389,7 @@ pub const ProgramState = struct {
         // `dir.openDir(...) catch null` opened nothing where the value is null.
         if (constraint == .null_check and constraint.null_check.is_null) {
             if (self.store.getState(constraint.null_check.var_id)) |resource_state| switch (resource_state) {
-                .allocated, .open => try self.store.markUnknown(constraint.null_check.var_id),
+                .allocated, .open, .released_on_some_path => try self.store.markUnknown(constraint.null_check.var_id),
                 .unknown, .freed, .closed, .non_allocated => {},
             };
         }

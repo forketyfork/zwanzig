@@ -34,5 +34,13 @@ pub fn inDeferredCode(items: []const u32) void {
     divisor = 0;
 }
 
+pub fn inErrdefer(work: anytype) !void {
+    var divisor: u32 = 1;
+    divisor = 0;
+    errdefer _ = 10 / divisor;
+    return work.run();
+}
+
 // EXPECT: line=18 rule=divide-by-zero-engine severity=error
 // EXPECT: line=32 rule=divide-by-zero-engine
+// EXPECT: line=40 rule=divide-by-zero-engine severity=error

@@ -112,14 +112,14 @@ pub fn mixin(comptime _Engine: type) type {
             const var_id = _Engine.var_resolution.resolveResourceVar(self, expr_node, current_cfg) orelse return false;
             if (state.store.isOwner(var_id)) return true;
             return switch (state.getRegionState(var_id) orelse return false) {
-                .allocated, .open, .freed, .closed => true,
+                .allocated, .open, .freed, .closed, .released_on_some_path => true,
                 .unknown, .non_allocated => false,
             };
         }
 
         fn isOpenOrClosed(state: *const ProgramState, var_id: ids.VarId) bool {
             return switch (state.getRegionState(var_id) orelse return false) {
-                .open, .closed => true,
+                .open, .closed, .released_on_some_path => true,
                 .unknown, .allocated, .freed, .non_allocated => false,
             };
         }
