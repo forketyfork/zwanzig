@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `identifier-style` now knows what a call gives when the called function is reached through a constant, such as `pub const TaggedUnion = @import("union.zig").TaggedUnion;`. (#307)
 - `stack-escape-engine` no longer reports the address of a field or an element of a local whose type is not known, such as `const run = b.addSystemCommand(...); return &run.step;`: the local may be a pointer. `&run` itself is still reported, and so is `&x.field` when the type of `x` is known to be a value. (#307)
 - `identifier-style` asks what a name holds instead of guessing from its spelling: captures and parameters that hold a type are PascalCase (#318), a TitleCase field or function no longer makes a constant a "type alias" (#319), an annotated constant such as `const allocator: std.mem.Allocator = ...` is not reported as a type, also in the message of `unused-decl` (#320), and names of functions may be camelCase. An underscore between two digits is accepted in a PascalCase name (`Sha3_256`).
 - Files larger than 10 MB are now analyzed. Before, one such file ended the run with `error: StreamTooLong` and no file name. (#274)

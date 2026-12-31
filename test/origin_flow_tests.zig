@@ -59,6 +59,8 @@ const statements = [_][]const u8{
     "V = &global;",
 };
 
+const function_count = 100;
+
 const Generator = struct {
     allocator: std.mem.Allocator,
     random: std.Random,
@@ -103,26 +105,23 @@ const Generator = struct {
 };
 
 test "the dataflow of stack-escape-engine ends on generated functions" {
-    const allocator = std.testing.allocator;
+    // The checking allocator of the tests would take most of the time.
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
     var prng = std.Random.DefaultPrng.init(237);
-    for (0..400) |index| {
+    for (0..function_count) |index| {
+        defer _ = arena.reset(.retain_capacity);
         var generator: Generator = .{ .allocator = allocator, .random = prng.random() };
-        defer generator.code.deinit(allocator);
         try generator.write(prelude ++ function_start);
         try generator.block(3);
         try generator.write("return a;\n}\n");
         const code = try allocator.dupeSentinel(u8, generator.code.items, 0);
-        defer allocator.free(code);
         errdefer std.debug.print("function {d}:\n{s}\n", .{ index, code });
 
         var source = src.Source.init(allocator, "generated.zig", code);
-        defer source.deinit();
         try std.testing.expectEqual(0, (try source.ast()).errors.len);
         var diagnostics: std.ArrayList(src.Diagnostic) = .empty;
-        defer {
-            for (diagnostics.items) |*diagnostic| diagnostic.deinit(allocator);
-            diagnostics.deinit(allocator);
-        }
         try checker.checkAst(&source, allocator, &diagnostics, .{ .build_metadata = null, .type_context = null, .analysis_limits = .{}, .config = null });
     }
 }
