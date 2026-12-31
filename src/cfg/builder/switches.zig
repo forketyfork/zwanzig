@@ -59,16 +59,23 @@ pub const Dispatch = struct {
     /// of the switch.
     redispatch: ?CfgNodeId = null,
 
-    pub fn addContinue(self: *Dispatch, builder: *FlowBuilder, from: Cursor, value: ?u32) Error!void {
+    pub fn addContinue(self: *Dispatch, builder: *FlowBuilder, from: Cursor, pending: usize, value: ?u32) Error!void {
         if (value) |value_node| {
-            if (self.prongOf(builder.tree, value_node)) |prong| return builder.connectAs(from, prong, .loop_back);
+            if (self.prongOf(builder.tree, value_node)) |prong| return builder.leave(from, pending, .{ .to = prong, .kind = .loop_back });
         }
         if (self.redispatch == null) {
+            if (builder.comptime_block) |block_state| {
+                // The nodes of the block go away again, so the jump enters the prongs directly.
+                if (ids.cfgIndex(self.prongs[0]) < block_state.first_node) {
+                    for (self.prongs) |prong| try builder.leave(from, pending, .{ .to = prong, .kind = .loop_back });
+                    return;
+                }
+            }
             const branch = try builder.add(try builder.irNode(.branch, self.node));
             for (self.prongs) |prong| try builder.connect(.{ .node = branch }, prong);
             self.redispatch = branch;
         }
-        try builder.connectAs(from, self.redispatch.?, .loop_back);
+        try builder.leave(from, pending, .{ .to = self.redispatch orelse unreachable, .kind = .loop_back });
     }
 
     /// The prong for an enum literal, or null when the prongs do not tell.

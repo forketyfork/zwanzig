@@ -843,6 +843,8 @@ wakeup.notify() catch {
 };
 ```
 
+A `catch` in the body of a `defer` or an `errdefer` is not checked: such a body cannot return an error.
+
 ### swallowed-error
 
 Detects catch blocks that ignore errors without rethrowing or logging. An error is "swallowed" when the handler:
@@ -865,6 +867,8 @@ A handler that is one value or one jump states the outcome where the call is, an
 ```json
 { "rules": { "swallowed-error": { "report_defaults": true } } }
 ```
+
+A `catch` in the body of a `defer` or an `errdefer` is not checked: such a body cannot return an error.
 
 **Bad:**
 ```zig
@@ -906,6 +910,8 @@ Detects allocator/resource misuse: double-free, free-without-alloc, close-withou
 
 **What counts as a close:** `file.close()` and `file.close(io)` on a tracked resource or on a value whose declared type is a handle of the standard library (`std.Io.File`, `std.Io.Dir`, `std.fs.File`, `std.posix.fd_t` and similar); the functions of the standard library that close their first argument, such as `std.posix.close(fd)` and `std.Io.File.close(file, io)`, also through an alias; and a method named `close` that gets a tracked resource as an argument, as in `loop.close(file)`. Closing the raw handle (`posix.close(file.handle)`) closes the resource that holds it. A close counts wherever it is always evaluated, also inside another expression, as in `if (linux.close(fd) != 0)` or `posix.errno(linux.close(fd))`. The condition of an `if` that is used as a value is not followed yet. When a close fails and its `catch` handler runs, the state of the handle is unknown. A method named `close` of any other type says nothing about resources.
 
+**Deferred releases:** A release in a `defer` counts where the block of the `defer` is left, also by a `break` or a `continue`. One in an `errdefer` counts only where the block is left with an error. So a resource that is freed by hand, on all paths or on one, and again by a `defer` without a condition is a double-free (`defer if (owned) allocator.free(buf);` is not judged, because the condition may exclude the release by hand), and a `defer` in the body of a loop releases the resource of each iteration.
+
 **Parts of a resource:** An element (`list[0]`), a pointee (`p.*`) and a field (`node.name`) are resources of their own, so freeing the elements and then the slice is correct. A slice of a slice (`list[0..n]`) and `list.ptr` name the same memory as `list`. An element is told apart by a literal index, a parameter or a local `const`; with any other index it is not known which element it is. A part has no known state after its holder gets another value, and after a call that gets the holder. A pointer into an allocation (`const first = &buf[0];`) is not followed, so a leak of that allocation is not reported.
 
 **Diagnostics per path:** When multiple control-flow paths violate the rule, multiple diagnostics can be emitted for the same source line.
@@ -922,7 +928,7 @@ Detects allocator/resource misuse: double-free, free-without-alloc, close-withou
 
 **Free of other memory:** "free without tracked allocation" is reported for an array that is written out, such as `[_]u8{ 1, 2 }`. A buffer declared as `var buf: [16]u8 = undefined;` is not reported, because code often takes heap memory instead of it when more is needed. The free of an empty slice (`&.{}`) does nothing and is not reported, and neither is the free of memory of unknown origin, such as `(self.data - 8)[0..n]`.
 
-**Resource modeling:** Built-in allocator detection includes `alloc`/`free`, `dupe`, and `create`/`destroy`. Configurable `resource_models` can add project-specific APIs. Model matching uses shared call resolution for identifier calls, receiver methods, receiver types, and FQNs. `kind: "free_owned"` models APIs like `deinit` that free resources owned by a value without freeing the value itself. Only a resource that is still allocated or open can be owned. When the owner got it as a part of a literal or in a field, it is released with the owner. When the owner is the result of a call that got the resource, as in `format.load(gpa, file)`, it may have been lent only, so its state is not known after the release.
+**Resource modeling:** Built-in allocator detection includes `alloc`/`free`, `dupe`, and `create`/`destroy`. Memory of an arena, a fixed buffer or a `std.Build` needs no `free` and is not tracked; an allocator that is read from a struct field is not recognized as an arena. Configurable `resource_models` can add project-specific APIs. Model matching uses shared call resolution for identifier calls, receiver methods, receiver types, and FQNs. `kind: "free_owned"` models APIs like `deinit` that free resources owned by a value without freeing the value itself. Only a resource that is still allocated or open can be owned. When the owner got it as a part of a literal or in a field, it is released with the owner. When the owner is the result of a call that got the resource, as in `format.load(gpa, file)`, it may have been lent only, so its state is not known after the release.
 
 **Defer-frees-escapee detection:** When a value with a pending `defer <allocator>.free(x)` is passed into `append`/`appendSlice`/`appendAssumeCapacity`/`appendSliceAssumeCapacity`/`insert`/`insertSlice` on a container whose declaration outlives the defer's lexical scope, the engine reports a future use-after-free. "Outlives" covers function parameters, top-level decls, `self.field` chains, and any local container declared above the defer's block. The check applies uniformly to defers in any block — `if`, `while`, `for`, `switch` arms, plain `{ ... }`, and the function body itself — because the safety question is always the same: does the container survive past the moment the defer fires? Same-block local containers are not flagged: defers fire in reverse declaration order, so the container is destroyed before the resource. A direct slice argument to `appendSlice`/`appendSliceAssumeCapacity`/`insertSlice` (e.g. `try out.appendSlice(allocator, tmp)` or `tmp[start..end]`) is treated as the byte-copy idiom and not flagged; only nested references (e.g. `&.{tmp}`) trigger the diagnostic for those methods. `errdefer` is not flagged because the canonical `errdefer free(x); try list.append(x)` ownership-transfer idiom is correct on the success path. The `put`/`putAssumeCapacity` family is not flagged because many non-container APIs (caches, writers, IO sinks) share the same names but consume their input during the call; a future type-aware extension can lift these restrictions.
 

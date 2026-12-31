@@ -113,6 +113,8 @@ pub const AnalysisEngine = struct {
     effects: std.AutoHashMapUnmanaged(EffectsKey, unseen_writes.Effects),
     /// Cache of the fields that each function names, by the variable that holds them
     field_vars: std.AutoHashMap(AstNodeId, var_resolution_mod.FieldVars),
+    /// By the variable of a parameter, whether its function releases it on every path.
+    released_params: std.AutoHashMap(ids.VarId, bool),
     /// Count of inlined calls (for testing/debugging)
     inlined_call_count: u32,
     /// Cache of function summaries for interprocedural analysis
@@ -188,6 +190,7 @@ pub const AnalysisEngine = struct {
             .scanned_functions = .empty,
             .effects = .empty,
             .field_vars = std.AutoHashMap(AstNodeId, var_resolution_mod.FieldVars).init(allocator),
+            .released_params = std.AutoHashMap(ids.VarId, bool).init(allocator),
             .inlined_call_count = 0,
             .summary_cache = SummaryCache.init(allocator),
             .use_summaries = true,
@@ -238,6 +241,7 @@ pub const AnalysisEngine = struct {
             field_vars.deinit(self.allocator);
         }
         self.field_vars.deinit();
+        self.released_params.deinit();
         self.resource_calls_by_node.deinit();
         self.part_tokens.deinit();
         if (self.parent_map) |map| {
@@ -451,7 +455,7 @@ pub const AnalysisEngine = struct {
 
     /// Resolve a function call to a function AST node index.
     /// Returns null for external or unresolvable calls.
-    fn resolveFunctionCall(self: *AnalysisEngine, call_ast_node: u32) ?AstNodeId {
+    pub fn resolveFunctionCall(self: *AnalysisEngine, call_ast_node: u32) ?AstNodeId {
         const src = self.source orelse return null;
         const tree = src.ast() catch return null;
         const tags = tree.nodes.items(.tag);
@@ -624,7 +628,7 @@ pub const AnalysisEngine = struct {
                 // Check if we're at a function exit and need to return to caller
                 if (cfg_node) |node| {
                     if (node.ir_node.tag == .fn_exit and state_copy.isInlined()) {
-                        try self.handleFunctionReturn(node_index, &state_copy);
+                        try self.handleFunctionReturn(node_index, &state_copy, current_cfg);
                         return;
                     }
                 }
@@ -644,7 +648,7 @@ pub const AnalysisEngine = struct {
                             },
                             .catch_error => {
                                 // Entering catch block - error is being handled
-                                succ_state.setErrorState(.error_handled);
+                                if (!keepsReturnedError(cfg_node, &succ_state)) succ_state.setErrorState(.error_handled);
                                 if (cfg_node) |node| {
                                     if (node.ir_node.ast_node) |ast_node| {
                                         try resource_calls.forgetFailedCloses(self, &succ_state, ast_node, current_cfg);
@@ -653,12 +657,19 @@ pub const AnalysisEngine = struct {
                             },
                             .catch_success => {
                                 // Exiting catch block - return to normal
-                                succ_state.setErrorState(.normal);
+                                if (!keepsReturnedError(cfg_node, &succ_state)) succ_state.setErrorState(.normal);
                             },
                             .errdefer_edge => {
-                                // Errdefer only executes on error path
-                                if (!succ_state.isErrorPath()) continue;
+                                if (!succ_state.isErrorPath()) {
+                                    if (!try self.returnsPossibleError(cfg_node)) continue;
+                                    // Maybe the `errdefer` never runs here, so a release before the
+                                    // `return` is no evidence against one in it.
+                                    succ_state.forgetReleased();
+                                    succ_state.setErrorState(.error_active);
+                                }
                             },
+                            // A `return` of an error takes the errdefer edge, if there is one.
+                            .jump => if (succ_state.isErrorPath() and hasErrdeferEdge(current_cfg, edge.from)) continue,
                             else => {},
                         }
 
@@ -884,9 +895,7 @@ pub const AnalysisEngine = struct {
         // Create a new state for the inlined call
         var inline_state = try state.clone(self.allocator);
         inline_state.incrementInlineDepth();
-
-        // The parameters have new values, also when an earlier call of the function was inlined.
-        try self.forgetParameters(&inline_state, callee_fn_node, callee_cfg);
+        try self.bindParameters(&inline_state, call_ast_node, caller_cfg, callee_fn_node, callee_cfg);
 
         // Push the call site onto the stack
         try inline_state.pushCallSite(.{
@@ -916,16 +925,36 @@ pub const AnalysisEngine = struct {
         return .{ .inlined = true, .summary_applied = false };
     }
 
-    fn forgetParameters(self: *AnalysisEngine, state: *ProgramState, fn_node: AstNodeId, callee_cfg: *const Cfg) EngineError!void {
-        const src = self.source orelse return;
-        const tree = try src.ast();
+    /// The parameters of a call have new values: what an earlier call of the same function left
+    /// behind is not about them. A parameter that the function always releases names the resource of
+    /// its argument, so that the caller sees the release. Any other release depends on conditions
+    /// that the caller may know, such as a reference count, and the engine does not.
+    fn bindParameters(
+        self: *AnalysisEngine,
+        state: *ProgramState,
+        call_node: u32,
+        caller_cfg: *const Cfg,
+        fn_node: AstNodeId,
+        callee_cfg: *const Cfg,
+    ) EngineError!void {
+        const tree = (try self.sourceTree()) orelse return;
+        const call = (try resource_calls.exprOf(self, call_node)) orelse return;
+        const callee = call.callee();
         var buffer: [1]std.zig.Ast.Node.Index = undefined;
         const proto = tree.fullFnProto(&buffer, @enumFromInt(ids.astIndex(fn_node))) orelse return;
         var params = proto.iterate(tree);
-        while (params.next()) |param| {
-            const var_id = ids.varId(param.name_token orelse continue);
-            try state.forgetVar(var_id);
-            try self.forgetFieldsOf(state, var_id, callee_cfg);
+        var index: u32 = 0;
+        while (params.next()) |param| : (index += 1) {
+            const param_var = ids.varId(param.name_token orelse continue);
+            try regions.rebind(self, state, param_var, callee_cfg);
+            try state.forgetVar(param_var);
+            try self.forgetFieldsOf(state, param_var, callee_cfg);
+            const argument = (callee orelse continue).argument(call, index) orelse continue;
+            const argument_var = var_resolution.resolveResourceVar(self, argument.node, caller_cfg) orelse continue;
+            if (!try resource_calls.alwaysReleases(self, state, fn_node, param_var)) continue;
+            // The use of a released resource is reported at the call, and once is enough.
+            if (state.store.isReleased(argument_var)) continue;
+            try state.trackAlias(param_var, argument_var);
         }
     }
 
@@ -934,10 +963,17 @@ pub const AnalysisEngine = struct {
         self: *AnalysisEngine,
         exploded_node_index: u32,
         state: *ProgramState,
+        callee_cfg: *const Cfg,
     ) EngineError!void {
         // Pop the call site from the stack
         const call_site = state.popCallSite() orelse return;
         state.decrementInlineDepth();
+        if (try self.sourceTree()) |tree| {
+            if (callee_cfg.fn_ast_node) |fn_node| {
+                const node: std.zig.Ast.Node.Index = @enumFromInt(ids.astIndex(fn_node));
+                state.dropAliasesBetween(tree.firstToken(node), tree.lastToken(node));
+            }
+        }
 
         // Create a state for continuing after the call
         var return_state = try state.clone(self.allocator);
@@ -958,6 +994,27 @@ pub const AnalysisEngine = struct {
         }
 
         try self.graph.addEdge(exploded_node_index, result.index);
+    }
+
+    fn returnsPossibleError(self: *AnalysisEngine, node: ?*const CfgNode) EngineError!bool {
+        const ast_node = (node orelse return false).ir_node.ast_node orelse return false;
+        const tree = (try self.sourceTree()) orelse return false;
+        const ret: std.zig.Ast.Node.Index = @enumFromInt(ast_node);
+        if (tree.nodeTag(ret) != .@"return") return false;
+        const value = tree.nodeData(ret).opt_node.unwrap() orelse return false;
+        return self.mayBeError(@intFromEnum(value), max_error_links);
+    }
+
+    /// A `catch` in a `defer` or an `errdefer` does not handle the error that the function returns.
+    fn keepsReturnedError(node: ?*const CfgNode, state: *const ProgramState) bool {
+        return state.isErrorPath() and node != null and node.?.is_deferred;
+    }
+
+    fn hasErrdeferEdge(cfg: *const Cfg, node_index: CfgNodeId) bool {
+        for (cfg.edges.items) |edge| {
+            if (edge.from == node_index and edge.kind == .errdefer_edge) return true;
+        }
+        return false;
     }
 
     fn hasMultiplePredecessors(cfg: *const Cfg, node_index: CfgNodeId) bool {
@@ -1124,22 +1181,14 @@ pub const AnalysisEngine = struct {
                     try self.assumeAssertion(ast_node, &new_state, current_cfg);
                 }
             },
-            .defer_stmt => {
+            .defer_stmt, .errdefer_stmt => {
                 if (ir_node.ast_node) |ast_node| {
-                    try defer_scan.applyDeferredReleases(self, &new_state, ast_node, current_cfg);
-                }
-            },
-            .errdefer_stmt => {
-                if (ir_node.ast_node) |ast_node| {
-                    try defer_scan.applyErrdeferredReleases(self, &new_state, ast_node, current_cfg);
+                    try defer_scan.recordPendingReleases(self, &new_state, ast_node, current_cfg);
                 }
             },
             .ret => {
                 if (ir_node.ast_node) |ast_node| {
-                    var tree_opt: ?*const std.zig.Ast = null;
-                    var runs_errdefers = true;
                     if (try self.sourceTree()) |tree| {
-                        tree_opt = tree;
                         const data = tree.nodes.items(.data);
                         const tags = tree.nodes.items(.tag);
                         if (ast_node < data.len) {
@@ -1150,9 +1199,6 @@ pub const AnalysisEngine = struct {
                                 // Fast path: expression that is definitely an error value
                                 if (try self.isErrorValue(ret_expr_idx, max_error_links)) {
                                     new_state.setErrorState(.error_active);
-                                    // The conditions in the bodies of `errdefer` are not followed, so the
-                                    // releases are applied for an error that is spelled in the `return` only.
-                                    runs_errdefers = try self.spellsError(tree, ret_expr_idx);
                                 } else if (ret_expr_idx < tags.len and tags[ret_expr_idx] == .identifier) {
                                     if (var_resolution.resolveDeclInfoFromIdentifier(self, ret_expr_idx, current_cfg)) |decl_info| {
                                         if (decl_info.is_top_level) {
@@ -1195,15 +1241,9 @@ pub const AnalysisEngine = struct {
                                 try ownership.markEscapedInExpr(self, &new_state, ret_expr_idx, current_cfg);
                                 // An `errdefer` releases its resource only when the value is an error.
                                 if (!new_state.isErrorPath() and try self.mayBeError(ret_expr_idx, max_error_links)) {
-                                    try new_state.forgetErrdeferred();
+                                    new_state.forgetErrdeferred();
                                 }
                             }
-                        }
-                    }
-                    if (new_state.isErrorPath() and runs_errdefers) {
-                        if (tree_opt) |tree| {
-                            const parent_map = try self.getParentMap(tree);
-                            try new_state.applyErrdeferredReleases(ast_node, parent_map);
                         }
                     }
                 }
@@ -1520,18 +1560,6 @@ pub const AnalysisEngine = struct {
         return try self.isErrorValue(expr_node, links) or try self.mayBeError(expr_node, links - 1);
     }
 
-    /// True for an error that the `return` spells, also through a local constant.
-    fn spellsError(self: *AnalysisEngine, tree: *const std.zig.Ast, expr_node: u32) EngineError!bool {
-        if (isDefinitelyErrorExpr(tree, expr_node)) return true;
-        const src = self.source orelse return false;
-        const file = try src.semantics();
-        if (tree.nodeTag(@enumFromInt(expr_node)) != .identifier) return false;
-        const decl = file.declOf(expr_node) orelse return false;
-        if (decl.kind != .local_var) return false;
-        const declaration = file.varDeclOf(expr_node) orelse return false;
-        return isDefinitelyErrorExpr(tree, @intFromEnum(declaration.ast.init_node.unwrap() orelse return false));
-    }
-
     fn isCapture(self: *AnalysisEngine, identifier_node: u32) EngineError!bool {
         const src = self.source orelse return false;
         const bindings = try src.bindings();
@@ -1623,8 +1651,15 @@ pub const AnalysisEngine = struct {
 
         if (full_decl.ast.init_node.unwrap()) |init_node_idx| {
             const init_node = @intFromEnum(init_node_idx);
-            if (initNodeImpliesErrorUnion(tree, init_node)) {
-                return .{ .status = true, .init_node = null };
+            switch (tree.nodeTag(init_node_idx)) {
+                .error_value => return .{ .status = true, .init_node = null },
+                // Both give the value without the error, except for a handler that gives an error.
+                .@"try" => return .{ .status = false, .init_node = null },
+                .@"catch" => {
+                    const handler = tree.nodeData(init_node_idx).node_and_node[1];
+                    return .{ .status = isDefinitelyErrorExpr(tree, @intFromEnum(handler)), .init_node = null };
+                },
+                else => {},
             }
             return .{ .status = null, .init_node = init_node };
         }
@@ -1652,18 +1687,6 @@ pub const AnalysisEngine = struct {
             },
             else => return false,
         }
-    }
-
-    fn initNodeImpliesErrorUnion(tree: *const std.zig.Ast, init_node: u32) bool {
-        const tags = tree.nodes.items(.tag);
-        if (init_node >= tags.len) return false;
-        return switch (tags[init_node]) {
-            .error_value,
-            .@"try",
-            .@"catch",
-            => true,
-            else => false,
-        };
     }
 
     /// Get the count of pruned paths

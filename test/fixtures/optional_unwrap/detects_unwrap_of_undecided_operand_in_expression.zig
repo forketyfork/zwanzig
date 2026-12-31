@@ -16,15 +16,15 @@ pub fn wrongBranch(a: ?u8, b: ?u8) u8 {
 }
 
 pub fn deferred(a: ?u8, flag: *bool) void {
-    const ready = false;
+    var ready = false;
     defer if (ready) use(a.?);
-    flag.* = true;
+    ready = flag.*;
 }
 
 pub fn deferredBlock(a: ?u8, flag: *bool) void {
-    const ready = false;
+    var ready = false;
     defer {
         if (ready) use(a.?);
     }
-    flag.* = true;
+    ready = flag.*;
 }

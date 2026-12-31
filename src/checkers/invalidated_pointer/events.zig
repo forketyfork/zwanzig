@@ -190,6 +190,7 @@ fn exitsOf(arena: Allocator, tree: *const Ast, cfg: *const Cfg, next_nodes: []co
     var exits: std.ArrayList(BlockExit) = .empty;
     for (cfg.edges.items, 0..) |edge, index| {
         const from = codeOf(cfg, edge.from) orelse continue;
+        if (edge.kind == .errdefer_edge) continue; // The `jump` edge of the same `return` is enough.
         if (!ast_walk.isAncestor(block, from, parent_map)) continue;
         if (!try leaves(arena, cfg, next_nodes, parent_map, block, edge.to)) continue;
         // `return error.Failed;` and the error edge of a `try`
@@ -224,8 +225,10 @@ fn leaves(arena: Allocator, cfg: *const Cfg, next_nodes: []const []const graph.C
     return false;
 }
 
+/// The code of a node. Deferred code is on the way out of its block, so it is no code of the block.
 fn codeOf(cfg: *const Cfg, node: graph.CfgNodeId) ?u32 {
-    return (cfg.getNode(node) orelse return null).ir_node.ast_node;
+    const found = cfg.getNode(node) orelse return null;
+    return if (found.is_deferred) null else found.ir_node.ast_node;
 }
 
 pub const NodeEvents = struct {
@@ -542,7 +545,8 @@ const Collector = struct {
         try lists.replacements.append(self.arena, .{ .place = place, .places = try self.placesOf(target) });
     }
 
-    /// The body of a `defer` has no nodes of its own, so an assignment there is not followed.
+    /// The body of a `defer` is only looked at for its uses, see `DeferredUse`, so an assignment there
+    /// is not followed.
     fn assigned(self: *Collector, statement: u32, variable: Variable) Error!void {
         if (self.enclosingDefer(statement) != null) try self.untracked.put(self.arena, variable, {});
     }

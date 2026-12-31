@@ -14,6 +14,7 @@
 //! - A run-time `break` of an inline loop out of another construct in it, such as
 //!   `l1: inline for (0..2) |_| while (true) { step(3); break :l1; }`: all compilers drop the code
 //!   before the `break`, or crash.
+//! - A `defer` in a block that a taken compile-time jump leaves: the compiler would have to run it.
 //! - A destructuring that declares a target without a type: Zig 0.17.1 crashes at run time when a
 //!   later element of the value never completes.
 
@@ -75,6 +76,8 @@ const Generator = struct {
     targets: std.ArrayList(*Target) = .empty,
     /// The compiler rejects a `nosuspend` in another one.
     in_nosuspend: bool = false,
+    /// The body of a `defer` cannot return from the function.
+    in_deferred: bool = false,
 
     // Tools.
 
@@ -173,7 +176,12 @@ const Generator = struct {
             13 => return self.print("die({d})", .{self.event()}),
             else => {},
         }
-        return self.print("return {s}", .{try self.nodeInt(depth -| 1)});
+        if (self.in_deferred) return self.print("die({d})", .{self.event()});
+        return switch (self.below(8)) {
+            0 => self.print("return error.{s}", .{self.oneOf(&.{ "A", "B" })}),
+            1 => self.print("return errInt({d})", .{self.event()}),
+            else => self.print("return {s}", .{try self.nodeInt(depth -| 1)}),
+        };
     }
 
     /// A jump that the compiler takes. Its value must be known at compile time. A comptime
@@ -252,13 +260,13 @@ const Generator = struct {
         if (depth == 0) return switch (self.below(3)) {
             0 => self.print("(optInt({d}) orelse {s})", .{ self.event(), try self.jump(0) }),
             1 => self.print("(errInt({d}) catch {s})", .{ self.event(), try self.jump(0) }),
-            else => self.print("(try errInt({d}))", .{self.event()}),
+            else => self.triedInt(),
         };
         const inner = depth - 1;
         switch (self.below(18)) {
             0 => return self.print("(optInt({d}) orelse {s})", .{ self.event(), try self.jump(inner) }),
             1 => return self.print("(errInt({d}) catch {s})", .{ self.event(), try self.jump(inner) }),
-            2 => return self.print("(try errInt({d}))", .{self.event()}),
+            2 => return self.triedInt(),
             3 => return self.print("(errInt({d}) catch {s})", .{ self.event(), try self.nodeInt(inner) }),
             4 => return self.print("(optInt({d}) orelse {s})", .{ self.event(), try self.flowInt(inner) }),
             5, 6 => {
@@ -289,6 +297,11 @@ const Generator = struct {
         }
     }
 
+    fn triedInt(self: *Generator) Error![]const u8 {
+        if (self.in_deferred) return self.print("(errInt({d}) catch {s})", .{ self.event(), try self.jump(0) });
+        return self.print("(try errInt({d}))", .{self.event()});
+    }
+
     /// An operand in each kind of expression that has no control flow of its own.
     fn wrappedInt(self: *Generator, depth: u32) Error![]const u8 {
         switch (self.below(10)) {
@@ -313,10 +326,30 @@ const Generator = struct {
     // Constructs that are statements or values.
 
     fn block(self: *Generator, depth: u32, first: []const u8, last: []const u8) Error![]const u8 {
+        const is_left_at_comptime = std.mem.indexOf(u8, last, "if (taken)") != null;
         var statements: []const u8 = first;
-        for (0..self.below(4)) |_| statements = try self.print("{s} {s}", .{ statements, try self.statement(depth) });
+        for (0..self.below(4)) |_| {
+            const text = if (!is_left_at_comptime and self.percent(15)) try self.deferred(depth) else try self.statement(depth);
+            statements = try self.print("{s} {s}", .{ statements, text });
+        }
         const end = if (last.len == 0 and self.percent(25)) try self.print("{s};", .{try self.jump(depth)}) else last;
         return self.print("{{ {s} {s} }}", .{ statements, end });
+    }
+
+    /// A `defer` or an `errdefer`. Jumps stay inside of the body.
+    fn deferred(self: *Generator, depth: u32) Error![]const u8 {
+        const keyword = if (!self.in_deferred and self.percent(40)) "errdefer" else "defer";
+        const outer_targets = self.targets;
+        const was_deferred = self.in_deferred;
+        defer {
+            self.targets = outer_targets;
+            self.in_deferred = was_deferred;
+        }
+        self.targets = .empty;
+        self.in_deferred = true;
+
+        const first = try self.print("step({d});", .{self.event()});
+        return self.print("{s} {s}", .{ keyword, if (self.percent(40)) first else try self.block(depth -| 1, first, "") });
     }
 
     fn loop(self: *Generator, depth: u32, has_value: bool) Error![]const u8 {

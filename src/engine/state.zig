@@ -303,13 +303,23 @@ pub const ProgramState = struct {
         self.invalidateCache();
     }
 
-    pub fn forgetErrdeferred(self: *ProgramState) !void {
-        try self.store.forgetErrdeferred();
+    pub fn forgetReleased(self: *ProgramState) void {
+        self.store.forgetReleased();
         self.invalidateCache();
     }
 
-    pub fn adoptDeferred(self: *ProgramState, other: *const ProgramState) !void {
-        try self.store.adoptDeferred(&other.store);
+    pub fn forgetErrdeferred(self: *ProgramState) void {
+        self.store.forgetErrdeferred();
+        self.invalidateCache();
+    }
+
+    pub fn adoptPendingReleases(self: *ProgramState, other: *const ProgramState) !void {
+        try self.store.adoptPendingReleases(&other.store);
+        self.invalidateCache();
+    }
+
+    pub fn dropAliasesBetween(self: *ProgramState, first_token: u32, last_token: u32) void {
+        self.store.dropAliasesBetween(first_token, last_token);
         self.invalidateCache();
     }
 
@@ -344,41 +354,9 @@ pub const ProgramState = struct {
         self.invalidateCache();
     }
 
-    /// Track a deferred free for a region.
-    pub fn trackDeferredFree(self: *ProgramState, region: VarId, call_token: ?u32, scope_node: ?u32) !void {
-        try self.store.markDeferredFree(region, call_token, scope_node);
-        self.invalidateCache();
-    }
-
-    /// Track a deferred free-owned for a region.
-    pub fn trackDeferredFreeOwned(self: *ProgramState, region: VarId, call_token: ?u32, scope_node: ?u32) !void {
-        try self.store.markDeferredFreeOwned(region, call_token, scope_node);
-        self.invalidateCache();
-    }
-
-    /// Track a deferred close for a region.
-    pub fn trackDeferredClose(self: *ProgramState, region: VarId, call_token: ?u32, scope_node: ?u32) !void {
-        try self.store.markDeferredClose(region, call_token, scope_node);
-        self.invalidateCache();
-    }
-
-    pub fn trackErrdeferredFree(self: *ProgramState, region: VarId, call_token: ?u32, scope_node: ?u32) !void {
-        try self.store.markErrdeferredFree(region, call_token, scope_node);
-        self.invalidateCache();
-    }
-
-    pub fn trackErrdeferredFreeOwned(self: *ProgramState, region: VarId, call_token: ?u32, scope_node: ?u32) !void {
-        try self.store.markErrdeferredFreeOwned(region, call_token, scope_node);
-        self.invalidateCache();
-    }
-
-    pub fn trackErrdeferredClose(self: *ProgramState, region: VarId, call_token: ?u32, scope_node: ?u32) !void {
-        try self.store.markErrdeferredClose(region, call_token, scope_node);
-        self.invalidateCache();
-    }
-
-    pub fn applyErrdeferredReleases(self: *ProgramState, return_node: u32, parent_map: []const u32) !void {
-        try self.store.applyErrdeferredReleases(return_node, parent_map);
+    /// A `defer` or an `errdefer` releases the region later.
+    pub fn trackPendingRelease(self: *ProgramState, region: VarId, pending: store_mod.PendingRelease) !void {
+        try self.store.markPendingRelease(region, pending);
         self.invalidateCache();
     }
 
@@ -395,7 +373,7 @@ pub const ProgramState = struct {
 
     /// Track resource leaks in the current state.
     pub fn trackLeaks(self: *ProgramState, part_tokens: *const PartTokens) !void {
-        try self.store.recordLeaks(self.isErrorPath(), part_tokens);
+        try self.store.recordLeaks(part_tokens);
         self.invalidateCache();
     }
 
@@ -429,7 +407,7 @@ pub const ProgramState = struct {
         // `dir.openDir(...) catch null` opened nothing where the value is null.
         if (constraint == .null_check and constraint.null_check.is_null) {
             if (self.store.getState(constraint.null_check.var_id)) |resource_state| switch (resource_state) {
-                .allocated, .open => try self.store.markUnknown(constraint.null_check.var_id),
+                .allocated, .open, .released_on_some_path => try self.store.markUnknown(constraint.null_check.var_id),
                 .unknown, .freed, .closed, .non_allocated => {},
             };
         }
@@ -622,7 +600,8 @@ pub const ProgramState = struct {
     /// - Environment: widened using `Environment.widen`.
     /// - Constraints: widened using `ConstraintManager.widen` (intersection).
     /// - Store: widened using `Store.widen`.
-    /// - Error state: if equal, keep; if different, set to `.error_active` (conservative).
+    /// - Error state: if equal, keep. A handled error and a normal state give a normal one, and
+    ///   `.error_active` stays with any other.
     /// - Inline depth and call stack: preserved from `self` (same context assumption).
     /// - Cached hash: cleared after widening.
     pub fn widen(self: *const ProgramState, other: *const ProgramState) !ProgramState {
@@ -642,7 +621,6 @@ pub const ProgramState = struct {
         var new_store = try self.store.widen(&other.store, allocator);
         errdefer new_store.deinit();
 
-        // Error state join: if different, set to .error_active (conservative)
         const new_error_state: ErrorState = if (self.error_state == other.error_state)
             self.error_state
         else if (self.error_state != .error_active and other.error_state != .error_active)

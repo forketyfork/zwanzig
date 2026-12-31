@@ -28,7 +28,7 @@ const IndexCheck = struct {
     parent_map: []const u32,
     site: BoundsSite,
 
-    pub fn outcome(self: IndexCheck, state: ?*const ProgramState) std.mem.Allocator.Error!path_verdict.Outcome {
+    pub fn outcome(self: IndexCheck, state: *const ProgramState) std.mem.Allocator.Error!path_verdict.Outcome {
         var evaluator: Evaluator = .{ .engine = self.engine, .file = self.file, .cfg = self.cfg, .state = state };
         defer evaluator.deinit();
         const has_sentinel = evaluator.hasSentinel(self.site.array_or_slice_node);
