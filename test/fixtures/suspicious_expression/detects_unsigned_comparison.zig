@@ -25,7 +25,7 @@ fn asserted(i: Index) void {
     std.debug.assert(i < 0);
 }
 
-// EXPECT: line=8 rule=suspicious-expression severity=warning message=always true
+// EXPECT: line=8 col=12 end_col=18 rule=suspicious-expression severity=warning message=always true
 // EXPECT: line=13 rule=suspicious-expression severity=warning message=always true
 // EXPECT: line=17 rule=suspicious-expression severity=warning message=always true
 // EXPECT: line=21 rule=suspicious-expression severity=warning message=always false

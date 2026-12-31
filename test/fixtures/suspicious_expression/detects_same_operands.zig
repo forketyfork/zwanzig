@@ -33,7 +33,7 @@ fn alias(id: Id) u32 {
     return id / id;
 }
 
-// EXPECT: line=4 rule=suspicious-expression severity=warning message=both operands of '=='
+// EXPECT: line=4 col=12 end_col=26 rule=suspicious-expression severity=warning message=both operands of '=='
 // EXPECT: line=8 rule=suspicious-expression severity=warning message=both operands of '!='
 // EXPECT: line=9 rule=suspicious-expression severity=warning message=both operands of '<'
 // EXPECT: line=10 rule=suspicious-expression severity=warning message=both operands of '-'

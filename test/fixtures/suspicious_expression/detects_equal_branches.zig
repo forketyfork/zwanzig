@@ -16,7 +16,7 @@ fn withCall(c: bool) void {
 
 fn work() void {}
 
-// EXPECT: line=2 rule=suspicious-expression severity=warning message=both branches
+// EXPECT: line=2 col=16 end_col=17 rule=suspicious-expression severity=warning message=both branches
 // EXPECT: line=6 rule=suspicious-expression severity=warning message=both branches
 // EXPECT: line=14 rule=suspicious-expression severity=warning message=both branches
 

@@ -246,10 +246,7 @@ const Context = struct {
 
         const message = try std.fmt.allocPrint(self.allocator, format, args);
         defer self.allocator.free(message);
-        const first = self.tree.firstToken(node);
-        const last = self.tree.lastToken(node);
-        const end = self.tree.tokenStart(last) + self.tree.tokenSlice(last).len;
-        const range = try self.src.byteRangeToSourceRange(self.tree.tokenStart(first), end);
+        const range = try self.src.nodeRange(node);
         const diagnostic = try Diagnostic.init(self.allocator, self.src.getFilePath(), SuspiciousExpressionRule.rule.name, .warning, message, range);
         try self.diagnostics.append(self.allocator, diagnostic);
     }

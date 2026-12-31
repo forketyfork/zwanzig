@@ -25,7 +25,7 @@ fn negative(x: i32) bool {
 }
 
 // EXPECT: line=24 rule=suspicious-expression severity=warning message=always true
-// EXPECT: line=4 rule=suspicious-expression severity=warning message=always true
+// EXPECT: line=4 col=12 end_col=33 rule=suspicious-expression severity=warning message=always true
 // EXPECT: line=8 rule=suspicious-expression severity=warning message=always true
 // EXPECT: line=12 rule=suspicious-expression severity=warning message=always false
 // EXPECT: line=16 rule=suspicious-expression severity=warning message=always true

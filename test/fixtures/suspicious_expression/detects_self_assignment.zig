@@ -13,7 +13,7 @@ fn local() u32 {
     return n;
 }
 
-// EXPECT: line=5 rule=suspicious-expression severity=warning message=itself
+// EXPECT: line=5 col=5 end_col=14 rule=suspicious-expression severity=warning message=itself
 // EXPECT: line=6 rule=suspicious-expression severity=warning message=itself
 // EXPECT: line=7 rule=suspicious-expression severity=warning message=itself
 // EXPECT: line=12 rule=suspicious-expression severity=warning message=itself
