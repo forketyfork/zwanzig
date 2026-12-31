@@ -1,4 +1,5 @@
 {
+  "$schema": "../zwanzig.schema.json",
   "enabled_rules": ["empty-catch-engine", "dupe-import", "todo"],
   "exclude": [".tmp", "vendor", "src/generated/"],
   "rules": {

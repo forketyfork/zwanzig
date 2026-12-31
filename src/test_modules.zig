@@ -38,6 +38,7 @@ test {
     _ = @import("comments.zig");
     _ = @import("compat.zig");
     _ = @import("config.zig");
+    _ = @import("config_schema_test.zig");
     _ = @import("diagnostic.zig");
     _ = @import("engine/analysis/engine.zig");
     _ = @import("engine/constraints.zig");
