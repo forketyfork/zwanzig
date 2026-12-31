@@ -1,6 +1,7 @@
 const std = @import("std");
 const Source = @import("source.zig").Source;
 const types_mod = @import("types.zig");
+const ResolutionStack = @import("resolution_stack.zig").ResolutionStack;
 
 pub const TypeInfo = types_mod.TypeInfo;
 pub const DeclInfo = types_mod.DeclInfo;
@@ -23,13 +24,10 @@ pub const TypeContext = struct {
     /// This avoids repeated lookups for the same nodes.
     node_type_cache: std.AutoHashMap(u32, TypeInfo),
 
-    /// Innermost `getLocalVarType` call in progress; its frames live on the call stack.
-    local_resolution: ?*const LocalResolution = null,
+    /// The expressions whose types are being resolved.
+    open_expressions: OpenExpressions = .{},
 
-    const LocalResolution = struct {
-        decl_node: u32,
-        parent: ?*const LocalResolution,
-    };
+    const OpenExpressions = ResolutionStack(u32, 256);
 
     pub fn init(allocator: std.mem.Allocator, source: *Source) TypeContext {
         return .{
@@ -161,6 +159,12 @@ pub const TypeContext = struct {
         const tags = tree.nodes.items(.tag);
 
         if (ast_node >= tags.len) return null;
+
+        // An initializer or the default value of a field can lead back to the expression, as in
+        // `const a = b; const b = a;`.
+        var frame: OpenExpressions.Frame = undefined;
+        if (!self.open_expressions.enter(&frame, ast_node)) return null;
+        defer self.open_expressions.leave(&frame);
 
         const type_info: ?TypeInfo = switch (tags[ast_node]) {
             .call, .call_comma, .call_one, .call_one_comma => self.getCallExpressionType(tree, ast_node, use_known_methods),
@@ -528,16 +532,6 @@ pub const TypeContext = struct {
     /// This handles cases like `var pool = MyPool{}` and `const err: anyerror = error.SomeError;`.
     fn getLocalVarType(self: *TypeContext, tree: *const std.zig.Ast, name: []const u8, ident_node: u32) ?TypeInfo {
         const decl_node = self.visibleVarDecl(ident_node) orelse return null;
-
-        // Initializers in one scope can still lead back to the declaration being resolved, as in
-        // the container-level `const a = b; const b = a;`. Such a declaration has no known type.
-        var frame = self.local_resolution;
-        while (frame) |active| : (frame = active.parent) {
-            if (active.decl_node == decl_node) return null;
-        }
-        const resolution: LocalResolution = .{ .decl_node = decl_node, .parent = self.local_resolution };
-        self.local_resolution = &resolution;
-        defer self.local_resolution = resolution.parent;
 
         const tags = tree.nodes.items(.tag);
         const token_tags = tree.tokens.items(.tag);
@@ -1212,4 +1206,29 @@ test "TypeContext stops at initializers that lead back to the same declaration" 
         \\    _ = a;
         \\}
     , "a", &.{ "untyped", "untyped" });
+}
+
+test "TypeContext stops at a field whose default value leads back to it" {
+    try expectIdentifierTypes(
+        \\const S = struct { a = s.b, b = s.a };
+        \\const s = S{};
+        \\fn read() void {
+        \\    const x = s.a;
+        \\    _ = x;
+        \\}
+    , "x", &.{null});
+}
+
+test "TypeContext gives up on a chain of declarations as long as the file" {
+    const allocator = std.testing.allocator;
+    const link_count = 20_000;
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(allocator);
+    try content.appendSlice(allocator, "const Foo = struct { a: u8 = 0 };\nfn read() void {\n    const a0 = Foo{};\n");
+    for (0..link_count) |i| try content.print(allocator, "    const a{d} = a{d};\n", .{ i + 1, i });
+    try content.print(allocator, "    _ = a{d};\n}}\n\x00", .{link_count});
+    const code = content.items[0 .. content.items.len - 1 :0];
+
+    try expectIdentifierTypes(code, "a20000", &.{null});
+    try expectIdentifierTypes(code, "a100", &.{"Foo"});
 }
