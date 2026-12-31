@@ -1,0 +1,307 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/forketyfork/zwanzig/main/zwanzig.schema.json",
+  "title": "Zwanzig configuration",
+  "description": "The config file of the zwanzig static analyzer for Zig, .zwanzig.json by default.",
+  "type": "object",
+  "additionalProperties": false,
+  "not": {
+    "required": [
+      "enabled_rules",
+      "disabled_rules"
+    ]
+  },
+  "properties": {
+    "$schema": {
+      "description": "The JSON Schema of this file, for editors.",
+      "type": "string"
+    },
+    "enabled_rules": {
+      "description": "Run only these rules. Excludes \"disabled_rules\".",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/ruleName"
+      }
+    },
+    "disabled_rules": {
+      "description": "Run all rules but these. Excludes \"enabled_rules\".",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/ruleName"
+      }
+    },
+    "rules": {
+      "description": "Settings of single rules. They do not turn a rule on or off.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "deinit-lifecycle": {
+          "$ref": "#/definitions/ruleSettings"
+        },
+        "divide-by-zero-engine": {
+          "$ref": "#/definitions/levelledRuleSettings"
+        },
+        "dupe-import": {
+          "$ref": "#/definitions/ruleSettings"
+        },
+        "empty-catch-engine": {
+          "$ref": "#/definitions/ruleSettings"
+        },
+        "empty-defer": {
+          "$ref": "#/definitions/ruleSettings"
+        },
+        "empty-errdefer": {
+          "$ref": "#/definitions/ruleSettings"
+        },
+        "file-as-struct": {
+          "$ref": "#/definitions/ruleSettings"
+        },
+        "identifier-style": {
+          "$ref": "#/definitions/ruleSettings"
+        },
+        "optional-unwrap": {
+          "$ref": "#/definitions/ruleSettings"
+        },
+        "sentinel-alloc": {
+          "$ref": "#/definitions/ruleSettings"
+        },
+        "shadowed-variable": {
+          "$ref": "#/definitions/ruleSettings"
+        },
+        "slice-bounds-engine": {
+          "$ref": "#/definitions/levelledRuleSettings"
+        },
+        "stack-escape-engine": {
+          "$ref": "#/definitions/ruleSettings"
+        },
+        "store-violations-engine": {
+          "$ref": "#/definitions/ruleSettings"
+        },
+        "suspicious-expression": {
+          "$ref": "#/definitions/ruleSettings"
+        },
+        "swallowed-error": {
+          "$ref": "#/definitions/ruleSettings"
+        },
+        "todo": {
+          "$ref": "#/definitions/ruleSettings"
+        },
+        "unknown-suppression": {
+          "$ref": "#/definitions/ruleSettings"
+        },
+        "unreachable-code": {
+          "$ref": "#/definitions/ruleSettings"
+        },
+        "unreachable-code-engine": {
+          "$ref": "#/definitions/ruleSettings"
+        },
+        "unused-decl": {
+          "$ref": "#/definitions/ruleSettings"
+        },
+        "unused-parameter": {
+          "$ref": "#/definitions/ruleSettings"
+        }
+      }
+    },
+    "exclude": {
+      "description": "Patterns of the files and directories that a directory scan skips, relative to the directory of this file.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "max_worklist_steps": {
+      "description": "Maximum worklist steps of an engine run.",
+      "type": "integer",
+      "minimum": 1,
+      "default": 50000
+    },
+    "max_states_per_point": {
+      "description": "Maximum unique states of a CFG point.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295,
+      "default": 10
+    },
+    "use_widening": {
+      "description": "Widen the states at loop headers so that the analysis converges.",
+      "type": "boolean",
+      "default": true
+    },
+    "escape_max_depth": {
+      "description": "Maximum depth of the helper calls that stack-escape-engine follows.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295,
+      "default": 3
+    },
+    "resource_models": {
+      "description": "Calls that acquire or release a resource.",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/resourceModel"
+      }
+    },
+    "escape_models": {
+      "description": "Calls that keep a reference to an argument, for stack-escape-engine.",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/escapeModel"
+      }
+    }
+  },
+  "definitions": {
+    "ruleName": {
+      "enum": [
+        "deinit-lifecycle",
+        "divide-by-zero-engine",
+        "dupe-import",
+        "empty-catch-engine",
+        "empty-defer",
+        "empty-errdefer",
+        "file-as-struct",
+        "identifier-style",
+        "optional-unwrap",
+        "return-local-ptr",
+        "sentinel-alloc",
+        "shadowed-variable",
+        "slice-bounds-engine",
+        "stack-escape-engine",
+        "store-violations-engine",
+        "suspicious-expression",
+        "swallowed-error",
+        "todo",
+        "unknown-suppression",
+        "unreachable-code",
+        "unreachable-code-engine",
+        "unused-decl",
+        "unused-parameter"
+      ]
+    },
+    "typeName": {
+      "description": "The name of a type, without a pointer and without arguments, such as \"Sink\" or \"std.ArrayList\".",
+      "type": "string",
+      "pattern": "^([A-Za-z0-9_.]+|.*@\".*)$"
+    },
+    "ruleSettings": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "severity": {
+          "description": "The severity of the findings of the rule.",
+          "enum": [
+            "error",
+            "warning",
+            "hint"
+          ]
+        }
+      }
+    },
+    "levelledRuleSettings": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "severity": {
+          "description": "The severity of the definite findings. It can lower a possible finding, but not raise it.",
+          "enum": [
+            "error",
+            "warning",
+            "hint"
+          ]
+        },
+        "possible": {
+          "description": "The severity of the possible findings, or \"off\".",
+          "enum": [
+            "error",
+            "warning",
+            "hint",
+            "off"
+          ]
+        }
+      }
+    },
+    "resourceModel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "alloc",
+            "free",
+            "free_owned",
+            "open",
+            "close"
+          ]
+        },
+        "method_name": {
+          "type": "string"
+        },
+        "receiver_type": {
+          "$ref": "#/definitions/typeName"
+        },
+        "return_type": {
+          "type": "string"
+        },
+        "fqn": {
+          "type": "string"
+        }
+      }
+    },
+    "escapeModel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "captures_into",
+        "param_indices"
+      ],
+      "anyOf": [
+        {
+          "required": [
+            "fqn"
+          ]
+        },
+        {
+          "required": [
+            "method_name"
+          ]
+        },
+        {
+          "required": [
+            "receiver_type"
+          ]
+        }
+      ],
+      "properties": {
+        "captures_into": {
+          "enum": [
+            "return",
+            "receiver",
+            "global",
+            "thread"
+          ]
+        },
+        "param_indices": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          }
+        },
+        "fqn": {
+          "type": "string"
+        },
+        "method_name": {
+          "type": "string"
+        },
+        "receiver_type": {
+          "$ref": "#/definitions/typeName"
+        }
+      }
+    }
+  }
+}
