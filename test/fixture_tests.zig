@@ -1,5 +1,10 @@
 const std = @import("std");
 const fixture_runner = @import("fixture_runner.zig");
+
+test {
+    _ = @import("origin_flow_tests.zig");
+}
+
 const runFixturesInDir = fixture_runner.runFixturesInDir;
 const runCheckerFixturesInDir = fixture_runner.runCheckerFixturesInDir;
 
