@@ -873,21 +873,6 @@ pub const Expr = struct {
         }
     }
 
-    /// True for an import whose file is not analyzed, for a name of one, and for a member of one:
-    /// `dep`, `dep.config` after `const dep = @import("dep");`.
-    pub fn isUnseenImport(self: Expr) bool {
-        var current = self;
-        for (0..max_depth) |_| {
-            if (current.importPath() != null) return current.container() == null;
-            current = switch (current.tag()) {
-                .identifier => current.aliasInit() orelse return false,
-                .field_access => current.at(current.data().node_and_token[0]),
-                else => return false,
-            };
-        }
-        return false;
-    }
-
     /// For a single-item pointer type, its child type; otherwise the type itself.
     pub fn pointeeOrSelf(self: Expr) Expr {
         const ptr = self.file.tree.fullPtrType(@enumFromInt(self.node)) orelse return self;

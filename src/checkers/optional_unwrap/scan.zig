@@ -12,8 +12,7 @@ const AnalysisEngine = engine_mod.AnalysisEngine;
 const ProgramState = @import("../../engine/state.zig").ProgramState;
 const cfg_mod = @import("../../cfg.zig");
 const Cfg = cfg_mod.Cfg;
-const comptime_known = @import("../../semantic/comptime_known.zig");
-const ComptimeKnown = comptime_known.ComptimeKnown;
+const ShownComptime = @import("../../semantic/shown_comptime.zig").ShownComptime;
 
 pub fn scanForUnsafeUnwraps(
     src: *Source,
@@ -23,7 +22,6 @@ pub fn scanForUnsafeUnwraps(
     engine: *AnalysisEngine,
     cfg: *const Cfg,
     reported: *std.AutoHashMap(u32, void),
-    locals: *?comptime_known.LocalAnswers,
     fn_node: ids.AstNodeId,
 ) CheckerError!void {
     const tags = tree.nodes.items(.tag);
@@ -51,15 +49,8 @@ pub fn scanForUnsafeUnwraps(
     const in_test = tags[fn_index] == .test_decl or isDeclaredInTest(tree, fn_index);
 
     const file = try src.semantics();
-    if (locals.* == null) locals.* = try .init(reported.allocator, file);
-    const answers = if (locals.*) |*ready| ready else unreachable;
-    const known: ComptimeKnown = .{
-        .file = file,
-        .fn_node = fn_index,
-        .locals = answers,
-        .in_doubt = .runtime,
-    };
-    if (known.runsAtComptime()) return;
+    const shown: ShownComptime = .{ .file = file, .fn_node = fn_index, .parent_map = parent_map };
+    if (shown.isTypeFunction()) return;
 
     for (unwraps.items) |ast_node| {
         // Skip if already reported
@@ -77,9 +68,7 @@ pub fn scanForUnsafeUnwraps(
         const unwrapped_node = @intFromEnum(datas[ast_node].node_and_token[0]);
 
         // The compiler evaluates such an unwrap, and rejects it when the value is null
-        if (known.isUnderComptime(ast_node)) continue;
-        // The locals of a test belong to no function, so nothing is known about them here
-        if (!in_test and !known.mentionsRuntimeValue(unwrapped_node)) continue;
+        if (shown.isUnderComptime(ast_node) or shown.isKnown(unwrapped_node)) continue;
 
         // Check if the unwrap is guarded by short-circuit evaluation (and/or operators)
         // or by a ternary if expression. These are AST-level guards that the CFG

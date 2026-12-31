@@ -39,3 +39,17 @@ pub fn block() usize {
 fn find(o: Options) ?usize {
     return o.size;
 }
+
+pub fn backing(comptime T: type) type {
+    return switch (@typeInfo(T)) {
+        .@"union" => |info| info.tag_type.?,
+        else => T,
+    };
+}
+
+pub fn tagSize(comptime T: type) usize {
+    switch (@typeInfo(T)) {
+        .@"union" => |info| return @sizeOf(info.tag_type.?),
+        else => return 0,
+    }
+}
