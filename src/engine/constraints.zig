@@ -141,15 +141,23 @@ pub const Constraint = union(enum) {
         return .{ .literal_bool = .{ .value = value } };
     }
 
+    /// The variables whose values the constraint describes.
+    pub fn variables(self: Constraint) [2]?VarId {
+        return switch (self) {
+            .int_compare => |ic| .{ ic.var_id, null },
+            .null_check => |nc| .{ nc.var_id, null },
+            .var_compare => |vc| .{ vc.var1_id, vc.var2_id },
+            .bool_check => |bc| .{ bc.var_id, null },
+            .literal_bool => .{ null, null },
+        };
+    }
+
     /// True when the constraint describes the value of the variable.
     pub fn mentions(self: Constraint, var_id: VarId) bool {
-        return switch (self) {
-            .int_compare => |ic| ic.var_id == var_id,
-            .null_check => |nc| nc.var_id == var_id,
-            .var_compare => |vc| vc.var1_id == var_id or vc.var2_id == var_id,
-            .bool_check => |bc| bc.var_id == var_id,
-            .literal_bool => false,
-        };
+        for (self.variables()) |variable| {
+            if (variable == var_id) return true;
+        }
+        return false;
     }
 
     /// Get the negation of this constraint (for else branches).
@@ -311,6 +319,16 @@ pub const ConstraintManager = struct {
         }
 
         return true;
+    }
+
+    /// True when no value of the variable that the current constraints and `env` allow satisfies
+    /// `constraint`.
+    pub fn contradicts(self: *const ConstraintManager, constraint: Constraint, env: *const Environment) bool {
+        if (!self.isConstraintSatisfiable(constraint, env)) return true;
+        for (self.constraints.items) |existing| {
+            if (self.areContradictory(existing, constraint)) return true;
+        }
+        return false;
     }
 
     fn updateContradictionState(self: *ConstraintManager, constraint: Constraint) !void {
