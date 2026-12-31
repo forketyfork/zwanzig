@@ -22,6 +22,8 @@ pub const Carried = struct {
     addressed: bool = false,
     /// Only one of several values is carried, which depends on a condition.
     conditional: bool = false,
+    /// The value is computed from this one: `buf.ptr + offset`.
+    computed: bool = false,
     /// The value is the receiver of a method of the standard library that is not known to give a
     /// pointer to it. For a handle this means that the result does not hold it: `file.stat(io)`.
     receiver_of_std: bool = false,
@@ -73,6 +75,7 @@ const Collector = struct {
                 const left, const right = expr.data().node_and_node;
                 for ([_]Ast.Node.Index{ left, right }) |operand| {
                     next.value = expr.at(operand);
+                    next.computed = true;
                     try self.add(next);
                 }
             },

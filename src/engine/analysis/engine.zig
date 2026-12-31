@@ -1478,6 +1478,21 @@ pub const AnalysisEngine = struct {
         const node: std.zig.Ast.Node.Index = @enumFromInt(expr_node);
         switch (tree.nodeTag(node)) {
             .grouped_expression => return self.isErrorValue(@intFromEnum(tree.nodeData(node).node_and_token[0]), links - 1),
+            // `OpenError.NotFound`. The declaration of the set is often in another file, and by
+            // convention its name ends with "Error" and the names in it start with a capital.
+            .field_access => {
+                const error_set, const name_token = tree.nodeData(node).node_and_token;
+                const set = (try src.semantics()).expr(@intFromEnum(error_set));
+                // An enum can have such a name too.
+                if (set.container() != null or set.declaredType() != null) return false;
+                const set_name = switch (tree.nodeTag(error_set)) {
+                    .identifier => tree.tokenSlice(tree.nodeMainToken(error_set)),
+                    .field_access => tree.tokenSlice(tree.nodeData(error_set).node_and_token[1]),
+                    else => return false,
+                };
+                return std.mem.endsWith(u8, set_name, "Error") and std.ascii.isUpper(set_name[0]) and
+                    std.ascii.isUpper(tree.tokenSlice(name_token)[0]);
+            },
             .identifier => {
                 if (try self.isErrorCapture(expr_node)) return true;
                 if ((try src.semantics()).expr(expr_node).declaredType()) |declared| return std_models.isErrorSet(declared);

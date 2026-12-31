@@ -8,6 +8,7 @@ const ids = @import("../../ids.zig");
 const Cfg = @import("../../cfg.zig").Cfg;
 const ProgramState = @import("../state.zig").ProgramState;
 const EngineError = @import("../base.zig").EngineError;
+const carried_values = @import("../../semantic/carried_values.zig");
 const argument_use = @import("../../semantic/argument_use.zig");
 const var_resolution_mod = @import("var_resolution.zig");
 
@@ -33,6 +34,10 @@ pub fn mixin(comptime _Engine: type) type {
             var is_pointer_into = false;
             var current = expr_node;
             while (true) {
+                if (carried_values.castOperand((try src.semantics()).expr(current))) |operand| {
+                    current = operand.node;
+                    continue;
+                }
                 switch (tree.nodeTag(@enumFromInt(current))) {
                     .address_of => is_pointer_into = true,
                     .field_access => {
