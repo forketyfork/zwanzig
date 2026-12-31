@@ -430,7 +430,7 @@ pub const SentinelAllocRule = struct {
         /// keeps or restores the sentinel.
         fn losesSentinel(self: *Flow, call_node: u32) std.mem.Allocator.Error!bool {
             self.holders.clearRetainingCapacity();
-            var seen: std.EnumSet(Fate) = .empty;
+            var seen: std.EnumSet(Fate) = .{};
             seen.insert(try self.fateOf(call_node, .fresh));
             if (self.holders.count() > 0) {
                 // A value that comes from the call goes to one local at most.
@@ -448,7 +448,7 @@ pub const SentinelAllocRule = struct {
 
         /// What happens to the values of `holders`, and of the locals that they are copied to.
         fn fatesOfHolders(self: *Flow) std.mem.Allocator.Error!std.EnumSet(Fate) {
-            var fates: std.EnumSet(Fate) = .empty;
+            var fates: std.EnumSet(Fate) = .{};
             var index: usize = 0;
             while (index < self.holders.count()) : (index += 1) {
                 const holder = self.holders.keys()[index];
