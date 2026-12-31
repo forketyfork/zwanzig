@@ -1,0 +1,402 @@
+//! What a function does with an argument: it only reads or fills it during the call, or it may
+//! keep it, free it or give it away. A resource that is only read still belongs to the caller.
+//!
+//! `mayKeep` is an upper bound: it is false only when the source or a rule about the standard
+//! library shows that the function keeps nothing.
+
+const std = @import("std");
+const ast_walk = @import("../ast_walk.zig");
+const types = @import("types.zig");
+const std_handles = @import("std_handles.zig");
+
+const Ast = std.zig.Ast;
+const Expr = types.Expr;
+
+pub const Passed = union(enum) {
+    /// The value before the dot of a method call.
+    receiver,
+    /// The position among the arguments that the call spells.
+    argument: u32,
+};
+
+/// Functions of the standard library that take over an argument, by the start of their name: the
+/// insertions of the containers, the start of a concurrent task, and a reallocation.
+const std_keepers = [_][]const u8{
+    "add",      "append", "async",   "concurrent", "enqueue", "fetchPut", "fromOwned", "getOrPut", "insert",
+    "prepend",  "push",   "put",     "realloc",    "register", "remap",   "set",       "spawn",    "store",
+    "swap",
+};
+
+/// Methods of readers and writers that use a buffer during the call only. The receiver is often
+/// an `anytype`, so its type does not tell.
+const stream_methods = [_][]const u8{
+    "print", "readAll", "readNoEof", "readSliceAll", "readSliceShort", "writeAll", "writeByte", "writeStreamingAll",
+};
+
+/// How many functions of the analyzed files are followed from the call.
+const max_call_depth = 3;
+
+/// True when the function that `call` runs may keep, free or give away the argument.
+pub fn mayKeep(call: Expr, passed: Passed) bool {
+    return mayKeepAt(call, passed, max_call_depth);
+}
+
+fn mayKeepAt(call: Expr, passed: Passed, depth: u32) bool {
+    var buffer: [1]Ast.Node.Index = undefined;
+    const full = call.file.tree.fullCall(&buffer, @enumFromInt(call.node)) orelse return true;
+    const fn_expr = call.at(full.ast.fn_expr);
+
+    if (call.callee()) |callee| {
+        if (depth == 0) return true;
+        const index = switch (passed) {
+            .receiver => 0,
+            .argument => |index| index + @intFromBool(callee.receiver != null),
+        };
+        return functionMayKeep(callee.function, index, depth);
+    }
+
+    const name = calledName(fn_expr) orelse return true;
+    for (stream_methods) |method| {
+        if (std.mem.eql(u8, name, method)) return false;
+    }
+    if (!isStdValue(fn_expr)) return true;
+    for (std_keepers) |keeper| {
+        if (std.mem.startsWith(u8, name, keeper)) return true;
+    }
+    return switch (passed) {
+        // A method that ends the life of the value, such as `child.wait()` or `list.deinit()`,
+        // also ends what the value owns.
+        .receiver => !isHandleValue(fn_expr),
+        .argument => false,
+    };
+}
+
+fn isHandleValue(fn_expr: Expr) bool {
+    if (fn_expr.tag() != .field_access) return false;
+    return std_handles.isHandle(fn_expr.at(fn_expr.data().node_and_token[0]));
+}
+
+fn calledName(fn_expr: Expr) ?[]const u8 {
+    const tree = fn_expr.file.tree;
+    return switch (fn_expr.tag()) {
+        .identifier => {
+            const target = fn_expr.aliasInit() orelse return types.identifierName(tree, tree.nodeMainToken(@enumFromInt(fn_expr.node)));
+            if (target.tag() != .field_access) return null;
+            return types.identifierName(target.file.tree, target.data().node_and_token[1]);
+        },
+        .field_access => types.identifierName(tree, fn_expr.data().node_and_token[1]),
+        else => null,
+    };
+}
+
+/// True when the call gives a plain number or truth value that a function of the analyzed files
+/// computes, or the result of a standard library function that keeps none of its arguments.
+pub fn returnsNoArgument(call: Expr) bool {
+    var buffer: [1]Ast.Node.Index = undefined;
+    const full = call.file.tree.fullCall(&buffer, @enumFromInt(call.node)) orelse return false;
+    if (call.callReturnType()) |return_type| {
+        const payload = return_type.payloadType();
+        if (payload.tag() != .identifier) return false;
+        const type_name = payload.file.tree.getNodeSource(@enumFromInt(payload.node));
+        // An `i32` or a `c_int` can be a descriptor.
+        for ([_][]const u8{ "bool", "f32", "f64", "u8", "u16", "u32", "u64", "usize", "void" }) |scalar| {
+            if (std.mem.eql(u8, type_name, scalar)) return true;
+        }
+        return false;
+    }
+    const fn_expr = call.at(full.ast.fn_expr);
+    const name = calledName(fn_expr) orelse return false;
+    if (!isStdValue(fn_expr)) return false;
+    for (std_keepers) |keeper| {
+        if (std.mem.startsWith(u8, name, keeper)) return false;
+    }
+    return true;
+}
+
+/// True when the expression names something of the standard library, has a type of it, or is the
+/// result of one of its functions.
+pub fn isStdValue(expr: Expr) bool {
+    return isStdValueAt(expr, types.max_depth);
+}
+
+fn isStdValueAt(expr: Expr, depth: u32) bool {
+    if (depth == 0) return false;
+    if (isStdName(expr, depth)) return true;
+    if (expr.declaredType()) |declared| {
+        const value_type = declared.payloadType().pointeeOrSelf();
+        if (isStdName(value_type, depth)) return true;
+        if (value_type.genericFunction()) |function| return isStdName(function, depth);
+        return false;
+    }
+    const tree = expr.file.tree;
+    const inner: Ast.Node.Index = switch (expr.tag()) {
+        .identifier => blk: {
+            const decl = expr.file.varDeclOf(expr.node) orelse return false;
+            if (decl.ast.type_node != .none) return false;
+            break :blk decl.ast.init_node.unwrap() orelse return false;
+        },
+        .field_access, .grouped_expression, .unwrap_optional => expr.data().node_and_token[0],
+        .@"try", .address_of, .deref => expr.data().node,
+        .@"catch", .@"orelse" => expr.data().node_and_node[0],
+        .call, .call_comma, .call_one, .call_one_comma => blk: {
+            var buffer: [1]Ast.Node.Index = undefined;
+            break :blk (tree.fullCall(&buffer, @enumFromInt(expr.node)) orelse return false).ast.fn_expr;
+        },
+        else => return false,
+    };
+    return isStdValueAt(expr.at(inner), depth - 1);
+}
+
+/// True for `std` and every name below it, also through aliases.
+fn isStdName(expr: Expr, depth: u32) bool {
+    var current = expr;
+    for (0..depth) |_| {
+        switch (current.tag()) {
+            .identifier => current = current.aliasInit() orelse return false,
+            .field_access => current = current.at(current.data().node_and_token[0]),
+            else => return current.isStdPath(&.{}),
+        }
+    }
+    return false;
+}
+
+fn functionMayKeep(function: Expr, param_index: u32, depth: u32) bool {
+    const tree = function.file.tree;
+    const fn_node: Ast.Node.Index = @enumFromInt(function.node);
+    if (tree.nodeTag(fn_node) != .fn_decl) return true;
+    var buffer: [1]Ast.Node.Index = undefined;
+    const proto = tree.fullFnProto(&buffer, fn_node) orelse return true;
+    var params = proto.iterate(tree);
+    var index: u32 = 0;
+    while (params.next()) |param| : (index += 1) {
+        if (index != param_index) continue;
+        const name_token = param.name_token orelse return true;
+        // A parameter that is discarded in the prototype is not used at all.
+        if (std.mem.eql(u8, tree.tokenSlice(name_token), "_")) return false;
+        var body: Body = .{ .file = function.file, .param_token = name_token, .depth = depth };
+        body.visit(@intFromEnum(tree.nodeData(fn_node).node_and_node[1]), false);
+        return body.keeps;
+    }
+    return true;
+}
+
+/// Looks for a use of one parameter that may outlive the call.
+const Body = struct {
+    file: *const types.File,
+    param_token: Ast.TokenIndex,
+    depth: u32,
+    keeps: bool = false,
+
+    /// Visits an expression or a statement. `kept` says that its value goes to a place that this
+    /// walk does not follow.
+    fn visit(self: *Body, node_index: u32, kept: bool) void {
+        if (self.keeps or node_index == 0) return;
+        const tree = self.file.tree;
+        const node: Ast.Node.Index = @enumFromInt(node_index);
+        const expr = self.file.expr(node_index);
+
+        switch (tree.nodeTag(node)) {
+            .identifier => {
+                if (!kept) return;
+                const decl = self.file.declOf(node_index) orelse return;
+                if (decl.name_token == self.param_token) self.keeps = true;
+            },
+            .field_access, .array_access => {
+                const base: Ast.Node.Index = if (tree.nodeTag(node) == .field_access) expr.data().node_and_token[0] else expr.data().node_and_node[0];
+                if (tree.nodeTag(node) == .array_access) self.visit(@intFromEnum(expr.data().node_and_node[1]), false);
+                self.visit(@intFromEnum(base), kept and !expr.isPointerFreeRead());
+            },
+            .deref => self.visit(@intFromEnum(expr.data().node), kept and !expr.isPointerFreeRead()),
+            .assign => {
+                const target, const value = expr.data().node_and_node;
+                self.visit(@intFromEnum(target), false);
+                self.visit(@intFromEnum(value), !isDiscard(tree, target));
+            },
+            .@"return" => {
+                const value = expr.data().opt_node.unwrap() orelse return;
+                self.visit(@intFromEnum(value), !expr.at(value).isPointerFreeRead());
+            },
+            .equal_equal,
+            .bang_equal,
+            .less_than,
+            .less_or_equal,
+            .greater_than,
+            .greater_or_equal,
+            .bool_and,
+            .bool_or,
+            => {
+                const left, const right = expr.data().node_and_node;
+                self.visit(@intFromEnum(left), false);
+                self.visit(@intFromEnum(right), false);
+            },
+            .@"if", .if_simple => {
+                const full = tree.fullIf(node) orelse return;
+                self.visit(@intFromEnum(full.ast.cond_expr), full.payload_token != null);
+                self.visit(@intFromEnum(full.ast.then_expr), kept);
+                if (full.ast.else_expr.unwrap()) |else_expr| self.visit(@intFromEnum(else_expr), kept);
+            },
+            .@"for", .for_simple => {
+                const full = tree.fullFor(node) orelse return;
+                // A capture is an element, and what the loop does with elements that hold
+                // pointers is not followed.
+                for (full.ast.inputs) |input| self.visit(@intFromEnum(input), !hasScalarElements(self.file.expr(@intFromEnum(input))));
+                self.visit(@intFromEnum(full.ast.then_expr), kept);
+                if (full.ast.else_expr.unwrap()) |else_expr| self.visit(@intFromEnum(else_expr), kept);
+            },
+            .block, .block_semicolon, .block_two, .block_two_semicolon => {
+                var buffer: [2]Ast.Node.Index = undefined;
+                const statements = tree.blockStatements(&buffer, node) orelse return;
+                for (statements) |statement| self.visit(@intFromEnum(statement), false);
+            },
+            .call, .call_comma, .call_one, .call_one_comma => self.visitCall(expr, kept),
+            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                const copies = isCopyBuiltin(expr);
+                var walker: Children = .{ .body = self, .kept = !copies };
+                ast_walk.walkChildren(Children, tree, node_index, &walker, Children.visit) catch |err| switch (err) {};
+            },
+            .fn_decl, .test_decl => {},
+            else => {
+                var walker: Children = .{ .body = self, .kept = true };
+                ast_walk.walkChildren(Children, tree, node_index, &walker, Children.visit) catch |err| switch (err) {};
+            },
+        }
+    }
+
+    const Children = struct {
+        body: *Body,
+        kept: bool,
+
+        fn visit(_: *const Ast, child: u32, self: *Children) error{}!void {
+            self.body.visit(child, self.kept);
+        }
+    };
+
+    fn visitCall(self: *Body, call: Expr, kept: bool) void {
+        const tree = self.file.tree;
+        var buffer: [1]Ast.Node.Index = undefined;
+        const full = tree.fullCall(&buffer, @enumFromInt(call.node)) orelse return;
+        const result_kept = kept and !returnsNoArgument(call);
+        if (tree.nodeTag(full.ast.fn_expr) == .field_access) {
+            const receiver = tree.nodeData(full.ast.fn_expr).node_and_token[0];
+            self.visit(@intFromEnum(receiver), result_kept or self.passes(call, .receiver, receiver));
+        }
+        for (full.ast.params, 0..) |param, i| {
+            self.visit(@intFromEnum(param), result_kept or self.passes(call, .{ .argument = @intCast(i) }, param));
+        }
+    }
+
+    /// Asks about the called function only when the parameter is in the argument.
+    fn passes(self: *Body, call: Expr, passed: Passed, argument: Ast.Node.Index) bool {
+        if (!self.mentionsParam(argument)) return false;
+        // `free(buf)` and `destroy(node)` of an allocator.
+        if (isRelease(call)) return true;
+        return mayKeepAt(call, passed, self.depth - 1);
+    }
+
+    fn mentionsParam(self: *const Body, argument: Ast.Node.Index) bool {
+        const tree = self.file.tree;
+        var token = tree.firstToken(argument);
+        const last = tree.lastToken(argument);
+        const name = tree.tokenSlice(self.param_token);
+        while (token <= last) : (token += 1) {
+            if (tree.tokenTag(token) == .identifier and std.mem.eql(u8, tree.tokenSlice(token), name)) return true;
+        }
+        return false;
+    }
+};
+
+/// A call that ends the life of its argument, by the names that the standard library uses.
+fn isRelease(call: Expr) bool {
+    var buffer: [1]Ast.Node.Index = undefined;
+    const full = call.file.tree.fullCall(&buffer, @enumFromInt(call.node)) orelse return false;
+    const name = calledName(call.at(full.ast.fn_expr)) orelse return false;
+    for ([_][]const u8{ "close", "deinit", "destroy", "free", "rawFree" }) |release| {
+        if (std.mem.eql(u8, name, release)) return true;
+    }
+    return false;
+}
+
+fn isDiscard(tree: *const Ast, target: Ast.Node.Index) bool {
+    return tree.nodeTag(target) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(target)), "_");
+}
+
+fn hasScalarElements(list: Expr) bool {
+    if (list.tag() == .for_range) return true;
+    const declared = list.declaredType() orelse return false;
+    const element = declared.elementType() orelse return false;
+    return element.shape() == .pointer_free;
+}
+
+/// A builtin that copies memory or reads a number, and keeps no pointer.
+fn isCopyBuiltin(expr: Expr) bool {
+    const type_exprs = @import("../analysis/type_exprs.zig");
+    const name = type_exprs.builtinCallName(expr.file.tree, expr.node) orelse return false;
+    for ([_][]const u8{ "@memcpy", "@memmove", "@memset", "@min", "@max", "@mod", "@rem", "@divTrunc", "@divFloor", "@divExact" }) |copy| {
+        if (std.mem.eql(u8, name, copy)) return true;
+    }
+    return false;
+}
+
+fn expectKeeps(comptime params: []const u8, comptime body: []const u8, expected: bool) !void {
+    const code = "const std = @import(\"std\");\nconst H = struct { items: []u8, n: usize, fn put(h: *H, b: []u8) void { h.items = b; } " ++
+        "fn look(_: *H, b: []u8) usize { return b.len; } };\nvar global: []u8 = undefined;\n" ++
+        "fn f(" ++ params ++ ") !void {\n" ++ body ++ "\n}\nfn g(x: anytype, h: *H) void {\n    f(x, h);\n}\n";
+    var source = @import("../source.zig").Source.init(std.testing.allocator, "test.zig", code);
+    defer source.deinit();
+    const file = try source.semantics();
+    const function = (types.Container{ .file = file, .node = 0 }).function("f") orelse return error.TestUnexpectedResult;
+    std.testing.expectEqual(expected, functionMayKeep(function, 0, max_call_depth)) catch |err| {
+        std.debug.print("fn f({s}) {s}\n", .{ params, body });
+        return err;
+    };
+}
+
+test "a function that reads or fills an argument does not keep it" {
+    try expectKeeps("b: []u8, h: *H", "_ = b; _ = h;", false);
+    try expectKeeps("b: []u8, h: *H", "b[0] = 1; h.n = b.len;", false);
+    try expectKeeps("b: []u8, h: *H", "for (b) |*x| x.* = 0; h.n = b[0];", false);
+    try expectKeeps("b: []u8, h: *H", "if (std.mem.eql(u8, b, \"a\")) h.n = 1;", false);
+    try expectKeeps("b: []u8, h: *H", "@memset(b, 0); std.debug.print(\"{s}\", .{b}); h.n = h.look(b);", false);
+    try expectKeeps("b: []u8, w: anytype", "try w.writeAll(b[1..]);", false);
+}
+
+test "a function that stores, frees, returns or passes on an argument may keep it" {
+    try expectKeeps("b: []u8, h: *H", "h.items = b;", true);
+    try expectKeeps("b: []u8, h: *H", "h.* = .{ .items = b[1..], .n = 0 };", true);
+    try expectKeeps("b: []u8, h: *H", "global = b; h.n = 0;", true);
+    try expectKeeps("b: []u8, h: *H", "h.put(b);", true);
+    try expectKeeps("b: []u8, a: std.mem.Allocator", "a.free(b);", true);
+    try expectKeeps("b: *H, a: std.mem.Allocator", "a.free(b.items);", true);
+    try expectKeeps("b: []u8, x: anytype", "x.run(b);", true);
+    try expectKeeps("b: []u8, l: *std.ArrayList([]u8)", "try l.append(b);", true);
+    try expectKeeps("b: []u8, h: *H", "const c = b; h.items = c;", true);
+}
+
+test "values of the standard library" {
+    const code =
+        \\const std = @import("std");
+        \\const log = std.log.scoped(.x);
+        \\const Own = struct { fn run() void {} };
+        \\fn f(r: *std.Io.Reader, o: Own, io: std.Io, file: std.Io.File) void {
+        \\    var writer = file.writer(io, &.{});
+        \\    use(log.debug);
+        \\    use(r.take);
+        \\    use(writer.interface);
+        \\    use(o.run);
+        \\}
+        \\
+    ;
+    var source = @import("../source.zig").Source.init(std.testing.allocator, "test.zig", code);
+    defer source.deinit();
+    const file = try source.semantics();
+    const tree = file.tree;
+    var answers: std.ArrayList(bool) = .empty;
+    defer answers.deinit(std.testing.allocator);
+    for (0..tree.nodes.len) |i| {
+        var buffer: [1]Ast.Node.Index = undefined;
+        const call = tree.fullCall(&buffer, @enumFromInt(i)) orelse continue;
+        if (!std.mem.eql(u8, tree.getNodeSource(call.ast.fn_expr), "use")) continue;
+        try answers.append(std.testing.allocator, isStdValue(file.expr(@intFromEnum(call.ast.params[0]))));
+    }
+    try std.testing.expectEqualSlices(bool, &.{ true, true, true, false }, answers.items);
+}
