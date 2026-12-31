@@ -660,12 +660,15 @@ pub const AnalysisEngine = struct {
                             try payloads.applyPayloadBindings(self, node, edge, &succ_state, current_cfg);
                         }
 
+                        const is_loop = cfg_node != null and cfg_node.?.ir_node.tag == .loop_header;
                         const cases = try self.edgeCases(cfg_node, edge, current_cfg);
                         for (cases) |facts| {
                             var case_state = try succ_state.clone(self.allocator);
                             const is_feasible = feasible: {
                                 errdefer case_state.deinit();
                                 try case_state.addConstraints(facts);
+                                // A loop ends when its body changed what the condition checks.
+                                if (is_loop) case_state.needs_unseen_change = succ_state.needs_unseen_change;
                                 break :feasible facts.len == 0 or case_state.isSatisfiable();
                             };
                             if (!is_feasible) {

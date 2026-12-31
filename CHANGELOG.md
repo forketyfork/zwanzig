@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The engine checkers no longer report code that a comparison makes unreachable or safe, such as `if (d != 0) return n / d;` with `d` equal to 0, or `x.?` after `assert(x == .tag)`. (#267)
 - `divide-by-zero-engine` and `slice-bounds-engine` report a finding as possible, and not as definite, when some paths have a value that is not known. (#350)
 - The engine checkers no longer keep the known value of a variable that code can change without an assignment to it: a local whose address is given to a function or stored in a pointer, a global after a call, a capture by pointer, the output of `asm`, and an assignment in a labeled block or a `comptime` block. `var x: u8 = 0; init(&x); return 10 / x;` is no longer reported as a division by zero. A branch on such a variable, such as `if (ok)` after `var ok = false; set(&ok);`, is now analyzed. (#266)
+- `identifier-style` now knows what a call gives when the called function is reached through a constant, such as `pub const TaggedUnion = @import("union.zig").TaggedUnion;`. (#307)
+- `stack-escape-engine` no longer reports the address of a field or an element of a local whose type is not known, such as `const run = b.addSystemCommand(...); return &run.step;`: the local may be a pointer. `&run` itself is still reported, and so is `&x.field` when the type of `x` is known to be a value. (#307)
 
 ## [0.22.0] - 2026-12-31
 

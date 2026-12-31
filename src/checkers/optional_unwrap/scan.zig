@@ -118,7 +118,8 @@ fn collectUnwrapsInSubtree(
 }
 
 /// The unwrap runs before the statement of the node takes effect, as in `x = x.?.next`, so only the
-/// states before the node count. An unwrap that no state gets to does not run.
+/// states before the node count. An unwrap that no state gets to does not run. A path that exists
+/// only when code changed a checked optional unseen counts when there is no other.
 fn isProvenNonNull(
     engine: *AnalysisEngine,
     cfg_node_idx: ids.CfgNodeId,
@@ -127,17 +128,26 @@ fn isProvenNonNull(
     path: AnalysisEngine.OperandPath,
 ) std.mem.Allocator.Error!bool {
     const var_id = engine.resolveVarIdFromExpr(unwrapped_node, cfg) orelse return false;
+    var found_other_path = false;
+    var holds_in_doubt = true;
     for (engine.getGraph().nodes.items) |*exploded_node| {
         if (exploded_node.point.cfg != cfg or exploded_node.point.node_index != cfg_node_idx) continue;
         if (exploded_node.point.kind != .pre) continue;
+        const is_in_doubt = exploded_node.state.needs_unseen_change;
+        if (!is_in_doubt) found_other_path = true;
 
         var states = try engine.statesAtOperand(&exploded_node.state, path, cfg);
         defer states.deinit();
         for (states.list.items) |*state| {
-            if (!holdsNonNull(state, var_id)) return false;
+            if (holdsNonNull(state, var_id)) continue;
+            if (is_in_doubt) {
+                holds_in_doubt = false;
+            } else if (!state.needs_unseen_change) {
+                return false;
+            }
         }
     }
-    return true;
+    return found_other_path or holds_in_doubt;
 }
 
 fn holdsNonNull(state: *const ProgramState, var_id: ids.VarId) bool {

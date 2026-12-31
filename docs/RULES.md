@@ -1017,6 +1017,8 @@ A value whose declared type holds no pointer points nowhere, whatever it was rea
 
 The result of an allocating method of an allocator is new memory, so `return allocator.dupe(u8, &buf);` is not reported. `dupe` copies the elements only: `gpa.dupe([]u8, &.{&buf})` still holds a pointer to `buf` and is reported.
 
+The address of a local always points into the frame. The address of a field or an element of it (`&x.field`, `&x[0]`) does only when `x` holds the value itself. When nothing tells the type of `x`, as for the result of a function of another package, `x` may be a pointer and nothing is reported.
+
 Memory of an allocator lies where the allocator gets it from. The checker follows this for the allocators and lists of the standard library:
 - memory of a `FixedBufferAllocator` lies in its buffer, also when an `ArenaAllocator` or a struct field is in between: `return arena.allocator().create(Node);` with an arena over `fba.allocator()` is reported when `fba` has a local buffer;
 - memory of `stackFallback` may lie in the frame, because small allocations come from its own buffer;

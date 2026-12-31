@@ -1435,7 +1435,7 @@ What a comparison says depends on the kind of the number (`src/semantic/numbers.
 - One relation for each pair of variables. `a <= b` and `a != b` together are `a < b`.
 - One enum field, or the excluded ones. Two names can stand for one value, as in `pub const default: Mode = .fast;`. Two different names exclude each other only when both are fields of the declared type.
 
-There is no fixed number of constraints. Each one comes from a condition in the source, so a loop cannot make new ones without end.
+A state holds at most 100 constraints, because each state has its own copy of them. The oldest one makes room for a new one.
 
 Where two paths join and widening is on, a limit stays when both paths have it or a stricter one. A relation stays only when it is the same on both paths. The relation between two different variables that each path knows in another way is lost.
 
