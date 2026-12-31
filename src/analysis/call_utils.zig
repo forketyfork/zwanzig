@@ -4,8 +4,6 @@ const TypeContext = @import("../type_context.zig").TypeContext;
 const TypeInfo = @import("../types.zig").TypeInfo;
 
 pub const CallInfo = call_resolver.CallInfo;
-pub const ProjectTypeResolver = call_resolver.ProjectTypeResolver;
-pub const ResolvedType = call_resolver.ResolvedType;
 
 pub fn isCallNode(tag: std.zig.Ast.Node.Tag) bool {
     return call_resolver.isCallNode(tag);
