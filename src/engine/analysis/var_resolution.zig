@@ -3,7 +3,9 @@ const ast_walk = @import("../../ast_walk.zig");
 const ids = @import("../../ids.zig");
 const Cfg = @import("../../cfg.zig").Cfg;
 const control_flow = @import("../../analysis/control_flow.zig");
+const call_utils = @import("../../analysis/call_utils.zig");
 const carried_values = @import("../../semantic/carried_values.zig");
+const views = @import("../../semantic/views.zig");
 
 /// The declaration of a `const` or `var`.
 pub const VarDeclInfo = struct {
@@ -248,6 +250,15 @@ pub fn mixin(comptime _Engine: type) type {
                     const file = src.semantics() catch return null;
                     const operand = carried_values.pointerCastOperand(file.expr(expr_node)) orelse return null;
                     return resolveResourceVar(self, operand.node, current_cfg);
+                },
+                .call, .call_comma, .call_one, .call_one_comma => {
+                    // `std.mem.bytesAsValue(T, bytes)` is the memory of `bytes`.
+                    const file = src.semantics() catch return null;
+                    const call = file.expr(expr_node);
+                    const view = views.stdView(call) orelse return null;
+                    if (view.path.len < 2 or !std.mem.eql(u8, view.path[0], "mem") or view.param_indices.len != 1) return null;
+                    const viewed = call_utils.callParam(tree, expr_node, view.param_indices[0]) orelse return null;
+                    return resolveResourceVar(self, viewed, current_cfg);
                 },
                 .@"catch", .@"orelse" => {
                     const value, const other = datas[expr_node].node_and_node;

@@ -5,6 +5,7 @@ const diagnostic = @import("diagnostic.zig");
 const types_mod = @import("types.zig");
 const bindings_mod = @import("bindings.zig");
 const semantic_types = @import("semantic/types.zig");
+const ArenaParams = @import("semantic/acquisitions.zig").ArenaParams;
 const unseen_writes = @import("semantic/unseen_writes.zig");
 const Project = @import("semantic/project.zig").Project;
 const log = std.log.scoped(.source);
@@ -30,6 +31,7 @@ pub const Source = struct {
     decl_index_load_attempted: bool = false,
     cached_bindings: ?Bindings = null,
     cached_semantics: ?semantic_types.File = null,
+    cached_arena_params: ?ArenaParams = null,
     cached_address_taken: ?unseen_writes.AddressTaken = null,
     /// The files that are analyzed together with this one; its imports resolve among them.
     project: ?*Project = null,
@@ -54,6 +56,9 @@ pub const Source = struct {
         }
         if (self.cached_decl_index) |*decl_index| {
             decl_index.deinit();
+        }
+        if (self.cached_arena_params) |*cached| {
+            cached.deinit(self.allocator);
         }
         if (self.cached_address_taken) |*cached| {
             cached.deinit(self.allocator);
@@ -121,6 +126,14 @@ pub const Source = struct {
             self.cached_semantics = try .init(self.allocator, try self.ast(), try self.bindings(), location);
         }
         return &self.cached_semantics.?;
+    }
+
+    /// The parameters of the file that get an arena; see `semantic/acquisitions.zig`.
+    pub fn arenaParams(self: *Source) std.mem.Allocator.Error!*const ArenaParams {
+        if (self.cached_arena_params == null) {
+            self.cached_arena_params = try .init(self.allocator, try self.semantics());
+        }
+        return &self.cached_arena_params.?;
     }
 
     pub fn locationMapper(self: *Source) !*const LocationMapper {
