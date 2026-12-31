@@ -306,6 +306,12 @@ pub const Container = struct {
         return tree.tokenTag(tree.nodeMainToken(@enumFromInt(self.node))) == .keyword_union;
     }
 
+    pub fn isEnum(self: Container) bool {
+        if (self.node == 0) return false;
+        const tree = self.file.tree;
+        return tree.tokenTag(tree.nodeMainToken(@enumFromInt(self.node))) == .keyword_enum;
+    }
+
     pub fn members(self: Container, buffer: *[2]Ast.Node.Index) []const Ast.Node.Index {
         if (self.node == 0) return self.file.tree.rootDecls();
         const container = self.file.tree.fullContainerDecl(buffer, @enumFromInt(self.node)) orelse return &.{};

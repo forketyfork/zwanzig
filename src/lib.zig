@@ -44,6 +44,7 @@ pub const checkers = struct {
     pub const stack_escape_engine = @import("checkers/stack_escape_engine.zig");
     pub const divide_by_zero_engine = @import("checkers/divide_by_zero_engine.zig");
     pub const slice_bounds_engine = @import("checkers/slice_bounds_engine.zig");
+    pub const invalidated_pointer = @import("checkers/invalidated_pointer.zig");
     pub const swallowed_error = @import("checkers/swallowed_error.zig");
     pub const empty_catch_engine = @import("checkers/empty_catch_engine.zig");
 };

@@ -17,6 +17,8 @@ pub fn isReleasedAtOnce(allocator: Expr) bool {
         const inner: Ast.Node.Index = switch (current.tag()) {
             .identifier => blk: {
                 const decl = current.file.varDeclOf(current.node) orelse return false;
+                const changes = current.file.changesOf(current.node) orelse return false;
+                if (changes.replaced) return false;
                 break :blk decl.ast.init_node.unwrap() orelse return false;
             },
             .field_access => return isBuild(current.at(current.data().node_and_token[0])),
@@ -84,13 +86,15 @@ test "memory of an arena, a fixed buffer and a build is released at once" {
         \\    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
         \\    var debug: std.heap.DebugAllocator(.{}) = .init;
         \\    const from_debug = debug.allocator();
-        \\    use(.{ from_state, state.allocator(), fixed.allocator(), arena, b.allocator, gpa, from_debug, debug.allocator() });
+        \\    var chosen = state.allocator();
+        \\    if (state.queryCapacity() > 9) chosen = gpa;
+        \\    use(.{ from_state, state.allocator(), fixed.allocator(), arena, b.allocator, gpa, from_debug, debug.allocator(), chosen });
         \\}
     );
     defer source.deinit();
     const tree = try source.ast();
     const file = try source.semantics();
-    const expected = [_]bool{ true, true, true, true, true, false, false, false };
+    const expected = [_]bool{ true, true, true, true, true, false, false, false, false };
     for (0..tree.nodes.len) |i| {
         var buffer: [2]Ast.Node.Index = undefined;
         const init = tree.fullArrayInit(&buffer, @enumFromInt(i)) orelse continue;
