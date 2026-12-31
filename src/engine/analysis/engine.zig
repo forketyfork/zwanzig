@@ -1089,7 +1089,7 @@ pub const AnalysisEngine = struct {
                 if (ir_node.ast_node) |ast_node| {
                     try self.forgetDestructuredTargets(&new_state, ast_node, current_cfg);
                     try compound_assign.applyCompoundAssign(self, &new_state, ast_node, current_cfg);
-                    try self.applyJump(&new_state, ast_node, current_cfg);
+                    try self.escapeJumpValue(&new_state, ast_node, current_cfg);
                     try resource_calls.releaseOrUse(self, &new_state, ast_node, current_cfg);
                     ownership.trackEscapesInExpr(self, &new_state, ast_node, current_cfg);
                 }
@@ -1136,10 +1136,9 @@ pub const AnalysisEngine = struct {
         };
     }
 
-    /// A `break` or a `continue` in a `catch` handler ends the handling of the error, as the end of
-    /// the handler does. The value of a `break :label value` belongs to the code around the labeled
-    /// construct, where the engine does not follow it.
-    fn applyJump(self: *AnalysisEngine, state: *ProgramState, ast_node: u32, current_cfg: *const Cfg) EngineError!void {
+    /// The value of a `break :label value` belongs to the code around the labeled construct, where
+    /// the engine does not follow it.
+    fn escapeJumpValue(self: *AnalysisEngine, state: *ProgramState, ast_node: u32, current_cfg: *const Cfg) EngineError!void {
         const src = self.source orelse return;
         const tree = src.ast() catch return;
         if (ast_node >= tree.nodes.len) return;
@@ -1147,7 +1146,6 @@ pub const AnalysisEngine = struct {
             .@"break", .@"continue" => {},
             else => return,
         }
-        if (state.getErrorState() == .error_handled) state.setErrorState(.normal);
         const value = tree.nodes.items(.data)[ast_node].opt_token_and_opt_node[1].unwrap() orelse return;
         try ownership.checkUseAfterFreeInExpr(self, state, @intFromEnum(value), current_cfg);
         try ownership.markEscapedInExpr(self, state, @intFromEnum(value), current_cfg);

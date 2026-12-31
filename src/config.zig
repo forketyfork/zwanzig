@@ -92,6 +92,8 @@ pub const RuleSettings = struct {
     rule: []const u8,
     severity: ?Severity = null,
     possible: ?PossibleSeverity = null,
+    /// `swallowed-error`: also report a handler that is one value or one jump.
+    report_defaults: bool = false,
 
     /// The severity of a finding under these settings, or null when they turn it off.
     /// "severity" is about the definite findings; it can lower a possible one, but it does
@@ -118,9 +120,10 @@ pub const RuleSettings = struct {
 const rule_keys = [_]struct { rule: []const u8, keys: []const []const u8 }{
     .{ .rule = "divide-by-zero-engine", .keys = &.{ "severity", "possible" } },
     .{ .rule = "slice-bounds-engine", .keys = &.{ "severity", "possible" } },
+    .{ .rule = "swallowed-error", .keys = &.{ "severity", "report_defaults" } },
 };
 
-fn keysOfRule(rule: []const u8) []const []const u8 {
+pub fn keysOfRule(rule: []const u8) []const []const u8 {
     for (rule_keys) |entry| {
         if (std.mem.eql(u8, entry.rule, rule)) return entry.keys;
     }
@@ -340,7 +343,8 @@ pub fn parseConfig(allocator: std.mem.Allocator, content: []const u8, diagnostic
     return parser.config(parsed.value);
 }
 
-const top_level_keys = [_][]const u8{
+pub const top_level_keys = [_][]const u8{
+    "$schema",
     "enabled_rules",
     "disabled_rules",
     "rules",
@@ -353,9 +357,9 @@ const top_level_keys = [_][]const u8{
     "escape_models",
 };
 
-const resource_model_keys = [_][]const u8{ "kind", "method_name", "receiver_type", "return_type", "fqn" };
+pub const resource_model_keys = [_][]const u8{ "kind", "method_name", "receiver_type", "return_type", "fqn" };
 
-const escape_model_keys = [_][]const u8{ "fqn", "method_name", "receiver_type", "param_indices", "captures_into" };
+pub const escape_model_keys = [_][]const u8{ "fqn", "method_name", "receiver_type", "param_indices", "captures_into" };
 
 /// The place of a value in the config file, as the messages print it: `"exclude"`,
 /// `"exclude[1]"`, `"resource_models[1]"`, `"resource_models[1].kind"`, `"rules.todo.severity"`.
@@ -411,6 +415,10 @@ const Parser = struct {
         if (root != .object) return self.fail("the top level must be an object", .{});
         const obj = root.object;
         try self.rejectUnknownKeys(obj, &top_level_keys, null);
+        // Editors read the schema that the file names. Zwanzig only checks that it is a name.
+        if (obj.get("$schema")) |value| {
+            if (value != .string) return self.fail("\"$schema\" must be a string", .{});
+        }
 
         const enabled_rules = obj.get("enabled_rules");
         const disabled_rules = obj.get("disabled_rules");
@@ -562,6 +570,10 @@ const Parser = struct {
         }
         if (obj.get("possible") != null) {
             settings.possible = try self.enumTag(PossibleSeverity, obj, path, "possible");
+        }
+        if (obj.get("report_defaults")) |flag| {
+            if (flag != .bool) return self.fail("{f} must be true or false", .{path.in("report_defaults")});
+            settings.report_defaults = flag.bool;
         }
         settings.rule = try self.allocator.dupe(u8, rule);
         return settings;
@@ -995,7 +1007,7 @@ test "parseConfig: an unknown top-level key is an error with the closest key" {
     try expectInvalid("unknown key \"excludes\"; did you mean \"exclude\"?",
         \\{"enabled_rules": ["dupe-import"], "excludes": ["vendor"]}
     );
-    try expectInvalid("unknown key \"models\"; the known keys are \"enabled_rules\", \"disabled_rules\", \"rules\", \"exclude\", " ++
+    try expectInvalid("unknown key \"models\"; the known keys are \"$schema\", \"enabled_rules\", \"disabled_rules\", \"rules\", \"exclude\", " ++
         "\"max_worklist_steps\", \"max_states_per_point\", \"use_widening\", \"escape_max_depth\", " ++
         "\"resource_models\", \"escape_models\"",
         \\{"models": {}}

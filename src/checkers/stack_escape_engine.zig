@@ -37,7 +37,7 @@ const allocator_utils = @import("../analysis/allocator_utils.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
 const control_flow = @import("../analysis/control_flow.zig");
 
-const default_helper_depth: u32 = 3;
+pub const default_helper_depth: u32 = 3;
 
 pub const StackEscapeEngineChecker = struct {
     pub const checker: Checker = .{
@@ -196,7 +196,7 @@ pub const StackEscapeEngineChecker = struct {
         var spawn_join_guaranteed = std.AutoHashMap(u32, bool).init(allocator);
         defer spawn_join_guaranteed.deinit();
         try computeJoinGuarantees(
-            &ctx,
+            &analysis_ctx,
             allocator,
             cfg_handle.cfg,
             spawn_sites.items,
@@ -282,8 +282,9 @@ pub const StackEscapeEngineChecker = struct {
                         ast_node;
                     const call_node = unwrapCallNode(ctx.tree, operand) orelse continue;
                     if (isThreadSpawnCall(ctx, call_node)) {
-                        const has_try_error_edge = node.ir_node.tag == .try_expr;
-                        try appendSpawnSite(spawn_sites, spawn_seen, call_node, node.index, null, has_try_error_edge, ctx.allocator);
+                        try appendSpawnSite(spawn_sites, spawn_seen, call_node, node.index, null, true, ctx.allocator);
+                        // The check does not follow a handle that goes into a larger value.
+                        if (try isPartOfValue(ctx, ast_node)) try direct_join_spawns.put(call_node, {});
                     }
                     try handleThreadMethodCall(
                         ctx,
@@ -326,7 +327,7 @@ pub const StackEscapeEngineChecker = struct {
         const spawn_cfg = call_cfg_map.get(call_node) orelse cfg_node;
 
         const init_tag = tags[init_idx];
-        const has_try_error_edge = init_tag == .@"try";
+        const has_try_error_edge = init_tag == .@"try" or init_tag == .@"catch";
         try appendSpawnSite(spawn_sites, spawn_seen, call_node, spawn_cfg, var_id, has_try_error_edge, ctx.allocator);
     }
 
@@ -357,8 +358,21 @@ pub const StackEscapeEngineChecker = struct {
         const spawn_cfg = call_cfg_map.get(call_node) orelse cfg_node;
 
         const rhs_tag = tags[rhs_node];
-        const has_try_error_edge = rhs_tag == .@"try";
+        const has_try_error_edge = rhs_tag == .@"try" or rhs_tag == .@"catch";
         try appendSpawnSite(spawn_sites, spawn_seen, call_node, spawn_cfg, var_id, has_try_error_edge, ctx.allocator);
+    }
+
+    /// True for an expression inside another one, such as the `try` in `.{ try spawn(...) }` or in
+    /// `if (c) try spawn(...) else null`, and false for the whole value of a statement.
+    fn isPartOfValue(ctx: *AnalysisContext, expr_node: u32) !bool {
+        const parent_map = try ast_walk.buildParentMap(ctx.allocator, ctx.tree);
+        defer ctx.allocator.free(parent_map);
+        var node = parent_map[expr_node];
+        while (true) : (node = parent_map[node]) switch (ctx.tree.nodeTag(@enumFromInt(node))) {
+            .grouped_expression, .@"try", .@"catch" => {},
+            .simple_var_decl, .local_var_decl, .global_var_decl, .aligned_var_decl, .assign, .@"return" => return false,
+            else => |tag| return !ast_walk.isBlockTag(tag),
+        };
     }
 
     fn appendSpawnSite(
@@ -421,6 +435,17 @@ pub const StackEscapeEngineChecker = struct {
         } else {
             try direct_detach_spawns.put(base_call, {});
         }
+    }
+
+    fn isLabeledBlock(tree: *const std.zig.Ast, node: u32) bool {
+        const tags = tree.nodes.items(.tag);
+        if (node >= tags.len) return false;
+        switch (tags[node]) {
+            .block, .block_semicolon, .block_two, .block_two_semicolon => {},
+            else => return false,
+        }
+        const lbrace = tree.nodes.items(.main_token)[node];
+        return lbrace > 0 and tree.tokens.items(.tag)[lbrace - 1] == .colon;
     }
 
     const ThreadMethod = struct {
@@ -2868,7 +2893,7 @@ pub const StackEscapeEngineChecker = struct {
         }
         if (undo_nodes.items.len == 0) return false;
         // When the storing statement itself fails, nothing is stored on its error edge.
-        return !isExitReachableWithoutAnyNode(allocator, site.cfg, site.succs, site.cfg_node, undo_nodes.items, site.cfg_node);
+        return !isExitReachableWithoutAnyNode(allocator, site.cfg, site.succs, site.cfg_node, undo_nodes.items, &.{}, site.cfg_node);
     }
 
     /// True when the statement `stmt_node` replaces what an assignment stored, or removes
