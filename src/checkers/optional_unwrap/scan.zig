@@ -194,7 +194,8 @@ fn holdsNonNullInCases(engine: *AnalysisEngine, before: *const ProgramState, var
     return true;
 }
 
-/// Whether the engine reaches the unwrap in a state where the value is known to be null.
+/// Whether the engine reaches the unwrap in a state where the value is known to be null. A path that
+/// exists only when code changed a checked optional unseen does not count.
 fn isNullOnSomePath(
     engine: *AnalysisEngine,
     cfg_node_idx: ids.CfgNodeId,
@@ -210,7 +211,7 @@ fn isNullOnSomePath(
             var state = try exploded_node.state.clone(engine.allocator);
             defer state.deinit();
             try state.addConstraints(facts);
-            if (!state.isSatisfiable()) continue;
+            if (!state.isSatisfiable() or state.needs_unseen_change) continue;
             if (state.getVar(var_id)) |value| {
                 if (value == .null_val) return true;
             }
