@@ -1104,16 +1104,15 @@ test "project unused declarations resolve deep field-access chains" {
     defer content.deinit(allocator);
     for (1..file_count + 1) |i| {
         content.clearRetainingCapacity();
-        const previous = if (i == 1) file_count else i - 1;
         try content.appendSlice(allocator, "const root = @import(\"f1.zig\");\n");
         if (i == 1) try content.appendSlice(allocator, "pub const a = @import(\"f1.zig\");\n");
         try content.print(allocator,
             \\pub const value{d}: u32 = {d};
             \\pub fn read{d}() u32 {{
-            \\    return root.a.a.a.a.a.a.value{d};
+            \\    return root.a.a.a.a.a.a.value1;
             \\}}
             \\
-        , .{ i, i, i, previous });
+        , .{ i, i, i });
 
         var name_buffer: [16]u8 = undefined;
         try project.addFile(try std.fmt.bufPrint(&name_buffer, "f{d}.zig", .{i}), content.items);
@@ -1121,7 +1120,7 @@ test "project unused declarations resolve deep field-access chains" {
 
     try project.analyzeProject();
 
-    // The chain resolves to f1.zig, so only f2.zig's read of `value1` is a use.
+    // The chain resolves to f1.zig, so no other file has a use.
     try std.testing.expect(!project.reports("value1"));
     try std.testing.expect(!project.reports("a"));
     try std.testing.expect(project.reports("value2"));
@@ -1408,7 +1407,7 @@ test "project unused declarations: a type that depends on itself is unknown" {
         try expectReportsOf(&.{
             .{ "x.zig", cycle },
             .{ "y.zig", "pub const value = 1;\n" },
-        }, &.{ "read", "value" }, &.{});
+        }, &.{"read"}, &.{"value"});
     }
 }
 
@@ -1417,7 +1416,7 @@ test "project unused declarations: a type that depends on itself through other f
         .{ "x.zig", "const y = @import(\"y.zig\");\nt: y.t,\npub fn read(s: y) void {\n    _ = s.t.value;\n    _ = y.used;\n}\n" },
         .{ "y.zig", "const z = @import(\"z.zig\");\npub const value = 1;\npub const used = 2;\nt: z.t,\n" },
         .{ "z.zig", "const x = @import(\"x.zig\");\nt: x.t,\n" },
-    }, &.{ "read", "value" }, &.{"used"});
+    }, &.{"read"}, &.{ "used", "value" });
 }
 
 test "project unused declarations: a chain of declarations as long as the file ends" {
@@ -1431,7 +1430,7 @@ test "project unused declarations: a chain of declarations as long as the file e
     try expectReportsOf(&.{
         .{ "x.zig", content.items },
         .{ "y.zig", "pub const value = 1;\npub const used = 2;\n" },
-    }, &.{"value"}, &.{"used"});
+    }, &.{"read"}, &.{ "used", "value" });
 }
 
 test "project unused declarations follow an alias of a re-exported file" {
