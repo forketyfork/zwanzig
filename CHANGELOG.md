@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - The `invalidated-pointer` rule reports a pointer or a slice into a standard list or map that is used after a call that can have moved the elements, such as `const p = &list.items[0]; try list.append(gpa, 2); p.* = 1;`. It also reports a loop over `list.items` that appends to the same list, a pointer from `map.getPtr()` or `map.getOrPut()` after a `put()`, and `list.appendSlice(gpa, list.items[a..b])`. The rule is on by default and gives a warning; turn it off with `--skip invalidated-pointer` or `disabled_rules`, or only its possible findings with the key `possible`. (#383)
+
 ### Changed
 
 - `optional-unwrap` no longer reports an unwrap in a `test`, or in a function that is declared in one, because the panic is the assertion there. It still reports one where a null check shows that the value is `null`. Helper functions outside of a test are checked as before. (#349)

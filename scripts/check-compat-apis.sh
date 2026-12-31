@@ -12,6 +12,8 @@ checks=(
     'Ast\.parse\(|compat.parseAst'
     '\.array_mult\b|compat.isArrayMultTag'
     'std\.meta\.fields\b|std.meta.fieldNames'
+    '\.initEmpty\(\)|.init(.{})'
+    '\.initFull\(\)|.initMany(std.enums.values(E))'
     '^[^\\]*\.dupe[SZ][a-z]*\(|allocSentinel and @memcpy'
 )
 

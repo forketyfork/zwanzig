@@ -101,6 +101,28 @@ fn setLength(gpa: Allocator, list: *Ints) !void {
     p.* = 1;
 }
 
+// The rule does not know which code runs after a failure.
+fn storedOutcome(gpa: Allocator, list: *Ints) !void {
+    const p = &list.items[0];
+    const outcome = list.append(gpa, 1);
+    if (outcome) |_| {} else |_| p.* = 1;
+}
+
+test "a call that has to fail" {
+    var list: Ints = .empty;
+    defer list.deinit(std.testing.allocator);
+    try list.append(std.testing.allocator, 1);
+    const p = &list.items[0];
+    try std.testing.expectError(error.OutOfMemory, list.appendNTimes(std.testing.failing_allocator, 1, 100));
+    p.* = 1;
+}
+
+fn returnedOutcome(gpa: Allocator, list: *Ints) !void {
+    const p = &list.items[0];
+    defer p.* = 0;
+    return list.append(gpa, 1);
+}
+
 // EXPECT: line=38 rule=invalidated-pointer severity=warning confidence=definite message=can have moved
 // EXPECT: line=45 rule=invalidated-pointer severity=warning confidence=definite message=can have moved
 // EXPECT: line=59 rule=invalidated-pointer severity=warning confidence=possible message=can have moved
@@ -111,3 +133,4 @@ fn setLength(gpa: Allocator, list: *Ints) !void {
 // EXPECT: line=90 rule=invalidated-pointer severity=warning confidence=definite message=can have moved
 // EXPECT: line=94 rule=invalidated-pointer severity=warning confidence=possible message=copies from its own
 // EXPECT: line=101 rule=invalidated-pointer severity=warning confidence=definite message=can have moved
+// EXPECT: line=122 rule=invalidated-pointer severity=warning confidence=possible message=can have moved

@@ -127,7 +127,7 @@ pub const Use = struct {
     kind: enum { pointer, loop } = .pointer,
     /// For a variable of these kinds, the code reads only what is stored in the variable, as
     /// `slice.ptr` does.
-    harmless_for: std.EnumSet(PointerKind) = .initEmpty(),
+    harmless_for: std.EnumSet(PointerKind) = .init(.{}),
 };
 
 /// A place that gets a new value, so that its path names another container from then on.
@@ -141,12 +141,13 @@ pub const Replacement = struct {
 pub const Growth = struct {
     container: ContainerId,
     call: u32,
-    /// The edges on which the call has failed.
-    fails_on: enum { none, error_edge, false_edge } = .none,
+    /// The edges on which the call has failed. After `return list.append(...);`, a `defer` runs on
+    /// one edge for both outcomes.
+    fails_on: enum { error_edge, false_edge, any_edge },
 
     pub fn failsAlong(self: Growth, kind: graph.EdgeKind) bool {
         return switch (self.fails_on) {
-            .none => false,
+            .any_edge => false,
             .error_edge => kind == .try_error or kind == .catch_error,
             .false_edge => kind == .branch_false or kind == .loop_exit,
         };
@@ -594,8 +595,9 @@ const Collector = struct {
             }
             const movement = std_models.movementOf(call.model, call.method) orelse return;
             if (movement == .moves and self.reserved.contains(call.id)) return;
-            try lists.growths.append(self.arena, .{ .container = call.id, .call = node, .fails_on = self.failingEdges(node) });
             if (std_models.copiesSlice(call.method)) try self.findOwnSlice(lists, call, node);
+            const fails_on = self.failingEdges(node) orelse return;
+            try lists.growths.append(self.arena, .{ .container = call.id, .call = node, .fails_on = fails_on });
             return;
         }
         // Another function can grow what it gets a mutable pointer to.
@@ -620,13 +622,18 @@ const Collector = struct {
         }
     }
 
-    fn failingEdges(self: *Collector, call: u32) @FieldType(Growth, "fails_on") {
+    /// Null when the outcome is stored or goes to a function, as in `const r = list.append(gpa, x);`
+    /// and `expectError(error.OutOfMemory, list.append(gpa, x))`. Which code runs after a failure
+    /// is then not known.
+    fn failingEdges(self: *Collector, call: u32) ?@FieldType(Growth, "fails_on") {
         var child = call;
         while (self.tree.nodeTag(@enumFromInt(self.parent_map[child])) == .grouped_expression) child = self.parent_map[child];
         const parent: Node.Index = @enumFromInt(self.parent_map[child]);
         switch (self.tree.nodeTag(parent)) {
             .@"try" => return .error_edge,
-            .@"catch" => return if (@intFromEnum(self.tree.nodeData(parent).node_and_node[0]) == child) .error_edge else .none,
+            .@"catch" => if (@intFromEnum(self.tree.nodeData(parent).node_and_node[0]) == child) return .error_edge,
+            .assign, .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => return null,
+            .call, .call_comma, .call_one, .call_one_comma => return null,
             else => {},
         }
         // `if (list.append(gpa, x)) |_| {} else |err| {}`
@@ -636,7 +643,7 @@ const Collector = struct {
         if (self.tree.fullWhile(parent)) |full| {
             if (full.error_token != null and @intFromEnum(full.ast.cond_expr) == child) return .false_edge;
         }
-        return .none;
+        return .any_edge;
     }
 
     /// Whether the parameter takes its argument by value or as a pointer to `const`.
@@ -682,7 +689,7 @@ const Collector = struct {
         };
         // `v.ptr` and `v.value_ptr` are pointers, and the code can go on to use them.
         const goes_on = self.isPointerField(node) and self.isUse(node);
-        return self.addUse(node, .{ .variable = variable, .node = node, .harmless_for = if (goes_on) .initEmpty() else harmless_for });
+        return self.addUse(node, .{ .variable = variable, .node = node, .harmless_for = if (goes_on) .init(.{}) else harmless_for });
     }
 
     /// For `v.ptr` and the like, the kinds of a variable for which this reads no element.
@@ -691,7 +698,7 @@ const Collector = struct {
         if (self.tree.nodeTag(parent) != .field_access) return null;
         const name = self.tree.tokenSlice(self.tree.nodeData(parent).node_and_token[1]);
         // The length of an array is a part of its type, so a pointer to one is not read either.
-        if (std.mem.eql(u8, name, "len")) return .initFull();
+        if (std.mem.eql(u8, name, "len")) return .initMany(std.enums.values(PointerKind));
         if (std.mem.eql(u8, name, "ptr")) return .initOne(.slice);
         if (std.mem.eql(u8, name, "index")) return .initMany(&.{ .entry, .iterator, .pointer_iterator });
         for ([_][]const u8{ "found_existing", "key_ptr", "value_ptr" }) |field| if (std.mem.eql(u8, name, field)) return .initOne(.entry);

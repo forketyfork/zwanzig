@@ -1182,10 +1182,11 @@ What it follows:
 - **Pointers in a local or a capture:** `&list.items[i]`, `list.items`, a slice of it, a field or an array element inside an element, the results of `addOne`, `getPtr`, `getEntry`, `getOrPut`, `keys`, `values` and the iterators, and copies of these. An element that is read by value (`const node = list.items[i];`) is a copy for every type. A pointer in it leads elsewhere and stays valid.
 - **Growing calls:** the methods whose documentation in `std` says that they invalidate pointers when more memory is needed. A call that fails moves nothing, so an `errdefer` or a `catch` of that call may use the pointer.
 
-A finding is *definite* when the container has grown on every path to the use, and *possible* when it has on some of them. Both are warnings. The config key [`possible`](CONFIG.md#settings-of-a-rule) sets the severity of the possible findings or turns them off.
+A finding is *definite* when the container has grown on every path to the use, and *possible* when it has on some of them, or when the variable can point elsewhere (`const p = if (c) &list.items[0] else other;`). Both are warnings. The config key [`possible`](CONFIG.md#settings-of-a-rule) sets the severity of the possible findings or turns them off.
 
 Not reported:
 
+- A read of what the variable itself holds, such as the `len` of a slice or the `found_existing` of a `getOrPut` result.
 - A pointer after a method that keeps the memory: `orderedRemove`, `swapRemove`, `pop`, `insertAssumeCapacity` and the like. It stays valid, but it can show another element. `HashMap.remove` moves nothing.
 - A pointer after `deinit`, `clearAndFree` or `toOwnedSlice`. This is a use after free and not a matter of growth.
 - Growth in a function that also reserves capacity for the container (`ensureUnusedCapacity`, `initCapacity`, ...), reads its `capacity`, or empties it with `clearRetainingCapacity`. The rule does not know how much memory there is. A reserving call itself counts as growth.

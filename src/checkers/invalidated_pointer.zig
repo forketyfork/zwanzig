@@ -183,7 +183,7 @@ const Flow = struct {
                 if (growth.failsAlong(edge.kind)) continue;
                 for (self.scratch.items) |*entry| {
                     if (entry.container != growth.container or entry.detached or !entry.level.valid) continue;
-                    entry.level.valid = false;
+                    if (growth.fails_on != .any_edge) entry.level.valid = false;
                     entry.level.stale = true;
                     entry.level.growth = @min(growth.call, entry.level.growth);
                 }
