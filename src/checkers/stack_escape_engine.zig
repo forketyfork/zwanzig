@@ -72,6 +72,7 @@ pub const StackEscapeEngineChecker = struct {
         address_taken: *const std.AutoHashMap(ids.VarId, void),
         call_results: *CallResults,
         deferred_joins: *std.ArrayList(DeferredJoin),
+        deferred_frees: *std.ArrayList(DeferredFree),
     };
 
     /// What the called functions return of their parameters. The answer for a call does not
@@ -146,6 +147,8 @@ pub const StackEscapeEngineChecker = struct {
 
         var deferred_joins: std.ArrayList(DeferredJoin) = .empty;
         defer deferred_joins.deinit(allocator);
+        var deferred_frees: std.ArrayList(DeferredFree) = .empty;
+        defer deferred_frees.deinit(allocator);
 
         var analysis_ctx = AnalysisContext{
             .src = src,
@@ -162,6 +165,7 @@ pub const StackEscapeEngineChecker = struct {
             .address_taken = address_taken,
             .call_results = call_results,
             .deferred_joins = &deferred_joins,
+            .deferred_frees = &deferred_frees,
         };
 
         var call_cfg_map = std.AutoHashMap(u32, ids.CfgNodeId).init(allocator);
@@ -217,6 +221,10 @@ pub const StackEscapeEngineChecker = struct {
                 if (join.container != container or !deferCoversNode(tree, join.defer_node, site.call_node)) continue;
                 try spawn_join_guaranteed.put(site.call_node, true);
             }
+        }
+
+        for (cfg_handle.cfg.nodes.items) |node| {
+            if (node.ir_node.tag == .defer_stmt) try collectDeferredFree(&analysis_ctx, node.ir_node.ast_node orelse continue);
         }
 
         try runDataflow(
@@ -450,6 +458,55 @@ pub const StackEscapeEngineChecker = struct {
             }
         }
         return found;
+    }
+
+    /// A `defer` that frees the memory of a local owner on every exit after it.
+    const DeferredFree = struct { owner: ids.VarId, defer_node: u32 };
+
+    /// Records `defer x.deinit();` and `defer _ = x.deinit();`, also as a statement of a block.
+    fn collectDeferredFree(ctx: *AnalysisContext, defer_node: u32) !void {
+        const tree = ctx.tree;
+        const node: std.zig.Ast.Node.Index = @enumFromInt(defer_node);
+        if (tree.nodeTag(node) != .@"defer") return;
+        const body = tree.nodeData(node).node;
+        if (isLabeledBlock(tree, @intFromEnum(body))) return;
+        var buffer: [2]std.zig.Ast.Node.Index = undefined;
+        for (tree.blockStatements(&buffer, body) orelse &.{body}) |statement| {
+            const call_node = if (tree.nodeTag(statement) == .assign) tree.nodeData(statement).node_and_node[1] else statement;
+            const call_info = resolveCallInfo(ctx, @intFromEnum(call_node)) orelse continue;
+            if (!std.mem.eql(u8, call_info.method_name, "deinit")) continue;
+            const owner = localOwner(ctx, call_info.base_node orelse continue) orelse continue;
+            try ctx.deferred_frees.append(ctx.allocator, .{ .owner = owner, .defer_node = defer_node });
+        }
+    }
+
+    /// The `defer` that frees the memory of `origin` when the function returns after `node`.
+    fn deferredFreeOf(ctx: *AnalysisContext, origin: Origin, node: u32) ?DeferredFree {
+        const owner = origin.owner orelse return null;
+        for (ctx.deferred_frees.items) |free| {
+            if (free.owner == owner and deferCoversNode(ctx.tree, free.defer_node, node)) return free;
+        }
+        return null;
+    }
+
+    /// Why a value must not outlive the function.
+    const Ending = union(enum) {
+        /// It points into the frame; the token is where the origin is.
+        frame: u32,
+        /// It points into memory that a `defer` frees.
+        freed: DeferredFree,
+
+        fn token(self: Ending, tree: *const std.zig.Ast) u32 {
+            return switch (self) {
+                .frame => |origin_token| origin_token,
+                .freed => |free| treeMainToken(tree, free.defer_node),
+            };
+        }
+    };
+
+    fn endingOf(ctx: *AnalysisContext, origin: Origin, escape_node: u32, value_node: u32) ?Ending {
+        if (origin.kind == .stack) return .{ .frame = origin.token orelse treeMainToken(ctx.tree, value_node) };
+        return .{ .freed = deferredFreeOf(ctx, origin, escape_node) orelse return null };
     }
 
     /// A `defer` that joins the threads of a local array or list. It can come before the spawns.
@@ -950,7 +1007,7 @@ pub const StackEscapeEngineChecker = struct {
                 }
             },
             .call => {
-                if (phase == .propagate) return applyContainerGrowth(ctx, ast_node, in_state, out_state);
+                if (phase == .propagate) return applyContainerStore(ctx, ast_node, in_state, out_state);
                 try checkCallEscapes(
                     allocator,
                     ctx,
@@ -974,7 +1031,7 @@ pub const StackEscapeEngineChecker = struct {
             },
             .try_expr, .catch_expr => {
                 if (unwrapCallNode(tree, ast_node)) |call_node| {
-                    if (phase == .propagate) return applyContainerGrowth(ctx, call_node, in_state, out_state);
+                    if (phase == .propagate) return applyContainerStore(ctx, call_node, in_state, out_state);
                     try checkCallEscapes(
                         allocator,
                         ctx,
@@ -1012,16 +1069,33 @@ pub const StackEscapeEngineChecker = struct {
         }
     }
 
-    /// `list.append(fba.allocator(), x)` may leave the items of `list` in the memory of the
-    /// allocator. Only memory of the frame matters: the old origin stays possible as well.
-    fn applyContainerGrowth(ctx: *AnalysisContext, call_node: u32, in_state: *const OriginState, out_state: *OriginState) CheckerError!void {
+    /// What a method of a local container changes: `list.append(fba.allocator(), &x)` may leave
+    /// the items of `list` in the memory of the allocator, and one of them points to `x`. The old
+    /// origins stay possible as well.
+    fn applyContainerStore(ctx: *AnalysisContext, call_node: u32, in_state: *const OriginState, out_state: *OriginState) CheckerError!void {
         const call = ctx.file.expr(call_node);
-        const container = std_models.grownContainer(call) orelse return;
-        const gpa = call_utils.callParam(ctx.tree, call_node, 0) orelse return;
-        const memory = try memoryOf(ctx, in_state, gpa, ctx.helper_depth);
-        if (memory.kind != .stack) return;
-        const target = try assignTarget(ctx, container.node) orelse return;
-        try out_state.assignWeak(target.path, &.{.{ .rel = .{}, .origin = memory }});
+        const call_info = resolveCallInfo(ctx, call_node) orelse return;
+        if (std_models.grownContainer(call)) |container| {
+            const gpa = call_utils.callParam(ctx.tree, call_node, 0) orelse return;
+            const memory = try memoryOf(ctx, in_state, gpa, ctx.helper_depth);
+            // Only memory that ends with the function matters.
+            if (memory.kind == .stack or memory.owner != null) {
+                if (try assignTarget(ctx, container.node)) |target| {
+                    try out_state.assignWeak(target.path, &.{.{ .rel = .{}, .origin = memory }});
+                }
+            }
+        }
+
+        var indices_buffer: [2]u32 = undefined;
+        const container_node = call_info.base_node orelse return;
+        for (stdContainerStoredParams(ctx, call_info, &indices_buffer) orelse return) |index| {
+            const stored_node = call_utils.callParam(ctx.tree, call_node, index) orelse continue;
+            const stored = try mergedValue(ctx, in_state, stored_node, .{ .depth = ctx.helper_depth });
+            if (stored.kind != .stack and stored.owner == null) continue;
+            _ = try ctx.field_names.intern("items");
+            const path = elementsPath(ctx, ctx.file.expr(container_node)) orelse continue;
+            try out_state.assignWeak(path, &.{.{ .rel = .{}, .origin = stored }});
+        }
     }
 
     fn checkCallEscapes(
@@ -1052,8 +1126,8 @@ pub const StackEscapeEngineChecker = struct {
                 }
             }
 
-            const origin_token = origin.token orelse treeMainToken(ctx.tree, param_node);
-            const report_key = reportKey(call_node, origin_token);
+            const ending: Ending = .{ .frame = origin.token orelse treeMainToken(ctx.tree, param_node) };
+            const report_key = reportKey(call_node, ending.token(ctx.tree));
             if (reported.get(report_key) != null) continue;
             try reported.put(report_key, {});
 
@@ -1061,7 +1135,7 @@ pub const StackEscapeEngineChecker = struct {
                 allocator,
                 ctx,
                 call_node,
-                origin_token,
+                ending,
                 match.captures_into,
                 diagnostics,
             );
@@ -1086,10 +1160,8 @@ pub const StackEscapeEngineChecker = struct {
         const expr_opt = datas[ret_node].opt_node.unwrap() orelse return;
         const expr_node = @intFromEnum(expr_opt);
         const origin = try mergedValue(ctx, state, expr_node, .{ .result_type = declaredReturnType(ctx), .depth = ctx.helper_depth });
-        if (origin.kind != .stack) return;
-
-        const origin_token = origin.token orelse treeMainToken(tree, expr_node);
-        const report_key = reportKey(ret_node, origin_token);
+        const ending = endingOf(ctx, origin, ret_node, expr_node) orelse return;
+        const report_key = reportKey(ret_node, ending.token(tree));
         if (reported.get(report_key) != null) return;
         try reported.put(report_key, {});
 
@@ -1097,7 +1169,7 @@ pub const StackEscapeEngineChecker = struct {
             allocator,
             ctx,
             ret_node,
-            origin_token,
+            ending,
             .@"return",
             diagnostics,
         );
@@ -1113,7 +1185,7 @@ pub const StackEscapeEngineChecker = struct {
         allocator: std.mem.Allocator,
         ctx: *AnalysisContext,
         capture_node: u32,
-        origin_token: u32,
+        ending: Ending,
         capture_kind: EscapeCapture,
         diagnostics: *std.ArrayList(Diagnostic),
     ) CheckerError!void {
@@ -1123,14 +1195,14 @@ pub const StackEscapeEngineChecker = struct {
         if (capture_node >= main_tokens.len) return;
         const capture_token = main_tokens[capture_node];
         if (capture_token >= token_tags.len) return;
-        try emitEscapeAtToken(allocator, ctx, capture_token, origin_token, captureDescription(capture_kind), diagnostics);
+        try emitEscapeAtToken(allocator, ctx, capture_token, ending, captureDescription(capture_kind), diagnostics);
     }
 
     fn emitEscapeAtToken(
         allocator: std.mem.Allocator,
         ctx: *AnalysisContext,
         capture_token: u32,
-        origin_token: u32,
+        ending: Ending,
         capture_desc: []const u8,
         diagnostics: *std.ArrayList(Diagnostic),
     ) CheckerError!void {
@@ -1139,16 +1211,24 @@ pub const StackEscapeEngineChecker = struct {
             return;
         };
 
-        const origin_range = ctx.src.rangeAtToken(origin_token) catch |err| {
+        const origin_range = ctx.src.rangeAtToken(ending.token(ctx.tree)) catch |err| {
             log.warn("failed to map origin location: {}", .{err});
             return;
         };
 
-        const message = try std.fmt.allocPrint(
-            allocator,
-            "Stack-backed value escapes via {s}, origin at {d}:{d}.",
-            .{ capture_desc, origin_range.start.line, origin_range.start.column },
-        );
+        const start = origin_range.start;
+        const message = switch (ending) {
+            .frame => try std.fmt.allocPrint(
+                allocator,
+                "Stack-backed value escapes via {s}, origin at {d}:{d}.",
+                .{ capture_desc, start.line, start.column },
+            ),
+            .freed => |free| try std.fmt.allocPrint(
+                allocator,
+                "Memory of '{s}' escapes via {s}, but the 'defer' at {d}:{d} frees it.",
+                .{ ctx.tree.tokenSlice(ids.varIndex(free.owner)), capture_desc, start.line, start.column },
+            ),
+        };
         defer allocator.free(message);
 
         const diag = try Diagnostic.initWithRelated(
@@ -1286,7 +1366,10 @@ pub const StackEscapeEngineChecker = struct {
             },
             .slice, .slice_open, .slice_sentinel => {
                 const slice = tree.fullSlice(@enumFromInt(expr_node)) orelse return Origin.unknown();
-                return originOfStorage(ctx, state, @intFromEnum(slice.ast.sliced), depth);
+                const sliced: u32 = @intFromEnum(slice.ast.sliced);
+                var origin = try originOfStorage(ctx, state, sliced, depth);
+                if (listOfItems(ctx, sliced)) |list| origin.owner = localOwner(ctx, list) orelse origin.owner;
+                return origin;
             },
             .array_access => {
                 const pair = datas[expr_node].node_and_node;
@@ -1641,6 +1724,10 @@ pub const StackEscapeEngineChecker = struct {
             const value = &evaluated.?.value;
             switch (part.what) {
                 .address => unreachable,
+                .elements => {
+                    const path = elementsPath(ctx, operand) orelse continue;
+                    try out.append(ctx.allocator, .{ .rel = rel, .origin = state.storedBehind(path, path.fields.len - 1), .weak = is_cut });
+                },
                 .value => if (is_cut) {
                     try out.append(ctx.allocator, .{ .rel = rel, .origin = value.part(.{}), .weak = true });
                 } else {
@@ -1649,14 +1736,57 @@ pub const StackEscapeEngineChecker = struct {
                 .memory, .pointer_into_memory => {
                     const memory = memoryOfValue(ctx, state, operand.node, value);
                     // A list with its items on the heap is not on the heap itself.
-                    const origin: Origin = switch (memory.kind) {
+                    var origin: Origin = switch (memory.kind) {
                         .stack, .static, .unknown => memory,
                         .heap, .outliving => if (part.what == .memory) heapOrigin(ctx, call.node) else .unknown(),
                     };
+                    origin.owner = memory.owner;
+                    if (part.from == .receiver and parts.len <= 2 and part.what == .memory and !movesOut(parts)) {
+                        origin.owner = localOwner(ctx, operand.node) orelse origin.owner;
+                    }
                     try out.append(ctx.allocator, .{ .rel = rel, .origin = origin, .weak = is_cut });
                 },
             }
         }
+    }
+
+    /// True when the call takes the memory away from its receiver.
+    fn movesOut(parts: []const std_models.Part) bool {
+        for (parts) |part| {
+            if (part.what == .elements) return true;
+        }
+        return false;
+    }
+
+    /// The local whose `deinit` frees the memory that `expr_node` reaches or hands out.
+    fn localOwner(ctx: *AnalysisContext, expr_node: u32) ?ids.VarId {
+        const expr = ctx.file.expr(expr_node);
+        if (expr.tag() != .identifier or !ctx.file.isLocalOf(expr_node, ctx.fn_node)) return null;
+        if (!std_models.isOwner(expr) or isReplaced(ctx, expr_node)) return null;
+        return varOf(ctx, expr_node);
+    }
+
+    /// True when a statement of the file assigns to the variable or to a part of it. The memory
+    /// that it had before then belongs to somebody else.
+    fn isReplaced(ctx: *AnalysisContext, ident_node: u32) bool {
+        const tree = ctx.tree;
+        const id = ctx.file.bindings.resolve(ident_node) orelse return true;
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            if (tag != .assign) continue;
+            const root = storageRoot(tree, @intFromEnum(tree.nodes.items(.data)[i].node_and_node[0])) orelse continue;
+            if (ctx.file.bindings.resolve(root) == id) return true;
+        }
+        return false;
+    }
+
+    /// Where the elements of a standard container are tracked, when it has a tracked path.
+    fn elementsPath(ctx: *AnalysisContext, container: types.Expr) ?Path {
+        const container_type = container.declaredType() orelse return null;
+        const model = std_models.containerOf(container_type) orelse return null;
+        const base = readPath(ctx, container.node) orelse return null;
+        const holder: FieldChain = if (model.has_items) .of(ctx.field_names.lookup("items")) else .{};
+        const path = base.concat(holder.child(element_field) orelse return null);
+        return if (path.clamped) null else path.path;
     }
 
     /// The value of `expr_node`, which the caller owns.
@@ -1688,7 +1818,7 @@ pub const StackEscapeEngineChecker = struct {
     /// The same for the allocator `expr_node`, whose value is known already.
     fn memoryOfValue(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, value: *const origins.Value) Origin {
         const memory = value.allocated();
-        if (memory.kind != .unknown) return memory;
+        if (memory.kind != .unknown or memory.owner != null) return memory;
         if (originBehindPointer(ctx, state, expr_node, .of(allocated_field))) |behind| {
             if (behind.kind != .unknown) return behind;
         }
@@ -2086,6 +2216,10 @@ pub const StackEscapeEngineChecker = struct {
                 } else {
                     try appendOrigin(ctx, state, expr_node, place, out);
                 }
+                const owner_node = if (tags[expr_node] == .identifier) expr_node else listOfItems(ctx, expr_node);
+                if (owner_node) |node| {
+                    if (!isPointerFree(ctx, expr_node)) out.items[first].origin.owner = localOwner(ctx, node) orelse out.items[first].origin.owner;
+                }
                 for (out.items[first..]) |part| {
                     if (part.rel.len == rel.len + 1 and part.rel.isAllocated()) return;
                 }
@@ -2133,6 +2267,13 @@ pub const StackEscapeEngineChecker = struct {
             },
             else => return appendOrigin(ctx, state, expr_node, place, out),
         }
+    }
+
+    /// The `list` of `list.items`, for a standard list.
+    fn listOfItems(ctx: *AnalysisContext, expr_node: u32) ?u32 {
+        const expr = ctx.file.expr(expr_node);
+        if (std_models.itemsElementType(expr, max_type_depth) == null) return null;
+        return @intFromEnum(expr.data().node_and_token[0]);
     }
 
     /// Appends the join of the values of which the expression gives one.
@@ -2561,7 +2702,8 @@ pub const StackEscapeEngineChecker = struct {
         var storage: ?OutlivingStorage = null;
         for (value.items) |part| {
             // An allocator that hands out memory of the frame points into the frame itself.
-            if (part.origin.kind != .stack or part.rel.isAllocated()) continue;
+            if (part.rel.isAllocated()) continue;
+            const ending = endingOf(ctx, part.origin, assign_node, rhs_node) orelse continue;
             if (storage == null) {
                 storage = outlivingStorage(ctx, lhs_node, max_type_depth) orelse return;
                 if (storage == .global and isInProgramEntry(tree, assign_node)) return;
@@ -2575,15 +2717,14 @@ pub const StackEscapeEngineChecker = struct {
             };
             if (try isUndoneBeforeExit(allocator, ctx, site, assign_node, target)) continue;
 
-            const origin_token = part.origin.token orelse treeMainToken(tree, rhs_node);
-            const report_key = reportKey(assign_node, origin_token);
+            const report_key = reportKey(assign_node, ending.token(tree));
             if (reported.contains(report_key)) continue;
             try reported.put(report_key, {});
             try emitEscapeAtToken(
                 allocator,
                 ctx,
                 tree.firstToken(@enumFromInt(assign_node)),
-                origin_token,
+                ending,
                 storageDescription(storage.?),
                 diagnostics,
             );
@@ -2632,8 +2773,8 @@ pub const StackEscapeEngineChecker = struct {
         var undone: ?bool = null;
         for (param_indices) |param_index| {
             const param_node = call_utils.callParam(ctx.tree, call_info.call_node, @intCast(param_index)) orelse continue;
-            const origin = try originOfExpr(ctx, state, param_node, ctx.helper_depth);
-            if (origin.kind != .stack) continue;
+            const origin = try mergedValue(ctx, state, param_node, .{ .depth = ctx.helper_depth });
+            const ending = endingOf(ctx, origin, call_node, param_node) orelse continue;
 
             if (undone == null) {
                 undone = if (call_info.base_node) |base_node|
@@ -2643,11 +2784,10 @@ pub const StackEscapeEngineChecker = struct {
             }
             if (undone == true) return;
 
-            const origin_token = origin.token orelse treeMainToken(ctx.tree, param_node);
-            const report_key = reportKey(call_node, origin_token);
+            const report_key = reportKey(call_node, ending.token(ctx.tree));
             if (reported.contains(report_key)) continue;
             try reported.put(report_key, {});
-            try emitStackEscapeDiagnostic(allocator, ctx, call_node, origin_token, .receiver, diagnostics);
+            try emitStackEscapeDiagnostic(allocator, ctx, call_node, ending, .receiver, diagnostics);
         }
     }
 

@@ -30,6 +30,8 @@ pub const Part = struct {
         address,
         /// The memory that the operand, an allocator, hands out.
         memory,
+        /// What the elements of the operand, a container, hold.
+        elements,
         /// A value of its own that takes the memory it points to from the operand, an allocator.
         pointer_into_memory,
     },
@@ -56,6 +58,14 @@ pub const Operand = union(enum) {
 /// The result is new memory of the allocator `from`.
 fn memoryOf(comptime from: Operand) []const Part {
     return &.{.{ .from = from, .what = .memory }};
+}
+
+/// The result is the memory that the elements of the receiver are in, now owned by the caller.
+fn movedOutOf(comptime allocator: Operand) []const Part {
+    return &.{
+        .{ .from = allocator, .what = .memory },
+        .{ .into = &.{origins.element_name}, .from = .receiver, .what = .elements },
+    };
 }
 
 /// The result keeps the first argument, an allocator, in the field `field`, and takes all its
@@ -218,7 +228,7 @@ fn methodParts(call: Expr, receiver: Expr, name: []const u8, param_count: usize)
         };
         if (!is_owned_slice) return null;
         if (container.kind != .sequence or !container.has_items) return null;
-        return if (container.keeps_allocator) comptime memoryOf(.receiver) else comptime memoryOf(.{ .argument = 0 });
+        return if (container.keeps_allocator) comptime movedOutOf(.receiver) else comptime movedOutOf(.{ .argument = 0 });
     }
     return null;
 }
@@ -355,6 +365,19 @@ fn calleeNode(call: Expr) ?Ast.Node.Index {
     var buffer: [1]Ast.Node.Index = undefined;
     const full = call.file.tree.fullCall(&buffer, @enumFromInt(call.node)) orelse return null;
     return full.ast.fn_expr;
+}
+
+/// True for a variable that has a `deinit` which frees the memory that its value reaches or
+/// hands out.
+pub fn isOwner(value: Expr) bool {
+    if (value.isIndirect()) return false;
+    if (allocatorOfValue(value)) |allocator| return switch (allocator) {
+        .arena, .other => true,
+        // These free nothing themselves.
+        .fixed_buffer, .buffer_first, .stack_fallback => false,
+    };
+    const value_type = value.valueType() orelse return false;
+    return containerOf(value_type) != null or isAllocatingWriter(value_type);
 }
 
 /// True for the types of the standard library that this file knows, which are structs.
