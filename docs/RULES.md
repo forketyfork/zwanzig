@@ -892,11 +892,12 @@ Detects allocator/resource misuse: double-free, free-without-alloc, close-withou
 
 **Error-path leak policy:** Leak checks run only on normal return paths. When a function returns an error (a literal error value, a caught error, a member of a named error set, or a value whose type is an error union), leak reports are suppressed. When the returned value can be an error and its type is not known, as in `return parser.fail();` with a function that is not analyzed, a resource with an `errdefer` is not reported. This avoids false positives in code that cleans up via `errdefer`.
 
-**What is tracked:** The declared types decide, not the names.
+**What is tracked:** The declared types decide where they are known.
 
 - Memory that a `std.mem.Allocator` gives, whatever the name of the allocator is, also through functions such as `std.mem.join` and `std.fmt.allocPrint`. An allocator whose type is not known counts when its name ends with "allocator".
-- A handle that a function of the standard library opens (`dir.openFile`, `std.posix.open`, `std.posix.socket`), or that a function of the analyzed files opens and returns. A function that returns a handle of a field, such as `socket.handle()`, gives a handle that something else owns.
-- Memory of an arena, a fixed buffer or a `std.Build` needs no `free`, so it cannot leak. An allocator counts as an arena when it comes from a `std.heap.ArenaAllocator`, when its name contains "arena", or when a call in the same file gives an arena for the parameter. A caller in another file is not seen.
+- A handle that a function of the standard library opens (`dir.openFile`, `std.posix.open`, `std.posix.socket`), or that a function of the analyzed files opens and returns. A function that returns a handle of a field, such as `socket.handle()`, gives a handle that something else owns. `openFile`, `createFile`, `openDir` and `openIterableDir` also count on a value of an unknown type.
+- Memory of an arena, a fixed buffer or a `std.Build` needs no `free`, so it cannot leak. An allocator counts as an arena when it comes from a `std.heap.ArenaAllocator`, when its name contains "arena", or when a call in the same file gives an arena to the function for this parameter. A caller in another file is not seen, and neither is an arena that a field of a parameter holds.
+- An allocator of unknown origin, as in `context.scratch.allocator()` with an unknown type, can be an arena, so a leak of its memory is not reported. A parameter `gpa: std.mem.Allocator` and a field are expected to need a `free`.
 
 Closing a handle that is built from literals only (for example, `std.fs.File{ .handle = 0 }`) is reported as "close without tracked open". A handle that wraps another value, as in `std.fs.File{ .handle = fd }`, or that comes from other code is not known to be open or closed, and closing it once is not reported.
 

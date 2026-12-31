@@ -154,5 +154,76 @@ fn fill(_: *Socket, memory: []u8) ![]u8 {
     return memory;
 }
 
+fn allocatorOf(state: *std.heap.ArenaAllocator) Allocator {
+    return state.allocator();
+}
+
+fn arenaFromFunction(gpa: Allocator) !usize {
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const a = allocatorOf(&state);
+    const buf = try a.alloc(u8, 4);
+    return buf.len;
+}
+
+const Context = struct { gpa: Allocator };
+
+fn arenaInLiteral(gpa: Allocator) !usize {
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const context: Context = .{ .gpa = state.allocator() };
+    const buf = try context.gpa.alloc(u8, 4);
+    return buf.len;
+}
+
+fn arenaInBranch(gpa: Allocator, c: bool) !usize {
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const a = if (c) state.allocator() else std.heap.page_allocator;
+    const buf = try a.alloc(u8, 4);
+    return buf.len;
+}
+
+fn arenaAssignedLater(gpa: Allocator) !usize {
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    var a: Allocator = undefined;
+    a = state.allocator();
+    const buf = try a.alloc(u8, 4);
+    return buf.len;
+}
+
+fn promotedArena(gpa: Allocator, saved: std.heap.ArenaAllocator.State) !usize {
+    var state = saved.promote(gpa);
+    const buf = try state.allocator().alloc(u8, 4);
+    return buf.len;
+}
+
+fn arenaThroughTwoFunctions(gpa: Allocator) !usize {
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    return firstFunction(state.allocator());
+}
+
+fn firstFunction(alloc: Allocator) !usize {
+    return secondFunction(alloc);
+}
+
+fn secondFunction(alloc: Allocator) !usize {
+    const buf = try alloc.alloc(u8, 4);
+    return buf.len;
+}
+
+fn allocatorOfUnknownType(context: anytype) !usize {
+    const buf = try context.scratch.allocator().alloc(u8, 4);
+    return buf.len;
+}
+
+fn ownerOfStep(step: *std.Build.Step) !usize {
+    const b = step.owner;
+    const buf = try b.allocator.alloc(u8, 4);
+    return buf.len;
+}
+
 // CONFIG: {"use_widening": false}
 // EXPECT: none

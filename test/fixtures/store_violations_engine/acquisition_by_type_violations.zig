@@ -59,6 +59,64 @@ fn createdAndDiscarded(io: std.Io, dir: std.Io.Dir) !void {
     _ = try dir.createFile(io, "a", .{});
 }
 
+const Elsewhere = @import("not_analyzed.zig").Allocator;
+
+fn nameOfUnknownType(allocator: Elsewhere) !void {
+    const buf = try allocator.alloc(u8, 4);
+    allocator.free(buf);
+    allocator.free(buf);
+}
+
+fn openEither(c: bool) !posix.fd_t {
+    return if (c) try posix.open("a", .{}, 0) else try posix.open("b", .{}, 0);
+}
+
+fn openLater() !posix.fd_t {
+    var fd: posix.fd_t = undefined;
+    fd = try posix.open("a", .{}, 0);
+    return fd;
+}
+
+fn openWrapped() !std.Io.File {
+    const fd = try posix.open("a", .{}, 0);
+    return .{ .handle = fd, .flags = .{ .nonblocking = false } };
+}
+
+fn openRaw() !posix.fd_t {
+    const rc = std.os.linux.open("a", .{}, 0);
+    return @intCast(rc);
+}
+
+fn otherFormsOfOpen() !void {
+    const either = try openEither(true);
+    const later = try openLater();
+    const wrapped = try openWrapped();
+    const raw = try openRaw();
+    std.log.debug("{} {} {} {}", .{ either, later, wrapped.handle, raw });
+}
+
+const Parser = struct {
+    size: usize,
+
+    fn init(gpa: Allocator) !Parser {
+        const buf = try gpa.alloc(u8, 4);
+        return .{ .size = buf.len };
+    }
+};
+
+fn otherInitWithArena(arena: *std.heap.ArenaAllocator) void {
+    var list = std.array_list.Managed(u8).init(arena.allocator());
+    defer list.deinit();
+}
+
+const ParseError = enum { None, Unexpected };
+
+fn enumWithNameOfErrorSet(gpa: Allocator) !ParseError {
+    const buf = try gpa.alloc(u8, 4);
+    buf[0] = 1;
+    return ParseError.Unexpected;
+}
+
 // CONFIG: {"use_widening": false}
 // EXPECT: line=9 rule=store-violations-engine severity=error message=double-free
 // EXPECT: line=15 rule=store-violations-engine severity=error message=use after free
@@ -70,3 +128,10 @@ fn createdAndDiscarded(io: std.Io, dir: std.Io.Dir) !void {
 // EXPECT: line=45 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=54 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=59 rule=store-violations-engine severity=error message=resource leak
+// EXPECT: line=67 rule=store-violations-engine severity=error message=double-free
+// EXPECT: line=91 rule=store-violations-engine severity=error message=resource leak
+// EXPECT: line=92 rule=store-violations-engine severity=error message=resource leak
+// EXPECT: line=93 rule=store-violations-engine severity=error message=resource leak
+// EXPECT: line=94 rule=store-violations-engine severity=error message=resource leak
+// EXPECT: line=102 rule=store-violations-engine severity=error message=resource leak
+// EXPECT: line=115 rule=store-violations-engine severity=error message=resource leak
