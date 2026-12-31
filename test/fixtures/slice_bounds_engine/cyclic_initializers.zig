@@ -1,4 +1,4 @@
-// EXPECT: rule=slice-bounds-engine severity=error message=definitely
+// EXPECT: none
 
 // The code does not compile. The value of a constant that depends on itself is unknown.
 

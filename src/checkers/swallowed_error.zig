@@ -508,4 +508,7 @@ test "swallowed_error - detects swallowed error with assignment only" {
 
     try testing.expectEqual(@as(usize, 1), diagnostics.items.len);
     try testing.expectEqualStrings("swallowed-error", diagnostics.items[0].rule_id);
+    // The finding marks the `catch` keyword.
+    const range = diagnostics.items[0].range;
+    try testing.expectEqual(range.start.column + "catch".len, range.end.column);
 }
