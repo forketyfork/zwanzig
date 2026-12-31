@@ -797,7 +797,11 @@ test "isAncestor has no limit on the depth" {
 
 test "blockStatements gives every statement of a block" {
     const allocator = std.testing.allocator;
-    const source = "fn f() void {\n" ++ "    g();\n" ** 100 ++ "}\nfn h() void { g(); }\nfn e() void {}";
+    const source = comptime blk: {
+        var text: [:0]const u8 = "fn f() void {\n";
+        for (0..100) |_| text = text ++ "    g();\n";
+        break :blk text ++ "}\nfn h() void { g(); }\nfn e() void {}";
+    };
     var tree = try compat.parseAst(allocator, source);
     defer tree.deinit(allocator);
 
