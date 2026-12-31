@@ -1,6 +1,5 @@
 const std = @import("std");
 const compat = @import("../../compat.zig");
-const ids = @import("../../ids.zig");
 const Cfg = @import("../../cfg.zig").Cfg;
 const ProgramState = @import("../state.zig").ProgramState;
 const EngineError = @import("../base.zig").EngineError;
@@ -96,14 +95,14 @@ pub fn mixin(comptime _Engine: type) type {
                     if (full_if.payload_token) |tok| {
                         try _Engine.payloads.bindPayloadAlias(self, state, tok, @intFromEnum(full_if.ast.cond_expr), current_cfg);
                         try scanDeferredBody(self, state, @intFromEnum(full_if.ast.then_expr), current_cfg, error_only, scope_node);
-                        state.resetRegion(ids.varId(tok));
+                        state.resetRegion(_Engine.payloads.payloadVar(self, tok));
                     } else {
                         try scanDeferredBody(self, state, @intFromEnum(full_if.ast.then_expr), current_cfg, error_only, scope_node);
                     }
                     if (full_if.ast.else_expr.unwrap()) |else_node| {
                         if (full_if.error_token) |tok| try _Engine.payloads.bindPayloadUnknown(self, &in_else, tok, current_cfg);
                         try scanDeferredBody(self, &in_else, @intFromEnum(else_node), current_cfg, error_only, scope_node);
-                        if (full_if.error_token) |tok| in_else.resetRegion(ids.varId(tok));
+                        if (full_if.error_token) |tok| in_else.resetRegion(_Engine.payloads.payloadVar(self, tok));
                         try state.adoptDeferred(&in_else);
                     }
                 },
@@ -112,7 +111,7 @@ pub fn mixin(comptime _Engine: type) type {
                     if (full_while.payload_token) |tok| {
                         try _Engine.payloads.bindPayloadAlias(self, state, tok, @intFromEnum(full_while.ast.cond_expr), current_cfg);
                         try scanDeferredBody(self, state, @intFromEnum(full_while.ast.then_expr), current_cfg, error_only, scope_node);
-                        state.resetRegion(ids.varId(tok));
+                        state.resetRegion(_Engine.payloads.payloadVar(self, tok));
                     } else {
                         try scanDeferredBody(self, state, @intFromEnum(full_while.ast.then_expr), current_cfg, error_only, scope_node);
                     }
@@ -120,7 +119,7 @@ pub fn mixin(comptime _Engine: type) type {
                         if (full_while.error_token) |tok| {
                             try _Engine.payloads.bindPayloadUnknown(self, state, tok, current_cfg);
                             try scanDeferredBody(self, state, @intFromEnum(else_node), current_cfg, error_only, scope_node);
-                            state.resetRegion(ids.varId(tok));
+                            state.resetRegion(_Engine.payloads.payloadVar(self, tok));
                         } else {
                             try scanDeferredBody(self, state, @intFromEnum(else_node), current_cfg, error_only, scope_node);
                         }
@@ -165,11 +164,15 @@ pub fn mixin(comptime _Engine: type) type {
         ) EngineError!void {
             const calls = try _Engine.resource_calls.releasesIn(self, expr_node);
             defer self.allocator.free(calls);
+            // A deferred call that is not a release may still end what it gets: `defer node.deinit()`.
+            if (calls.len == 0 and !error_only) try _Engine.regions.applyCalls(self, state, expr_node, current_cfg);
             for (calls) |call_node| {
-                const release = _Engine.resource_calls.resolveRelease(self, state, call_node, current_cfg) orelse {
+                const release = (try _Engine.resource_calls.resolveRelease(self, state, call_node, current_cfg)) orelse {
                     try _Engine.resource_calls.forgetUnresolved(self, state, call_node, current_cfg);
+                    if (!error_only) try _Engine.regions.applyCalls(self, state, call_node, current_cfg);
                     continue;
                 };
+                if (!error_only) try _Engine.ownership.releaseHeld(self, state, release.target, current_cfg);
                 const var_id = release.var_id;
                 const call_token = release.call_token;
                 switch (release.action) {
