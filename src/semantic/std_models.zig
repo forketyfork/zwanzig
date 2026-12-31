@@ -538,16 +538,21 @@ fn layoutOf(container: *const Container) ?Layout {
     return if (in_namespace or std.mem.indexOf(u8, name, "ArrayHashMap") != null) .array_hash_map else .hash_map;
 }
 
-const reserving_methods = [_][]const u8{ "ensureTotalCapacity", "ensureTotalCapacityPrecise", "ensureUnusedCapacity", "setCapacity" };
+const reserving_methods = [_][]const u8{
+    "ensureTotalCapacity",        "ensureTotalCapacityPrecise",  "ensureUnusedCapacity", "setCapacity",
+    "ensureTotalCapacityContext", "ensureUnusedCapacityContext",
+};
 const moving_list_methods = [_][]const u8{
     "append", "appendSlice",    "appendUnalignedSlice", "appendNTimes", "insert", "insertSlice",   "replaceRange",
-    "addOne", "addManyAsArray", "addManyAsSlice",       "addManyAt",    "resize", "shrinkAndFree", "print",
+    "addOne", "addManyAsArray", "addManyAsSlice",       "addManyAt",    "resize", "shrinkAndFree", "shrinkAndFreePrecise",
+    "print",
 };
 const moving_deque_methods = [_][]const u8{ "pushBack", "pushFront", "pushBackSlice", "pushFrontSlice" };
 const moving_queue_methods = [_][]const u8{ "add", "addSlice", "push", "pushSlice", "shrinkAndFree" };
 const moving_multi_list_methods = [_][]const u8{ "append", "insert", "addOne", "resize", "shrinkAndFree" };
 const moving_map_methods = [_][]const u8{
-    "put", "putNoClobber", "fetchPut", "getOrPut", "getOrPutAdapted", "getOrPutContext", "getOrPutContextAdapted", "getOrPutValue", "rehash", "shrinkAndFree",
+    "put",             "putContext",             "putNoClobber",  "putNoClobberContext",  "fetchPut",      "fetchPutContext", "getOrPut", "getOrPutAdapted",
+    "getOrPutContext", "getOrPutContextAdapted", "getOrPutValue", "getOrPutValueContext", "shrinkAndFree",
 };
 
 /// Whether a method of the container can move the elements, as its documentation in the standard

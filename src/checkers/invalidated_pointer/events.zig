@@ -3,7 +3,6 @@
 
 const std = @import("std");
 const ast_walk = @import("../../ast_walk.zig");
-const bindings_mod = @import("../../bindings.zig");
 const graph = @import("../../cfg/graph.zig");
 const ids = @import("../../ids.zig");
 const std_models = @import("../../semantic/std_models.zig");
@@ -160,6 +159,10 @@ pub fn collect(arena: Allocator, file: *const File, cfg: *const Cfg, parent_map:
     if (!collector.has_growth) return null;
     try ast_walk.walk(Collector, file.tree, fn_node, &collector);
 
+    var variables: std.ArrayList(Variable) = .empty;
+    var names = collector.variables.keyIterator();
+    while (names.next()) |variable| try variables.append(arena, variable.*);
+
     const nodes = try arena.alloc(NodeEvents, lists.len);
     for (nodes, lists) |*node, list| node.* = .{
         .uses = list.uses.items,
@@ -173,7 +176,7 @@ pub fn collect(arena: Allocator, file: *const File, cfg: *const Cfg, parent_map:
     return .{
         .nodes = nodes,
         .containers = collector.containers.items,
-        .variables = collector.variables.keys(),
+        .variables = variables.items,
         .deferred = collector.deferred.items,
     };
 }
@@ -197,7 +200,7 @@ const Collector = struct {
     fn_node: u32,
     lists: []NodeLists,
     containers: std.ArrayList(ContainerInfo) = .empty,
-    variables: std.array_hash_map.Auto(Variable, void) = .empty,
+    variables: std.AutoHashMapUnmanaged(Variable, void) = .empty,
     deferred: std.ArrayList(DeferredUse) = .empty,
     /// Containers whose capacity the function reserves. How much is not known, so their growth
     /// by any other method counts as covered.
