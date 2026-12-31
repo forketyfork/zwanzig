@@ -9,6 +9,7 @@ const log = std.log.scoped(.file_discovery);
 
 pub const FileDiscoveryError = error{
     OutOfMemory,
+    Canceled,
     CurrentDirectoryUnavailable,
 };
 

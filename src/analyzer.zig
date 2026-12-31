@@ -310,7 +310,7 @@ pub const Analyzer = struct {
         // Sentinel needed for Source.init; free accounts for sentinel byte below
         // zwanzig-disable-next-line: sentinel-alloc
         const content = read_failure.readSource(self.getIoContext(), scratch_allocator, file_path) catch |err| {
-            if (!read_failure.isAboutFile(err)) return err;
+            try read_failure.endIfNotAboutFile(err);
             var unread = AnalysisResult.init();
             unread.read_error = err;
             return unread;

@@ -159,7 +159,6 @@ pub fn analyze(
         // Sentinel needed for std.zig.Ast.parse; free accounts for sentinel byte below.
         // zwanzig-disable-next-line: sentinel-alloc
         const content = read_failure.readSource(io_context, allocator, path) catch |err| {
-            if (!read_failure.isAboutFile(err)) return err;
             try read_failures.add(allocator, path, err);
             continue;
         };

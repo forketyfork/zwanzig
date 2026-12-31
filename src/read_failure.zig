@@ -16,12 +16,15 @@ pub fn readSource(io_context: *compat.Context, allocator: std.mem.Allocator, pat
     return compat.readFileAlloc(io_context, allocator, path, max_source_size);
 }
 
-/// False for an error that says nothing about the file, such as the lack of memory. Such an
-/// error ends the run.
-pub fn isAboutFile(err: anyerror) bool {
+/// An error that says nothing about the file that is read. It ends the run.
+pub const RunError = error{ OutOfMemory, Canceled };
+
+/// Returns an error that ends the run, and nothing when `err` is about the file.
+pub fn endIfNotAboutFile(err: anyerror) RunError!void {
     return switch (err) {
-        error.OutOfMemory, error.Canceled => false,
-        else => true,
+        error.OutOfMemory => error.OutOfMemory,
+        error.Canceled => error.Canceled,
+        else => {},
     };
 }
 
@@ -91,8 +94,9 @@ pub const ReadFailures = struct {
         self.* = undefined;
     }
 
-    pub fn add(self: *ReadFailures, allocator: std.mem.Allocator, path: []const u8, cause: anyerror) std.mem.Allocator.Error!void {
-        std.debug.assert(isAboutFile(cause));
+    /// Returns `cause` when it is not about the file.
+    pub fn add(self: *ReadFailures, allocator: std.mem.Allocator, path: []const u8, cause: anyerror) RunError!void {
+        try endIfNotAboutFile(cause);
         for (self.items.items) |known| {
             if (std.mem.eql(u8, known.path, path)) return;
         }
@@ -112,6 +116,14 @@ pub const ReadFailures = struct {
         return self.items.items;
     }
 };
+
+test "an error that is not about the file is returned, not listed" {
+    var failures: ReadFailures = .{};
+    defer failures.deinit(std.testing.allocator);
+    try std.testing.expectError(error.Canceled, failures.add(std.testing.allocator, "a.zig", error.Canceled));
+    try std.testing.expectError(error.OutOfMemory, failures.add(std.testing.allocator, "a.zig", error.OutOfMemory));
+    try std.testing.expectEqual(@as(usize, 0), failures.count());
+}
 
 test "a path is listed once, in path order" {
     const allocator = std.testing.allocator;

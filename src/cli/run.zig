@@ -326,6 +326,9 @@ fn discoverInputFiles(
             file_discovery.FileDiscoveryError.OutOfMemory => {
                 writeError(io_context, "Error: Out of memory\n");
             },
+            file_discovery.FileDiscoveryError.Canceled => {
+                writeError(io_context, "Error: The search for files was canceled\n");
+            },
         }
         std.process.exit(1);
     };

@@ -82,7 +82,7 @@ pub const Project = struct {
 
     /// Adds the files that could not be read. The types that such a file declares were unknown
     /// to the checks of the files that import it. Call it when no other thread uses the project.
-    pub fn addReadFailures(self: *const Project, allocator: std.mem.Allocator, failures: *read_failure.ReadFailures) std.mem.Allocator.Error!void {
+    pub fn addReadFailures(self: *const Project, allocator: std.mem.Allocator, failures: *read_failure.ReadFailures) read_failure.RunError!void {
         for (self.entries, self.paths) |entry, path| switch (entry.state) {
             .unreadable => |cause| try failures.add(allocator, path, cause),
             .unread, .unavailable, .parsed => {},
@@ -115,7 +115,7 @@ pub const Project = struct {
         }
         entry.state = .unavailable;
         const content = read_failure.readSource(self.io_context, self.allocator, self.paths[index]) catch |err| {
-            if (!read_failure.isAboutFile(err)) return err;
+            try read_failure.endIfNotAboutFile(err);
             entry.state = .{ .unreadable = err };
             return null;
         };
