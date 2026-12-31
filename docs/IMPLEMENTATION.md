@@ -736,6 +736,10 @@ for (root_decls) |decl| {
 }
 ```
 
+### From an expression to its node
+
+A checker that looks at an expression, such as an unwrap or a division, takes the states from the node whose code evaluates it. `Cfg.nodeOf` finds this node through the parents of the expression. It returns null for an expression without run-time state: code that control does not reach, and code in a `comptime` block. Such an expression cannot fail at run time, so the checkers skip it. The states before the node count, because an expression runs before its statement takes effect.
+
 ### CFG traversal
 
 The CFG provides methods for traversing the graph:

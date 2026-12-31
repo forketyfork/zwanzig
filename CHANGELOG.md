@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The engine rules (`optional-unwrap`, `divide-by-zero-engine`, `slice-bounds-engine`, `store-violations-engine` and others) now follow `break`, `continue` and labels. Before, they took the code after a `break` or a `continue` to run next, so `while (x != null) { if (c) { x = next(); continue; } use(x.?); }` was reported, and a release before a `break` counted as a double free in the next iteration. They also follow a jump inside an expression, such as `const y = x orelse break;`, labeled blocks and switches, `while (true)`, and calls that never return, such as `std.process.exit(1)`. (#262)
+- `optional-unwrap` no longer reports an unwrap in a `comptime` block or in code that control does not reach. (#262)
+- `swallowed-error` no longer reports a handler that gives the error to a labeled block or a loop, such as `catch |err| break :blk err`. (#262)
 - Files larger than 10 MB are now analyzed. Before, one such file ended the run with `error: StreamTooLong` and no file name. (#274)
 - On a file that does not parse, only the rules that read its text or tokens report: `todo`, `dupe-import` and `unknown-suppression`. The other rules reported names as unused because the parser had dropped their uses. `unused-decl` now counts every name in such a file as used in the other files too. (#317)
 - The range of an `unreachable-code-engine` finding no longer includes the blank lines after the code. (#293)

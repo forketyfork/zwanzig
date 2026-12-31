@@ -159,7 +159,9 @@ pub const SwallowedErrorChecker = struct {
             const cfg_node = cfg.getNode(node_idx) orelse continue;
 
             // The code behind the jump is not a part of the handler.
-            if (isLoopOrBlockJump(tree, cfg_node.ir_node.ast_node)) {
+            if (jumpOf(tree, cfg_node.ir_node.ast_node)) |jump| {
+                // `break :blk err` gives the error to the code around the block.
+                if (readsCapture(tree, ids.astIndex(handler_ast), jump)) return false;
                 goes_on_with_jump = true;
                 continue;
             }
@@ -239,11 +241,24 @@ pub const SwallowedErrorChecker = struct {
         return false;
     }
 
-    fn isLoopOrBlockJump(tree: *const std.zig.Ast, ast_node: ?u32) bool {
-        return switch (tree.nodeTag(@enumFromInt(ast_node orelse return false))) {
-            .@"break", .@"continue" => true,
-            else => false,
+    fn jumpOf(tree: *const std.zig.Ast, ast_node: ?u32) ?u32 {
+        const node = ast_node orelse return null;
+        return switch (tree.nodeTag(@enumFromInt(node))) {
+            .@"break", .@"continue" => node,
+            else => null,
         };
+    }
+
+    /// True when the code of `node` names the error that `catch |err|` captures for the handler.
+    fn readsCapture(tree: *const std.zig.Ast, handler: u32, node: u32) bool {
+        const handler_start = tree.firstToken(@enumFromInt(handler));
+        if (handler_start < 2 or tree.tokenTag(handler_start - 1) != .pipe) return false;
+        const capture = tree.tokenSlice(handler_start - 2);
+        var token = tree.firstToken(@enumFromInt(node));
+        while (token <= tree.lastToken(@enumFromInt(node))) : (token += 1) {
+            if (tree.tokenTag(token) == .identifier and std.mem.eql(u8, tree.tokenSlice(token), capture)) return true;
+        }
+        return false;
     }
 
     const TokenScan = struct {
@@ -566,4 +581,42 @@ test "swallowed_error - diagnostic for a handler that goes on with a jump" {
 
     try testing.expectEqual(@as(usize, 3), diagnostics.items.len);
     for (diagnostics.items, [_]u32{ 8, 9, 10 }) |diag, line| try testing.expectEqual(line, diag.range.start.line);
+}
+
+test "swallowed_error - no diagnostic for a jump that passes the error on, nor for a later unreachable" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const code: [:0]const u8 =
+        \\fn foo() anyerror!i32 {
+        \\    return 1;
+        \\}
+        \\fn log(_: anyerror) void {}
+        \\fn bar() anyerror!i32 {
+        \\    const result = blk: {
+        \\        const x = foo() catch |err| break :blk err;
+        \\        break :blk x;
+        \\    };
+        \\    const other = blk: {
+        \\        break :blk foo() catch |err| {
+        \\            log(err);
+        \\            break :blk 0;
+        \\        };
+        \\    };
+        \\    return (result catch 0) + other + (foo() catch unreachable);
+        \\}
+    ;
+    var source = Source.init(allocator, "test.zig", code);
+    defer source.deinit();
+
+    var diagnostics: std.ArrayList(Diagnostic) = .empty;
+    defer diagnostics.deinit(allocator);
+    defer for (diagnostics.items) |diag| allocator.free(@constCast(diag.message));
+
+    const context = checker_mod.CheckerContext{ .build_metadata = null };
+    try SwallowedErrorChecker.checker.checkAst(&source, allocator, &diagnostics, context);
+
+    // `result catch 0` drops the error.
+    try testing.expectEqual(@as(usize, 1), diagnostics.items.len);
+    try testing.expectEqual(@as(u32, 16), diagnostics.items[0].range.start.line);
 }

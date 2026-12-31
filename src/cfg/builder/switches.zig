@@ -3,6 +3,7 @@
 const std = @import("std");
 const flow = @import("flow.zig");
 const ids = @import("../../ids.zig");
+const normalizeName = @import("../../bindings.zig").normalizeName;
 
 const Ast = std.zig.Ast;
 const Cursor = flow.Cursor;
@@ -34,12 +35,8 @@ pub fn addSwitch(self: *FlowBuilder, node: u32, at: Cursor) Error!?Cursor {
         try self.connect(branch, prong.*);
     }
 
-    try self.targets.append(self.allocator, .{
-        .label = self.tree.tokenSlice(label_token),
-        .kind = .{ .@"switch" = &dispatch },
-        .exit = merge,
-    });
-    defer _ = self.targets.pop();
+    try self.pushTarget(.{ .label = self.labelName(label_token), .kind = .{ .@"switch" = &dispatch }, .exit = merge });
+    defer self.popTarget();
     for (full.ast.cases, dispatch.prongs) |case_node, prong| try addProng(self, case_node, .{ .node = prong }, merge);
     return self.behind(merge);
 }
@@ -75,7 +72,7 @@ pub const Dispatch = struct {
     /// The prong for an enum literal, or null when the prongs do not tell.
     fn prongOf(self: *const Dispatch, tree: *const Ast, value: u32) ?CfgNodeId {
         if (tree.nodeTag(@enumFromInt(value)) != .enum_literal) return null;
-        const name = tree.tokenSlice(tree.nodeMainToken(@enumFromInt(value)));
+        const name = normalizeName(tree.tokenSlice(tree.nodeMainToken(@enumFromInt(value))));
 
         var else_prong: ?CfgNodeId = null;
         for (self.cases, self.prongs) |case_node, prong| {
@@ -84,7 +81,7 @@ pub const Dispatch = struct {
             for (values) |case_value| {
                 // A named constant can have the value of the literal.
                 if (tree.nodeTag(case_value) != .enum_literal) return null;
-                if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(case_value)), name)) return prong;
+                if (std.mem.eql(u8, normalizeName(tree.tokenSlice(tree.nodeMainToken(case_value))), name)) return prong;
             }
         }
         return else_prong;

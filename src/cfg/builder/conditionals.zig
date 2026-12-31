@@ -42,7 +42,7 @@ pub fn addShortCircuit(self: *FlowBuilder, node: u32, at: Cursor) Error!?Cursor 
     const decided: Cursor = .{ .node = branch.node, .kind = if (is_and) .branch_false else .branch_true };
     const undecided: Cursor = .{ .node = branch.node, .kind = if (is_and) .branch_true else .branch_false };
 
-    const rhs_end = (try self.expression(@intFromEnum(rhs), undecided)) orelse return decided;
+    const rhs_end = (try self.statement(@intFromEnum(rhs), undecided)) orelse return decided;
     const merge = try self.addMerge();
     try self.connect(decided, merge);
     try self.connect(rhs_end, merge);

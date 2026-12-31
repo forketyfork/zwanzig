@@ -6,6 +6,7 @@ const graph = @import("../graph.zig");
 const ids = @import("../../ids.zig");
 const literals = @import("../../engine/value.zig");
 
+const Ast = std.zig.Ast;
 const Cursor = flow.Cursor;
 const Error = flow.Error;
 const FlowBuilder = flow.FlowBuilder;
@@ -30,20 +31,21 @@ pub fn addWhile(self: *FlowBuilder, node: u32, at: Cursor) Error!?Cursor {
     const exit = try self.addMerge();
     // `while (true)` ends only with a jump.
     if (literals.evaluateBoolLiteral(self.tree, condition) != true) {
-        try addNormalExit(self, header.node, full.ast.else_expr.unwrap(), exit);
+        try addNormalExit(self, header.node, full.label_token, full.ast.else_expr.unwrap(), exit);
     }
 
     const next_iteration: Cursor = .{ .node = (condition_start orelse header).node, .kind = .loop_back };
     if (full.ast.cont_expr.unwrap()) |cont_expr| {
         const cont_entry = try self.addMerge();
-        const body_end = try addBody(self, full.label_token, @intFromEnum(full.ast.then_expr), header.node, exit, .{ .node = cont_entry, .kind = .jump });
-        if (body_end) |end| try self.connect(end, cont_entry);
+        try self.pushTarget(.{ .label = self.labelName(full.label_token), .kind = .{ .loop = .{ .next = cont_entry, .kind = .jump } }, .exit = exit });
+        defer self.popTarget();
+        if (try addBody(self, @intFromEnum(full.ast.then_expr), header.node)) |end| try self.connect(end, cont_entry);
+        // A `break` in the continue expression leaves this loop.
         if (self.behind(cont_entry)) |cont_start| {
             if (try self.statement(@intFromEnum(cont_expr), cont_start)) |end| try self.connectAs(end, next_iteration.node, next_iteration.kind);
         }
     } else {
-        const body_end = try addBody(self, full.label_token, @intFromEnum(full.ast.then_expr), header.node, exit, next_iteration);
-        if (body_end) |end| try self.connectAs(end, next_iteration.node, next_iteration.kind);
+        try addLastPart(self, full.label_token, @intFromEnum(full.ast.then_expr), header.node, exit, next_iteration);
     }
     return self.behind(exit);
 }
@@ -55,37 +57,31 @@ pub fn addFor(self: *FlowBuilder, node: u32, at: Cursor) Error!?Cursor {
 
     const header = try self.append(inputs_end, .loop_header, node);
     const exit = try self.addMerge();
-    try addNormalExit(self, header.node, full.ast.else_expr.unwrap(), exit);
+    try addNormalExit(self, header.node, full.label_token, full.ast.else_expr.unwrap(), exit);
 
     const next_iteration: Cursor = .{ .node = header.node, .kind = .loop_back };
-    const body_end = try addBody(self, full.label_token, @intFromEnum(full.ast.then_expr), header.node, exit, next_iteration);
-    if (body_end) |end| try self.connectAs(end, next_iteration.node, next_iteration.kind);
+    try addLastPart(self, full.label_token, @intFromEnum(full.ast.then_expr), header.node, exit, next_iteration);
     return self.behind(exit);
 }
 
-/// `next` is where a `continue` goes, with the kind of its edge.
-fn addBody(
-    self: *FlowBuilder,
-    label_token: ?std.zig.Ast.TokenIndex,
-    body: u32,
-    header: CfgNodeId,
-    exit: CfgNodeId,
-    next: Cursor,
-) Error!?Cursor {
-    const body_node = try self.append(.{ .node = header, .kind = .branch_true }, .loop_body, body);
-    try self.targets.append(self.allocator, .{
-        .label = if (label_token) |token| self.tree.tokenSlice(token) else null,
-        .kind = .{ .loop = .{ .next = next.node, .kind = next.kind } },
-        .exit = exit,
-    });
-    defer _ = self.targets.pop();
-    return self.statement(body, body_node);
+/// The body of a loop without a continue expression. Its end and a `continue` go to `next`.
+fn addLastPart(self: *FlowBuilder, label_token: ?Ast.TokenIndex, body: u32, header: CfgNodeId, exit: CfgNodeId, next: Cursor) Error!void {
+    try self.pushTarget(.{ .label = self.labelName(label_token), .kind = .{ .loop = .{ .next = next.node, .kind = next.kind } }, .exit = exit });
+    defer self.popTarget();
+    if (try addBody(self, body, header)) |end| try self.connectAs(end, next.node, next.kind);
 }
 
-/// The loop ends without a `break`: the `else` runs. A `break` in the `else` leaves an outer loop.
-fn addNormalExit(self: *FlowBuilder, header: CfgNodeId, else_expr: ?std.zig.Ast.Node.Index, exit: CfgNodeId) Error!void {
+fn addBody(self: *FlowBuilder, body: u32, header: CfgNodeId) Error!?Cursor {
+    return self.statement(body, try self.append(.{ .node = header, .kind = .branch_true }, .loop_body, body));
+}
+
+/// The loop ends without a `break`: the `else` runs. A `break` in the `else` leaves an outer loop,
+/// unless it names this one.
+fn addNormalExit(self: *FlowBuilder, header: CfgNodeId, label_token: ?Ast.TokenIndex, else_expr: ?Ast.Node.Index, exit: CfgNodeId) Error!void {
     const leave: Cursor = .{ .node = header, .kind = .loop_exit };
     const else_node = else_expr orelse return self.connect(leave, exit);
     const else_start = try self.append(leave, .block, @intFromEnum(else_node));
+    try self.pushTarget(.{ .label = self.labelName(label_token), .kind = .block, .exit = exit });
+    defer self.popTarget();
     if (try self.statement(@intFromEnum(else_node), else_start)) |end| try self.connect(end, exit);
 }

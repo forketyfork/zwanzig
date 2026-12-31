@@ -9,6 +9,7 @@ const std = @import("std");
 const graph = @import("../graph.zig");
 const ids = @import("../../ids.zig");
 const ast_walk = @import("../../ast_walk.zig");
+const normalizeName = @import("../../bindings.zig").normalizeName;
 const type_exprs = @import("../../analysis/type_exprs.zig");
 const semantic_types = @import("../../semantic/types.zig");
 const source_range = @import("source_range.zig");
@@ -119,7 +120,7 @@ pub const FlowBuilder = struct {
             .@"comptime" => {
                 const child = @intFromEnum(tree.nodeData(@enumFromInt(node)).node);
                 if (!ast_walk.isBlockTag(tree.nodeTag(@enumFromInt(child)))) return self.statement(child, at);
-                return self.comptimeBlock(child, try self.append(at, .expr, node));
+                return self.comptimeBlock(child, at, try self.irNode(.expr, node));
             },
             .@"nosuspend", .@"suspend" => return self.statement(@intFromEnum(tree.nodeData(@enumFromInt(node)).node), at),
             .grouped_expression => return self.statement(@intFromEnum(tree.nodeData(@enumFromInt(node)).node_and_token[0]), at),
@@ -164,6 +165,10 @@ pub const FlowBuilder = struct {
             .@"while", .while_simple, .while_cont => return loops.addWhile(self, node, at),
             .@"for", .for_simple => return loops.addFor(self, node, at),
             .block, .block_semicolon, .block_two, .block_two_semicolon => return self.block(node, at),
+            .bool_and, .bool_or => {
+                const value_end = (try self.expression(node, at)) orelse return null;
+                return try self.append(value_end, .expr, node);
+            },
             else => {
                 const operands_end = (try self.operands(node, at)) orelse return null;
                 return try self.append(operands_end, .expr, node);
@@ -177,10 +182,9 @@ pub const FlowBuilder = struct {
         const label = self.blockLabel(node) orelse return self.sequence(statements, at);
 
         const exit = try self.addMerge();
-        try self.targets.append(self.allocator, .{ .label = label, .kind = .block, .exit = exit });
-        const end = try self.sequence(statements, at);
-        _ = self.targets.pop();
-        if (end) |cursor| try self.connect(cursor, exit);
+        try self.pushTarget(.{ .label = label, .kind = .block, .exit = exit });
+        defer self.popTarget();
+        if (try self.sequence(statements, at)) |end| try self.connect(end, exit);
         return self.behind(exit);
     }
 
@@ -192,40 +196,51 @@ pub const FlowBuilder = struct {
     }
 
     /// A block that the compiler runs has no run-time states, so the graph has no nodes for its
-    /// statements. The jumps out of it, such as a `return`, start at `at`.
-    fn comptimeBlock(self: *FlowBuilder, node: u32, at: Cursor) Error!?Cursor {
+    /// statements. The jumps out of it, such as a `return`, start at one node for the whole block:
+    /// `own_node`, or for a block that is a part of an expression a node without code. The latter
+    /// is left out when control always goes on behind the block.
+    fn comptimeBlock(self: *FlowBuilder, node: u32, at: Cursor, own_node: ?IrNode) Error!?Cursor {
         const first_node = self.cfg.nodes.items.len;
         const first_edge = self.cfg.edges.items.len;
         const end = try self.block(node, at);
 
-        const is_added = struct {
-            fn call(id: CfgNodeId, first: usize) bool {
-                return ids.cfgIndex(id) >= first;
-            }
-        }.call;
-        var kept = first_edge;
+        var jumps: std.ArrayList(graph.CfgEdge) = .empty;
+        defer jumps.deinit(self.allocator);
         for (self.cfg.edges.items[first_edge..]) |edge| {
-            if (is_added(edge.to, first_node)) continue;
-            self.cfg.edges.items[kept] = .initWithKind(at.node, edge.to, if (is_added(edge.from, first_node)) edge.kind else at.kind);
-            kept += 1;
+            if (ids.cfgIndex(edge.to) < first_node) try jumps.append(self.allocator, edge);
         }
-        self.cfg.edges.shrinkRetainingCapacity(kept);
-        self.cfg.nodes.shrinkRetainingCapacity(first_node);
+        self.cfg.edges.shrinkRetainingCapacity(first_edge);
+        self.cfg.truncateNodes(first_node);
         self.reached.shrinkRetainingCapacity(first_node);
-        for (self.targets.items) |target| {
-            if (target.kind != .@"switch") continue;
-            const dispatch = target.kind.@"switch";
-            if (dispatch.redispatch) |redispatch| {
-                if (is_added(redispatch, first_node)) dispatch.redispatch = null;
-            }
-        }
-        return if (end == null) null else at;
+        for (self.targets.items) |target| switch (target.kind) {
+            .@"switch" => |dispatch| if (dispatch.redispatch) |redispatch| {
+                if (ids.cfgIndex(redispatch) >= first_node) dispatch.redispatch = null;
+            },
+            .block, .loop => {},
+        };
+
+        if (own_node == null and end != null and jumps.items.len == 0) return at;
+        const from = try self.appendNode(at, own_node orelse IrNode.init(.nop));
+        for (jumps.items) |jump_edge| try self.connect(.{ .node = from.node, .kind = jump_edge.kind }, jump_edge.to);
+        return if (end == null) null else from;
     }
 
     fn blockLabel(self: *const FlowBuilder, node: u32) ?[]const u8 {
         const brace = self.tree.nodeMainToken(@enumFromInt(node));
         if (brace < 2 or self.tree.tokenTag(brace - 1) != .colon or self.tree.tokenTag(brace - 2) != .identifier) return null;
-        return self.tree.tokenSlice(brace - 2);
+        return self.labelName(brace - 2);
+    }
+
+    pub fn labelName(self: *const FlowBuilder, token: ?Ast.TokenIndex) ?[]const u8 {
+        return normalizeName(self.tree.tokenSlice(token orelse return null));
+    }
+
+    pub fn pushTarget(self: *FlowBuilder, target: JumpTarget) Error!void {
+        try self.targets.append(self.allocator, target);
+    }
+
+    pub fn popTarget(self: *FlowBuilder) void {
+        _ = self.targets.pop();
     }
 
     /// `break` and `continue`, with or without a label and a value.
@@ -236,7 +251,7 @@ pub const FlowBuilder = struct {
         const from = try self.append(operands_end, .expr, node);
 
         // The compiler rejects a jump without a target. The path ends there.
-        const target = self.findTarget(if (opt_label.unwrap()) |token| tree.tokenSlice(token) else null) orelse return null;
+        const target = self.findTarget(self.labelName(opt_label.unwrap())) orelse return null;
         if (tree.nodeTag(@enumFromInt(node)) == .@"break") {
             try self.connectAs(from, target.exit, .jump);
             return null;
@@ -290,7 +305,7 @@ pub const FlowBuilder = struct {
             .@"comptime" => {
                 const child = @intFromEnum(tree.nodeData(@enumFromInt(node)).node);
                 if (!ast_walk.isBlockTag(tree.nodeTag(@enumFromInt(child)))) return self.expression(child, at);
-                return self.comptimeBlock(child, at);
+                return self.comptimeBlock(child, at, null);
             },
             .@"switch",
             .switch_comma,
@@ -766,4 +781,138 @@ test "the operand of @TypeOf is not evaluated" {
     var flow = try TestFlow.init("fn f() void { const T = @TypeOf(try g()); _ = T; }");
     defer flow.deinit();
     try flow.expectNext("entry", &.{"const T = @TypeOf(try g())"});
+}
+
+test "a break in the continue expression leaves the loop" {
+    var flow = try TestFlow.init(
+        \\fn f(a: bool) void {
+        \\    while (a) {
+        \\        while (true) : (step() orelse break) one();
+        \\        two();
+        \\    }
+        \\    three();
+        \\}
+    );
+    defer flow.deinit();
+    try flow.expectNext("one()", &.{"step()"});
+    try flow.expectNext("break", &.{"two()"});
+}
+
+test "a break in the else of a loop can name the loop" {
+    var flow = try TestFlow.init(
+        \\fn f(a: bool, items: []u8) void {
+        \\    first: while (a) { if (b()) break :first; } else { break :first; }
+        \\    one();
+        \\    second: for (items) |_| { if (c()) break :second; } else { if (d()) break :second; two(); }
+        \\    three();
+        \\}
+    );
+    defer flow.deinit();
+    for ([_]struct { []const u8, []const u8 }{ .{ "break :first", "one()" }, .{ "break :second", "three()" } }) |case| {
+        const jump_code, const next = case;
+        const target = (try flow.find(next)) orelse return error.NoSuchNode;
+        var count: usize = 0;
+        for (flow.cfg.nodes.items) |node| {
+            if (!std.mem.eql(u8, (try flow.name(node)) orelse continue, jump_code)) continue;
+            count += 1;
+            const visited = try TestFlow.allocator.alloc(bool, flow.cfg.nodeCount());
+            defer TestFlow.allocator.free(visited);
+            @memset(visited, false);
+            var actual: std.ArrayList([]const u8) = .empty;
+            defer actual.deinit(TestFlow.allocator);
+            try flow.collectNext(node.index, visited, &actual);
+            try std.testing.expectEqual(1, actual.items.len);
+            try std.testing.expect(visited[ids.cfgIndex(target)]);
+        }
+        try std.testing.expectEqual(2, count);
+    }
+}
+
+test "a quoted name is the same label or value as the plain one" {
+    var flow = try TestFlow.init(
+        \\fn f(start: State) void {
+        \\    @"outer": while (true) { if (a()) break :outer; one(); }
+        \\    sw: switch (start) {
+        \\        .a => continue :sw .@"b",
+        \\        .b => two(),
+        \\        else => three(),
+        \\    }
+        \\}
+    );
+    defer flow.deinit();
+    try flow.expectNext("break :outer", &.{"start"});
+    try flow.expectNext("continue :sw .@\"b\"", &.{"two()"});
+}
+
+test "and and or skip the right operand also as the value of a prong" {
+    var flow = try TestFlow.init(
+        \\fn f(k: u8, a: bool) !bool {
+        \\    return switch (k) {
+        \\        0 => a and try b(),
+        \\        else => false,
+        \\    };
+        \\}
+    );
+    defer flow.deinit();
+    try flow.expectNext("a", &.{ "try b()", "a and try b()" });
+}
+
+test "a jump out of a comptime block in an expression does not start at the statement before" {
+    var flow = try TestFlow.init(
+        \\fn f(comptime a: bool) void {
+        \\    outer: {
+        \\        one();
+        \\        const x = comptime blk: { if (a) break :outer; break :blk 1; };
+        \\        two(x);
+        \\    }
+        \\    three();
+        \\}
+    );
+    defer flow.deinit();
+    const call = (try flow.find("one()")) orelse return error.NoSuchNode;
+    var edge_count: usize = 0;
+    for (flow.cfg.edges.items) |edge| {
+        if (edge.from == call) edge_count += 1;
+    }
+    try std.testing.expectEqual(1, edge_count);
+    try flow.expectNext("one()", &.{ "three()", "const x = comptime blk: { if (a) break :outer; break :blk 1; }" });
+}
+
+test "nodeOf finds the code that evaluates an expression" {
+    var flow = try TestFlow.init(
+        \\fn f(n: ?u8, k: u8) u8 {
+        \\    const x = (n orelse blk: { one(k + 1); break :blk k + 2; }) + (k + 3);
+        \\    defer { two(k + 4); }
+        \\    comptime { three(k + 5); }
+        \\    sw: switch (k + 6) { 0 => continue :sw k + 7, else => {} }
+        \\    return x;
+        \\    four(k + 8);
+        \\}
+    );
+    defer flow.deinit();
+    const tree = try flow.source.ast();
+    const parent_map = try ast_walk.buildParentMap(TestFlow.allocator, tree);
+    defer TestFlow.allocator.free(parent_map);
+
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "k + 1", "one(k + 1)" },
+        .{ "k + 2", "break :blk k + 2" },
+        .{ "k + 3", "const x = (n orelse blk: { one(k + 1); break :blk k + 2; }) + (k + 3)" },
+        .{ "k + 4", "defer { two(k + 4); }" },
+        .{ "k + 5", null },
+        // The first branch of the switch, not the one for the values of `continue`.
+        .{ "k + 6", "k + 6" },
+        .{ "k + 7", "continue :sw k + 7" },
+        .{ "k + 8", null },
+    }) |case| {
+        const code, const expected = case;
+        const site: u32 = for (0..tree.nodes.len) |node| {
+            if (std.mem.eql(u8, tree.getNodeSource(@enumFromInt(node)), code)) break @intCast(node);
+        } else return error.NoSuchNode;
+        const found = flow.cfg.nodeOf(tree, parent_map, site);
+        const actual = if (found) |node| try flow.name(flow.cfg.nodes.items[ids.cfgIndex(node)]) else null;
+        if (expected) |wanted| {
+            try std.testing.expectEqualStrings(wanted, actual orelse return error.NoSuchNode);
+        } else try std.testing.expectEqual(null, actual);
+    }
 }
