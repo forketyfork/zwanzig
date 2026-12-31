@@ -129,6 +129,48 @@ fn fixedElementInLoop() void {
     for (0..1) |_| threads[0].join();
 }
 
+fn wrappedIndex() void {
+    var n: u32 = 0;
+    var threads: [4]std.Thread = undefined;
+    for (0..100) |i| {
+        threads[i % 4] = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+    }
+    for (threads) |t| t.join();
+}
+
+fn sameElementInEachRound() void {
+    var n: u32 = 0;
+    var threads: [4]std.Thread = undefined;
+    for (0..100) |_| {
+        threads[0] = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+    }
+    for (threads) |t| t.join();
+}
+
+fn sameElementTwice() void {
+    var n: u32 = 0;
+    var threads: [4]std.Thread = undefined;
+    threads[0] = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+    threads[0] = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+    for (threads) |t| t.join();
+}
+
+fn unknownElementAfterAll(slot: usize) void {
+    var n: u32 = 0;
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+    threads[slot] = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+    for (threads) |t| t.join();
+}
+
+fn filledTwiceBySlices() void {
+    var n: u32 = 0;
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+    for (threads[0..]) |*t| t.* = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+    for (threads) |t| t.join();
+}
+
 // EXPECT: line=10 rule=stack-escape-engine severity=error
 // EXPECT: line=17 rule=stack-escape-engine severity=error
 // EXPECT: line=17 rule=stack-escape-engine severity=error
@@ -146,3 +188,8 @@ fn fixedElementInLoop() void {
 // EXPECT: line=111 rule=stack-escape-engine severity=error
 // EXPECT: line=121 rule=stack-escape-engine severity=error
 // EXPECT: line=128 rule=stack-escape-engine severity=error
+// EXPECT: line=136 rule=stack-escape-engine severity=error
+// EXPECT: line=145 rule=stack-escape-engine severity=error
+// EXPECT: line=153 rule=stack-escape-engine severity=error
+// EXPECT: line=161 rule=stack-escape-engine severity=error
+// EXPECT: line=169 rule=stack-escape-engine severity=error
