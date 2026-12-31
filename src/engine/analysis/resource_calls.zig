@@ -3,6 +3,12 @@ const compat = @import("../../compat.zig");
 const call_utils = @import("../../analysis/call_utils.zig");
 const allocator_utils = @import("../../analysis/allocator_utils.zig");
 const Config = @import("../../config.zig").Config;
+const Cfg = @import("../../cfg.zig").Cfg;
+const ids = @import("../../ids.zig");
+const std_handles = @import("../../semantic/std_handles.zig");
+const Expr = @import("../../semantic/types.zig").Expr;
+const ProgramState = @import("../state.zig").ProgramState;
+const EngineError = @import("../base.zig").EngineError;
 
 pub fn mixin(comptime _Engine: type) type {
     return struct {
@@ -18,7 +24,138 @@ pub fn mixin(comptime _Engine: type) type {
             kind: ResourceCallKind,
             target_expr: ?u32,
             call_node: u32,
+            /// `target_expr` is the value before the dot of a method named `close`. The name alone
+            /// does not say that the value is a handle, nor that it is the value that is closed.
+            is_close_method: bool = false,
         };
+
+        pub const Release = struct {
+            action: enum { free, free_owned, close },
+            var_id: ids.VarId,
+            call_token: ?u32,
+        };
+
+        /// True for a call that releases a resource, also when it releases one that is not known.
+        fn isReleaseCall(self: *_Engine, expr_node: u32) bool {
+            const call_info = resolveResourceCall(self, expr_node) orelse return false;
+            return switch (call_info.kind) {
+                .free, .free_owned, .close => true,
+                .alloc, .open => false,
+            };
+        }
+
+        /// The resource that the call `call_node` releases, or null when the call is not a release
+        /// or the released value is not known.
+        pub fn resolveRelease(self: *_Engine, state: *const ProgramState, call_node: u32, current_cfg: *const Cfg) ?Release {
+            const src = self.source orelse return null;
+            const tree = src.ast() catch return null;
+            const call_info = resolveResourceCallFromCall(self, tree, call_node) orelse return null;
+            const target = call_info.target_expr orelse return null;
+            const var_id = switch (call_info.kind) {
+                .alloc, .open => return null,
+                .free, .free_owned => _Engine.var_resolution.resolveVarIdFromExpr(self, target, current_cfg),
+                .close => closedVar(self, state, tree, call_info, target, current_cfg),
+            } orelse return null;
+            return .{
+                .action = switch (call_info.kind) {
+                    .alloc, .open => unreachable,
+                    .free => .free,
+                    .free_owned => .free_owned,
+                    .close => .close,
+                },
+                .var_id = var_id,
+                .call_token = _Engine.ownership.resolveCallToken(self, call_info.call_node),
+            };
+        }
+
+        fn closedVar(
+            self: *_Engine,
+            state: *const ProgramState,
+            tree: *const std.zig.Ast,
+            call_info: ResourceCall,
+            target: u32,
+            current_cfg: *const Cfg,
+        ) ?ids.VarId {
+            const target_var = _Engine.var_resolution.resolveVarIdFromExpr(self, target, current_cfg);
+            if (!call_info.is_close_method) return openHolder(self, state, tree, target, current_cfg) orelse target_var;
+
+            if (target_var) |var_id| {
+                if (state.getRegionState(var_id)) |target_state| switch (target_state) {
+                    .open, .closed => return var_id,
+                    .unknown, .allocated, .freed, .non_allocated => {},
+                };
+            }
+            // `loop.close(file)`: the handle is an argument.
+            var index: usize = 0;
+            while (call_utils.callParam(tree, call_info.call_node, index)) |arg| : (index += 1) {
+                if (openHolder(self, state, tree, arg, current_cfg)) |var_id| return var_id;
+            }
+            const value = exprOf(self, target) orelse return null;
+            return if (std_handles.isHandle(value)) target_var else null;
+        }
+
+        /// The open resource that the expression is, or is a part of: `file` for `file.handle`.
+        fn openHolder(self: *_Engine, state: *const ProgramState, tree: *const std.zig.Ast, expr_node: u32, current_cfg: *const Cfg) ?ids.VarId {
+            var current = expr_node;
+            while (true) {
+                if (_Engine.var_resolution.resolveVarIdFromExpr(self, current, current_cfg)) |var_id| {
+                    if (state.getRegionState(var_id) == .open) return var_id;
+                }
+                current = _Engine.var_resolution.holderNode(tree, current) orelse return null;
+            }
+        }
+
+        fn exprOf(self: *_Engine, node: u32) ?Expr {
+            const src = self.source orelse return null;
+            const file = src.semantics() catch |err|
+                std.debug.panic("failed to read the declared types of {s}: {s}", .{ src.getFilePath(), @errorName(err) });
+            return file.expr(node);
+        }
+
+        /// The call that releases a resource when the expression is evaluated: the expression
+        /// itself, or the call below `try`, before `catch` or in parentheses. The handler of a
+        /// `catch` has its own node in the graph.
+        fn releaseCallIn(self: *_Engine, expr_node: u32) ?u32 {
+            const src = self.source orelse return null;
+            const tree = src.ast() catch return null;
+            const datas = tree.nodes.items(.data);
+            var current = expr_node;
+            while (true) {
+                current = switch (tree.nodes.items(.tag)[current]) {
+                    .@"try" => @intFromEnum(datas[current].node),
+                    .@"catch" => @intFromEnum(datas[current].node_and_node[0]),
+                    .grouped_expression => @intFromEnum(datas[current].node_and_token[0]),
+                    .call, .call_comma, .call_one, .call_one_comma => return if (isReleaseCall(self, current)) current else null,
+                    else => return null,
+                };
+            }
+        }
+
+        /// Applies the release that the evaluation of the expression makes, or checks the
+        /// resources that it reads.
+        pub fn releaseOrUse(self: *_Engine, state: *ProgramState, expr_node: u32, current_cfg: *const Cfg) EngineError!void {
+            const call_node = releaseCallIn(self, expr_node) orelse
+                return _Engine.ownership.checkUseAfterFreeInExpr(self, state, expr_node, current_cfg);
+            const release = resolveRelease(self, state, call_node, current_cfg) orelse return;
+            switch (release.action) {
+                .free => try state.trackFree(release.var_id, release.call_token),
+                .free_owned => try state.trackFreeOwned(release.var_id, release.call_token),
+                .close => try state.trackClose(release.var_id, release.call_token),
+            }
+        }
+
+        /// Like `releaseOrUse`, for the value of a declaration, an assignment or a `return`. The
+        /// graph evaluates a `try` or a `catch` there in a node of its own, which applies the
+        /// release.
+        pub fn releaseOrUseValue(self: *_Engine, state: *ProgramState, value_node: u32, current_cfg: *const Cfg) EngineError!void {
+            const src = self.source orelse return;
+            const tree = src.ast() catch return;
+            switch (tree.nodes.items(.tag)[value_node]) {
+                .@"try", .@"catch" => if (releaseCallIn(self, value_node) != null) return,
+                else => {},
+            }
+            try releaseOrUse(self, state, value_node, current_cfg);
+        }
 
         pub fn resolveResourceCall(self: *_Engine, expr_node: u32) ?ResourceCall {
             const src = self.source orelse return null;
@@ -141,28 +278,21 @@ pub fn mixin(comptime _Engine: type) type {
                 }
             }
 
-            if (std.mem.eql(u8, call_info.method_name, "close")) {
-                if (first_arg == null) {
-                    if (call_info.base_node) |base_node| {
-                        return .{ .kind = .close, .target_expr = base_node, .call_node = call_ast_node };
-                    }
+            if (exprOf(self, call_ast_node)) |call| {
+                if (std_handles.closesFirstArgument(call)) {
+                    return .{ .kind = .close, .target_expr = first_arg, .call_node = call_ast_node };
                 }
-                if (call_info.fqn) |fqn| {
-                    if (std.mem.eql(u8, fqn, "std.posix.close")) {
-                        if (first_arg) |arg| {
-                            return .{ .kind = .close, .target_expr = arg, .call_node = call_ast_node };
-                        }
-                    }
+            }
+            if (std.mem.eql(u8, call_info.method_name, "close")) {
+                if (call_info.base_node) |base_node| {
+                    return .{ .kind = .close, .target_expr = base_node, .call_node = call_ast_node, .is_close_method = true };
                 }
             }
             return null;
         }
 
         fn receiverTypeName(self: *_Engine, base_node: ?u32) ?[]const u8 {
-            const src = self.source orelse return null;
-            const file = src.semantics() catch |err|
-                std.debug.panic("failed to read the declared types of {s}: {s}", .{ src.getFilePath(), @errorName(err) });
-            return file.expr(base_node orelse return null).receiverTypeName();
+            return (exprOf(self, base_node orelse return null) orelse return null).receiverTypeName();
         }
 
         const ResourceReturnStatus = enum {
@@ -269,6 +399,7 @@ pub fn mixin(comptime _Engine: type) type {
                 .array_init_dot_comma,
                 .array_init_dot_two,
                 .array_init_dot_two_comma,
+                => true,
                 .struct_init,
                 .struct_init_comma,
                 .struct_init_one,
@@ -277,7 +408,7 @@ pub fn mixin(comptime _Engine: type) type {
                 .struct_init_dot_comma,
                 .struct_init_dot_two,
                 .struct_init_dot_two_comma,
-                => true,
+                => holdsOnlyLiterals(tree, expr_node),
                 .grouped_expression, .unwrap_optional => blk: {
                     const data = datas[expr_node].node_and_token;
                     break :blk isDefinitelyNonAllocExpr(self, tree, @intFromEnum(data[0]));
@@ -291,6 +422,21 @@ pub fn mixin(comptime _Engine: type) type {
                 },
                 else => compat.isArrayMultTag(tags[expr_node]),
             };
+        }
+
+        /// True for a struct literal that takes no value from elsewhere: `File{ .handle = 0 }`, but
+        /// not `File{ .handle = fd }`, which holds what `fd` holds.
+        fn holdsOnlyLiterals(tree: *const std.zig.Ast, expr_node: u32) bool {
+            var buffer: [2]std.zig.Ast.Node.Index = undefined;
+            const struct_init = tree.fullStructInit(&buffer, @enumFromInt(expr_node)) orelse
+                return switch (tree.nodeTag(@enumFromInt(expr_node))) {
+                    .number_literal, .string_literal, .multiline_string_literal, .char_literal, .enum_literal, .negation => true,
+                    else => false,
+                };
+            for (struct_init.ast.fields) |field| {
+                if (!holdsOnlyLiterals(tree, @intFromEnum(field))) return false;
+            }
+            return true;
         }
     };
 }

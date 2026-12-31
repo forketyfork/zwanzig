@@ -581,11 +581,11 @@ pub const Store = struct {
                 try self.recordViolation(root, .double_close, call_token);
             }
         }
-        if (self.resources.get(root)) |state| {
-            if (state != .open) {
-                try self.recordViolation(root, .close_without_open, call_token);
-            }
-        }
+        if (self.resources.get(root)) |state| switch (state) {
+            .open, .unknown => {},
+            .closed => try self.recordViolation(root, .double_close, call_token),
+            .allocated, .freed, .non_allocated => try self.recordViolation(root, .close_without_open, call_token),
+        };
         try self.deferred.put(root, .{ .action = .close, .scope_node = scope_node });
     }
 

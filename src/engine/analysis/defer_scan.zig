@@ -49,45 +49,30 @@ pub fn mixin(comptime _Engine: type) type {
 
             switch (tags[node]) {
                 .call, .call_comma, .call_one, .call_one_comma => {
-                    if (_Engine.resource_calls.resolveResourceCallFromExpr(self, tree, node)) |call_info| {
-                        const call_token = _Engine.ownership.resolveCallToken(self, call_info.call_node);
-                        switch (call_info.kind) {
-                            .free => {
-                                if (call_info.target_expr) |arg_node| {
-                                    if (_Engine.var_resolution.resolveVarIdFromExpr(self, arg_node, current_cfg)) |var_id| {
-                                        if (error_only) {
-                                            try state.trackErrdeferredFree(var_id, call_token, scope_node);
-                                        } else {
-                                            try state.trackDeferredFree(var_id, call_token, scope_node);
-                                        }
-                                    }
-                                }
-                            },
-                            .free_owned => {
-                                if (call_info.target_expr) |arg_node| {
-                                    if (_Engine.var_resolution.resolveVarIdFromExpr(self, arg_node, current_cfg)) |var_id| {
-                                        if (error_only) {
-                                            try state.trackErrdeferredFreeOwned(var_id, call_token, scope_node);
-                                        } else {
-                                            try state.trackDeferredFreeOwned(var_id, call_token, scope_node);
-                                        }
-                                    }
-                                }
-                            },
-                            .close => {
-                                if (call_info.target_expr) |arg_node| {
-                                    if (_Engine.var_resolution.resolveVarIdFromExpr(self, arg_node, current_cfg)) |var_id| {
-                                        if (error_only) {
-                                            try state.trackErrdeferredClose(var_id, call_token, scope_node);
-                                        } else {
-                                            try state.trackDeferredClose(var_id, call_token, scope_node);
-                                        }
-                                    }
-                                }
-                            },
-                            else => {},
-                        }
+                    const release = _Engine.resource_calls.resolveRelease(self, state, node, current_cfg) orelse return;
+                    const var_id = release.var_id;
+                    const call_token = release.call_token;
+                    switch (release.action) {
+                        .free => if (error_only)
+                            try state.trackErrdeferredFree(var_id, call_token, scope_node)
+                        else
+                            try state.trackDeferredFree(var_id, call_token, scope_node),
+                        .free_owned => if (error_only)
+                            try state.trackErrdeferredFreeOwned(var_id, call_token, scope_node)
+                        else
+                            try state.trackDeferredFreeOwned(var_id, call_token, scope_node),
+                        .close => if (error_only)
+                            try state.trackErrdeferredClose(var_id, call_token, scope_node)
+                        else
+                            try state.trackDeferredClose(var_id, call_token, scope_node),
                     }
+                },
+                .grouped_expression => try scanDeferredBody(self, state, @intFromEnum(datas[node].node_and_token[0]), current_cfg, error_only, scope_node),
+                .assign => try scanDeferredBody(self, state, @intFromEnum(datas[node].node_and_node[1]), current_cfg, error_only, scope_node),
+                .@"catch" => {
+                    const operand, const handler = datas[node].node_and_node;
+                    try scanDeferredBody(self, state, @intFromEnum(operand), current_cfg, error_only, scope_node);
+                    try scanDeferredBody(self, state, @intFromEnum(handler), current_cfg, error_only, scope_node);
                 },
                 .block, .block_semicolon, .block_two, .block_two_semicolon => {
                     var statements: []const u32 = &.{};

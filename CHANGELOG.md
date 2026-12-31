@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `store-violations-engine` now recognizes a close with an argument (`file.close(io)`), through the type (`std.Io.File.close(file, io)`), through an alias (`posix.close(fd)`), of the raw handle (`posix.close(file.handle)`), as the argument of a method (`loop.close(file)`), and as a value (`_ = linux.close(fd)`). It no longer reports a leak for these, and it now reports a double close and a use after close with them. A method named `close` of a type that is not a handle, such as a path of a drawing, no longer counts as the close of a resource. (#292)
+
 ## [0.21.0] - 2026-12-30
 
 ### Changed

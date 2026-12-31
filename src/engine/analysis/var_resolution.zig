@@ -56,6 +56,8 @@ fn holderOf(tree: *const std.zig.Ast, node: u32) ?u32 {
 
 pub fn mixin(comptime _Engine: type) type {
     return struct {
+        pub const holderNode = holderOf;
+
         /// The fields that the function of `current_cfg` names, by the variable that holds them.
         /// Null when the engine has no source or the graph is not that of a function.
         pub fn fieldVarsOf(self: *_Engine, current_cfg: *const Cfg) error{OutOfMemory}!?*const FieldVars {

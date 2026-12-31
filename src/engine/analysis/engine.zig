@@ -858,7 +858,7 @@ pub const AnalysisEngine = struct {
                             try new_state.trackNonAllocation(var_id);
                         }
                         try ownership.recordOwnershipFromExpr(self, &new_state, init_node, var_id, current_cfg);
-                        try ownership.checkUseAfterFreeInExpr(self, &new_state, init_node, current_cfg);
+                        try resource_calls.releaseOrUseValue(self, &new_state, init_node, current_cfg);
                     }
                 }
             },
@@ -901,7 +901,7 @@ pub const AnalysisEngine = struct {
                                 try new_state.trackNonAllocation(var_id);
                             }
                             try ownership.recordOwnershipFromExpr(self, &new_state, rhs_node, var_id, current_cfg);
-                            try ownership.checkUseAfterFreeInExpr(self, &new_state, rhs_node, current_cfg);
+                            try resource_calls.releaseOrUseValue(self, &new_state, rhs_node, current_cfg);
                         }
                     } else if (ir_node.operand2_node) |rhs_node| {
                         if (var_resolution.resolveAssignedVarId(self, lhs_node, current_cfg)) |target_var| {
@@ -911,7 +911,7 @@ pub const AnalysisEngine = struct {
                             try new_state.forgetVar(target_var);
                             try self.forgetFieldsOf(&new_state, target_var, current_cfg);
                         }
-                        try ownership.checkUseAfterFreeInExpr(self, &new_state, rhs_node, current_cfg);
+                        try resource_calls.releaseOrUseValue(self, &new_state, rhs_node, current_cfg);
                         try ownership.markEscapedInExpr(self, &new_state, rhs_node, current_cfg);
                         try ownership.recordOwnershipFromFieldAssign(self, &new_state, lhs_node, rhs_node, current_cfg);
                         if (resource_calls.resolveResourceCall(self, rhs_node)) |call_info| {
@@ -955,40 +955,7 @@ pub const AnalysisEngine = struct {
                 // The call node itself doesn't change the abstract state significantly,
                 // but the return value (if captured) would be unknown.
                 if (ir_node.ast_node) |ast_node| {
-                    if (resource_calls.resolveResourceCall(self, ast_node)) |call_info| {
-                        switch (call_info.kind) {
-                            .free => {
-                                if (call_info.target_expr) |arg_node| {
-                                    if (var_resolution.resolveVarIdFromExpr(self, arg_node, current_cfg)) |var_id| {
-                                        const call_token = ownership.resolveCallToken(self, call_info.call_node);
-                                        try new_state.trackFree(var_id, call_token);
-                                    }
-                                }
-                            },
-                            .free_owned => {
-                                if (call_info.target_expr) |arg_node| {
-                                    if (var_resolution.resolveVarIdFromExpr(self, arg_node, current_cfg)) |var_id| {
-                                        const call_token = ownership.resolveCallToken(self, call_info.call_node);
-                                        try new_state.trackFreeOwned(var_id, call_token);
-                                    }
-                                }
-                            },
-                            .close => {
-                                if (call_info.target_expr) |arg_node| {
-                                    if (var_resolution.resolveVarIdFromExpr(self, arg_node, current_cfg)) |var_id| {
-                                        const call_token = ownership.resolveCallToken(self, call_info.call_node);
-                                        try new_state.trackClose(var_id, call_token);
-                                    }
-                                }
-                            },
-                            else => {},
-                        }
-                        if (call_info.kind != .free and call_info.kind != .free_owned and call_info.kind != .close) {
-                            try ownership.checkUseAfterFreeInCall(self, &new_state, ast_node, current_cfg);
-                        }
-                    } else {
-                        try ownership.checkUseAfterFreeInCall(self, &new_state, ast_node, current_cfg);
-                    }
+                    try resource_calls.releaseOrUse(self, &new_state, ast_node, current_cfg);
                     ownership.trackEscapesFromCall(self, &new_state, ast_node, current_cfg);
                     try ownership.recordOwnershipFromCall(self, &new_state, ast_node, current_cfg);
 
@@ -1020,7 +987,7 @@ pub const AnalysisEngine = struct {
                             if (ast_node < data.len) {
                                 if (data[ast_node].opt_node.unwrap()) |ret_expr| {
                                     const ret_expr_idx = @intFromEnum(ret_expr);
-                                    try ownership.checkUseAfterFreeInExpr(self, &new_state, ret_expr_idx, current_cfg);
+                                    try resource_calls.releaseOrUseValue(self, &new_state, ret_expr_idx, current_cfg);
 
                                     // Fast path: expression that is definitely an error value
                                     if (isDefinitelyErrorExpr(tree, ret_expr_idx)) {
@@ -1083,7 +1050,7 @@ pub const AnalysisEngine = struct {
             },
             .try_expr, .catch_expr => {
                 if (ir_node.ast_node) |ast_node| {
-                    try ownership.checkUseAfterFreeInExpr(self, &new_state, ast_node, current_cfg);
+                    try resource_calls.releaseOrUse(self, &new_state, ast_node, current_cfg);
                     ownership.trackEscapesInExpr(self, &new_state, ast_node, current_cfg);
 
                     // Check for assertion calls wrapped in try (try testing.expect(...))
@@ -1096,7 +1063,7 @@ pub const AnalysisEngine = struct {
                 if (ir_node.ast_node) |ast_node| {
                     try self.forgetDestructuredTargets(&new_state, ast_node, current_cfg);
                     try compound_assign.applyCompoundAssign(self, &new_state, ast_node, current_cfg);
-                    try ownership.checkUseAfterFreeInExpr(self, &new_state, ast_node, current_cfg);
+                    try resource_calls.releaseOrUse(self, &new_state, ast_node, current_cfg);
                     ownership.trackEscapesInExpr(self, &new_state, ast_node, current_cfg);
                 }
             },

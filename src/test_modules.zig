@@ -63,6 +63,7 @@ test {
     _ = @import("semantic/comptime_known.zig");
     _ = @import("semantic/project.zig");
     _ = @import("semantic/returned_params.zig");
+    _ = @import("semantic/std_handles.zig");
     _ = @import("semantic/types.zig");
     _ = @import("semantic/views.zig");
     _ = @import("source.zig");
