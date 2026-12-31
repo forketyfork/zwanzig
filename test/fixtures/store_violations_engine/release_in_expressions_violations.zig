@@ -80,6 +80,14 @@ fn unknownElementOfFreedList(allocator: Allocator, list: [][]u8, i: usize) void 
     allocator.free(list[i]);
 }
 
+fn freedArgumentOfInlinedFunction(allocator: Allocator) !void {
+    const buf = try allocator.alloc(u8, 4);
+    allocator.free(buf);
+    show(buf);
+}
+
+fn show(_: []const u8) void {}
+
 // CONFIG: {"use_widening": false}
 // EXPECT: line=20 rule=store-violations-engine severity=error message=use after free
 // EXPECT: line=26 rule=store-violations-engine severity=error message=use after free
@@ -93,3 +101,4 @@ fn unknownElementOfFreedList(allocator: Allocator, list: [][]u8, i: usize) void 
 // EXPECT: line=69 rule=store-violations-engine severity=error message=double-close
 // EXPECT: line=75 rule=store-violations-engine severity=error message=use after free
 // EXPECT: line=80 rule=store-violations-engine severity=error message=use after free
+// EXPECT: line=86 rule=store-violations-engine severity=error message=use after free

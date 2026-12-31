@@ -6,6 +6,7 @@ const allocator_utils = @import("../../analysis/allocator_utils.zig");
 const Config = @import("../../config.zig").Config;
 const Cfg = @import("../../cfg.zig").Cfg;
 const ids = @import("../../ids.zig");
+const carried_values = @import("../../semantic/carried_values.zig");
 const std_handles = @import("../../semantic/std_handles.zig");
 const Expr = @import("../../semantic/types.zig").Expr;
 const var_resolution_mod = @import("var_resolution.zig");
@@ -41,8 +42,8 @@ pub fn mixin(comptime _Engine: type) type {
         };
 
         /// True for a call that releases a resource, also when it releases one that is not known.
-        pub fn isReleaseCall(self: *_Engine, expr_node: u32) bool {
-            const call_info = resolveResourceCall(self, expr_node) orelse return false;
+        pub fn isReleaseCall(self: *_Engine, expr_node: u32) EngineError!bool {
+            const call_info = (try resolveResourceCall(self, expr_node)) orelse return false;
             return switch (call_info.kind) {
                 .free, .free_owned, .close => true,
                 .alloc, .open => false,
@@ -51,15 +52,22 @@ pub fn mixin(comptime _Engine: type) type {
 
         /// The resource that the call `call_node` releases, or null when the call is not a release
         /// or the released value is not known.
-        pub fn resolveRelease(self: *_Engine, state: *const ProgramState, call_node: u32, current_cfg: *const Cfg) ?Release {
+        pub fn resolveRelease(self: *_Engine, state: *const ProgramState, call_node: u32, current_cfg: *const Cfg) EngineError!?Release {
             const src = self.source orelse return null;
             const tree = src.ast() catch return null;
-            const call_info = resolveResourceCallFromCall(self, tree, call_node) orelse return null;
-            const target = call_info.target_expr orelse return null;
+            const call_info = (try resolveResourceCallFromCall(self, tree, call_node)) orelse return null;
+            var target = call_info.target_expr orelse return null;
+            // `close(@intCast(fd))` closes `fd`, when `fd` is known to be a resource. Any other number
+            // is no name of what it leads to.
+            while (try exprOf(self, target)) |expr| {
+                const operand = carried_values.castOperand(expr) orelse break;
+                if (carried_values.pointerCastOperand(expr) == null and !isKnownResource(self, state, operand.node, current_cfg)) break;
+                target = operand.node;
+            }
             const var_id = switch (call_info.kind) {
                 .alloc, .open => return null,
                 .free, .free_owned => _Engine.var_resolution.resolveResourceVar(self, target, current_cfg),
-                .close => closedVar(self, state, tree, call_info, target, current_cfg),
+                .close => try closedVar(self, state, tree, call_info, target, current_cfg),
             } orelse return null;
             return .{
                 .action = switch (call_info.kind) {
@@ -81,10 +89,10 @@ pub fn mixin(comptime _Engine: type) type {
             call_info: ResourceCall,
             target: u32,
             current_cfg: *const Cfg,
-        ) ?ids.VarId {
+        ) EngineError!?ids.VarId {
             if (!call_info.is_close_method) {
                 return trackedHandle(self, state, tree, target, current_cfg) orelse
-                    declaredHandle(self, tree, target, current_cfg) orelse
+                    (try declaredHandle(self, tree, target, current_cfg)) orelse
                     _Engine.var_resolution.resolveResourceVar(self, target, current_cfg);
             }
 
@@ -96,7 +104,16 @@ pub fn mixin(comptime _Engine: type) type {
             while (call_utils.callParam(tree, call_info.call_node, index)) |arg| : (index += 1) {
                 if (trackedHandle(self, state, tree, arg, current_cfg)) |var_id| return var_id;
             }
-            return declaredHandle(self, tree, target, current_cfg);
+            return try declaredHandle(self, tree, target, current_cfg);
+        }
+
+        fn isKnownResource(self: *_Engine, state: *const ProgramState, expr_node: u32, current_cfg: *const Cfg) bool {
+            const var_id = _Engine.var_resolution.resolveResourceVar(self, expr_node, current_cfg) orelse return false;
+            if (state.store.isOwner(var_id)) return true;
+            return switch (state.getRegionState(var_id) orelse return false) {
+                .allocated, .open, .freed, .closed => true,
+                .unknown, .non_allocated => false,
+            };
         }
 
         fn isOpenOrClosed(state: *const ProgramState, var_id: ids.VarId) bool {
@@ -119,11 +136,11 @@ pub fn mixin(comptime _Engine: type) type {
 
         /// Like `trackedHandle`, for a value that the store does not know but whose declared type
         /// is a handle.
-        fn declaredHandle(self: *_Engine, tree: *const std.zig.Ast, expr_node: u32, current_cfg: *const Cfg) ?ids.VarId {
+        fn declaredHandle(self: *_Engine, tree: *const std.zig.Ast, expr_node: u32, current_cfg: *const Cfg) EngineError!?ids.VarId {
             var found: ?ids.VarId = null;
             var current: ?u32 = expr_node;
             while (current) |node| : (current = descriptorOwner(tree, node)) {
-                const value = exprOf(self, node) orelse return found;
+                const value = (try exprOf(self, node)) orelse return found;
                 if (!std_handles.isHandle(value)) continue;
                 found = _Engine.var_resolution.resolveResourceVar(self, node, current_cfg);
             }
@@ -139,11 +156,9 @@ pub fn mixin(comptime _Engine: type) type {
             return null;
         }
 
-        pub fn exprOf(self: *_Engine, node: u32) ?Expr {
+        pub fn exprOf(self: *_Engine, node: u32) EngineError!?Expr {
             const src = self.source orelse return null;
-            const file = src.semantics() catch |err|
-                std.debug.panic("failed to read the declared types of {s}: {s}", .{ src.getFilePath(), @errorName(err) });
-            return file.expr(node);
+            return (try src.semantics()).expr(node);
         }
 
         /// Collects the calls that release a resource whenever the expression is evaluated, such as
@@ -153,7 +168,7 @@ pub fn mixin(comptime _Engine: type) type {
             const node: std.zig.Ast.Node.Index = @enumFromInt(expr_node);
             switch (tree.nodeTag(node)) {
                 .call, .call_comma, .call_one, .call_one_comma => {
-                    if (isReleaseCall(self, expr_node)) return found.append(self.allocator, expr_node);
+                    if (try isReleaseCall(self, expr_node)) return found.append(self.allocator, expr_node);
                 },
                 .@"catch", .@"orelse", .bool_and, .bool_or => {
                     return collectReleases(self, tree, @intFromEnum(tree.nodeData(node).node_and_node[0]), found);
@@ -198,11 +213,12 @@ pub fn mixin(comptime _Engine: type) type {
             defer self.allocator.free(calls);
             if (calls.len == 0) {
                 try _Engine.ownership.checkUseAfterFreeInExpr(self, state, expr_node, current_cfg);
-                return _Engine.regions.forgetPassedToCalls(self, state, expr_node, current_cfg);
+                return _Engine.regions.applyCalls(self, state, expr_node, current_cfg);
             }
             for (calls) |call_node| {
-                if (resolveRelease(self, state, call_node, current_cfg)) |release| {
+                if (try resolveRelease(self, state, call_node, current_cfg)) |release| {
                     try checkHolder(self, state, release, current_cfg);
+                    try _Engine.ownership.releaseHeld(self, state, release.target, current_cfg);
                     switch (release.action) {
                         .free => try state.trackFree(release.var_id, release.call_token),
                         .free_owned => try state.trackFreeOwned(release.var_id, release.call_token),
@@ -211,7 +227,7 @@ pub fn mixin(comptime _Engine: type) type {
                 } else {
                     try forgetUnresolved(self, state, call_node, current_cfg);
                     try _Engine.ownership.checkUseAfterFreeInCall(self, state, call_node, current_cfg);
-                    try _Engine.regions.forgetPassedToCalls(self, state, call_node, current_cfg);
+                    try _Engine.regions.applyCalls(self, state, call_node, current_cfg);
                 }
             }
         }
@@ -221,7 +237,7 @@ pub fn mixin(comptime _Engine: type) type {
         pub fn forgetUnresolved(self: *_Engine, state: *ProgramState, call_node: u32, current_cfg: *const Cfg) EngineError!void {
             const src = self.source orelse return;
             const tree = src.ast() catch return;
-            const call_info = resolveResourceCallFromCall(self, tree, call_node) orelse return;
+            const call_info = (try resolveResourceCallFromCall(self, tree, call_node)) orelse return;
             const target = call_info.target_expr orelse return;
             try _Engine.regions.forgetPointedInto(self, state, target, current_cfg);
         }
@@ -243,13 +259,25 @@ pub fn mixin(comptime _Engine: type) type {
             const src = self.source orelse return;
             const tree = src.ast() catch return;
             const node: std.zig.Ast.Node.Index = @enumFromInt(branch_node);
-            const condition = switch (tree.nodeTag(node)) {
-                .@"if", .if_simple => (tree.fullIf(node) orelse return).ast.cond_expr,
-                .@"while", .while_simple, .while_cont => (tree.fullWhile(node) orelse return).ast.cond_expr,
-                .@"switch", .switch_comma => tree.switchFull(node).ast.condition,
+            var condition: std.zig.Ast.Node.Index = undefined;
+            var has_capture = true;
+            switch (tree.nodeTag(node)) {
+                .@"if", .if_simple => {
+                    const full = tree.fullIf(node) orelse return;
+                    condition = full.ast.cond_expr;
+                    has_capture = full.payload_token != null;
+                },
+                .@"while", .while_simple, .while_cont => {
+                    const full = tree.fullWhile(node) orelse return;
+                    condition = full.ast.cond_expr;
+                    has_capture = full.payload_token != null;
+                },
+                .@"switch", .switch_comma => condition = tree.switchFull(node).ast.condition,
                 else => return,
-            };
-            try _Engine.regions.forgetPassedToCalls(self, state, @intFromEnum(condition), current_cfg);
+            }
+            try _Engine.regions.applyCalls(self, state, @intFromEnum(condition), current_cfg);
+            // The arms capture parts of the value, and the engine does not follow which.
+            if (has_capture) try _Engine.ownership.releaseParts(self, state, @intFromEnum(condition), current_cfg);
             const calls = try releasesIn(self, @intFromEnum(condition));
             defer self.allocator.free(calls);
             for (calls) |call_node| try releaseOrUse(self, state, call_node, current_cfg);
@@ -260,7 +288,7 @@ pub fn mixin(comptime _Engine: type) type {
             const calls = try releasesIn(self, expr_node);
             defer self.allocator.free(calls);
             for (calls) |call_node| {
-                const release = resolveRelease(self, state, call_node, current_cfg) orelse continue;
+                const release = (try resolveRelease(self, state, call_node, current_cfg)) orelse continue;
                 if (release.action == .close) try state.trackUnknown(release.var_id);
             }
         }
@@ -282,19 +310,19 @@ pub fn mixin(comptime _Engine: type) type {
             try releaseOrUse(self, state, value_node, current_cfg);
         }
 
-        pub fn resolveResourceCall(self: *_Engine, expr_node: u32) ?ResourceCall {
+        pub fn resolveResourceCall(self: *_Engine, expr_node: u32) EngineError!?ResourceCall {
             const src = self.source orelse return null;
             const tree = src.ast() catch return null;
-            return resolveResourceCallFromExpr(self, tree, expr_node);
+            return try resolveResourceCallFromExpr(self, tree, expr_node);
         }
 
-        pub fn isDefinitelyNonAlloc(self: *_Engine, expr_node: u32) bool {
+        pub fn isDefinitelyNonAlloc(self: *_Engine, expr_node: u32) EngineError!bool {
             const src = self.source orelse return false;
             const tree = src.ast() catch return false;
-            return isDefinitelyNonAllocExpr(self, tree, expr_node);
+            return try isDefinitelyNonAllocExpr(self, tree, expr_node);
         }
 
-        pub fn resolveResourceCallFromExpr(self: *_Engine, tree: *const std.zig.Ast, expr_node: u32) ?ResourceCall {
+        pub fn resolveResourceCallFromExpr(self: *_Engine, tree: *const std.zig.Ast, expr_node: u32) EngineError!?ResourceCall {
             const tags = tree.nodes.items(.tag);
             const datas = tree.nodes.items(.data);
 
@@ -302,33 +330,32 @@ pub fn mixin(comptime _Engine: type) type {
             const tag = tags[expr_node];
 
             return switch (tag) {
-                .call, .call_comma, .call_one, .call_one_comma => resolveResourceCallFromCall(self, tree, expr_node),
-                .@"try" => resolveResourceCallFromExpr(self, tree, @intFromEnum(datas[expr_node].node)),
+                .call, .call_comma, .call_one, .call_one_comma => try resolveResourceCallFromCall(self, tree, expr_node),
+                .@"try" => try resolveResourceCallFromExpr(self, tree, @intFromEnum(datas[expr_node].node)),
                 .@"catch" => blk: {
                     const pair = datas[expr_node].node_and_node;
-                    if (resolveResourceCallFromExpr(self, tree, @intFromEnum(pair[0]))) |call_info| {
+                    if (try resolveResourceCallFromExpr(self, tree, @intFromEnum(pair[0]))) |call_info| {
                         break :blk call_info;
                     }
-                    break :blk resolveResourceCallFromExpr(self, tree, @intFromEnum(pair[1]));
+                    break :blk try resolveResourceCallFromExpr(self, tree, @intFromEnum(pair[1]));
                 },
-                .unwrap_optional, .grouped_expression => resolveResourceCallFromExpr(self, tree, @intFromEnum(datas[expr_node].node_and_token[0])),
+                .unwrap_optional, .grouped_expression => try resolveResourceCallFromExpr(self, tree, @intFromEnum(datas[expr_node].node_and_token[0])),
                 .slice, .slice_open, .slice_sentinel => blk: {
                     const slice = tree.fullSlice(@enumFromInt(expr_node)) orelse break :blk null;
-                    break :blk resolveResourceCallFromExpr(self, tree, @intFromEnum(slice.ast.sliced));
+                    break :blk try resolveResourceCallFromExpr(self, tree, @intFromEnum(slice.ast.sliced));
                 },
                 else => null,
             };
         }
 
-        pub fn resolveResourceCallFromCall(self: *_Engine, tree: *const std.zig.Ast, call_ast_node: u32) ?ResourceCall {
+        pub fn resolveResourceCallFromCall(self: *_Engine, tree: *const std.zig.Ast, call_ast_node: u32) EngineError!?ResourceCall {
             if (self.resource_calls_by_node.get(call_ast_node)) |known| return known;
-            const call_info = classifyCall(self, tree, call_ast_node);
-            self.resource_calls_by_node.put(call_ast_node, call_info) catch |err|
-                std.debug.panic("failed to store what a call does: {s}", .{@errorName(err)});
+            const call_info = try classifyCall(self, tree, call_ast_node);
+            try self.resource_calls_by_node.put(call_ast_node, call_info);
             return call_info;
         }
 
-        fn classifyCall(self: *_Engine, tree: *const std.zig.Ast, call_ast_node: u32) ?ResourceCall {
+        fn classifyCall(self: *_Engine, tree: *const std.zig.Ast, call_ast_node: u32) EngineError!?ResourceCall {
             const tags = tree.nodes.items(.tag);
 
             if (call_ast_node >= tags.len) return null;
@@ -350,7 +377,7 @@ pub fn mixin(comptime _Engine: type) type {
                 }
 
                 // Match against config resource models
-                if (config.matchResourceModel(call_info.method_name, if (Config.comparesReceiver(config.resource_models, call_info.method_name)) receiverTypeName(self, call_info.base_node) else null, return_type_str, call_info.fqn)) |model_kind| {
+                if (config.matchResourceModel(call_info.method_name, if (Config.comparesReceiver(config.resource_models, call_info.method_name)) try receiverTypeName(self, call_info.base_node) else null, return_type_str, call_info.fqn)) |model_kind| {
                     const kind: ResourceCallKind = switch (model_kind) {
                         .alloc => .alloc,
                         .free => .free,
@@ -411,7 +438,7 @@ pub fn mixin(comptime _Engine: type) type {
                 }
             }
 
-            if (exprOf(self, call_ast_node)) |call| {
+            if (try exprOf(self, call_ast_node)) |call| {
                 if (std_handles.closesFirstArgument(call)) {
                     return .{ .kind = .close, .target_expr = first_arg, .call_node = call_ast_node };
                 }
@@ -424,8 +451,8 @@ pub fn mixin(comptime _Engine: type) type {
             return null;
         }
 
-        fn receiverTypeName(self: *_Engine, base_node: ?u32) ?[]const u8 {
-            return (exprOf(self, base_node orelse return null) orelse return null).receiverTypeName();
+        fn receiverTypeName(self: *_Engine, base_node: ?u32) EngineError!?[]const u8 {
+            return ((try exprOf(self, base_node orelse return null)) orelse return null).receiverTypeName();
         }
 
         const ResourceReturnStatus = enum {
@@ -509,8 +536,8 @@ pub fn mixin(comptime _Engine: type) type {
             }
         }
 
-        pub fn isDefinitelyNonAllocExpr(self: *_Engine, tree: *const std.zig.Ast, expr_node: u32) bool {
-            if (resolveResourceCallFromExpr(self, tree, expr_node)) |call_info| {
+        pub fn isDefinitelyNonAllocExpr(self: *_Engine, tree: *const std.zig.Ast, expr_node: u32) EngineError!bool {
+            if (try resolveResourceCallFromExpr(self, tree, expr_node)) |call_info| {
                 return call_info.kind != .alloc and call_info.kind != .open;
             }
 
@@ -519,11 +546,14 @@ pub fn mixin(comptime _Engine: type) type {
 
             if (expr_node >= tags.len) return false;
             return switch (tags[expr_node]) {
-                .slice,
-                .slice_open,
-                .slice_sentinel,
-                .address_of,
-                .array_cat,
+                // `free` of a slice of length 0 does nothing, so `&.{}` is not in this list. A pointer
+                // that comes from elsewhere can lead to an allocation.
+                .slice, .slice_open, .slice_sentinel => blk: {
+                    const slice = tree.fullSlice(@enumFromInt(expr_node)) orelse break :blk false;
+                    break :blk try isDefinitelyNonAllocExpr(self, tree, @intFromEnum(slice.ast.sliced));
+                },
+                .address_of => try isDefinitelyNonAllocExpr(self, tree, @intFromEnum(datas[expr_node].node)),
+                .array_cat => true,
                 .array_init,
                 .array_init_comma,
                 .array_init_one,
@@ -532,7 +562,11 @@ pub fn mixin(comptime _Engine: type) type {
                 .array_init_dot_comma,
                 .array_init_dot_two,
                 .array_init_dot_two_comma,
-                => true,
+                => blk: {
+                    var buffer: [2]std.zig.Ast.Node.Index = undefined;
+                    const array_init = tree.fullArrayInit(&buffer, @enumFromInt(expr_node)) orelse break :blk false;
+                    break :blk array_init.ast.elements.len != 0;
+                },
                 .struct_init,
                 .struct_init_comma,
                 .struct_init_one,
@@ -541,34 +575,42 @@ pub fn mixin(comptime _Engine: type) type {
                 .struct_init_dot_comma,
                 .struct_init_dot_two,
                 .struct_init_dot_two_comma,
-                => isOtherStruct(self, tree, expr_node) or holdsOnlyLiterals(tree, expr_node),
+                => !isEmptyArray(tree, expr_node) and
+                    (try isOtherStruct(self, tree, expr_node) or holdsOnlyLiterals(tree, expr_node)),
                 .grouped_expression, .unwrap_optional => blk: {
                     const data = datas[expr_node].node_and_token;
-                    break :blk isDefinitelyNonAllocExpr(self, tree, @intFromEnum(data[0]));
+                    break :blk try isDefinitelyNonAllocExpr(self, tree, @intFromEnum(data[0]));
                 },
-                .@"try" => isDefinitelyNonAllocExpr(self, tree, @intFromEnum(datas[expr_node].node)),
+                .@"try" => try isDefinitelyNonAllocExpr(self, tree, @intFromEnum(datas[expr_node].node)),
                 .@"catch" => blk: {
                     const pair = datas[expr_node].node_and_node;
-                    const left = isDefinitelyNonAllocExpr(self, tree, @intFromEnum(pair[0]));
-                    const right = isDefinitelyNonAllocExpr(self, tree, @intFromEnum(pair[1]));
+                    const left = try isDefinitelyNonAllocExpr(self, tree, @intFromEnum(pair[0]));
+                    const right = try isDefinitelyNonAllocExpr(self, tree, @intFromEnum(pair[1]));
                     break :blk left and right;
                 },
                 else => compat.isArrayMultTag(tags[expr_node]),
             };
         }
 
+        /// True for `[_]u8{}`, which has the syntax of a struct literal.
+        fn isEmptyArray(tree: *const std.zig.Ast, expr_node: u32) bool {
+            var buffer: [2]std.zig.Ast.Node.Index = undefined;
+            const struct_init = tree.fullStructInit(&buffer, @enumFromInt(expr_node)) orelse return false;
+            const type_node = struct_init.ast.type_expr.unwrap() orelse return struct_init.ast.fields.len == 0;
+            return tree.fullArrayType(type_node) != null;
+        }
+
         /// True for a struct literal whose type is spelled and is not a handle.
-        fn isOtherStruct(self: *_Engine, tree: *const std.zig.Ast, expr_node: u32) bool {
+        fn isOtherStruct(self: *_Engine, tree: *const std.zig.Ast, expr_node: u32) EngineError!bool {
             var buffer: [2]std.zig.Ast.Node.Index = undefined;
             const struct_init = tree.fullStructInit(&buffer, @enumFromInt(expr_node)) orelse return false;
             const type_node = struct_init.ast.type_expr.unwrap() orelse blk: {
-                const parent_map = self.getParentMap(tree) catch |err|
-                    std.debug.panic("failed to build the parent map: {s}", .{@errorName(err)});
+                const parent_map = try self.getParentMap(tree);
                 const parent: std.zig.Ast.Node.Index = @enumFromInt(parent_map[expr_node]);
                 const decl = tree.fullVarDecl(parent) orelse return false;
                 break :blk decl.ast.type_node.unwrap() orelse return false;
             };
-            return !std_handles.isHandleType(exprOf(self, @intFromEnum(type_node)) orelse return false);
+            return !std_handles.isHandleType((try exprOf(self, @intFromEnum(type_node))) orelse return false);
         }
 
         /// True for a struct literal that takes no value from elsewhere: `File{ .handle = 0 }`, but
