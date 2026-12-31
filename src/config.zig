@@ -2,6 +2,10 @@ const std = @import("std");
 const compat = @import("compat.zig");
 const RuleFilter = @import("rule_filter.zig").RuleFilter;
 const name_suggestion = @import("name_suggestion.zig");
+const diagnostic = @import("diagnostic.zig");
+
+const Severity = diagnostic.Severity;
+const Confidence = diagnostic.Confidence;
 
 /// Resource model kind matching store.zig ResourceKind
 pub const ResourceModelKind = enum {
@@ -60,8 +64,73 @@ pub const ResourceModel = struct {
     }
 };
 
+/// A severity as the config file and `--fail-on` write it.
+pub const SeverityName = enum {
+    @"error",
+    warning,
+    hint,
+
+    pub fn severity(self: SeverityName) Severity {
+        return switch (self) {
+            .@"error" => .err,
+            .warning => .warning,
+            .hint => .hint,
+        };
+    }
+};
+
+/// What the config file can say about the possible findings of a rule.
+pub const PossibleSeverity = enum {
+    @"error",
+    warning,
+    hint,
+    off,
+};
+
+/// The object of one rule in "rules".
+pub const RuleSettings = struct {
+    rule: []const u8,
+    severity: ?Severity = null,
+    possible: ?PossibleSeverity = null,
+
+    /// The severity of a finding under these settings, or null when they turn it off.
+    /// "severity" is about the definite findings; it can lower a possible one, but it does
+    /// not raise it, so that a team can fail on the definite findings only.
+    pub fn severityOf(self: RuleSettings, default: Severity, confidence: Confidence) ?Severity {
+        switch (confidence) {
+            .definite => return self.severity orelse default,
+            .possible => {
+                if (self.possible) |possible| return switch (possible) {
+                    .@"error" => .err,
+                    .warning => .warning,
+                    .hint => .hint,
+                    .off => null,
+                };
+                const highest = self.severity orelse return default;
+                return if (default.atLeast(highest)) highest else default;
+            },
+        }
+    }
+};
+
+/// The keys that the object of each rule in "rules" can have. Every rule has "severity"; a rule
+/// with more keys is listed here.
+const rule_keys = [_]struct { rule: []const u8, keys: []const []const u8 }{
+    .{ .rule = "divide-by-zero-engine", .keys = &.{ "severity", "possible" } },
+    .{ .rule = "slice-bounds-engine", .keys = &.{ "severity", "possible" } },
+};
+
+fn keysOfRule(rule: []const u8) []const []const u8 {
+    for (rule_keys) |entry| {
+        if (std.mem.eql(u8, entry.rule, rule)) return entry.keys;
+    }
+    return &.{"severity"};
+}
+
 pub const Config = struct {
     rule_filter: RuleFilter,
+    /// The settings of the rules that "rules" names.
+    rules: []const RuleSettings = &.{},
     max_worklist_steps: ?usize = null,
     max_states_per_point: ?u32 = null,
     /// Enable widening for convergence (loop headers and join points)
@@ -81,8 +150,16 @@ pub const Config = struct {
             .none => {},
         }
         freeStrings(allocator, self.exclude);
+        freeRuleSettings(allocator, self.rules, self.rules);
         freeResourceModels(allocator, self.resource_models, self.resource_models);
         freeEscapeModels(allocator, self.escape_models, self.escape_models);
+    }
+
+    pub fn ruleSettings(self: *const Config, rule: []const u8) ?RuleSettings {
+        for (self.rules) |settings| {
+            if (std.mem.eql(u8, settings.rule, rule)) return settings;
+        }
+        return null;
     }
 
     /// Match a call against resource models.
@@ -266,6 +343,7 @@ pub fn parseConfig(allocator: std.mem.Allocator, content: []const u8, diagnostic
 const top_level_keys = [_][]const u8{
     "enabled_rules",
     "disabled_rules",
+    "rules",
     "exclude",
     "max_worklist_steps",
     "max_states_per_point",
@@ -280,9 +358,11 @@ const resource_model_keys = [_][]const u8{ "kind", "method_name", "receiver_type
 const escape_model_keys = [_][]const u8{ "fqn", "method_name", "receiver_type", "param_indices", "captures_into" };
 
 /// The place of a value in the config file, as the messages print it: `"exclude"`,
-/// `"exclude[1]"`, `"resource_models[1]"`, `"resource_models[1].kind"`.
+/// `"exclude[1]"`, `"resource_models[1]"`, `"resource_models[1].kind"`, `"rules.todo.severity"`.
 const KeyPath = struct {
     key: []const u8,
+    /// The name of an entry of an object, such as a rule in "rules".
+    name: ?[]const u8 = null,
     index: ?usize = null,
     field: ?[]const u8 = null,
 
@@ -291,11 +371,12 @@ const KeyPath = struct {
     }
 
     fn in(self: KeyPath, field: []const u8) KeyPath {
-        return .{ .key = self.key, .index = self.index, .field = field };
+        return .{ .key = self.key, .name = self.name, .index = self.index, .field = field };
     }
 
     pub fn format(self: KeyPath, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.print("\"{s}", .{self.key});
+        if (self.name) |name| try writer.print(".{s}", .{name});
         if (self.index) |index| try writer.print("[{d}]", .{index});
         if (self.field) |field| try writer.print(".{s}", .{field});
         try writer.writeByte('"');
@@ -353,6 +434,9 @@ const Parser = struct {
         if (obj.get("use_widening")) |value| {
             if (value != .bool) return self.fail("\"use_widening\" must be true or false", .{});
             result.use_widening = value.bool;
+        }
+        if (obj.get("rules")) |value| {
+            result.rules = try self.ruleSettingsList(value, .{ .key = "rules" });
         }
         if (obj.get("resource_models")) |value| {
             result.resource_models = try self.resourceModels(value, .{ .key = "resource_models" });
@@ -452,6 +536,37 @@ const Parser = struct {
         return self.fail("{f} must be " ++ expected, .{parent.in(field)});
     }
 
+    fn ruleSettingsList(self: *Parser, value: std.json.Value, path: KeyPath) ConfigError![]const RuleSettings {
+        if (value != .object) return self.fail("{f} must be an object with a key for each rule", .{path});
+
+        const list = try self.allocator.alloc(RuleSettings, value.object.count());
+        var filled: usize = 0;
+        errdefer freeRuleSettings(self.allocator, list[0..filled], list);
+        var entries = value.object.iterator();
+        while (entries.next()) |entry| {
+            list[filled] = try self.ruleSettings(entry.key_ptr.*, entry.value_ptr.*, path);
+            filled += 1;
+        }
+        return list;
+    }
+
+    fn ruleSettings(self: *Parser, rule: []const u8, value: std.json.Value, parent: KeyPath) ConfigError!RuleSettings {
+        const path: KeyPath = .{ .key = parent.key, .name = rule };
+        if (value != .object) return self.fail("{f} must be an object", .{path});
+        const obj = value.object;
+        try self.rejectUnknownKeys(obj, keysOfRule(rule), path);
+
+        var settings: RuleSettings = .{ .rule = "" };
+        if (obj.get("severity") != null) {
+            settings.severity = (try self.enumTag(SeverityName, obj, path, "severity")).severity();
+        }
+        if (obj.get("possible") != null) {
+            settings.possible = try self.enumTag(PossibleSeverity, obj, path, "possible");
+        }
+        settings.rule = try self.allocator.dupe(u8, rule);
+        return settings;
+    }
+
     fn resourceModels(self: *Parser, value: std.json.Value, path: KeyPath) ConfigError![]const ResourceModel {
         if (value != .array) return self.fail("{f} must be an array of objects", .{path});
         const items = value.array.items;
@@ -545,6 +660,11 @@ const Parser = struct {
 pub fn freeStrings(allocator: std.mem.Allocator, strings: []const []const u8) void {
     for (strings) |string| allocator.free(string);
     allocator.free(strings);
+}
+
+pub fn freeRuleSettings(allocator: std.mem.Allocator, list: []const RuleSettings, storage: []const RuleSettings) void {
+    for (list) |settings| allocator.free(settings.rule);
+    allocator.free(storage);
 }
 
 /// Frees `models` and the strings of its entries. `storage` is the allocation that holds
