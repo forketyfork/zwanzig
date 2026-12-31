@@ -57,6 +57,7 @@ test {
     _ = @import("sarif_uri.zig");
     _ = @import("project_unused_decl.zig");
     _ = @import("renamed_rules.zig");
+    _ = @import("resolution_stack.zig");
     _ = @import("rules/identifier_style.zig");
     _ = @import("rules/sentinel_alloc.zig");
     _ = @import("rules/shadowed_variable.zig");
