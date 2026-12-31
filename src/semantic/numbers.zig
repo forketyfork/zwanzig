@@ -149,7 +149,7 @@ pub const Numbers = struct {
                 .success => |codepoint| codepoint,
                 .failure => null,
             },
-            .grouped_expression => return constantWithin(expr.at(expr.data().node_and_token[0]), stack),
+            .grouped_expression => return self.constantOf(expr.at(expr.data().node_and_token[0])),
             .negation => return std.math.negate((try self.constantOf(expr.at(expr.data().node))) orelse return null) catch null,
             .add, .sub, .mul => |tag| {
                 const lhs_node, const rhs_node = expr.data().node_and_node;
