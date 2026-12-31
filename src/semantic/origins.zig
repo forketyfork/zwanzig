@@ -31,6 +31,11 @@ pub const untracked_field: u32 = std.math.maxInt(u32);
 /// reaches, so that writing an element leaves the origin of the slice or pointer itself alone.
 pub const element_field: u32 = std.math.maxInt(u32) - 1;
 
+/// The pseudo-field of an allocator that stands for the memory which it hands out. No field of a
+/// program can have the name.
+pub const allocated_name = "\x00allocated";
+pub const allocated_field: u32 = std.math.maxInt(u32) - 2;
+
 /// A chain of struct field names, each interned in `FieldNames`.
 pub const FieldChain = struct {
     len: u8 = 0,
@@ -49,6 +54,12 @@ pub const FieldChain = struct {
         var out: FieldChain = .{ .len = len };
         @memcpy(out.names[0..len], self.names[0..len]);
         return out;
+    }
+
+    /// True for the memory of an allocator. What the allocator itself points to tells nothing
+    /// about that memory, so such a chain never stands for a shorter one or the reverse.
+    pub fn isAllocated(self: FieldChain) bool {
+        return self.len > 0 and self.names[self.len - 1] == allocated_field;
     }
 };
 
@@ -134,6 +145,7 @@ pub const OriginState = struct {
     /// The origin of the pointers held directly at `path`, not counting fields with an
     /// entry of their own.
     pub fn effective(self: *const OriginState, path: Path) Origin {
+        if (path.fields.isAllocated()) return self.origins.get(path) orelse Origin.unknown();
         var len = path.fields.len;
         while (true) : (len -= 1) {
             if (self.origins.get(path.prefix(len))) |origin| return origin;
@@ -153,12 +165,40 @@ pub const OriginState = struct {
         return result;
     }
 
+    /// The origin of the part `fields` of the value at `path`.
+    pub fn partAt(self: *const OriginState, path: Path, fields: FieldChain) Origin {
+        const part = path.concat(fields);
+        // The place that a cut path names is not the memory of the allocator.
+        if (part.clamped and fields.isAllocated()) return Origin.unknown();
+        return self.valueAt(part.path);
+    }
+
     pub fn tracksVar(self: *const OriginState, var_id: ids.VarId) bool {
         var iter = self.origins.keyIterator();
         while (iter.next()) |key| {
             if (key.var_id == var_id) return true;
         }
         return false;
+    }
+
+    /// Appends the origins of the value at `source`, placed at `rel`.
+    pub fn appendValue(self: *const OriginState, source: Path, rel: FieldChain, out: *std.ArrayList(FieldOrigin)) !void {
+        try out.append(self.allocator, .{ .rel = rel, .origin = self.effective(source) });
+        var iter = self.origins.iterator();
+        while (iter.next()) |entry| {
+            const key = entry.key_ptr.*;
+            if (key.fields.len <= source.fields.len or !key.isWithin(source)) continue;
+            var field_rel = rel;
+            var weak = false;
+            for (key.fields.names[source.fields.len..key.fields.len]) |name| {
+                field_rel = field_rel.child(name) orelse {
+                    weak = true;
+                    break;
+                };
+            }
+            if (weak and key.fields.isAllocated()) continue;
+            try out.append(self.allocator, .{ .rel = field_rel, .origin = entry.value_ptr.*, .weak = weak });
+        }
     }
 
     /// Replaces the value at `path` with `value`, dropping what any field under `path` held.
@@ -178,6 +218,7 @@ pub const OriginState = struct {
         for ([_]bool{ false, true }) |joining| {
             for (value) |part| {
                 const target = path.concat(part.rel);
+                if (target.clamped and part.rel.isAllocated()) continue;
                 if ((part.weak or target.clamped) != joining) continue;
                 const origin = if (joining) mergeOrigin(self.effective(target.path), part.origin) else part.origin;
                 try self.origins.put(target.path, origin);
@@ -221,12 +262,55 @@ pub const OriginState = struct {
         var iter = self.origins.iterator();
         while (iter.next()) |entry| {
             const key = entry.key_ptr.*;
-            const inherited = if (key.fields.len == 0) Origin.unknown() else self.effective(key.parent());
+            const inherited = if (key.fields.len == 0 or key.fields.isAllocated()) Origin.unknown() else self.effective(key.parent());
             if (originEqual(entry.value_ptr.*, inherited)) try redundant.append(self.allocator, key);
         }
         for (redundant.items) |key| {
             _ = self.origins.remove(key);
         }
+    }
+};
+
+/// A value that is not in a variable, such as the result of a call, or what one of several
+/// alternatives gives.
+pub const Value = struct {
+    state: OriginState,
+    is_set: bool = false,
+
+    const place = Path.root(ids.varId(0));
+
+    pub fn init(allocator: std.mem.Allocator) Value {
+        return .{ .state = OriginState.init(allocator) };
+    }
+
+    pub fn deinit(self: *Value) void {
+        self.state.deinit();
+    }
+
+    /// Joins an alternative in: each part takes the merge of what the alternatives have there.
+    pub fn join(self: *Value, parts: []const FieldOrigin) !void {
+        if (!self.is_set) {
+            self.is_set = true;
+            return self.state.assign(place, parts);
+        }
+        var other = OriginState.init(self.state.allocator);
+        defer other.deinit();
+        try other.assign(place, parts);
+        try self.state.mergeWith(&other);
+    }
+
+    pub fn part(self: *const Value, fields: FieldChain) Origin {
+        return self.state.partAt(place, fields);
+    }
+
+    /// The origin of the memory that the value, an allocator, hands out.
+    pub fn allocated(self: *const Value) Origin {
+        return self.state.effective(place.concat((FieldChain{}).child(allocated_field).?).path);
+    }
+
+    /// Appends the part `fields` of the value, placed at `rel`.
+    pub fn appendPart(self: *const Value, fields: FieldChain, rel: FieldChain, out: *std.ArrayList(FieldOrigin)) !void {
+        try self.state.appendValue(place.concat(fields).path, rel, out);
     }
 };
 
@@ -240,6 +324,7 @@ pub const FieldNames = struct {
     }
 
     pub fn intern(self: *FieldNames, name: []const u8) !u32 {
+        if (std.mem.eql(u8, name, allocated_name)) return allocated_field;
         const entry = try self.ids.getOrPut(self.allocator, name);
         if (!entry.found_existing) entry.value_ptr.* = @intCast(self.ids.count() - 1);
         return entry.value_ptr.*;
@@ -247,6 +332,7 @@ pub const FieldNames = struct {
 
     /// The id of `name`, or `untracked_field` when no path has used it yet.
     pub fn lookup(self: *const FieldNames, name: []const u8) u32 {
+        if (std.mem.eql(u8, name, allocated_name)) return allocated_field;
         return self.ids.get(name) orelse untracked_field;
     }
 };

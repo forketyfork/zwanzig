@@ -9,6 +9,9 @@ const std = @import("std");
 const ast_walk = @import("../ast_walk.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
 const call_utils = @import("../analysis/call_utils.zig");
+const allocator_utils = @import("../analysis/allocator_utils.zig");
+const allocated_name = @import("origins.zig").allocated_name;
+const std_models = @import("std_models.zig");
 const types = @import("types.zig");
 const views = @import("views.zig");
 
@@ -21,7 +24,8 @@ pub const ReturnedParam = struct {
     index: u32,
     /// The fields between the parameter and the returned value: empty for the parameter itself,
     /// `{"items"}` for `return self.items;`. For a pointer parameter these are fields of the
-    /// pointee.
+    /// pointee. The last one is `allocated_name` for memory that the function gets from an
+    /// allocator: `{"gpa", allocated_name}` for `return self.gpa.create(T);`.
     fields: Fields = .{},
     /// The fields of the result that hold it: empty when the result is the value itself,
     /// `{"items"}` for `return .{ .items = buf };`.
@@ -141,7 +145,7 @@ const Body = struct {
             .identifier => {
                 if (self.paramPath(expr)) |returned| return self.add(returned);
                 if (links == 0) return;
-                if (self.localConstInit(expr)) |init| return self.addValue(init, links - 1);
+                if (self.localInit(expr)) |init| return self.addValue(init, links - 1);
             },
             .field_access => {
                 if (self.paramPath(expr)) |returned| return self.add(returned);
@@ -248,6 +252,7 @@ const Body = struct {
             }
             return;
         }
+        if (std_models.resultParts(call, null)) |parts| return self.addParts(call, parts, links);
         if (self.call_depth == 0) return;
         const callee = call.callee() orelse return;
         const inner = try returnedParams(self.allocator, callee, self.call_depth - 1);
@@ -271,6 +276,43 @@ const Body = struct {
             for (returned.fields.slice()) |name| {
                 if (!path.fields.append(name)) break;
             } else try self.add(path);
+        }
+    }
+
+    /// Adds what the result of a modeled call of the standard library holds.
+    fn addParts(self: *Body, call: Expr, parts: []const std_models.Part, links: u32) Error!void {
+        const outer = self.into;
+        defer self.into = outer;
+        for (parts) |part| {
+            self.into = outer;
+            const operand = part.from.of(call) orelse continue;
+            for (part.into) |name| {
+                if (!self.into.append(name)) break;
+            } else switch (part.what) {
+                .value => try self.addValue(operand, links),
+                .address => if (operand.isIndirect()) try self.addValue(operand, links) else try self.addAddress(operand, links),
+                .memory, .pointer_into_memory => try self.addMemory(operand, links),
+            }
+        }
+    }
+
+    /// Adds the parameters whose memory the allocator `allocator` hands out.
+    fn addMemory(self: *Body, allocator: Expr, links: u32) Error!void {
+        var held: std.ArrayList(ReturnedParam) = .empty;
+        defer held.deinit(self.allocator);
+        var inner = self.*;
+        inner.found = &held;
+        inner.into = .{};
+        try inner.addValue(allocator, links);
+        for (held.items) |param| {
+            var returned = param;
+            if (param.into.len == 0) {
+                // The allocator is what the parameter holds.
+                if (!returned.fields.append(allocated_name)) continue;
+            } else {
+                returned.into = param.into.below(allocated_name) orelse continue;
+            }
+            try self.add(returned);
         }
     }
 
@@ -319,12 +361,13 @@ const Body = struct {
         return null;
     }
 
-    fn localConstInit(self: *const Body, ident: Expr) ?Expr {
+    fn localInit(self: *const Body, ident: Expr) ?Expr {
         if (!ident.file.isLocalOf(ident.node, self.fn_node)) return null;
         const decl = ident.file.varDeclOf(ident.node) orelse return null;
-        // A `var` may hold something else by the time it is returned.
-        if (!ident.file.isConst(decl)) return null;
-        return ident.at(decl.ast.init_node.unwrap() orelse return null);
+        const value = ident.at(decl.ast.init_node.unwrap() orelse return null);
+        // A `var` may hold something else by the time it is returned, but an allocator is a `var`
+        // because its methods change it.
+        return if (ident.file.isConst(decl) or std_models.isSetUpOnce(ident)) value else null;
     }
 };
 

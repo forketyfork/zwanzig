@@ -64,6 +64,7 @@ test {
     _ = @import("semantic/origins.zig");
     _ = @import("semantic/project.zig");
     _ = @import("semantic/returned_params.zig");
+    _ = @import("semantic/std_models.zig");
     _ = @import("semantic/types.zig");
     _ = @import("semantic/views.zig");
     _ = @import("source.zig");

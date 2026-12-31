@@ -30,6 +30,8 @@ pub const Part = struct {
         address,
         /// The memory that the operand, an allocator, hands out.
         memory,
+        /// A value of its own that takes the memory it points to from the operand, an allocator.
+        pointer_into_memory,
     },
 };
 
@@ -60,7 +62,7 @@ fn memoryOf(comptime from: Operand) []const Part {
 /// memory from it.
 fn keepsAllocatorIn(comptime field: []const u8) []const Part {
     return &.{
-        .{ .from = .{ .argument = 0 }, .what = .memory },
+        .{ .from = .{ .argument = 0 }, .what = .pointer_into_memory },
         .{ .into = &.{field}, .from = .{ .argument = 0 }, .what = .value },
         .{ .into = &.{allocated_name}, .from = .{ .argument = 0 }, .what = .memory },
     };
@@ -153,7 +155,7 @@ fn constructorParts(type_expr: Expr, name: []const u8, param_count: usize) ?[]co
     }
     // `init(gpa, keys, values)` makes a map that does not keep the allocator.
     if (container.keeps_allocator and param_count <= 2) return comptime keepsAllocatorIn("allocator");
-    return comptime memoryOf(.{ .argument = 0 });
+    return &.{.{ .from = .{ .argument = 0 }, .what = .pointer_into_memory }};
 }
 
 fn isConstructorName(name: []const u8) bool {
