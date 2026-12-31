@@ -3,9 +3,9 @@
 
 const std = @import("std");
 
-const Renamed = struct { old: []const u8, current: []const u8 };
+pub const Renamed = struct { old: []const u8, current: []const u8 };
 
-const renamed = [_]Renamed{
+pub const renamed = [_]Renamed{
     .{ .old = "return-local-ptr", .current = "stack-escape-engine" },
 };
 
