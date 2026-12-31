@@ -36,7 +36,9 @@ pub fn mixin(comptime _Engine: type) type {
                     .address_of => is_pointer_into = true,
                     .field_access => {
                         const name_token = tree.nodeData(@enumFromInt(current)).node_and_token[1];
-                        if (std.mem.eql(u8, tree.tokenSlice(name_token), "ptr")) is_pointer_into = true;
+                        const may_be_memory = std.mem.eql(u8, tree.tokenSlice(name_token), "ptr") and
+                            _Engine.var_resolution.resolveResourceVar(self, current, current_cfg) == null;
+                        if (may_be_memory) is_pointer_into = true;
                     },
                     else => {},
                 }

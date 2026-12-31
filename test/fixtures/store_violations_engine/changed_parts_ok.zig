@@ -63,6 +63,17 @@ fn constantIndexInLoop(allocator: Allocator, list: [][]u8, n: usize) void {
     }
 }
 
+fn partsOfElementsInLoop(allocator: Allocator, nodes: []Node, lists: [][2][]u8, io: std.Io) void {
+    var k: usize = 0;
+    while (k < nodes.len) : (k += 1) {
+        const i = k;
+        posix.close(nodes[i].fd);
+        nodes[i].file.close(io);
+        allocator.free(nodes[i].name);
+        allocator.free(lists[i][1]);
+    }
+}
+
 fn otherIndexRefilled(allocator: Allocator, list: [][]u8, i: usize, j: usize, new: []u8) void {
     allocator.free(list[i]);
     list[j] = new;
