@@ -35,11 +35,10 @@ pub const FileLookup = struct {
     /// `current_dir` is an absolute path. `paths` must outlive the result.
     pub fn init(allocator: std.mem.Allocator, current_dir: []const u8, paths: []const []const u8) Error!FileLookup {
         std.debug.assert(std.fs.path.isAbsolute(current_dir));
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        errdefer arena.deinit();
-        var self: FileLookup = .{ .arena = arena, .current_dir = try arena.allocator().dupe(u8, current_dir) };
-        const arena_allocator = arena.allocator();
-        defer self.arena = arena;
+        var self: FileLookup = .{ .arena = std.heap.ArenaAllocator.init(allocator), .current_dir = "" };
+        errdefer self.arena.deinit();
+        const arena_allocator = self.arena.allocator();
+        self.current_dir = try arena_allocator.dupe(u8, current_dir);
 
         for (paths, 0..) |path, index| {
             const file_index: u32 = @intCast(index);
