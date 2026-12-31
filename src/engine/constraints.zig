@@ -687,6 +687,24 @@ pub const ConstraintManager = struct {
         self.constraints.shrinkRetainingCapacity(kept);
     }
 
+    /// Removes what the constraints say about the pointee of the pointers in `pointers`. A null
+    /// check is about the pointer itself.
+    pub fn removePointeeConstraints(self: *ConstraintManager, pointers: *const std.AutoHashMapUnmanaged(VarId, void)) void {
+        var kept: usize = 0;
+        for (self.constraints.items) |constraint| {
+            const pointee_var: ?VarId = switch (constraint) {
+                .int_compare => |ic| ic.var_id,
+                .bool_check => |bc| bc.var_id,
+                .tag_check => |tc| tc.var_id,
+                .null_check, .var_compare, .literal_bool => null,
+            };
+            if (pointee_var) |var_id| if (pointers.contains(var_id)) continue;
+            self.constraints.items[kept] = constraint;
+            kept += 1;
+        }
+        self.constraints.shrinkRetainingCapacity(kept);
+    }
+
     /// True when no value that the current constraints and `env` allow satisfies `constraint`.
     pub fn contradicts(self: *const ConstraintManager, constraint: Constraint, env: *const Environment) bool {
         if (!self.agreesWithValues(constraint, env)) return true;

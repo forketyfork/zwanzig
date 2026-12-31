@@ -84,7 +84,9 @@ pub const AnalysisEngine = struct {
     /// The variables that can change without an assignment that names them, from the functions of
     /// `scanned_functions`
     changeable_vars: VarSet,
-    /// The same variables by the fields on the way to them: `self.inner.count` is under `inner`
+    /// The variables whose pointee the source reads or writes; the pointee has their id
+    pointers: VarSet,
+    /// The changeable variables by the fields on the way to them: `self.inner.count` is under `inner`
     /// and under `count`
     changeable_by_field: std.StringHashMapUnmanaged(VarSet),
     scanned_functions: std.AutoHashMapUnmanaged(AstNodeId, void),
@@ -158,6 +160,7 @@ pub const AnalysisEngine = struct {
             .condition_cases = std.AutoHashMap(branch_constraints_mod.CaseKey, branch_constraints_mod.Cases).init(allocator),
             .condition_arena = std.heap.ArenaAllocator.init(allocator),
             .changeable_vars = .empty,
+            .pointers = .empty,
             .changeable_by_field = .empty,
             .scanned_functions = .empty,
             .effects = .empty,
@@ -196,6 +199,7 @@ pub const AnalysisEngine = struct {
         self.function_cfgs.deinit();
         self.function_names.deinit();
         self.changeable_vars.deinit(self.allocator);
+        self.pointers.deinit(self.allocator);
         var field_sets = self.changeable_by_field.valueIterator();
         while (field_sets.next()) |set| set.deinit(self.allocator);
         self.changeable_by_field.deinit(self.allocator);
@@ -577,10 +581,10 @@ pub const AnalysisEngine = struct {
                         }
 
                         if (cfg_node) |node| {
-                            try payloads.applyPayloadBindings(self, node, edge.kind, &succ_state, current_cfg);
+                            try payloads.applyPayloadBindings(self, node, edge, &succ_state, current_cfg);
                         }
 
-                        const cases = try self.edgeCases(cfg_node, edge.kind, current_cfg);
+                        const cases = try self.edgeCases(cfg_node, edge, current_cfg);
                         const is_loop = cfg_node != null and cfg_node.?.ir_node.tag == .loop_header;
                         for (cases) |facts| {
                             var case_state = try succ_state.clone(self.allocator);
@@ -659,15 +663,17 @@ pub const AnalysisEngine = struct {
     /// What the condition of a branch or of a `while` says on an edge from its node. The first
     /// operand of a loop header is the condition where the code enters the body, the second one
     /// where it leaves through the header.
-    fn edgeCases(self: *AnalysisEngine, cfg_node: ?*const CfgNode, edge_kind: EdgeKind, current_cfg: *const Cfg) EngineError!branch_constraints_mod.Cases {
+    fn edgeCases(self: *AnalysisEngine, cfg_node: ?*const CfgNode, edge: cfg_mod.CfgEdge, current_cfg: *const Cfg) EngineError!branch_constraints_mod.Cases {
         const node = cfg_node orelse return branch_constraints_mod.no_facts;
         switch (node.ir_node.tag) {
-            .branch => switch (edge_kind) {
+            .branch => switch (edge.kind) {
                 .branch_true => return branch_constraints.branchCases(self, node, true, current_cfg),
                 .branch_false => return branch_constraints.branchCases(self, node, false, current_cfg),
-                else => {},
+                else => if (edge.prong) |prong| {
+                    return branch_constraints.prongCases(self, node, prong, current_cfg);
+                },
             },
-            .loop_header => switch (edge_kind) {
+            .loop_header => switch (edge.kind) {
                 .branch_true => if (node.ir_node.operand_node) |cond_node| {
                     return branch_constraints.conditionCases(self, cond_node, true, current_cfg);
                 },
@@ -932,11 +938,9 @@ pub const AnalysisEngine = struct {
                 // operand_node contains the LHS, operand2_node contains the RHS
                 if (ir_node.operand_node) |lhs_node| {
                     var lhs_is_identifier = false;
-                    if (self.source) |src| {
-                        if (src.ast() catch null) |tree| {
-                            const tags = tree.nodes.items(.tag);
-                            lhs_is_identifier = lhs_node < tags.len and tags[lhs_node] == .identifier;
-                        }
+                    if (try self.sourceTree()) |tree| {
+                        const tags = tree.nodes.items(.tag);
+                        lhs_is_identifier = lhs_node < tags.len and tags[lhs_node] == .identifier;
                     }
 
                     if (lhs_is_identifier) {
@@ -984,23 +988,21 @@ pub const AnalysisEngine = struct {
                         if (resource_calls.resolveResourceCall(self, rhs_node)) |call_info| {
                             switch (call_info.kind) {
                                 .alloc, .open => {
-                                    if (self.source) |src| {
-                                        if (src.ast() catch null) |tree| {
-                                            const tags = tree.nodes.items(.tag);
-                                            const datas = tree.nodes.items(.data);
-                                            if (lhs_node < tags.len and tags[lhs_node] == .field_access) {
-                                                if (var_resolution.resolveVarIdFromExpr(self, lhs_node, current_cfg)) |field_var| {
-                                                    switch (call_info.kind) {
-                                                        .alloc => try new_state.trackAllocation(field_var),
-                                                        .open => try new_state.trackOpen(field_var),
-                                                        else => {},
-                                                    }
-                                                    const field_access_data = datas[lhs_node].node_and_token;
-                                                    const base_node = @intFromEnum(field_access_data[0]);
-                                                    if (var_resolution.resolveVarIdFromExpr(self, base_node, current_cfg)) |container_var| {
-                                                        try new_state.trackOwnership(field_var, container_var);
-                                                        try ownership.escapeOwnedFromFieldBase(self, &new_state, tree, base_node, container_var, field_var);
-                                                    }
+                                    if (try self.sourceTree()) |tree| {
+                                        const tags = tree.nodes.items(.tag);
+                                        const datas = tree.nodes.items(.data);
+                                        if (lhs_node < tags.len and tags[lhs_node] == .field_access) {
+                                            if (var_resolution.resolveVarIdFromExpr(self, lhs_node, current_cfg)) |field_var| {
+                                                switch (call_info.kind) {
+                                                    .alloc => try new_state.trackAllocation(field_var),
+                                                    .open => try new_state.trackOpen(field_var),
+                                                    else => {},
+                                                }
+                                                const field_access_data = datas[lhs_node].node_and_token;
+                                                const base_node = @intFromEnum(field_access_data[0]);
+                                                if (var_resolution.resolveVarIdFromExpr(self, base_node, current_cfg)) |container_var| {
+                                                    try new_state.trackOwnership(field_var, container_var);
+                                                    try ownership.escapeOwnedFromFieldBase(self, &new_state, tree, base_node, container_var, field_var);
                                                 }
                                             }
                                         }
@@ -1075,64 +1077,62 @@ pub const AnalysisEngine = struct {
             .ret => {
                 if (ir_node.ast_node) |ast_node| {
                     var tree_opt: ?*const std.zig.Ast = null;
-                    if (self.source) |src| {
-                        if (src.ast() catch null) |tree| {
-                            tree_opt = tree;
-                            const data = tree.nodes.items(.data);
-                            const tags = tree.nodes.items(.tag);
-                            if (ast_node < data.len) {
-                                if (data[ast_node].opt_node.unwrap()) |ret_expr| {
-                                    const ret_expr_idx = @intFromEnum(ret_expr);
-                                    try ownership.checkUseAfterFreeInExpr(self, &new_state, ret_expr_idx, current_cfg);
+                    if (try self.sourceTree()) |tree| {
+                        tree_opt = tree;
+                        const data = tree.nodes.items(.data);
+                        const tags = tree.nodes.items(.tag);
+                        if (ast_node < data.len) {
+                            if (data[ast_node].opt_node.unwrap()) |ret_expr| {
+                                const ret_expr_idx = @intFromEnum(ret_expr);
+                                try ownership.checkUseAfterFreeInExpr(self, &new_state, ret_expr_idx, current_cfg);
 
-                                    // Fast path: expression that is definitely an error value
-                                    if (isDefinitelyErrorExpr(tree, ret_expr_idx)) {
-                                        new_state.setErrorState(.error_active);
-                                    } else if (ret_expr_idx < tags.len and tags[ret_expr_idx] == .identifier) {
-                                        if (var_resolution.resolveDeclInfoFromIdentifier(self, ret_expr_idx, current_cfg)) |decl_info| {
-                                            if (decl_info.is_top_level) {
-                                                if (self.type_context) |type_ctx| {
-                                                    if (type_ctx.getNodeType(decl_info.decl_node)) |ti| {
-                                                        if (ti.kind == .error_union) {
-                                                            new_state.setErrorState(.error_active);
-                                                        }
-                                                    }
-                                                }
-                                            } else {
-                                                const error_info = declErrorUnionInfo(tree, decl_info.decl_node);
-                                                if (error_info.status) |is_error_union| {
-                                                    if (is_error_union) {
+                                // Fast path: expression that is definitely an error value
+                                if (isDefinitelyErrorExpr(tree, ret_expr_idx)) {
+                                    new_state.setErrorState(.error_active);
+                                } else if (ret_expr_idx < tags.len and tags[ret_expr_idx] == .identifier) {
+                                    if (var_resolution.resolveDeclInfoFromIdentifier(self, ret_expr_idx, current_cfg)) |decl_info| {
+                                        if (decl_info.is_top_level) {
+                                            if (self.type_context) |type_ctx| {
+                                                if (type_ctx.getNodeType(decl_info.decl_node)) |ti| {
+                                                    if (ti.kind == .error_union) {
                                                         new_state.setErrorState(.error_active);
                                                     }
-                                                } else if (self.type_context) |type_ctx| {
-                                                    if (error_info.init_node) |init_node| {
-                                                        if (init_node < tags.len and call_utils.isCallNode(tags[init_node])) {
-                                                            if (type_ctx.getExpressionTypeStrict(init_node)) |ti| {
-                                                                if (ti.kind == .error_union) {
-                                                                    new_state.setErrorState(.error_active);
-                                                                }
+                                                }
+                                            }
+                                        } else {
+                                            const error_info = declErrorUnionInfo(tree, decl_info.decl_node);
+                                            if (error_info.status) |is_error_union| {
+                                                if (is_error_union) {
+                                                    new_state.setErrorState(.error_active);
+                                                }
+                                            } else if (self.type_context) |type_ctx| {
+                                                if (error_info.init_node) |init_node| {
+                                                    if (init_node < tags.len and call_utils.isCallNode(tags[init_node])) {
+                                                        if (type_ctx.getExpressionTypeStrict(init_node)) |ti| {
+                                                            if (ti.kind == .error_union) {
+                                                                new_state.setErrorState(.error_active);
                                                             }
                                                         }
                                                     }
                                                 }
                                             }
                                         }
-                                    } else if (self.type_context) |type_ctx| {
-                                        // Type-based check: return expression is an error union
-                                        // This handles cases like `return someFn();`
-                                        if (type_ctx.getExpressionTypeStrict(ret_expr_idx)) |ti| {
-                                            if (ti.kind == .error_union) {
-                                                new_state.setErrorState(.error_active);
-                                            }
+                                    }
+                                } else if (self.type_context) |type_ctx| {
+                                    // Type-based check: return expression is an error union
+                                    // This handles cases like `return someFn();`
+                                    if (type_ctx.getExpressionTypeStrict(ret_expr_idx)) |ti| {
+                                        if (ti.kind == .error_union) {
+                                            new_state.setErrorState(.error_active);
                                         }
                                     }
-
-                                    if (var_resolution.resolveVarIdFromExpr(self, ret_expr_idx, current_cfg)) |var_id| {
-                                        try new_state.trackEscapeOwned(var_id);
-                                        new_state.trackEscape(var_id);
-                                    }
-                                    try ownership.markEscapedInExpr(self, &new_state, ret_expr_idx, current_cfg);
                                 }
+
+                                if (var_resolution.resolveVarIdFromExpr(self, ret_expr_idx, current_cfg)) |var_id| {
+                                    try new_state.trackEscapeOwned(var_id);
+                                    new_state.trackEscape(var_id);
+                                }
+                                try ownership.markEscapedInExpr(self, &new_state, ret_expr_idx, current_cfg);
                             }
                         }
                     }
@@ -1155,6 +1155,7 @@ pub const AnalysisEngine = struct {
                 if (ir_node.ast_node) |ast_node| {
                     try self.forgetDestructuredTargets(&new_state, ast_node, current_cfg);
                     try compound_assign.applyCompoundAssign(self, &new_state, ast_node, current_cfg);
+                    try self.applyJump(&new_state, ast_node, current_cfg);
                     try ownership.checkUseAfterFreeInExpr(self, &new_state, ast_node, current_cfg);
                     ownership.trackEscapesInExpr(self, &new_state, ast_node, current_cfg);
                 }
@@ -1205,8 +1206,9 @@ pub const AnalysisEngine = struct {
             try state.forgetVar(target_var);
             try self.forgetFieldsOf(state, target_var, current_cfg);
         }
-        if (!effects.writes_unseen and effects.written_fields.len == 0) return;
+        if (!effects.writes_pointee) return;
         try self.scanChangeableVars(current_cfg);
+        state.forgetPointees(&self.pointers);
         if (effects.writes_unseen) return state.forgetUnseen(&self.changeable_vars);
         for (effects.written_fields) |name| {
             if (self.changeable_by_field.getPtr(name)) |changed| try state.forgetUnseen(changed);
@@ -1234,6 +1236,7 @@ pub const AnalysisEngine = struct {
     /// True when the evaluation with these effects can change the variable, besides its named
     /// assignments. `scanChangeableVars` must have run for the function.
     pub fn canChangeVar(self: *const AnalysisEngine, effects: unseen_writes.Effects, var_id: ids.VarId) bool {
+        if (effects.writes_pointee and self.pointers.contains(var_id)) return true;
         if (effects.writes_unseen and self.changeable_vars.contains(var_id)) return true;
         for (effects.written_fields) |name| {
             const changed = self.changeable_by_field.getPtr(name) orelse continue;
@@ -1259,6 +1262,10 @@ pub const AnalysisEngine = struct {
             /// An element and a pointee have the id of their holder, which need not change with
             /// them. What the state knows about them is weak already.
             pub fn visit(collector: *@This(), walked_tree: *const std.zig.Ast, node: u32, tag: std.zig.Ast.Node.Tag) std.mem.Allocator.Error!void {
+                if (tag == .deref) {
+                    const pointer = var_resolution.resolveVarIdFromExpr(collector.engine, node, collector.cfg) orelse return;
+                    return collector.engine.pointers.put(collector.engine.allocator, pointer, {});
+                }
                 if (tag != .identifier and tag != .field_access) return;
                 if (!unseen_writes.canChangeUnseen(collector.file.expr(node), collector.address_taken)) return;
                 const engine = collector.engine;
@@ -1279,6 +1286,12 @@ pub const AnalysisEngine = struct {
         try self.scanned_functions.put(self.allocator, fn_node, {});
     }
 
+    /// The syntax tree, or null for an engine that runs on a graph without a source.
+    fn sourceTree(self: *AnalysisEngine) EngineError!?*const std.zig.Ast {
+        const src = self.source orelse return null;
+        return try src.ast();
+    }
+
     /// True for `a orelse <exit>`, as in `x = next() orelse return null;`: where the code goes on,
     /// the value is not null.
     fn isOrelseThatLeaves(self: *AnalysisEngine, value_node: u32) bool {
@@ -1293,6 +1306,23 @@ pub const AnalysisEngine = struct {
             .@"orelse" => control_flow.neverYieldsValue(tree, @intFromEnum(datas[value_node].node_and_node[1])),
             else => false,
         };
+    }
+
+    /// A `break` or a `continue` in a `catch` handler ends the handling of the error, as the end of
+    /// the handler does. The value of a `break :label value` belongs to the code around the labeled
+    /// construct, where the engine does not follow it.
+    fn applyJump(self: *AnalysisEngine, state: *ProgramState, ast_node: u32, current_cfg: *const Cfg) EngineError!void {
+        const src = self.source orelse return;
+        const tree = src.ast() catch return;
+        if (ast_node >= tree.nodes.len) return;
+        switch (tree.nodes.items(.tag)[ast_node]) {
+            .@"break", .@"continue" => {},
+            else => return,
+        }
+        if (state.getErrorState() == .error_handled) state.setErrorState(.normal);
+        const value = tree.nodes.items(.data)[ast_node].opt_token_and_opt_node[1].unwrap() orelse return;
+        try ownership.checkUseAfterFreeInExpr(self, state, @intFromEnum(value), current_cfg);
+        try ownership.markEscapedInExpr(self, state, @intFromEnum(value), current_cfg);
     }
 
     /// `a, b = value` gives each target a value that the engine does not evaluate.

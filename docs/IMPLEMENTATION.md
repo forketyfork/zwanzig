@@ -309,9 +309,10 @@ This avoids parsing if no rule needs the AST and avoids redundant parsing when m
 
 ### Parse failures and frontend mismatch
 
-The embedded parser accepts the syntax of one Zig release, so a project written for another release can fail to parse or be analyzed with the wrong assumptions. Two explicit signals make this visible; both go to stderr, so `json` and `sarif` output on stdout stay machine-readable:
+The embedded parser accepts the syntax of one Zig release, so a project written for another release can fail to parse or be analyzed with the wrong assumptions. Explicit signals make this and other incomplete runs visible; they go to stderr, so `json` and `sarif` output on stdout stay machine-readable:
 
-- **Files that do not parse.** `Analyzer.analyzeFileResultWithScratchAllocator` always parses the file (the type information needs the tree anyway) and records the first syntax error as a `ParseFailure` (`src/parse_failure.zig`) in the `AnalysisResult`. `Analyzer.mergeResult` collects them, and rules that need the syntax tree skip the file, while rules that read the text still run on it. The CLI prints the list after the results with `file:line:column` and the parser's message, cut after 20 files with a count of the rest. The text format then prints `No issues found in the files that parse.` instead of `No issues found.` The run exits with 1 when there are diagnostics or a file does not parse (`Analyzer.hasFailures`). The `json` output has a `parse_failures` array, and the SARIF run has an unsuccessful `invocations` entry with a `toolExecutionNotification` of level `error` per file. 
+- **Files that do not parse.** `Analyzer.analyzeFileResultWithScratchAllocator` always parses the file (the type information needs the tree anyway) and records the first syntax error as a `ParseFailure` (`src/parse_failure.zig`) in the `AnalysisResult`. `Analyzer.mergeResult` collects them, and `runChecksOnSource` runs only the rules with `needs_syntax_tree = false` on the file. These read the text or the tokens (`todo`, `dupe-import`, `unknown-suppression`). The recovered tree lacks parts of the file, so any other rule could report what the parser dropped. The CLI prints the list after the results with `file:line:column` and the parser's message, cut after 20 files with a count of the rest. The text format then prints `No issues found in the files that parse.` instead of `No issues found.` The run exits with 1 when there are diagnostics or a file does not parse (`Analyzer.hasFailures`). The `json` output has a `parse_failures` array, and the SARIF run has an unsuccessful `invocations` entry with a `toolExecutionNotification` of level `error` per file.
+- **Files that cannot be read.** One bad file must not lose the results of the others. Every pass reads sources with `readSource` (`src/read_failure.zig`) and adds an error that is about the file to the `ReadFailures` of the `Analyzer`; an error such as the lack of memory still ends the run. File discovery does the same for a path that does not exist and for a directory that it cannot scan. The CLI, `json` and `sarif` report the list next to the parse failures.
 - **Frontend mismatch.** `src/zig_version_check.zig` reads `.minimum_zig_version` from the `build.zig.zon` that governs each discovered file (the one in its directory or the nearest one above it, up to 16 levels; each directory is looked up once), before the analysis starts. A nested project is checked against its own manifest. More than five mismatching manifests are summarized. When the minor version differs from the embedded frontend, one warning per distinct version names both versions and the release archive built with the matching frontend. The root field is found with `std.zig.Tokenizer`, because the std ZON parser has a different API in each supported Zig release.
 
 ## Parallel analysis
@@ -535,6 +536,7 @@ The pass must stay about linear in the size of the analyzed code, in time and in
 - `FileLookup` (`src/analysis/import_resolver.zig`) finds the files that a path or an import string may name with hash lookups: by the path as given, by its normal form, and by the file stem for a package name.
 - `ImportTargets` (`src/analysis/import_resolver.zig`) resolves an expression to the list of files it may refer to, memoized per import string, alias, public member and field-access node. Equal lists share one copy; a set with one bit per file for each answer made the memory grow with files times nodes. Testing the left side of `root.a.b` against every file at each level grew as `files^depth`.
 - `ProjectTypeCache` (`src/analysis/call_resolver.zig`) memoizes the type of each expression, type node, binding and named declaration that `ProjectTypeResolver` resolves. The nearest earlier binding of a name comes from a per-file list sorted by position, so a reference resolves only the bindings it needs instead of every earlier binding with the same name.
+- The references of a file that does not parse are not known. Its declarations are not candidates, and every word in its text counts as a use of each declaration with that name. When it is the root of a package, every file that it imports is public API.
 - A declaration that becomes used goes to a worklist, and its public surface is scanned once for the declarations of its file that it names.
 
 Memoization does not change results: each memoized value depends only on its file and on the node or name it is keyed by. The exceptions are a declaration that depends on itself and a chain of more than 256 steps, whose type is unknown; see [Resolvers that follow declarations](#resolvers-that-follow-declarations). New lookups in the pass should follow the same rule: resolve once per key, and find files and declarations by key instead of by a loop over all of them.
@@ -712,21 +714,13 @@ A CFG has:
 
 ### CFG builder
 
-The `CfgBuilder` constructs CFGs from Zig AST function declarations. Supported constructs:
+The `CfgBuilder` constructs CFGs from Zig AST function declarations. The code that adds the nodes is in `src/cfg/builder/`: `flow.zig` for statements, blocks and expressions, and one file each for conditionals, loops, `switch` and errors.
 
-- Function entry/exit
-- Block statements
-- Return statements
-- Variable declarations
-- Assignment expressions
-- Function calls
-- If/else branching (with merge points)
-- While loops (with back-edges)
-- For loops (with back-edges)
-- Defer statements
-- Errdefer statements
-- Try expressions
-- Catch expressions
+The builder walks the code with a cursor: the node that control has reached and the kind of the edge that the next node gets. Each function returns the new cursor, or null when control does not get past the code. The statements behind such code have no nodes.
+
+A node stands for a statement. An expression gets nodes of its own only where control can leave it, or where a part that does not always run has statements: `try`, `catch`, `x orelse return`, `a and try b()`, an `if` or a `switch` with such a branch, a labeled block, a loop. These nodes come before the node of the statement, because the statement takes effect last. `x orelse 0` stays a part of its statement.
+
+`break` and `continue` find their target in a stack of the constructs around the code: loops, labeled blocks and labeled switches. A `comptime` block is one node with the edges of the jumps out of it, because its statements have no run-time state. Code that never returns has no edge out: `unreachable`, `@panic`, and a call of a function that is declared `noreturn` or known to be in the standard library (`Expr.isNoReturnCall` in `src/semantic/types.zig`).
 
 **Usage:**
 ```zig
@@ -741,6 +735,10 @@ for (root_decls) |decl| {
     }
 }
 ```
+
+### From an expression to its node
+
+A checker that looks at an expression, such as an unwrap or a division, takes the states from the node whose code evaluates it. `Cfg.nodeOf` finds this node through the parents of the expression. It returns null for an expression without run-time state: code that control does not reach, and code in a `comptime` block. Such an expression cannot fail at run time, so the checkers skip it. The states before the node count, because an expression runs before its statement takes effect.
 
 ### CFG traversal
 
@@ -802,11 +800,12 @@ The CFG builder supports `while` and `for` loops with back-edges:
 
 1. **Loop header**: A `loop_header` node represents the condition evaluation
 2. **Loop body**: A `loop_body` node marks entry into the body
-3. **Back-edges**: After the body completes (without terminating), a `loop_back` edge connects back to the header
-4. **Exit edge**: A `loop_exit` edge from the header leads to code after the loop
+3. **Back-edges**: After the body and the continue expression, a `loop_back` edge connects back to the header. When the condition has nodes of its own, as in `while (try it.next())`, the edge goes to the first of them
+4. **Exit edge**: A `loop_exit` edge from the header leads to the `else`, or to the code after the loop. `while (true)` has none
 5. **Termination handling**: If the body terminates (e.g., with return), no back-edge is created
-6. **Condition**: The header of a `while` holds the condition as its first operand. It holds it as the second operand too when the loop has no `break`, so that the loop ends only when the condition is false
-7. **`break` and `continue`**: The graph has no edge for them. The code after a `break` or `continue` is taken to run on, to the end of the body and back to the header
+6. **Condition**: The header of a `while` holds the condition as its first operand, which is true on the edge to the body, and as its second operand, which is false on the `loop_exit` edge
+7. **`break`**: A `jump` edge leads to the code after the loop, past the `else`
+8. **`continue`**: A `jump` edge leads to the continue expression, or a `loop_back` edge to the header when there is none
 
 **Example CFG for while loop:**
 ```

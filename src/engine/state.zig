@@ -447,6 +447,12 @@ pub const ProgramState = struct {
         }
     }
 
+    /// Forgets the values that the pointers of `pointers` point to.
+    pub fn forgetPointees(self: *ProgramState, pointers: *const std.AutoHashMapUnmanaged(VarId, void)) void {
+        self.constraints.removePointeeConstraints(pointers);
+        self.invalidateCache();
+    }
+
     /// Forgets the values of the variables of `changed`: code that the engine does not follow can
     /// have changed them. A variable that was not null keeps that as a weak null check.
     pub fn forgetUnseen(self: *ProgramState, changed: *const std.AutoHashMapUnmanaged(VarId, void)) !void {

@@ -27,7 +27,7 @@ const max_cases = 8;
 pub const CaseKey = struct {
     node: u32,
     truth: bool,
-    question: enum { branch, condition, assertion },
+    question: enum { branch, condition, assertion, prong },
 };
 
 pub fn mixin(comptime _Engine: type) type {
@@ -54,6 +54,100 @@ pub fn mixin(comptime _Engine: type) type {
             };
             try self.condition_cases.put(key, cases);
             return cases;
+        }
+
+        /// What a branch node of a `switch` says on the edge into the prong `case_node`.
+        pub fn prongCases(self: *_Engine, branch: *const CfgNode, case_node: u32, current_cfg: *const Cfg) Error!Cases {
+            // After `continue :label value`, the prong is chosen by another value.
+            const operand = branch.ir_node.operand_node orelse return no_facts;
+            const switch_node = branch.ir_node.ast_node orelse return no_facts;
+            const src = self.source orelse return no_facts;
+            const tree = try src.ast();
+
+            const key: CaseKey = .{ .node = case_node, .truth = true, .question = .prong };
+            if (self.condition_cases.get(key)) |known| return known;
+            const arena = self.condition_arena.allocator();
+            var facts: std.ArrayList(Constraint) = .empty;
+            const case = tree.fullSwitchCase(@enumFromInt(case_node)) orelse unreachable;
+            if (case.ast.values.len > 0) {
+                try addProngValues(self, arena, &facts, operand, case.ast.values, current_cfg);
+            } else {
+                for (tree.switchFull(@enumFromInt(switch_node)).ast.cases) |other_node| {
+                    const other = tree.fullSwitchCase(other_node) orelse unreachable;
+                    for (other.ast.values) |value| try addExcludedValue(self, arena, &facts, operand, value, current_cfg);
+                }
+            }
+            const cases = if (facts.items.len == 0) no_facts else try arena.dupe(Facts, &.{facts.items});
+            try self.condition_cases.put(key, cases);
+            return cases;
+        }
+
+        /// The operand is one of `values`: it is that value when there is one, and between the
+        /// smallest and the largest one when all are numbers.
+        fn addProngValues(
+            self: *_Engine,
+            arena: std.mem.Allocator,
+            facts: *std.ArrayList(Constraint),
+            operand: u32,
+            values: []const std.zig.Ast.Node.Index,
+            current_cfg: *const Cfg,
+        ) Error!void {
+            const src = self.source orelse return;
+            const tree = try src.ast();
+            const file = try src.semantics();
+            var smallest: ?struct { node: u32, value: i64 } = null;
+            var largest: @TypeOf(smallest) = null;
+            for (values) |value| {
+                const ends: [2]std.zig.Ast.Node.Index = if (tree.nodeTag(value) == .switch_range) tree.nodeData(value).node_and_node else .{ value, value };
+                const first = try self.numbers.constantOf(file.expr(@intFromEnum(ends[0]))) orelse break;
+                const last = try self.numbers.constantOf(file.expr(@intFromEnum(ends[1]))) orelse break;
+                if (smallest == null or first < smallest.?.value) smallest = .{ .node = @intFromEnum(ends[0]), .value = first };
+                if (largest == null or last > largest.?.value) largest = .{ .node = @intFromEnum(ends[1]), .value = last };
+            } else {
+                const low = smallest orelse return;
+                const high = largest orelse return;
+                if (low.value == high.value) return addComparison(self, arena, facts, operand, .eq, low.node, current_cfg);
+                try addComparison(self, arena, facts, operand, .ge, low.node, current_cfg);
+                try addComparison(self, arena, facts, operand, .le, high.node, current_cfg);
+                return;
+            }
+            if (values.len == 1 and tree.nodeTag(values[0]) != .switch_range) {
+                try addComparison(self, arena, facts, operand, .eq, @intFromEnum(values[0]), current_cfg);
+            }
+        }
+
+        fn addExcludedValue(
+            self: *_Engine,
+            arena: std.mem.Allocator,
+            facts: *std.ArrayList(Constraint),
+            operand: u32,
+            value: std.zig.Ast.Node.Index,
+            current_cfg: *const Cfg,
+        ) Error!void {
+            const src = self.source orelse return;
+            const tree = try src.ast();
+            const file = try src.semantics();
+            if (tree.nodeTag(value) != .switch_range) {
+                return addComparison(self, arena, facts, operand, .ne, @intFromEnum(value), current_cfg);
+            }
+            // A range that starts at the smallest value leaves the numbers above it.
+            const first, const last = tree.nodeData(value).node_and_node;
+            const starts_at_zero = try self.numbers.constantOf(file.expr(@intFromEnum(first))) == 0;
+            if (starts_at_zero and try self.numbers.kindOf(file.expr(operand)) == .unsigned_int) {
+                try addComparison(self, arena, facts, operand, .gt, @intFromEnum(last), current_cfg);
+            }
+        }
+
+        fn addComparison(
+            self: *_Engine,
+            arena: std.mem.Allocator,
+            facts: *std.ArrayList(Constraint),
+            lhs: u32,
+            op: CompareOp,
+            rhs: u32,
+            current_cfg: *const Cfg,
+        ) Error!void {
+            if (try _Engine.comparisons.comparisonFact(self, lhs, op, rhs, current_cfg)) |fact| try facts.append(arena, fact);
         }
 
         const OperandTest = enum {
@@ -179,7 +273,7 @@ pub fn mixin(comptime _Engine: type) type {
         /// example in a call, keeps only that it was not null, as a guard that contradicts nothing.
         fn afterEvaluating(self: *_Engine, cases: Cases, node: u32, current_cfg: *const Cfg) Error!Cases {
             const effects = try self.effectsOf(node, .operand) orelse return cases;
-            if (effects.assigned.len == 0 and !effects.writes_unseen and effects.written_fields.len == 0) return cases;
+            if (effects.assigned.len == 0 and !effects.writes_pointee) return cases;
             try self.scanChangeableVars(current_cfg);
 
             const arena = self.condition_arena.allocator();

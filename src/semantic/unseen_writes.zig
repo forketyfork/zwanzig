@@ -213,6 +213,8 @@ pub const Effects = struct {
     /// It can write any memory that a pointer can reach: it holds a call, an assignment to a
     /// pointee, or assembly.
     writes_unseen: bool = false,
+    /// It assigns a place that a pointer can point to, so `p.*` can have a new value.
+    writes_pointee: bool = false,
     /// The names of the fields that it assigns through a pointer. `self.count = 0` can also change
     /// `other.count`, but no field with another name.
     written_fields: []const []const u8 = &.{},
@@ -246,6 +248,7 @@ pub fn effectsOf(arena: std.mem.Allocator, file: *const File, address_taken: *co
     try collector.scan(tree, node);
     return .{
         .writes_unseen = collector.writes_unseen,
+        .writes_pointee = collector.writes_unseen or collector.writes_pointee,
         .written_fields = collector.written_fields.items,
         .assigned = collector.assigned.items,
     };
@@ -271,6 +274,7 @@ const EffectCollector = struct {
     handler: ?u32 = null,
     switch_node: ?u32 = null,
     writes_unseen: bool = false,
+    writes_pointee: bool = false,
     written_fields: std.ArrayList([]const u8) = .empty,
     assigned: std.ArrayList(u32) = .empty,
 
@@ -342,6 +346,7 @@ const EffectCollector = struct {
             std.mem.eql(u8, tree.tokenSlice(tree.nodes.items(.main_token)[target]), "_");
         if (is_discard) return;
         if (assignment != self.statement) try self.assigned.append(self.arena, target);
+        if (canChangeUnseen(self.file.expr(target), self.address_taken)) self.writes_pointee = true;
         switch (tree.nodes.items(.tag)[target]) {
             // Only this variable and its fields change.
             .identifier => {},
