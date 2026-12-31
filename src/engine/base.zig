@@ -21,8 +21,8 @@ pub const AnalysisLimits = struct {
     /// each limit, as the config file and the command line do.
     pub fn withOverrides(self: AnalysisLimits, overrides: anytype) AnalysisLimits {
         var result = self;
-        inline for (std.meta.fields(AnalysisLimits)) |field| {
-            if (@field(overrides, field.name)) |value| @field(result, field.name) = value;
+        inline for (comptime std.meta.fieldNames(AnalysisLimits)) |name| {
+            if (@field(overrides, name)) |value| @field(result, name) = value;
         }
         return result;
     }
