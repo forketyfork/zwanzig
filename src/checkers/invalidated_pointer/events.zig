@@ -294,7 +294,7 @@ const Collector = struct {
         }
         for (self.lists) |list| {
             for ([_][]Binding{ list.bindings.items, list.loop_slices.items }) |bindings| {
-                for (bindings) |*binding| binding.group = numbers[groups.indices.get(binding.variable).?];
+                for (bindings) |*binding| binding.group = numbers[groups.indices.get(binding.variable) orelse unreachable];
             }
         }
         var kept: usize = 0;
