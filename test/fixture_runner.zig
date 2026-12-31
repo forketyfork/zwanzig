@@ -145,8 +145,12 @@ pub fn runFixture(
     defer expectations.deinit();
     if (expectations.skip_on_current_frontend) return;
 
+    var config_opt = try parseInlineConfig(allocator, fixture_content);
+    defer if (config_opt) |*cfg| cfg.deinit(allocator);
+
     var source = Source.init(allocator, fixture_path, fixture_content);
     defer source.deinit();
+    if (config_opt) |*cfg| source.config = cfg;
 
     var diagnostics: std.ArrayList(Diagnostic) = .empty;
     defer deinitDiagnostics(allocator, &diagnostics);

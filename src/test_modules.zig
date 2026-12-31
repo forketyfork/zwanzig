@@ -15,6 +15,7 @@ test {
     _ = @import("cache.zig");
     _ = @import("cached_artifacts.zig");
     _ = @import("cfg/builder.zig");
+    _ = @import("cfg/builder/flow.zig");
     _ = @import("cfg/dot.zig");
     _ = @import("cfg/graph.zig");
     _ = @import("checker.zig");
@@ -50,6 +51,7 @@ test {
     _ = @import("engine/summary.zig");
     _ = @import("engine/value.zig");
     _ = @import("file_discovery.zig");
+    _ = @import("ids.zig");
     _ = @import("formatters/console.zig");
     _ = @import("formatters/github.zig");
     _ = @import("formatters/sarif.zig");

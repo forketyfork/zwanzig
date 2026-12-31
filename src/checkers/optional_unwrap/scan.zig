@@ -98,27 +98,16 @@ pub fn scanForUnsafeUnwraps(
         // e.g., `const flag = blk: { x orelse break :blk false; ... }; if (flag) { x.? }`
         if (guards.isGuardedByLabeledBlockInvariant(tree, ast_node, unwrapped_node, parent_map)) continue;
 
-        // Find the CFG node containing this AST node
-        const cfg_node_idx = findCfgNodeForAst(cfg, ast_node, tree, parent_map);
-        const node_idx = cfg_node_idx orelse {
-            if (in_test) continue;
-            // AST node not in CFG (possibly unreachable code) - report conservatively
-            try diagnostics.reportUnsafeUnwrap(src, allocator, diagnostics_list, ast_node);
-            try reported.put(ast_node, {});
-            continue;
-        };
+        const node_idx = cfg.nodeOf(tree, parent_map, ast_node) orelse continue;
 
         // Check if the variable is proven non-null at this point
-        const statement = statementHolding(cfg, node_idx, ast_node, tree);
-        const cases: AnalysisEngine.Cases = if (statement) |stmt|
-            try engine.operandCases(ast_node, stmt, parent_map, cfg)
-        else
-            &.{&.{}};
+        const statement = cfg.nodes.items[ids.cfgIndex(node_idx)].ir_node.ast_node orelse unreachable;
+        const cases = try engine.operandCases(ast_node, statement, parent_map, cfg);
         const is_unsafe = if (in_test)
             // A panic makes the test fail, which is what an unwrap in a test is for
-            isNullOnSomePath(engine, node_idx, unwrapped_node, cfg, statement != null)
+            try isNullOnSomePath(engine, node_idx, unwrapped_node, cfg, cases)
         else
-            !try isProvenNonNull(engine, node_idx, unwrapped_node, cfg, statement != null, cases);
+            !try isProvenNonNull(engine, node_idx, unwrapped_node, cfg, cases);
         if (is_unsafe) {
             try diagnostics.reportUnsafeUnwrap(src, allocator, diagnostics_list, ast_node);
             try reported.put(ast_node, {});
@@ -156,84 +145,21 @@ fn collectUnwrapsInSubtree(
     try ast_walk.walk(UnwrapCollector, tree, root, &collector);
 }
 
-fn findCfgNodeForAst(cfg: *const Cfg, ast_node: u32, tree: *const std.zig.Ast, parent_map: []const u32) ?ids.CfgNodeId {
-    const main_tokens = tree.nodes.items(.main_token);
-    const token_starts = tree.tokens.items(.start);
-
-    if (ast_node >= main_tokens.len) return null;
-
-    const target_pos = token_starts[main_tokens[ast_node]];
-
-    if (findCfgNodeWithTrailingToken(cfg, ast_node, tree, parent_map)) |cfg_node| return cfg_node;
-
-    var best_match: ?ids.CfgNodeId = null;
-    var best_start: u32 = 0;
-
-    for (cfg.nodes.items, 0..) |node, idx| {
-        if (node.ir_node.ast_node) |node_ast| {
-            if (node_ast >= main_tokens.len) continue;
-            const cfg_pos = token_starts[main_tokens[node_ast]];
-
-            // Find CFG nodes that start at or before the target position
-            // and pick the one that starts closest to the target
-            if (cfg_pos <= target_pos and cfg_pos >= best_start) {
-                best_start = cfg_pos;
-                best_match = ids.cfgId(@intCast(idx));
-            }
-        }
-    }
-
-    return best_match;
-}
-
-/// The main token of an assignment, a binary operator or a call sits after its left operand, so the
-/// search by token position misses it for an unwrap in that operand, as in `x.? -= 1;`, and takes the
-/// statement before. This finds the innermost such parent that has a CFG node.
-fn findCfgNodeWithTrailingToken(
-    cfg: *const Cfg,
-    ast_node: u32,
-    tree: *const std.zig.Ast,
-    parent_map: []const u32,
-) ?ids.CfgNodeId {
-    const main_tokens = tree.nodes.items(.main_token);
-
-    var node = parent_map[ast_node];
-    while (node != 0) : (node = parent_map[node]) {
-        if (main_tokens[node] <= main_tokens[ast_node]) continue;
-        for (cfg.nodes.items, 0..) |cfg_node, idx| {
-            if (cfg_node.ir_node.ast_node == node) return ids.cfgId(@intCast(idx));
-        }
-    }
-    return null;
-}
-
-/// The statement of the CFG node, when the unwrap is a part of it.
-fn statementHolding(cfg: *const Cfg, cfg_node_idx: ids.CfgNodeId, unwrap_node: u32, tree: *const std.zig.Ast) ?u32 {
-    const cfg_node = cfg.getNode(cfg_node_idx) orelse return null;
-    const stmt = cfg_node.ir_node.ast_node orelse return null;
-    const unwrap_token = tree.nodes.items(.main_token)[unwrap_node];
-    const is_inside = tree.firstToken(@enumFromInt(stmt)) <= unwrap_token and unwrap_token <= tree.lastToken(@enumFromInt(stmt));
-    return if (is_inside) stmt else null;
-}
-
-/// `unwrap_in_node` says that the CFG node is the statement that holds the unwrap. The unwrap
-/// then runs before the statement takes effect, as in `x = x.?.next`, so only the states before
-/// the node count. Otherwise the node is the statement before the unwrap, and every state counts.
-/// `cases` are the ways in which the statement gets to the unwrap.
+/// The unwrap runs before the statement of the node takes effect, as in `x = x.?.next`, so only the
+/// states before the node count. `cases` are the ways in which the statement gets to the unwrap.
 fn isProvenNonNull(
     engine: *AnalysisEngine,
     cfg_node_idx: ids.CfgNodeId,
     unwrapped_node: u32,
     cfg: *const Cfg,
-    unwrap_in_node: bool,
     cases: AnalysisEngine.Cases,
 ) CheckerError!bool {
     const var_id = engine.resolveVarIdFromExpr(unwrapped_node, cfg) orelse return false;
 
     var found_states = false;
     for (engine.getGraph().nodes.items) |exploded_node| {
-        if (exploded_node.point.node_index != cfg_node_idx) continue;
-        if (unwrap_in_node and exploded_node.point.kind != .pre) continue;
+        if (exploded_node.point.cfg != cfg or exploded_node.point.node_index != cfg_node_idx) continue;
+        if (exploded_node.point.kind != .pre) continue;
         found_states = true;
 
         for (cases) |facts| {
@@ -258,16 +184,21 @@ fn isNullOnSomePath(
     cfg_node_idx: ids.CfgNodeId,
     unwrapped_node: u32,
     cfg: *const Cfg,
-    unwrap_in_node: bool,
-) bool {
+    cases: AnalysisEngine.Cases,
+) CheckerError!bool {
     const var_id = engine.resolveVarIdFromExpr(unwrapped_node, cfg) orelse return false;
     for (engine.getGraph().nodes.items) |exploded_node| {
-        if (exploded_node.point.node_index != cfg_node_idx) continue;
-        if (exploded_node.point.kind != (if (unwrap_in_node) @TypeOf(exploded_node.point.kind).pre else .post)) continue;
-        if (exploded_node.state.getVar(var_id)) |value| {
-            if (value == .null_val) return true;
+        if (exploded_node.point.node_index != cfg_node_idx or exploded_node.point.kind != .pre) continue;
+        for (cases) |facts| {
+            var state = try exploded_node.state.clone(engine.allocator);
+            defer state.deinit();
+            try state.addConstraints(facts);
+            if (!state.isSatisfiable()) continue;
+            if (state.getVar(var_id)) |value| {
+                if (value == .null_val) return true;
+            }
+            if (state.hasNullConstraint(var_id)) return true;
         }
-        if (exploded_node.state.hasNullConstraint(var_id)) return true;
     }
     return false;
 }
