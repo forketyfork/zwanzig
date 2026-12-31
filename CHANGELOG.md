@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - A path that does not exist or cannot be read no longer stops the run. Zwanzig analyzes the other files, names the path and the cause on stderr, and exits with 1. The `json` output has the new array `read_failures`, and `sarif` reports a notification with the id `read-error`. (#274)
+- Every finding now has the range of the code that it is about, with the end after its last character. Before, many findings had an empty range at their first character, so the text output drew one caret and SARIF marked nothing. A finding that pointed at the `(` or `=` in the middle of a call or statement now starts where that call or statement starts on the same line, so its column can differ; its line does not. A finding about a whole file is an empty range at its start. (#293)
 
 ### Fixed
 
@@ -18,11 +19,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `unused-decl` and `stack-escape-engine` resolve an `@import` path relative to the importing file only. `../../a.zig` was taken for `a.zig`, an absolute path for a relative one, and a path relative to the current directory matched from any file. (#276)
 - A `build.zig` in the current directory that cannot be read is now reported. Before, `unused-decl` ignored the error and could report the public API of the package. (#276)
 - Files larger than 10 MB are now analyzed. Before, one such file ended the run with `error: StreamTooLong` and no file name. (#274)
-- On a file that does not parse, only the rules that read its text or tokens report: `todo`, `dupe-import` and `unknown-suppression`. The other rules reported names as unused because the parser had dropped their uses. `unused-decl` now counts every name in such a file as used, so the file causes no reports in other files. (#317)
+- On a file that does not parse, only the rules that read its text or tokens report: `todo`, `dupe-import` and `unknown-suppression`. The other rules reported names as unused because the parser had dropped their uses. `unused-decl` now counts every name in such a file as used in the other files too. (#317)
+- The range of an `unreachable-code-engine` finding no longer includes the blank lines after the code. (#293)
+- The text output no longer draws one caret more than the range is long, and its carets stay under the code after tabs and non-ASCII characters. (#294)
+- SARIF columns count Unicode code points, so a finding after a non-ASCII character is marked at the right place. (#294)
 - `optional-unwrap` now recognizes an assertion that is called through an alias, such as `const assert = std.debug.assert;` or `const expect = std.testing.expect;`, as a guard. (#290)
 - `stack-escape-engine` no longer reports a value whose declared type holds no pointer when that type is an enum, a union, a vector or `Self`, or has an optional or error union in it, such as `struct { mode: Mode, limit: ?u32 }`. It also no longer takes a field that a function reads through an `anytype` parameter for the pointer itself: `fn statsOf(p: anytype) Stats { return p.stats; }`. (#250)
 - `stack-escape-engine` now reports `return rawOf(&buf);` where `rawOf` returns the `ptr` of its parameter or of a slice in it. (#250)
 - Zwanzig no longer crashes on declarations that depend on themselves, in one file or through several. This affected `unused-decl` (`const a: b.T = undefined; const b: a.T = undefined;`) and `slice-bounds-engine` (`const i = i + 1;` used as an index). The type or value of such a declaration is unknown. (#273)
+- `stack-escape-engine` no longer takes very long on local constants that name each other many times. A constant at the end of a chain of more than eight constants is now recognized as known at compile time, so a pointer to it is not reported. (#330)
 - `slice-bounds-engine` no longer takes `x orelse 7` for 7 when `x` is not known. This gave a wrong "definitely out of bounds" for `const i = maybe orelse 7; items[i]`. (#273)
 - `slice-bounds-engine` no longer takes very long on an index that is computed through many constants, each of which names the one before it twice. (#273)
 - `identifier-style` no longer reports names that the author cannot choose: the name of an `extern` or `export` variable, constant or function, and the root declarations that `std` looks up by a name outside the style, such as `DllMain` and `std_options_FilePermissions`. A Zig alias of such a symbol is still checked. (#281)
