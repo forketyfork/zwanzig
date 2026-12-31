@@ -58,11 +58,11 @@ fn scanBlockForLazyInit(
     const unwrap_pos = token_starts[main_tokens[unwrap_node]];
 
     // Get statements from the block
-    var stmts_buf: [ast_walk.max_block_statements]u32 = undefined;
-    const stmt_count = ast_walk.getBlockStatements(tree, block, &stmts_buf) orelse return false;
+    var buffer: [2]std.zig.Ast.Node.Index = undefined;
+    const stmts = ast_walk.blockStatements(tree, block, &buffer) orelse return false;
 
     // Look for an if statement before the unwrap that initializes the variable
-    for (stmts_buf[0..stmt_count], 0..) |stmt, index| {
+    for (stmts, 0..) |stmt, index| {
         if (stmt >= tags.len) continue;
         if (stmt >= main_tokens.len) continue;
 
@@ -83,7 +83,7 @@ fn scanBlockForLazyInit(
         // Check if the then branch assigns to the variable
         const then_expr = @intFromEnum(full.ast.then_expr);
         if (assignsToVariable(tree, then_expr, unwrapped_var, tags, datas) and
-            !reassignment.inStatements(stmts_buf[index + 1 .. stmt_count]))
+            !reassignment.inStatements(stmts[index + 1 ..]))
         {
             return true;
         }
@@ -222,11 +222,11 @@ fn scanBlockForEarlyExit(
     const unwrap_pos = token_starts[main_tokens[unwrap_node]];
 
     // Get statements from the block
-    var stmts_buf: [ast_walk.max_block_statements]u32 = undefined;
-    const stmt_count = ast_walk.getBlockStatements(tree, block, &stmts_buf) orelse return false;
+    var buffer: [2]std.zig.Ast.Node.Index = undefined;
+    const stmts = ast_walk.blockStatements(tree, block, &buffer) orelse return false;
 
     // Look for an if statement before the unwrap that exits on null
-    for (stmts_buf[0..stmt_count], 0..) |stmt, index| {
+    for (stmts, 0..) |stmt, index| {
         if (stmt >= tags.len) continue;
         if (stmt >= main_tokens.len) continue;
 
@@ -250,7 +250,7 @@ fn scanBlockForEarlyExit(
         // Check if the then branch is an early exit (continue, break, return)
         const then_expr = @intFromEnum(full.ast.then_expr);
         if (isEarlyExitExpr(tree, then_expr, tags, datas) and
-            !proof.reassignment().inStatements(stmts_buf[index + 1 .. stmt_count]))
+            !proof.reassignment().inStatements(stmts[index + 1 ..]))
         {
             return true;
         }
@@ -275,10 +275,10 @@ fn scanBlockForSwitchNullCase(
     if (unwrap_node >= main_tokens.len) return false;
     const unwrap_pos = token_starts[main_tokens[unwrap_node]];
 
-    var stmts_buf: [ast_walk.max_block_statements]u32 = undefined;
-    const stmt_count = ast_walk.getBlockStatements(tree, block, &stmts_buf) orelse return false;
+    var buffer: [2]std.zig.Ast.Node.Index = undefined;
+    const stmts = ast_walk.blockStatements(tree, block, &buffer) orelse return false;
 
-    for (stmts_buf[0..stmt_count], 0..) |stmt, index| {
+    for (stmts, 0..) |stmt, index| {
         if (stmt >= tags.len) continue;
         if (stmt >= main_tokens.len) continue;
 
@@ -292,7 +292,7 @@ fn scanBlockForSwitchNullCase(
         if (!sameVariable(tree, cond, unwrapped_var)) continue;
 
         if (switchHasNullCaseEarlyExit(tree, stmt, tags, datas) and
-            !reassignment.inStatements(stmts_buf[index + 1 .. stmt_count]))
+            !reassignment.inStatements(stmts[index + 1 ..]))
         {
             return true;
         }
@@ -437,16 +437,16 @@ fn scanBlockForPriorAssignment(
     const unwrap_token = main_tokens[unwrap_node];
 
     // Get statements from the block
-    var stmts_buf: [ast_walk.max_block_statements]u32 = undefined;
-    const stmt_count = ast_walk.getBlockStatements(tree, block, &stmts_buf) orelse return false;
+    var buffer: [2]std.zig.Ast.Node.Index = undefined;
+    const stmts = ast_walk.blockStatements(tree, block, &buffer) orelse return false;
 
     // Only the last assignment that ends before the unwrap decides, so start from the statement
     // closest to the unwrap and work backwards. A statement that holds the unwrap, as
     // `x = x.? + 1`, assigns after it.
-    var i: usize = stmt_count;
+    var i: usize = stmts.len;
     while (i > 0) {
         i -= 1;
-        const stmt = stmts_buf[i];
+        const stmt = stmts[i];
         if (stmt >= tags.len) continue;
         if (tree.lastToken(@enumFromInt(stmt)) >= unwrap_token) continue;
         if (tags[stmt] != .assign) continue;
@@ -459,7 +459,7 @@ fn scanBlockForPriorAssignment(
         const assigns_non_null = isTakenAsNonNull(tree, rhs) or
             // The RHS is an identifier that was initialized via `try` or `orelse` with an exit
             isNonNullIdentifier(tree, rhs, block, stmt_pos, tags, datas, main_tokens, token_starts);
-        return assigns_non_null and !reassignment.inStatements(stmts_buf[i + 1 .. stmt_count]);
+        return assigns_non_null and !reassignment.inStatements(stmts[i + 1 ..]);
     }
 
     return false;
@@ -553,11 +553,11 @@ fn isNonNullIdentifier(
     const ident_text = tree.tokenSlice(ident_token);
 
     // Scan the block for a prior declaration of this identifier with `try` or `orelse`
-    var stmts_buf: [ast_walk.max_block_statements]u32 = undefined;
-    const stmt_count = ast_walk.getBlockStatements(tree, block, &stmts_buf) orelse return false;
+    var buffer: [2]std.zig.Ast.Node.Index = undefined;
+    const stmts = ast_walk.blockStatements(tree, block, &buffer) orelse return false;
 
-    for (0..stmt_count) |idx| {
-        const stmt = stmts_buf[idx];
+    for (0..stmts.len) |idx| {
+        const stmt = stmts[idx];
         if (stmt >= tags.len or stmt >= main_tokens.len) continue;
 
         const stmt_pos = token_starts[main_tokens[stmt]];
@@ -660,11 +660,11 @@ fn scanBlockForMethodCallWithCatch(
     const unwrap_pos = token_starts[main_tokens[unwrap_node]];
 
     // Get statements from the block
-    var stmts_buf: [ast_walk.max_block_statements]u32 = undefined;
-    const stmt_count = ast_walk.getBlockStatements(tree, block, &stmts_buf) orelse return false;
+    var buffer: [2]std.zig.Ast.Node.Index = undefined;
+    const stmts = ast_walk.blockStatements(tree, block, &buffer) orelse return false;
 
     // Look for catch expressions before the unwrap
-    for (stmts_buf[0..stmt_count], 0..) |stmt, index| {
+    for (stmts, 0..) |stmt, index| {
         if (stmt >= tags.len) continue;
         if (stmt >= main_tokens.len) continue;
 
@@ -691,7 +691,7 @@ fn scanBlockForMethodCallWithCatch(
 
         // Use interprocedural analysis to check if the method assigns to the field
         if (methodAssignsToField(tree, method_name, field_name, fn_node) and
-            !reassignment.inStatements(stmts_buf[index + 1 .. stmt_count]))
+            !reassignment.inStatements(stmts[index + 1 ..]))
         {
             return true;
         }
@@ -813,70 +813,32 @@ fn bodyAssignsToSelfField(
     const body = @intFromEnum(fn_data[1]);
     if (body == 0) return false;
 
-    // Traverse the body looking for assignments to self.field_name
-    var stack: [256]u32 = undefined;
-    var stack_len: usize = 0;
-    stack[stack_len] = body;
-    stack_len += 1;
+    return assignsToSelfField(tree, body, field_name, tags, datas, main_tokens);
+}
 
-    while (stack_len > 0) {
-        stack_len -= 1;
-        const node = stack[stack_len];
-        if (node >= tags.len) continue;
-
-        if (tags[node] == .assign) {
-            const lhs = @intFromEnum(datas[node].node_and_node[0]);
-            if (isSelfFieldAccess(tree, lhs, field_name, tags, datas, main_tokens)) {
-                return true;
-            }
-        }
-
-        // Push children based on node type
-        switch (tags[node]) {
-            .block, .block_semicolon => {
-                const extra = datas[node].extra_range;
-                const start: usize = @intFromEnum(extra.start);
-                const end: usize = @intFromEnum(extra.end);
-                for (start..end) |i| {
-                    const child = tree.extra_data[i];
-                    if (stack_len < stack.len) {
-                        stack[stack_len] = child;
-                        stack_len += 1;
-                    }
-                }
-            },
-            .block_two, .block_two_semicolon => {
-                const opt_nodes = datas[node].opt_node_and_opt_node;
-                if (opt_nodes[0].unwrap()) |n| {
-                    if (stack_len < stack.len) {
-                        stack[stack_len] = @intFromEnum(n);
-                        stack_len += 1;
-                    }
-                }
-                if (opt_nodes[1].unwrap()) |n| {
-                    if (stack_len < stack.len) {
-                        stack[stack_len] = @intFromEnum(n);
-                        stack_len += 1;
-                    }
-                }
-            },
-            .@"if", .if_simple => {
-                const full_if = tree.fullIf(@enumFromInt(node)) orelse continue;
-                if (stack_len < stack.len) {
-                    stack[stack_len] = @intFromEnum(full_if.ast.then_expr);
-                    stack_len += 1;
-                }
-                if (full_if.ast.else_expr.unwrap()) |else_node| {
-                    if (stack_len < stack.len) {
-                        stack[stack_len] = @intFromEnum(else_node);
-                        stack_len += 1;
-                    }
-                }
-            },
-            else => {},
-        }
+/// Looks for an assignment to the field in `node`, in nested blocks and in the branches of an `if`.
+fn assignsToSelfField(
+    tree: *const std.zig.Ast,
+    node: u32,
+    field_name: []const u8,
+    tags: []const std.zig.Ast.Node.Tag,
+    datas: []const std.zig.Ast.Node.Data,
+    main_tokens: []const u32,
+) bool {
+    if (tags[node] == .assign) {
+        const lhs = @intFromEnum(datas[node].node_and_node[0]);
+        return isSelfFieldAccess(tree, lhs, field_name, tags, datas, main_tokens);
     }
-
+    if (tree.fullIf(@enumFromInt(node))) |full_if| {
+        if (assignsToSelfField(tree, @intFromEnum(full_if.ast.then_expr), field_name, tags, datas, main_tokens)) return true;
+        const else_node = full_if.ast.else_expr.unwrap() orelse return false;
+        return assignsToSelfField(tree, @intFromEnum(else_node), field_name, tags, datas, main_tokens);
+    }
+    var buffer: [2]std.zig.Ast.Node.Index = undefined;
+    const stmts = ast_walk.blockStatements(tree, node, &buffer) orelse return false;
+    for (stmts) |stmt| {
+        if (assignsToSelfField(tree, stmt, field_name, tags, datas, main_tokens)) return true;
+    }
     return false;
 }
 
@@ -924,11 +886,11 @@ pub fn isGuardedByLabeledBlockInvariant(
     const block_node = findContainingBlock(tree, if_node, parent_map, tags) orelse return false;
     const if_pos = token_starts[main_tokens[if_node]];
 
-    var stmts_buf: [ast_walk.max_block_statements]u32 = undefined;
-    const stmt_count = ast_walk.getBlockStatements(tree, block_node, &stmts_buf) orelse return false;
+    var buffer: [2]std.zig.Ast.Node.Index = undefined;
+    const stmts = ast_walk.blockStatements(tree, block_node, &buffer) orelse return false;
 
-    for (0..stmt_count) |idx| {
-        const stmt = stmts_buf[idx];
+    for (0..stmts.len) |idx| {
+        const stmt = stmts[idx];
         if (stmt >= tags.len or stmt >= main_tokens.len) continue;
 
         const stmt_pos = token_starts[main_tokens[stmt]];
@@ -936,7 +898,7 @@ pub fn isGuardedByLabeledBlockInvariant(
 
         if (isGuardFlagAssignment(tree, stmt, cond_name, unwrapped_var, tags, datas, main_tokens)) {
             const reassignment: Reassignment = .{ .tree = tree, .var_node = unwrapped_var, .unwrap_node = unwrap_node, .parent_map = parent_map };
-            return !reassignment.inStatements(stmts_buf[idx + 1 .. stmt_count]);
+            return !reassignment.inStatements(stmts[idx + 1 ..]);
         }
     }
 
@@ -1220,12 +1182,12 @@ test "labeled block invariant guard" {
         return error.TestUnexpectedResult;
     const if_pos = token_starts[main_tokens[if_node]];
 
-    var stmts_buf: [ast_walk.max_block_statements]u32 = undefined;
-    const stmt_count = ast_walk.getBlockStatements(&tree, block_node, &stmts_buf) orelse
+    var buffer: [2]std.zig.Ast.Node.Index = undefined;
+    const stmts = ast_walk.blockStatements(&tree, block_node, &buffer) orelse
         return error.TestUnexpectedResult;
     var found_assignment = false;
-    for (0..stmt_count) |idx| {
-        const stmt = stmts_buf[idx];
+    for (0..stmts.len) |idx| {
+        const stmt = stmts[idx];
         if (stmt >= tags.len or stmt >= main_tokens.len) continue;
         const stmt_pos = token_starts[main_tokens[stmt]];
         if (stmt_pos >= if_pos) break;
@@ -1476,10 +1438,10 @@ const Reassignment = struct {
                 if (tree.firstToken(@enumFromInt(parent)) <= self.unwrap_token and
                     tree.lastToken(@enumFromInt(parent)) >= self.unwrap_token) return false;
 
-                var stmts_buf: [ast_walk.max_block_statements]u32 = undefined;
-                const stmt_count = ast_walk.getBlockStatements(tree, parent, &stmts_buf) orelse return false;
-                const child_index = std.mem.indexOfScalar(u32, stmts_buf[0..stmt_count], child) orelse return false;
-                for (stmts_buf[child_index + 1 .. stmt_count]) |stmt| {
+                var buffer: [2]std.zig.Ast.Node.Index = undefined;
+                const stmts = ast_walk.blockStatements(tree, parent, &buffer) orelse return false;
+                const child_index = std.mem.indexOfScalar(u32, stmts, child) orelse return false;
+                for (stmts[child_index + 1 ..]) |stmt| {
                     if (tags[stmt] == .@"return") return true;
                 }
             }
@@ -1511,12 +1473,12 @@ fn constFlagInitializer(proof: NullProof, ident_node: u32) ?u32 {
         node = parent;
         if (!ast_walk.isBlockTag(tags[node])) continue;
 
-        var stmts_buf: [ast_walk.max_block_statements]u32 = undefined;
-        const stmt_count = ast_walk.getBlockStatements(tree, node, &stmts_buf) orelse return null;
+        var buffer: [2]std.zig.Ast.Node.Index = undefined;
+        const stmts = ast_walk.blockStatements(tree, node, &buffer) orelse return null;
 
         var declaration_index: ?usize = null;
         var initializer: u32 = 0;
-        for (stmts_buf[0..stmt_count], 0..) |stmt, index| {
+        for (stmts, 0..) |stmt, index| {
             if (token_starts[tree.lastToken(@enumFromInt(stmt))] >= unwrap_pos) break;
             const full = tree.fullVarDecl(@enumFromInt(stmt)) orelse continue;
             if (token_tags[full.ast.mut_token] != .keyword_const) continue;
@@ -1527,7 +1489,7 @@ fn constFlagInitializer(proof: NullProof, ident_node: u32) ?u32 {
         }
 
         const declared_at = declaration_index orelse continue;
-        if (proof.reassignment().inStatements(stmts_buf[declared_at + 1 .. stmt_count])) return null;
+        if (proof.reassignment().inStatements(stmts[declared_at + 1 ..])) return null;
         return initializer;
     }
     return null;

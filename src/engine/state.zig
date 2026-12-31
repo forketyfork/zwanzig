@@ -286,6 +286,17 @@ pub const ProgramState = struct {
         self.invalidateCache();
     }
 
+    /// Forget the state of a resource that is still referred to.
+    pub fn trackUnknown(self: *ProgramState, region: VarId) !void {
+        try self.store.markUnknown(region);
+        self.invalidateCache();
+    }
+
+    pub fn adoptDeferred(self: *ProgramState, other: *const ProgramState) !void {
+        try self.store.adoptDeferred(&other.store);
+        self.invalidateCache();
+    }
+
     pub fn resetRegion(self: *ProgramState, region: VarId) void {
         self.store.resetRegion(region);
         self.invalidateCache();
@@ -579,8 +590,11 @@ pub const ProgramState = struct {
         errdefer new_store.deinit();
 
         // Error state join: if different, set to .error_active (conservative)
-        const new_error_state = if (self.error_state == other.error_state)
+        const new_error_state: ErrorState = if (self.error_state == other.error_state)
             self.error_state
+        else if (self.error_state != .error_active and other.error_state != .error_active)
+            // One path handled an error, so none of them returns one.
+            .normal
         else
             .error_active;
 

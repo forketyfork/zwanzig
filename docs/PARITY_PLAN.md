@@ -6,8 +6,6 @@ This document outlines features to implement in zwanzig to expand its rule cover
 
 1. [New Rules](#new-rules)
 2. [Per-Rule Configuration](#per-rule-configuration)
-3. [GitHub Output Format](#github-output-format)
-4. [JSON Schema for Configuration](#json-schema-for-configuration)
 
 ---
 
@@ -1473,7 +1471,7 @@ fn createWidget(config: WidgetConfig) Widget {
 
 ## Per-Rule Configuration
 
-Extend the configuration system to support rule-specific options and common overrides.
+Extend the objects of "rules" in the config file (see [CONFIG.md](CONFIG.md#settings-of-a-rule)) with more common overrides and with the options of new rules.
 
 ### Common Options
 
@@ -1481,7 +1479,6 @@ Every rule supports these common configuration options:
 
 | Option | Type | Description |
 |--------|------|-------------|
-| `severity` | `string` | Override default severity: `"error"`, `"warning"`, `"hint"`, or `"off"` |
 | `exclude_tests` | `bool` | Skip checking inside `test` blocks (default varies by rule) |
 | `exclude_files` | `[]string` | Glob patterns for files to skip (e.g., `["*_test.zig", "vendor/**"]`) |
 
@@ -1493,18 +1490,15 @@ Every rule supports these common configuration options:
   "disabled_rules": ["todo"],
   "rules": {
     "unsafe-undefined": {
-      "severity": "error",
       "exclude_tests": true,
       "allowed_types": ["ThreadPool", "Thread.Pool", "CustomBuffer"],
       "allow_arrays": true
     },
     "no-print": {
-      "severity": "warning",
       "exclude_tests": true,
       "exclude_files": ["examples/**"]
     },
     "no-panic": {
-      "severity": "warning",
       "exclude_tests": true,
       "allowed_messages": ["unimplemented"]
     },
@@ -1530,17 +1524,13 @@ Every rule supports these common configuration options:
 
 ### Implementation Tasks
 
-1. **Extend config parser** (`src/cli/config.zig`):
-   - Parse `rules` object from JSON
-   - Store rule configs as `StringHashMap(json.Value)` or typed structs
-   - Validate rule names exist
-   - Support common options for all rules
+1. **Extend config parser** (`src/config.zig`):
+   - Add the keys to `RuleSettings` and to the table of keys of each rule
 
 2. **Add `RuleConfig` type**:
    ```zig
    pub const RuleConfig = struct {
        // Common fields (all rules)
-       severity: ?Severity = null,
        exclude_tests: ?bool = null,
        exclude_files: ?[]const []const u8 = null,
 
@@ -1573,475 +1563,6 @@ Every rule supports these common configuration options:
 
 ---
 
-## GitHub Output Format
-
-Add `--format github` (or `--format gh`) for GitHub Actions workflow command output.
-
-### Output Format
-
-GitHub Actions interprets lines starting with `::` as workflow commands:
-
-```
-::warning file=src/main.zig,line=10,col=5,title=empty-catch::Empty catch block detected
-::error file=src/utils.zig,line=23,col=1,title=homeless-try::try used outside error-returning function
-```
-
-### Format Specification
-
-```
-::<severity> file=<path>,line=<line>,col=<column>,title=<rule>::<message>
-```
-
-- `severity`: `notice`, `warning`, or `error`
-- `file`: Relative file path
-- `line`: 1-based line number
-- `col`: 1-based column number
-- `title`: Rule name (displayed as annotation title)
-- `message`: Diagnostic message (after `::`)
-
-### Severity Mapping
-
-| Zwanzig Severity | GitHub Severity |
-|------------------|-----------------|
-| `hint`           | `notice`        |
-| `warning`        | `warning`       |
-| `error`          | `error`         |
-
-### Implementation Tasks
-
-1. **Create formatter** (`src/formatters/github.zig`):
-   ```zig
-   pub fn format(diagnostics: []const Diagnostic, writer: anytype) !void {
-       for (diagnostics) |diag| {
-           const severity = switch (diag.severity) {
-               .hint => "notice",
-               .warning => "warning",
-               .@"error" => "error",
-           };
-           try writer.print("::{s} file={s},line={d},col={d},title={s}::{s}\n", .{
-               severity,
-               diag.file_path,
-               diag.line,
-               diag.column,
-               diag.rule,
-               diag.message,
-           });
-       }
-   }
-   ```
-
-2. **Register in CLI** (`src/cli/args.zig`):
-   - Add `github` and `gh` as valid format options
-   - Map to github formatter
-
-3. **Document** in `docs/OUTPUT.md`:
-   - Add GitHub format section
-   - Show example workflow usage
-
-### Example Workflow Usage
-
-```yaml
-- name: Run zwanzig
-  run: zwanzig --format github src/
-```
-
----
-
-## JSON Schema for Configuration
-
-Create `zwanzig.schema.json` for IDE autocompletion and validation.
-
-### Schema Location
-
-Place at repository root: `zwanzig.schema.json`
-
-### Schema Content
-
-```json
-{
-  "$schema": "https://json-schema.org/draft-07/schema#",
-  "$id": "https://github.com/forketyfork/zwanzig/blob/main/zwanzig.schema.json",
-  "title": "Zwanzig Configuration",
-  "description": "Configuration file for the zwanzig Zig static analyzer",
-  "type": "object",
-  "definitions": {
-    "commonRuleConfig": {
-      "type": "object",
-      "properties": {
-        "severity": {
-          "type": "string",
-          "enum": ["error", "warning", "hint", "off"],
-          "description": "Override the default severity for this rule"
-        },
-        "exclude_tests": {
-          "type": "boolean",
-          "description": "Skip checking inside test blocks"
-        },
-        "exclude_files": {
-          "type": "array",
-          "items": { "type": "string" },
-          "description": "Glob patterns for files to skip"
-        }
-      }
-    }
-  },
-  "properties": {
-    "$schema": {
-      "type": "string",
-      "description": "JSON Schema reference"
-    },
-    "enabled_rules": {
-      "type": "array",
-      "description": "Rules to enable (allowlist mode). Mutually exclusive with disabled_rules.",
-      "items": {
-        "type": "string"
-      }
-    },
-    "disabled_rules": {
-      "type": "array",
-      "description": "Rules to disable (blocklist mode). Mutually exclusive with enabled_rules.",
-      "items": {
-        "type": "string"
-      }
-    },
-    "rules": {
-      "type": "object",
-      "description": "Per-rule configuration options",
-      "properties": {
-        "unsafe-undefined": {
-          "allOf": [
-            { "$ref": "#/definitions/commonRuleConfig" },
-            {
-              "properties": {
-                "allowed_types": {
-                  "type": "array",
-                  "items": { "type": "string" },
-                  "default": ["ThreadPool", "Thread.Pool"],
-                  "description": "Type names allowed to use undefined"
-                },
-                "allow_arrays": {
-                  "type": "boolean",
-                  "default": true,
-                  "description": "Allow array-typed variables to use undefined"
-                }
-              }
-            }
-          ]
-        },
-        "no-print": {
-          "allOf": [
-            { "$ref": "#/definitions/commonRuleConfig" }
-          ]
-        },
-        "no-panic": {
-          "allOf": [
-            { "$ref": "#/definitions/commonRuleConfig" },
-            {
-              "properties": {
-                "allowed_messages": {
-                  "type": "array",
-                  "items": { "type": "string" },
-                  "default": [],
-                  "description": "Panic messages to allow"
-                }
-              }
-            }
-          ]
-        },
-        "line-length": {
-          "allOf": [
-            { "$ref": "#/definitions/commonRuleConfig" },
-            {
-              "properties": {
-                "max_length": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "default": 120,
-                  "description": "Maximum line length in columns"
-                }
-              }
-            }
-          ]
-        },
-        "field-ordering": {
-          "allOf": [
-            { "$ref": "#/definitions/commonRuleConfig" },
-            {
-              "properties": {
-                "order": {
-                  "type": "string",
-                  "enum": ["ascending", "descending"],
-                  "default": "ascending",
-                  "description": "Field ordering direction"
-                },
-                "exclude_packed": {
-                  "type": "boolean",
-                  "default": true,
-                  "description": "Skip packed structs"
-                },
-                "exclude_extern": {
-                  "type": "boolean",
-                  "default": true,
-                  "description": "Skip extern structs"
-                }
-              }
-            }
-          ]
-        },
-        "import-ordering": {
-          "allOf": [
-            { "$ref": "#/definitions/commonRuleConfig" },
-            {
-              "properties": {
-                "order": {
-                  "type": "string",
-                  "enum": ["ascending", "descending"],
-                  "default": "ascending",
-                  "description": "Ordering within groups"
-                },
-                "require_groups": {
-                  "type": "boolean",
-                  "default": false,
-                  "description": "Require blank lines between import groups"
-                }
-              }
-            }
-          ]
-        },
-        "max-params": {
-          "allOf": [
-            { "$ref": "#/definitions/commonRuleConfig" },
-            {
-              "properties": {
-                "max_count": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "default": 5,
-                  "description": "Maximum allowed parameters"
-                },
-                "exclude_extern": {
-                  "type": "boolean",
-                  "default": true,
-                  "description": "Skip extern functions"
-                }
-              }
-            }
-          ]
-        },
-        "no-magic-numbers": {
-          "allOf": [
-            { "$ref": "#/definitions/commonRuleConfig" },
-            {
-              "properties": {
-                "allowed_values": {
-                  "type": "array",
-                  "items": { "type": "integer" },
-                  "default": [-1, 0, 1, 2],
-                  "description": "Numbers that are always allowed"
-                },
-                "ignore_functions": {
-                  "type": "array",
-                  "items": { "type": "string" },
-                  "default": [],
-                  "description": "Function names where magic numbers are allowed"
-                }
-              }
-            }
-          ]
-        },
-        "require-braces": {
-          "allOf": [
-            { "$ref": "#/definitions/commonRuleConfig" },
-            {
-              "properties": {
-                "if_else": {
-                  "type": "string",
-                  "enum": ["always", "multi_line_only", "off"],
-                  "default": "always"
-                },
-                "while": {
-                  "type": "string",
-                  "enum": ["always", "multi_line_only", "off"],
-                  "default": "always"
-                },
-                "for": {
-                  "type": "string",
-                  "enum": ["always", "multi_line_only", "off"],
-                  "default": "always"
-                },
-                "defer": {
-                  "type": "string",
-                  "enum": ["always", "multi_line_only", "off"],
-                  "default": "always"
-                },
-                "catch": {
-                  "type": "string",
-                  "enum": ["always", "multi_line_only", "off"],
-                  "default": "always"
-                }
-              }
-            }
-          ]
-        },
-        "allocator-first-param": {
-          "allOf": [
-            { "$ref": "#/definitions/commonRuleConfig" },
-            {
-              "properties": {
-                "ignore": {
-                  "type": "array",
-                  "items": { "type": "string" },
-                  "default": [],
-                  "description": "Function names to ignore"
-                }
-              }
-            }
-          ]
-        },
-        "explicit-error-sets": {
-          "allOf": [
-            { "$ref": "#/definitions/commonRuleConfig" },
-            {
-              "properties": {
-                "allow_private": {
-                  "type": "boolean",
-                  "default": true,
-                  "description": "Allow inferred errors in non-pub functions"
-                },
-                "allow_anyerror": {
-                  "type": "boolean",
-                  "default": false,
-                  "description": "Allow anyerror"
-                }
-              }
-            }
-          ]
-        },
-        "no-hidden-allocations": {
-          "allOf": [
-            { "$ref": "#/definitions/commonRuleConfig" },
-            {
-              "properties": {
-                "detect_page_allocator": {
-                  "type": "boolean",
-                  "default": true
-                },
-                "detect_c_allocator": {
-                  "type": "boolean",
-                  "default": true
-                },
-                "detect_gpa": {
-                  "type": "boolean",
-                  "default": true
-                }
-              }
-            }
-          ]
-        },
-        "require-doc-comment": {
-          "allOf": [
-            { "$ref": "#/definitions/commonRuleConfig" },
-            {
-              "properties": {
-                "public_only": {
-                  "type": "boolean",
-                  "default": true,
-                  "description": "Only require for pub declarations"
-                },
-                "require_for_fields": {
-                  "type": "boolean",
-                  "default": false,
-                  "description": "Also require for struct fields"
-                }
-              }
-            }
-          ]
-        }
-      },
-      "additionalProperties": {
-        "allOf": [
-          { "$ref": "#/definitions/commonRuleConfig" },
-          { "type": "object" }
-        ],
-        "description": "Configuration for other rules"
-      }
-    },
-    "max_worklist_steps": {
-      "type": "integer",
-      "minimum": 1,
-      "default": 50000,
-      "description": "Maximum worklist steps per engine run"
-    },
-    "max_states_per_point": {
-      "type": "integer",
-      "minimum": 1,
-      "default": 10,
-      "description": "Maximum unique states per CFG point"
-    },
-    "use_widening": {
-      "type": "boolean",
-      "default": true,
-      "description": "Enable loop-header widening for convergence"
-    },
-    "resource_models": {
-      "type": "array",
-      "description": "Custom resource acquisition/release patterns",
-      "items": {
-        "type": "object",
-        "required": ["kind"],
-        "properties": {
-          "kind": {
-            "type": "string",
-            "enum": ["alloc", "free", "open", "close"],
-            "description": "Resource operation type"
-          },
-          "method_name": {
-            "type": "string",
-            "description": "Method name to match"
-          },
-          "receiver_type": {
-            "type": "string",
-            "description": "Type of the receiver object"
-          },
-          "return_type": {
-            "type": "string",
-            "description": "Return type of the function"
-          },
-          "fqn": {
-            "type": "string",
-            "description": "Fully-qualified name pattern"
-          }
-        }
-      }
-    }
-  },
-  "additionalProperties": false
-}
-```
-
-### Implementation Tasks
-
-1. **Create schema file**: `zwanzig.schema.json` at repository root
-
-2. **Update sample config** (`docs/zwanzig.sample.json`):
-   ```json
-   {
-     "$schema": "./zwanzig.schema.json",
-     "enabled_rules": ["empty-catch-engine", "dupe-import"],
-     ...
-   }
-   ```
-
-3. **Document schema usage** in `docs/CONFIG.md`:
-   - How to reference schema in config files
-   - IDE integration (VS Code, etc.)
-
-4. **Optional: Generate schema** from Zig types:
-   - Consider generating schema from config struct definition
-   - Ensures schema stays in sync with code
-
----
-
 ## Implementation Priority
 
 ### Phase 1: Quick Wins (Low Complexity)
@@ -2064,25 +1585,23 @@ Place at repository root: `zwanzig.schema.json`
 15. `require-doc-comment` - Documentation requirements
 
 ### Phase 3: Infrastructure
-16. Per-rule configuration support (severity, exclude_tests, exclude_files)
-17. GitHub output format
-18. JSON Schema for config validation
+16. Per-rule configuration support (exclude_tests, exclude_files)
 
 ### Phase 4: Medium Complexity Rules
-19. `unsafe-undefined` - Undefined usage detection
-20. `homeless-try` - Try in non-error context
-21. `duplicate-case` - Duplicate switch cases
-22. `avoid-as` - Unnecessary @as usage
-23. `no-magic-numbers` - Magic number detection
-24. `no-commented-code` - Commented-out code detection
-25. `no-deprecated` - Deprecated usage detection
-26. `explicit-error-sets` - Inferred error union detection
-27. `no-hidden-allocations` - Hidden allocation detection
+17. `unsafe-undefined` - Undefined usage detection
+18. `homeless-try` - Try in non-error context
+19. `duplicate-case` - Duplicate switch cases
+20. `avoid-as` - Unnecessary @as usage
+21. `no-magic-numbers` - Magic number detection
+22. `no-commented-code` - Commented-out code detection
+23. `no-deprecated` - Deprecated usage detection
+24. `explicit-error-sets` - Inferred error union detection
+25. `no-hidden-allocations` - Hidden allocation detection
 
 ### Phase 5: High Complexity Rules
-28. `must-return-ref` - Capacity-type copy detection
-29. `useless-error-return` - Unused error return detection
-30. `returned-stack-reference` - Stack pointer escape detection
+26. `must-return-ref` - Capacity-type copy detection
+27. `useless-error-return` - Unused error return detection
+28. `returned-stack-reference` - Stack pointer escape detection
 
 ---
 
@@ -2092,9 +1611,7 @@ Place at repository root: `zwanzig.schema.json`
 |----------|-------|
 | New Rules | 27 |
 | Config Extensions | 1 (per-rule options with common fields) |
-| Output Formats | 1 (GitHub) |
-| Tooling | 1 (JSON Schema) |
-| **Total Tasks** | **30** |
+| **Total Tasks** | **28** |
 
 ### Rules by Category
 

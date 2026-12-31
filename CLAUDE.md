@@ -39,6 +39,8 @@ For any code changes, run both tests and linting:
 
 All new rules/checkers must have test fixtures.
 
+A new config key or rule name also goes into `zwanzig.schema.json`; `src/config_schema_test.zig` fails when the schema and the parser differ.
+
 All code must be formatted with `zig fmt` from Zig 0.15.2, which is the
 project's sole canonical formatter: use `nix develop .#zig015 -c zig fmt src`. The
 default Zig 0.16.0 shell is used to build, test and validate the current embedded
@@ -115,7 +117,8 @@ See existing rules in `src/rules/` for patterns. For CFG-based checkers, see `sr
 - `--do` and `--skip` are mutually exclusive; rule and checker names share the same namespace
 - `--target <triple>`: Specify target triple (e.g., `x86_64-linux-gnu`)
 - `--config <path>`: Path to config file (default: `.zwanzig.json`)
-- `--format <format>`: Output format (`text`, `json`, `sarif`)
+- `--format <format>`: Output format (`text`, `json`, `sarif`, `github`)
+- `--fail-on <severity>`: Lowest severity that fails the run (`error`, `warning`, `hint`; default: `hint`)
 - `--max-steps <n>`: Max worklist steps per engine run
 - `--max-states-per-point <n>`: Max unique states per CFG point
 - `--use-widening`: Enable widening for convergence (default: on; disable via config)
