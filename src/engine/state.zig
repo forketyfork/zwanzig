@@ -445,15 +445,6 @@ pub const ProgramState = struct {
         try self.addConstraints(constraints);
     }
 
-    /// Adds what one condition says in place of everything that the state knew about its variables.
-    pub fn replaceKnowledge(self: *ProgramState, constraints: []const Constraint) !void {
-        for (constraints) |constraint| {
-            const is_weak = constraint == .null_check and constraint.null_check.weak;
-            if (!is_weak) try self.forgetVariablesOf(constraint);
-        }
-        try self.addConstraints(constraints);
-    }
-
     fn forgetVariablesOf(self: *ProgramState, constraint: Constraint) !void {
         for (constraint.variables()) |variable| {
             if (variable) |var_id| try self.forgetVar(var_id);

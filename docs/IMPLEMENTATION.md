@@ -1385,31 +1385,17 @@ The engine tracks constraints from branch conditions. When it encounters a branc
 
 #### Constraints
 
-Constraints represent conditions that must hold on a given execution path:
+A constraint is a condition that holds on a path. `src/engine/constraints.zig` has five kinds:
 
-```zig
-pub const Constraint = union(enum) {
-    /// Variable compared to an integer value: var <op> value
-    int_compare: struct {
-        var_id: u32,
-        op: CompareOp,
-        value: i64,
-    },
-    /// Variable compared to null: var == null or var != null
-    null_check: struct {
-        var_id: u32,
-        is_null: bool,
-    },
-    /// Variable compared to another variable: var1 <op> var2
-    var_compare: struct {
-        var1_id: u32,
-        op: CompareOp,
-        var2_id: u32,
-    },
-};
-```
+| Constraint | Example | Meaning |
+|---|---|---|
+| `int_compare` | `x < 10` | A variable compared with an integer |
+| `null_check` | `x != null` | An optional is null, or is not. A *weak* check is a guard that contradicts nothing |
+| `bool_check` | `ok` | The value of a bool |
+| `tag_check` | `mode == .fast` | An enum, or the tag of a union, is this field or is not |
+| `var_compare` | `i < s.len` | Two variables compared with each other. `s.len` is a variable, as is every field |
 
-**Comparison operators:** `eq`, `ne`, `lt`, `le`, `gt`, `ge`.
+Which of the six operators a comparison has, and on which side the constant stands, does not matter: the source is normalized before (see [Comparisons](#comparisons)).
 
 #### Facts of a condition
 
@@ -1417,7 +1403,7 @@ pub const Constraint = union(enum) {
 
 A condition can get its value in several ways, and each of them is a case with its own facts. `a != null and b != null` is true in one case, with a fact for each operand. It is false in two: `a` is null, or `a` is not null and `b` is null. An edge of a branch gets one state for each case. A constraint on both operands would be wrong there, and would make reachable code look unreachable. `or` is the reverse of `and`, and `!` swaps the two values. The operands can be nested to any depth.
 
-- An operand that is not a null check gives no fact. A case without facts covers every other case, so the condition then has only that one.
+- An operand that the engine does not understand gives no fact. A case without facts covers every other case, so the condition then has only that one.
 - A condition with more than 8 cases has one case without facts, because each case is a state of its own.
 - An operand can change what an earlier operand checked, as in `self.cur == null and self.load() and self.cur != null`. An assignment voids the facts about its target. A call leaves of the facts about a variable that it can change only "not null", as a weak check.
 - The cases depend only on the syntax tree, so the engine computes them once for each condition.
@@ -1426,11 +1412,32 @@ On an edge of a branch, a fact that contradicts the state prunes the path.
 
 An element, a pointee and a payload share the variable id of their container. A null check of such a value is weak: `a[0] != null` counts as a guard, but it does not contradict `a[1] == null`, which gives no fact. Where a path with a weak check and one with a strong check meet, the weak one stays.
 
-A checker asks `AnalysisEngine.operandCases` for the facts that hold where a statement evaluates one of its operands. `b.?` in `a orelse b.?` runs only when `a` is null.
+The edge into a prong of a `switch` holds the prong (`CfgEdge.prong`), and gives the facts of its values: `0 =>` says that the operand is 0, `1...9 =>` that it is between 1 and 9, and `else =>` that it is none of the values of the other prongs. The body of `for (0..count)` runs only when `0 < count`.
+
+A checker needs the state where a statement evaluates one of its operands, which can differ from the state before the statement: `b.?` in `a orelse b.?` runs only when `a` is null, and in `set(&d) and n / d > 1` the call runs first. `AnalysisEngine.operandPath` gives the way from the statement to the operand, and `AnalysisEngine.statesAtOperand` the states there.
+
+#### Comparisons
+
+`src/engine/analysis/comparisons.zig` gives the fact of one comparison. An operand can be a literal, a named constant, a variable, a field such as `s.len`, or one of these plus or minus a constant: `x + 1 == 1` says that `x` is 0, and `s.len - i < 4` says how `i` relates to `s.len` when that follows from it. Where the code goes on, the operator did not overflow.
+
+What a comparison says depends on the kind of the number (`src/semantic/numbers.zig`), which comes from the declared types:
+
+- An unsigned number is never below 0. `x >= 0` says nothing, and `x < 1` says that `x` is 0.
+- For a float, `x > 0 and x < 1` is possible, so a comparison of a float gives no fact.
+- When the source does not show the kind, the number can be a float. Only what holds for both counts: `x > 0` says that `x` is not 0.
 
 #### ConstraintManager
 
-The `ConstraintManager` tracks active constraints on a path. Operations: `addConstraint`, `removeConstraintsOn`, `isSatisfiable`, `refineValue`, `clone`.
+`ConstraintManager` keeps the constraints of a path in a canonical form, so that two paths that know the same have equal states, whatever the order of their checks:
+
+- One lower and one upper limit for each variable. A new limit replaces a looser one. When the limits meet, the variable has that value.
+- The excluded values of a variable, as in `x != 5`, when they are inside its limits.
+- One relation for each pair of variables. `a <= b` and `a != b` together are `a < b`.
+- One enum field, or the excluded ones. Two names can stand for one value, as in `pub const default: Mode = .fast;`. Two different names exclude each other only when both are fields of the declared type.
+
+There is no fixed number of constraints. Each one comes from a condition in the source, so a loop cannot make new ones without end.
+
+Where two paths join and widening is on, a limit stays when both paths have it or a stricter one. A relation stays only when it is the same on both paths. The relation between two different variables that each path knows in another way is lost.
 
 #### Assignments
 
@@ -1441,7 +1448,7 @@ A constraint describes the value that a variable had when the condition ran. Whe
 A variable can change without an assignment that names it: through a pointer, in a call, or in assembly. `src/semantic/unseen_writes.zig` answers two questions about this from the syntax tree and the declared types:
 
 - Which variables can change this way? A global `var`, a local `var` whose address the source takes, and everything that is reached through a pointer. `&x`, a slice of an array, a method call and a capture by pointer (`|*v|`) take the address. An argument for a `*const` parameter does not. The answer holds for the whole function: a pointer that is made late in a loop exists when the loop runs again. When the source does not show the type of a value on the way to a field, such as the capture of an iterator from another package, it is not known whether the field can change. Its value then goes, but a null check of it stays as it is.
-- What does the evaluation of a statement do besides its own assignment? It can hold a call, a write through a pointer, or assignments that have no node in the graph, as in a labeled block, a `comptime` block or a condition. A part that ends the function, such as `orelse { x = null; return; }`, does not count, because the code after the statement runs only when that part did not. One that ends in `break` or `continue` counts: the code after the loop can see it.
+- What does the evaluation of a statement do besides its own assignment? It can hold a call, a write through a pointer, or assignments that have no node in the graph, as in a labeled block, a `comptime` block or a condition. A part that has nodes of its own in the graph, such as the block of `orelse { x = null; return; }`, does not count here: its effects are at those nodes, and only on the paths that go through it.
 
 Before the transfer function runs a node, the engine forgets the assigned variables and what the statement can write (`AnalysisEngine.applyEffects`):
 
@@ -1475,9 +1482,9 @@ An assignment to a variable also voids what is known about its fields: `box = ot
 
 The condition of a `while` is true on the `branch_true` edge from the loop header into the body. It is false on the `loop_exit` edge, when the header holds the condition as its second operand (see [Loop CFG](#loop-cfg)). On these edges the engine applies the facts of the condition (see [Facts of a condition](#facts-of-a-condition)).
 
-A fact replaces what the state knew about the variable, and never prunes the path (`ProgramState.replaceKnowledge`). The state at the header can be out of date, because a call in the body can change a variable through a pointer, and the engine does not follow that. The condition was evaluated last, so it wins.
+A fact that contradicts the state prunes the edge, as for a branch. The state at the header is not out of date: what a call or a write through a pointer in the body can change is unknown after it (see [Writes that no assignment shows](#writes-that-no-assignment-shows)).
 
-The engine does not use other loop conditions, such as `i < n`.
+A limit such as `i < 18` says which values the loop allows, and not which ones `i` gets. A checker must not take it for a value: with `i += 2`, `i + 1` stays below 18 too.
 
 #### Assertions
 
@@ -1519,7 +1526,16 @@ When a constraint is added, the engine refines the variable's abstract value (e.
 
 #### Satisfiability checking
 
-The `ConstraintManager.isSatisfiable` method checks environment compatibility and constraint consistency (e.g., `x == 5` AND `x == 6` is contradictory).
+`ConstraintManager.isSatisfiable` compares the constraints with the known values, and `contradicts` tells whether a new fact can hold: `x == 5` and `x == 6` cannot both, and neither can `i < n` and `i == 5` when `n` is 2.
+
+### Values and verdicts
+
+`divide-by-zero-engine` and `slice-bounds-engine` share two parts:
+
+- `src/checkers/path_values.zig` evaluates an integer expression, or the length of an array, in one state. The result is an `Estimate`: a range, and where it comes from. A range is *attained* when the variable had these values on some path, and otherwise it comes from checks.
+- `src/checkers/path_verdict.zig` asks the checker about each state that gets to the code. A finding is **definite** when it goes wrong in every state, and **possible** when it goes wrong in some state or a state allows it. A state that does not know the value counts as one where it does not go wrong, so the finding is not definite.
+
+"Possible" needs evidence, because most values are not known, and a report for each of them would be noise. The evidence is a value from some path, or a check that allows exactly the bad value: `if (x < 0) return;` allows 0 for a divisor, and `i <= s.len` allows the index that is one too large. `if (n < 10) return 100 / n;` is no evidence, because the check is not about 0.
 
 ### Usage example
 

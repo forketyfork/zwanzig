@@ -661,17 +661,10 @@ pub const AnalysisEngine = struct {
                         }
 
                         const cases = try self.edgeCases(cfg_node, edge, current_cfg);
-                        const is_loop = cfg_node != null and cfg_node.?.ir_node.tag == .loop_header;
                         for (cases) |facts| {
                             var case_state = try succ_state.clone(self.allocator);
                             const is_feasible = feasible: {
                                 errdefer case_state.deinit();
-                                if (is_loop) {
-                                    // A contradiction does not show an infeasible path here: a call
-                                    // in the body can have changed the variable through a pointer.
-                                    try case_state.replaceKnowledge(facts);
-                                    break :feasible true;
-                                }
                                 try case_state.addConstraints(facts);
                                 break :feasible facts.len == 0 or case_state.isSatisfiable();
                             };
@@ -752,6 +745,8 @@ pub const AnalysisEngine = struct {
             .loop_header => switch (edge.kind) {
                 .branch_true => if (node.ir_node.operand_node) |cond_node| {
                     return branch_constraints.conditionCases(self, cond_node, true, current_cfg);
+                } else {
+                    return branch_constraints.forBodyCases(self, node, current_cfg);
                 },
                 .loop_exit => if (node.ir_node.operand2_node) |cond_node| {
                     return branch_constraints.conditionCases(self, cond_node, false, current_cfg);

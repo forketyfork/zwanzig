@@ -2,7 +2,6 @@ const std = @import("std");
 const ids = @import("../../ids.zig");
 const Cfg = @import("../../cfg.zig").Cfg;
 const numbers = @import("../../semantic/numbers.zig");
-const semantic_types = @import("../../semantic/types.zig");
 const ConditionVar = @import("var_resolution.zig").ConditionVar;
 const constraints_mod = @import("../constraints.zig");
 const Constraint = constraints_mod.Constraint;
@@ -41,6 +40,8 @@ pub fn mixin(comptime _Engine: type) type {
         ) Error!?Constraint {
             const lhs = try operandOf(self, lhs_node, current_cfg);
             const rhs = try operandOf(self, rhs_node, current_cfg);
+            if (rhs == .int) if (try differenceOf(self, lhs_node, current_cfg)) |pair| return differenceFact(pair, op, rhs.int);
+            if (lhs == .int) if (try differenceOf(self, rhs_node, current_cfg)) |pair| return differenceFact(pair, op.flip(), lhs.int);
             if (lhs == .variable) return variableFact(self, lhs.variable, op, rhs);
             if (rhs == .variable) return variableFact(self, rhs.variable, op.flip(), lhs);
             return null;
@@ -115,29 +116,59 @@ pub fn mixin(comptime _Engine: type) type {
         /// How `lhs` without its offset relates to `rhs` without its offset when
         /// `lhs + a <op> rhs + b` holds. Null when that leaves every order possible.
         fn relationOf(lhs: Operand.Variable, op: CompareOp, rhs: Operand.Variable) ?CompareOp {
-            const both_int = lhs.number.isInt() and rhs.number.isInt();
-            if (!both_int) {
-                if (lhs.offset != 0 or rhs.offset != 0) return null;
-                return switch (op) {
-                    .eq, .ne => op,
-                    .lt, .gt, .le, .ge => null,
-                };
+            if (lhs.number.isInt() and rhs.number.isInt()) {
+                return orderOf(op, std.math.sub(i64, rhs.offset, lhs.offset) catch return null);
             }
-            // The comparison is `lhs - rhs <op> distance`.
-            const distance = std.math.sub(i64, rhs.offset, lhs.offset) catch return null;
-            const sign = std.math.order(distance, 0);
+            if (lhs.offset != 0 or rhs.offset != 0) return null;
             return switch (op) {
-                .eq => switch (sign) {
+                .eq, .ne => op,
+                .lt, .gt, .le, .ge => null,
+            };
+        }
+
+        /// How `a` relates to `b` when `a - b <op> distance` holds for integers.
+        fn orderOf(op: CompareOp, distance: i64) ?CompareOp {
+            return switch (op) {
+                .eq => switch (std.math.order(distance, 0)) {
                     .lt => .lt,
                     .eq => .eq,
                     .gt => .gt,
                 },
-                .ne => if (sign == .eq) .ne else null,
+                .ne => if (distance == 0) .ne else null,
                 .lt => if (distance <= 0) .lt else if (distance == 1) .le else null,
                 .le => if (distance < 0) .lt else if (distance == 0) .le else null,
                 .gt => if (distance >= 0) .gt else if (distance == -1) .ge else null,
                 .ge => if (distance > 0) .gt else if (distance == 0) .ge else null,
             };
+        }
+
+        const Difference = struct { minuend: Operand.Variable, subtrahend: Operand.Variable };
+
+        /// The two variables of `a - b`, as in `s.len - i < 4`.
+        fn differenceOf(self: *_Engine, operand_node: u32, current_cfg: *const Cfg) Error!?Difference {
+            const src = self.source orelse return null;
+            const tree = try src.ast();
+            var node = operand_node;
+            while (tree.nodes.items(.tag)[node] == .grouped_expression) {
+                node = @intFromEnum(tree.nodes.items(.data)[node].node_and_token[0]);
+            }
+            if (tree.nodes.items(.tag)[node] != .sub) return null;
+            const lhs_node, const rhs_node = tree.nodes.items(.data)[node].node_and_node;
+            const lhs = try operandOf(self, @intFromEnum(lhs_node), current_cfg);
+            const rhs = try operandOf(self, @intFromEnum(rhs_node), current_cfg);
+            if (lhs != .variable or rhs != .variable) return null;
+            return .{ .minuend = lhs.variable, .subtrahend = rhs.variable };
+        }
+
+        fn differenceFact(pair: Difference, op: CompareOp, value: i64) ?Constraint {
+            const lhs = pair.minuend;
+            const rhs = pair.subtrahend;
+            if (!lhs.number.isInt() or !rhs.number.isInt()) return null;
+            if (lhs.sharing != .none or rhs.sharing != .none) return null;
+            // (lhs + a) - (rhs + b) <op> value
+            const offset = std.math.sub(i64, rhs.offset, lhs.offset) catch return null;
+            const relation = orderOf(op, std.math.add(i64, value, offset) catch return null) orelse return null;
+            return Constraint.varCompare(lhs.var_id, relation, rhs.var_id);
         }
 
         fn operandOf(self: *_Engine, operand_node: u32, current_cfg: *const Cfg) Error!Operand {

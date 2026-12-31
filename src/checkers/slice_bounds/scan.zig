@@ -25,35 +25,53 @@ const IndexCheck = struct {
     engine: *AnalysisEngine,
     file: *const semantic_types.File,
     cfg: *const Cfg,
+    parent_map: []const u32,
     site: BoundsSite,
 
     pub fn outcome(self: IndexCheck, state: ?*const ProgramState) std.mem.Allocator.Error!path_verdict.Outcome {
         var evaluator: Evaluator = .{ .engine = self.engine, .file = self.file, .cfg = self.cfg, .state = state };
         defer evaluator.deinit();
-        if (try evaluator.relationToLength(self.site.index_node, self.site.array_or_slice_node)) |relation| switch (relation) {
+        const has_sentinel = evaluator.hasSentinel(self.site.array_or_slice_node);
+        const relation = try evaluator.relationToLength(self.site.index_node, self.site.array_or_slice_node);
+        if (relation) |known| switch (known) {
             .lt => return .right,
-            .eq, .gt, .ge => return .wrong,
+            .eq, .ge => return if (has_sentinel == false) .wrong else .unknown,
             // The check allows the index that is one too large.
-            .le => return .can_go_wrong,
-            .ne => {},
+            .le => return if (has_sentinel == false) .can_go_wrong else .unknown,
+            // `i >= s.len` where a loop ends, and `i != s.len` after it: the code took care of the
+            // length, and the index does not pass it.
+            .gt, .ne => {},
         };
 
         const index = try evaluator.valueOf(self.site.index_node);
         const length = try evaluator.lengthOf(self.site.array_or_slice_node);
-        const highest = index.range.max orelse {
-            const lowest = index.range.min orelse return .unknown;
-            return if (length.range.max != null and lowest >= length.range.max.?) .wrong else .unknown;
-        };
-        if (highest < 0) return .wrong;
-        const can_be_negative = index.is_attained and index.range.min != null and index.range.min.? < 0;
+        if (!index.isKnown() or !length.isKnown()) return .unknown;
+        const is_unsigned = try self.engine.numbers.kindOf(self.file.expr(self.site.index_node)) == .unsigned_int;
+        // An unsigned index is not negative: its computation overflows first.
+        const lowest: ?i64 = if (is_unsigned) @max(index.range.min orelse 0, 0) else index.range.min;
+        const highest: ?i64 = index.range.max;
+        if (highest != null and highest.? < 0) return if (is_unsigned) .unknown else .wrong;
+
+        const is_evidence = index.is_attained or !index.is_computed;
+
         if (length.range.max) |longest| {
-            if (index.range.min != null and index.range.min.? >= longest) return .wrong;
-            if (highest >= longest) return .can_go_wrong;
+            if (lowest != null and lowest.? >= longest) return if (lowest.? == longest and has_sentinel != false) .unknown else .wrong;
+            if (is_evidence and highest != null and highest.? >= longest) return .can_go_wrong;
         }
-        if (can_be_negative) return .can_go_wrong;
+        if (index.is_attained and lowest != null and lowest.? < 0) return .can_go_wrong;
         const shortest = length.range.min orelse return .unknown;
-        if (highest < shortest) return .right;
-        return if (length.is_attained) .can_go_wrong else .unknown;
+        const last_index = highest orelse return .unknown;
+        if (last_index < shortest or (last_index == shortest and relation == .ne)) return .right;
+        if (!is_evidence) return .unknown;
+        if (length.is_attained) return .can_go_wrong;
+        // `if (s.len >= 16) s[16]`: the check around the access allows the length for which the index
+        // is one too large. Another check, or a larger index, is no evidence: the source can know
+        // more about the length than it checks.
+        const site = self.site;
+        const is_constant = try self.engine.numbers.constantOf(self.file.expr(site.index_node)) != null;
+        if (!is_constant or last_index != shortest or has_sentinel == true) return .unknown;
+        const is_allowed = try evaluator.isLengthAllowedByEnclosingIf(self.parent_map, site.ast_node, site.array_or_slice_node, last_index);
+        return if (is_allowed) .can_go_wrong else .unknown;
     }
 };
 
@@ -105,6 +123,7 @@ pub fn scanForBoundsViolations(
             .engine = engine,
             .file = file,
             .cfg = cfg,
+            .parent_map = parent_map,
             .site = site,
         });
         if (verdict == .none) continue;

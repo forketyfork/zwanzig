@@ -194,13 +194,13 @@ pub fn forInputOf(tree: *const Ast, full_for: Ast.full.For, name_token: Ast.Toke
 }
 
 /// True for the length of a value whose declared type is an array or a slice, or a pointer to
-/// one of these.
+/// one of these, and for `x.len` when the source does not show the type of `x`.
 pub fn isLength(expr: Expr) bool {
     if (expr.tag() != .field_access) return false;
     const base, const name_token = expr.data().node_and_token;
     if (!std.mem.eql(u8, expr.file.tree.tokenSlice(name_token), "len")) return false;
     if (expr.at(base).isArrayValue()) return true;
-    const base_type = (expr.at(base).declaredType() orelse return false).payloadType().pointeeOrSelf();
+    const base_type = (expr.at(base).declaredType() orelse return true).payloadType().pointeeOrSelf();
     return base_type.isArrayType() or base_type.shape() == .slice;
 }
 
@@ -288,7 +288,7 @@ test "the kind of number that an expression holds" {
         .{ "id", .unsigned_int },             .{ "s.len", .unsigned_int },
         .{ "list.items.len", .unsigned_int }, .{ "list.buffer.len", .unsigned_int },
         .{ "list.count", .unsigned_int },     .{ "list.ratio", .float },
-        .{ "list.mode", .other },             .{ "any.len", .unknown },
+        .{ "list.mode", .other },             .{ "any.len", .unsigned_int },
         .{ "c", .unsigned_int },              .{ "n", .unsigned_int },
         .{ "v", .unsigned_int },              .{ "u + 1", .unsigned_int },
         .{ "1 + i", .signed_int },            .{ "x * 2", .float },

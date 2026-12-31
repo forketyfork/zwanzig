@@ -44,7 +44,7 @@ pub const OperandPath = struct {
 pub const CaseKey = struct {
     node: u32,
     truth: bool,
-    question: enum { branch, condition, assertion, prong },
+    question: enum { branch, condition, assertion, prong, for_body },
 };
 
 pub fn mixin(comptime _Engine: type) type {
@@ -69,6 +69,28 @@ pub fn mixin(comptime _Engine: type) type {
                 .payload => try payloadCases(self, operand, truth, current_cfg),
                 .other => no_facts,
             };
+            try self.condition_cases.put(key, cases);
+            return cases;
+        }
+
+        /// What holds in the body of a `for`: it runs only when each range, such as `0..count`, is
+        /// not empty.
+        pub fn forBodyCases(self: *_Engine, header: *const CfgNode, current_cfg: *const Cfg) Error!Cases {
+            const for_node = header.ir_node.ast_node orelse return no_facts;
+            const src = self.source orelse return no_facts;
+            const tree = try src.ast();
+            const key: CaseKey = .{ .node = for_node, .truth = true, .question = .for_body };
+            if (self.condition_cases.get(key)) |known| return known;
+            const full_for = tree.fullFor(@enumFromInt(for_node)) orelse return no_facts;
+
+            const arena = self.condition_arena.allocator();
+            var facts: std.ArrayList(Constraint) = .empty;
+            for (full_for.ast.inputs) |input| {
+                if (tree.nodeTag(input) != .for_range) continue;
+                const start, const end = tree.nodeData(input).node_and_opt_node;
+                try addComparison(self, arena, &facts, @intFromEnum(start), .lt, @intFromEnum(end.unwrap() orelse continue), current_cfg);
+            }
+            const cases = if (facts.items.len == 0) no_facts else try arena.dupe(Facts, &.{facts.items});
             try self.condition_cases.put(key, cases);
             return cases;
         }

@@ -2,7 +2,6 @@
 //! program is.
 
 const std = @import("std");
-const ast_walk = @import("../ast_walk.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
 const Cfg = @import("../cfg.zig").Cfg;
 const AnalysisEngine = @import("../engine.zig").AnalysisEngine;
@@ -23,6 +22,9 @@ pub const Estimate = struct {
     /// from checks: `n < 10` says that 9 is allowed, and nothing about 0.
     is_attained: bool = false,
     is_not_zero: bool = false,
+    /// The expression is more than a variable or a constant. A limit of the variable says little
+    /// about it: in `while (i < 18) : (i += 2)`, `i + 1` is below 18 too.
+    is_computed: bool = false,
 
     pub fn constant(known: i64) Estimate {
         return .{ .range = .{ .min = known, .max = known }, .is_attained = true, .is_not_zero = known != 0 };
@@ -231,6 +233,40 @@ pub const Evaluator = struct {
         if (variable.sharing != .none) return null;
         return state.constraints.relation(variable.var_id, length_var);
     }
+
+    /// True when `node` is in a branch of an `if` whose condition allows that `array_node` has
+    /// exactly `length` elements, and no fewer: `if (s.len >= 16) { ... }` allows 16.
+    pub fn isLengthAllowedByEnclosingIf(self: *Evaluator, parent_map: []const u32, node: u32, array_node: u32, length: i64) Error!bool {
+        const length_var = self.lengthVar(array_node) orelse return false;
+        const tree = self.file.tree;
+        const wanted = constraints_mod.Constraint.intCompare(length_var, .ge, length);
+        var child = node;
+        while (parent_map[child] != 0) : (child = parent_map[child]) {
+            const full_if = tree.fullIf(@enumFromInt(parent_map[child])) orelse continue;
+            const condition = @intFromEnum(full_if.ast.cond_expr);
+            if (condition == child or full_if.payload_token != null) continue;
+            const truth = @intFromEnum(full_if.ast.then_expr) == child;
+            for (try AnalysisEngine.branch_constraints.conditionCases(self.engine, condition, truth, self.cfg)) |facts| {
+                for (facts) |fact| {
+                    if (fact.eql(wanted)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Whether the element behind the last one can be read: `s[s.len]` is the sentinel of
+    /// `s: [:0]const u8`. Null when the source does not show the type.
+    pub fn hasSentinel(self: *Evaluator, array_node: u32) ?bool {
+        const declared = (self.file.expr(array_node).declaredType() orelse return null).payloadType();
+        const array_type = if (declared.shape() == .slice) declared else declared.pointeeOrSelf();
+        const tree = array_type.file.tree;
+        if (tree.fullPtrType(@enumFromInt(array_type.node))) |pointer| {
+            return if (pointer.size == .slice) pointer.ast.sentinel != .none else null;
+        }
+        const array = tree.fullArrayType(@enumFromInt(array_type.node)) orelse return null;
+        return array.ast.sentinel != .none;
+    }
 };
 
 fn isNull(tree: *const Ast, node: Ast.Node.Index) bool {
@@ -274,6 +310,7 @@ fn arithmetic(tag: Ast.Node.Tag, lhs: Estimate, rhs: Estimate) Estimate {
         .range = range,
         .is_attained = lhs.is_attained and rhs.is_attained,
         .is_not_zero = !range.contains(0) or (tag == .mul and lhs.is_not_zero and rhs.is_not_zero),
+        .is_computed = true,
     };
 }
 

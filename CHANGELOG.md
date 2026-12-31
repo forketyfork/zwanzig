@@ -7,8 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `divide-by-zero-engine` and `slice-bounds-engine` learn from comparisons, bools, enum tags and the prongs of a `switch`, in `if`, `while`, `std.debug.assert` and inside an expression. They now report `if (x == 0) return @mod(10, x);`, `if (s.len == 0) return s[0];`, `while (i <= s.len) : (i += 1) sum += s[i];` and `s[i]` after a scan loop that can stop at the end of `s`. (#267)
+
 ### Fixed
 
+- The engine checkers no longer report code that a comparison makes unreachable or safe, such as `if (d != 0) return n / d;` with `d` equal to 0, or `x.?` after `assert(x == .tag)`. (#267)
+- `divide-by-zero-engine` and `slice-bounds-engine` report a finding as possible, and not as definite, when some paths have a value that is not known. (#350)
 - The engine checkers no longer keep the known value of a variable that code can change without an assignment to it: a local whose address is given to a function or stored in a pointer, a global after a call, a capture by pointer, the output of `asm`, and an assignment in a labeled block or a `comptime` block. `var x: u8 = 0; init(&x); return 10 / x;` is no longer reported as a division by zero. A branch on such a variable, such as `if (ok)` after `var ok = false; set(&ok);`, is now analyzed. (#266)
 
 ## [0.22.0] - 2026-12-31

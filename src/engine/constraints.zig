@@ -62,10 +62,6 @@ const Order = packed struct(u3) {
         return @bitCast(@as(u3, @bitCast(self)) & @as(u3, @bitCast(other)));
     }
 
-    fn either(self: Order, other: Order) Order {
-        return @bitCast(@as(u3, @bitCast(self)) | @as(u3, @bitCast(other)));
-    }
-
     fn isImpossible(self: Order) bool {
         return @as(u3, @bitCast(self)) == 0;
     }
@@ -896,7 +892,11 @@ pub const ConstraintManager = struct {
 
         for ([_][2]*const ConstraintManager{ .{ self, other }, .{ other, self } }) |pair| {
             for (pair[0].constraints.items) |constraint| {
-                if (pair[1].implies(constraint)) {
+                const is_common = switch (constraint) {
+                    .var_compare => |vc| pair[1].relation(vc.var1_id, vc.var2_id) == vc.op,
+                    else => pair[1].implies(constraint),
+                };
+                if (is_common) {
                     try result.addConstraint(constraint);
                     continue;
                 }
@@ -906,11 +906,9 @@ pub const ConstraintManager = struct {
                         if (common.min) |min| try result.addConstraint(Constraint.intCompare(ic.var_id, .ge, min));
                         if (common.max) |max| try result.addConstraint(Constraint.intCompare(ic.var_id, .le, max));
                     },
-                    .var_compare => |vc| {
-                        const other_op = pair[1].relation(vc.var1_id, vc.var2_id) orelse continue;
-                        const op = Order.of(vc.op).either(.of(other_op)).toOp() orelse continue;
-                        try result.addConstraint(Constraint.varCompare(vc.var1_id, op, vc.var2_id));
-                    },
+                    // `<` on one path and `<=` on the other make `<=`, but no check of the source
+                    // allows the equal value. A checker takes `<=` for such a check.
+                    .var_compare => {},
                     .null_check, .bool_check, .tag_check, .literal_bool => {},
                 }
                 // Two different values that are not null still have that in common.
@@ -1824,7 +1822,9 @@ test "what two sets have in common" {
         .{ &.{xIs(.ne, 0)}, &.{xIs(.ge, 3)}, &.{xIs(.ne, 0)} },
         .{ &.{xIs(.ne, 0)}, &.{xIs(.ne, 1)}, &.{} },
         .{ &.{ xIs(.ge, 1), xIs(.ne, 4) }, &.{xIs(.ge, 2)}, &.{xIs(.ge, 1)} },
-        .{ &.{xIsY(.lt)}, &.{xIsY(.eq)}, &.{xIsY(.le)} },
+        .{ &.{xIsY(.lt)}, &.{xIsY(.eq)}, &.{} },
+        .{ &.{xIsY(.lt)}, &.{xIsY(.le)}, &.{} },
+        .{ &.{xIsY(.le)}, &.{xIsY(.le)}, &.{xIsY(.le)} },
         .{ &.{xIsY(.lt)}, &.{xIsY(.ge)}, &.{} },
         .{ &.{xIs(.eq, 1)}, &.{Constraint.guard(TestSet.x)}, &.{Constraint.guard(TestSet.x)} },
         .{ &.{non_null}, &.{Constraint.guard(TestSet.x)}, &.{Constraint.guard(TestSet.x)} },

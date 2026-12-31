@@ -3,7 +3,6 @@
 const std = @import("std");
 const Cfg = @import("../cfg.zig").Cfg;
 const AnalysisEngine = @import("../engine.zig").AnalysisEngine;
-const ProgramState = @import("../engine/state.zig").ProgramState;
 
 const Error = std.mem.Allocator.Error;
 
