@@ -27,36 +27,6 @@ pub const StoreViolationKind = enum {
     defer_frees_escapee,
 };
 
-const DeferredAction = enum {
-    free,
-    close,
-    free_owned,
-};
-
-const DeferredEntry = struct {
-    action: DeferredAction,
-    /// AST node of the lexical block that owns the defer. When that block
-    /// exits the action fires; this is what makes "container outlives defer"
-    /// decidable at the moment of escape.
-    scope_node: ?u32,
-};
-
-fn deferredEntryEql(lhs: DeferredEntry, rhs: DeferredEntry) bool {
-    return lhs.action == rhs.action and lhs.scope_node == rhs.scope_node;
-}
-
-const ErrdeferAction = struct {
-    action: DeferredAction,
-    call_token: ?u32,
-    scope_node: ?u32,
-};
-
-fn errdeferActionEql(lhs: ErrdeferAction, rhs: ErrdeferAction) bool {
-    return lhs.action == rhs.action and
-        lhs.call_token == rhs.call_token and
-        lhs.scope_node == rhs.scope_node;
-}
-
 pub const StoreViolation = struct {
     region: VarId,
     kind: StoreViolationKind,
@@ -84,8 +54,10 @@ pub const Store = struct {
     resources: std.AutoHashMap(VarId, ResourceState),
     violations: std.ArrayList(StoreViolation),
     aliases: std.AutoHashMap(VarId, VarId),
-    deferred: std.AutoHashMap(VarId, DeferredEntry),
-    errdeferred: std.AutoHashMap(VarId, ErrdeferAction),
+    /// The memory that a `defer` frees later, with the block whose end runs the `defer`. It tells
+    /// whether a container outlives the memory at the moment of the escape. The free itself happens
+    /// where the graph runs the `defer`.
+    pending_frees: std.AutoHashMap(VarId, u32),
     owners: std.AutoHashMap(VarId, VarId),
     allocator: std.mem.Allocator,
 
@@ -94,8 +66,7 @@ pub const Store = struct {
             .resources = std.AutoHashMap(VarId, ResourceState).init(allocator),
             .violations = .empty,
             .aliases = std.AutoHashMap(VarId, VarId).init(allocator),
-            .deferred = std.AutoHashMap(VarId, DeferredEntry).init(allocator),
-            .errdeferred = std.AutoHashMap(VarId, ErrdeferAction).init(allocator),
+            .pending_frees = std.AutoHashMap(VarId, u32).init(allocator),
             .owners = std.AutoHashMap(VarId, VarId).init(allocator),
             .allocator = allocator,
         };
@@ -105,8 +76,7 @@ pub const Store = struct {
         self.resources.deinit();
         self.violations.deinit(self.allocator);
         self.aliases.deinit();
-        self.deferred.deinit();
-        self.errdeferred.deinit();
+        self.pending_frees.deinit();
         self.owners.deinit();
     }
 
@@ -117,10 +87,8 @@ pub const Store = struct {
         errdefer violations.deinit(allocator);
         var aliases = try cloneMap(&self.aliases, allocator);
         errdefer aliases.deinit();
-        var deferred = try cloneMap(&self.deferred, allocator);
-        errdefer deferred.deinit();
-        var errdeferred = try cloneMap(&self.errdeferred, allocator);
-        errdefer errdeferred.deinit();
+        var pending_frees = try cloneMap(&self.pending_frees, allocator);
+        errdefer pending_frees.deinit();
         var owners = try cloneMap(&self.owners, allocator);
         errdefer owners.deinit();
 
@@ -128,8 +96,7 @@ pub const Store = struct {
             .resources = resources,
             .violations = violations,
             .aliases = aliases,
-            .deferred = deferred,
-            .errdeferred = errdeferred,
+            .pending_frees = pending_frees,
             .owners = owners,
             .allocator = allocator,
         };
@@ -178,21 +145,11 @@ pub const Store = struct {
             }
         }
 
-        if (self.deferred.count() != other.deferred.count()) return false;
-        var deferred_iter = self.deferred.iterator();
-        while (deferred_iter.next()) |entry| {
-            if (other.deferred.get(entry.key_ptr.*)) |other_entry| {
-                if (!deferredEntryEql(entry.value_ptr.*, other_entry)) return false;
-            } else {
-                return false;
-            }
-        }
-
-        if (self.errdeferred.count() != other.errdeferred.count()) return false;
-        var errdeferred_iter = self.errdeferred.iterator();
-        while (errdeferred_iter.next()) |entry| {
-            if (other.errdeferred.get(entry.key_ptr.*)) |other_action| {
-                if (!errdeferActionEql(entry.value_ptr.*, other_action)) return false;
+        if (self.pending_frees.count() != other.pending_frees.count()) return false;
+        var pending_iter = self.pending_frees.iterator();
+        while (pending_iter.next()) |entry| {
+            if (other.pending_frees.get(entry.key_ptr.*)) |other_entry| {
+                if (entry.value_ptr.* != other_entry) return false;
             } else {
                 return false;
             }
@@ -239,43 +196,14 @@ pub const Store = struct {
             aliases_hash ^= hasher.final();
         }
 
-        var deferred_hash: u64 = 0;
-        var deferred_iter = self.deferred.iterator();
-        while (deferred_iter.next()) |entry| {
+        var pending_hash: u64 = 0;
+        var pending_iter = self.pending_frees.iterator();
+        while (pending_iter.next()) |entry| {
             var hasher = std.hash.Wyhash.init(0);
             const key = ids.varIndex(entry.key_ptr.*);
             hasher.update(std.mem.asBytes(&key));
-            const action = entry.value_ptr.*.action;
-            hasher.update(std.mem.asBytes(&action));
-            const has_scope: u8 = if (entry.value_ptr.*.scope_node) |_| 1 else 0;
-            hasher.update(std.mem.asBytes(&has_scope));
-            if (entry.value_ptr.*.scope_node) |scope| {
-                hasher.update(std.mem.asBytes(&scope));
-            }
-            deferred_hash ^= hasher.final();
-        }
-
-        var errdeferred_hash: u64 = 0;
-        var errdeferred_iter = self.errdeferred.iterator();
-        while (errdeferred_iter.next()) |entry| {
-            var hasher = std.hash.Wyhash.init(0);
-            const key = ids.varIndex(entry.key_ptr.*);
-            const action = entry.value_ptr.*.action;
-            const call_token = entry.value_ptr.*.call_token;
-            const scope_node = entry.value_ptr.*.scope_node;
-            const has_call_token: u8 = if (call_token) |_| 1 else 0;
-            const has_scope_node: u8 = if (scope_node) |_| 1 else 0;
-            hasher.update(std.mem.asBytes(&key));
-            hasher.update(std.mem.asBytes(&action));
-            hasher.update(std.mem.asBytes(&has_call_token));
-            if (call_token) |token| {
-                hasher.update(std.mem.asBytes(&token));
-            }
-            hasher.update(std.mem.asBytes(&has_scope_node));
-            if (scope_node) |scope| {
-                hasher.update(std.mem.asBytes(&scope));
-            }
-            errdeferred_hash ^= hasher.final();
+            hasher.update(std.mem.asBytes(entry.value_ptr));
+            pending_hash ^= hasher.final();
         }
 
         var owners_hash: u64 = 0;
@@ -295,18 +223,15 @@ pub const Store = struct {
         hasher.update(std.mem.asBytes(&resources_hash));
         hasher.update(std.mem.asBytes(&violations_hash));
         hasher.update(std.mem.asBytes(&aliases_hash));
-        hasher.update(std.mem.asBytes(&deferred_hash));
-        hasher.update(std.mem.asBytes(&errdeferred_hash));
+        hasher.update(std.mem.asBytes(&pending_hash));
         hasher.update(std.mem.asBytes(&owners_hash));
         hasher.update(std.mem.asBytes(&resources_count));
         hasher.update(std.mem.asBytes(&violations_len));
         const aliases_count = self.aliases.count();
-        const deferred_count = self.deferred.count();
-        const errdeferred_count = self.errdeferred.count();
+        const pending_count = self.pending_frees.count();
         const owners_count = self.owners.count();
         hasher.update(std.mem.asBytes(&aliases_count));
-        hasher.update(std.mem.asBytes(&deferred_count));
-        hasher.update(std.mem.asBytes(&errdeferred_count));
+        hasher.update(std.mem.asBytes(&pending_count));
         hasher.update(std.mem.asBytes(&owners_count));
 
         return hasher.final();
@@ -355,24 +280,26 @@ pub const Store = struct {
 
     pub fn markAllocated(self: *Store, region: VarId) !void {
         _ = self.aliases.remove(region);
-        _ = self.deferred.remove(region);
-        _ = self.errdeferred.remove(region);
+        _ = self.pending_frees.remove(region);
         self.removeOwnershipFor(region);
         try self.resources.put(region, .allocated);
     }
 
     pub fn markOpened(self: *Store, region: VarId) !void {
         _ = self.aliases.remove(region);
-        _ = self.deferred.remove(region);
-        _ = self.errdeferred.remove(region);
+        _ = self.pending_frees.remove(region);
         self.removeOwnershipFor(region);
         try self.resources.put(region, .open);
     }
 
+    /// The state of the resource is not known any more.
+    pub fn markUnknown(self: *Store, region: VarId) !void {
+        try self.resources.put(self.canonical(region), .unknown);
+    }
+
     pub fn markNonAllocated(self: *Store, region: VarId) !void {
         _ = self.aliases.remove(region);
-        _ = self.deferred.remove(region);
-        _ = self.errdeferred.remove(region);
+        _ = self.pending_frees.remove(region);
         self.removeOwnershipFor(region);
         try self.resources.put(region, .non_allocated);
     }
@@ -400,8 +327,7 @@ pub const Store = struct {
 
         if (!has_alias) {
             _ = self.resources.remove(root);
-            _ = self.deferred.remove(root);
-            _ = self.errdeferred.remove(root);
+            _ = self.pending_frees.remove(root);
             return;
         }
 
@@ -415,24 +341,14 @@ pub const Store = struct {
             _ = self.resources.remove(new_root);
         }
 
-        if (self.deferred.get(root)) |action| {
-            _ = self.deferred.remove(root);
-            _ = self.deferred.remove(new_root);
-            self.deferred.put(new_root, action) catch {
-                _ = self.deferred.remove(new_root);
+        if (self.pending_frees.get(root)) |action| {
+            _ = self.pending_frees.remove(root);
+            _ = self.pending_frees.remove(new_root);
+            self.pending_frees.put(new_root, action) catch {
+                _ = self.pending_frees.remove(new_root);
             };
         } else {
-            _ = self.deferred.remove(new_root);
-        }
-
-        if (self.errdeferred.get(root)) |action| {
-            _ = self.errdeferred.remove(root);
-            _ = self.errdeferred.remove(new_root);
-            self.errdeferred.put(new_root, action) catch {
-                _ = self.errdeferred.remove(new_root);
-            };
-        } else {
-            _ = self.errdeferred.remove(new_root);
+            _ = self.pending_frees.remove(new_root);
         }
 
         var update_iter = self.aliases.iterator();
@@ -448,8 +364,7 @@ pub const Store = struct {
         const root = self.canonical(region);
         self.removeOwnershipFor(root);
         _ = self.resources.remove(root);
-        _ = self.deferred.remove(root);
-        _ = self.errdeferred.remove(root);
+        _ = self.pending_frees.remove(root);
         _ = self.aliases.remove(region);
     }
 
@@ -469,8 +384,7 @@ pub const Store = struct {
 
         for (to_remove.items) |key| {
             _ = self.resources.remove(key);
-            _ = self.deferred.remove(key);
-            _ = self.errdeferred.remove(key);
+            _ = self.pending_frees.remove(key);
             _ = self.aliases.remove(key);
             self.removeOwnershipFor(key);
         }
@@ -478,11 +392,6 @@ pub const Store = struct {
 
     pub fn markFreed(self: *Store, region: VarId, call_token: ?u32) !void {
         const root = self.canonical(region);
-        if (self.deferred.get(root)) |entry| {
-            if (entry.action == .free) {
-                try self.recordViolation(root, .double_free, call_token);
-            }
-        }
         if (self.resources.get(root)) |state| {
             switch (state) {
                 .freed => try self.recordViolation(root, .double_free, call_token),
@@ -495,17 +404,12 @@ pub const Store = struct {
         } else {
             try self.resources.put(root, .freed);
         }
-        _ = self.deferred.remove(root);
+        _ = self.pending_frees.remove(root);
         self.removeOwnershipFor(root);
     }
 
     pub fn markClosed(self: *Store, region: VarId, call_token: ?u32) !void {
         const root = self.canonical(region);
-        if (self.deferred.get(root)) |entry| {
-            if (entry.action == .close) {
-                try self.recordViolation(root, .double_close, call_token);
-            }
-        }
         if (self.resources.get(root)) |state| {
             switch (state) {
                 .closed => try self.recordViolation(root, .double_close, call_token),
@@ -517,8 +421,28 @@ pub const Store = struct {
         } else {
             try self.resources.put(root, .closed);
         }
-        _ = self.deferred.remove(root);
+        _ = self.pending_frees.remove(root);
+        self.closeWrapped(root);
         self.removeOwnershipFor(root);
+    }
+
+    /// Closing `File{ .handle = fd }` closes `fd`.
+    fn closeWrapped(self: *Store, handle: VarId) void {
+        var iter = self.owners.iterator();
+        while (iter.next()) |entry| {
+            if (entry.value_ptr.* != handle) continue;
+            const state = self.resources.getPtr(entry.key_ptr.*) orelse continue;
+            if (state.* == .open) state.* = .closed;
+        }
+    }
+
+    /// Adds the pending frees of `other`, which scanned another branch of the same deferred code.
+    pub fn adoptPendingFrees(self: *Store, other: *const Store) !void {
+        var iter = other.pending_frees.iterator();
+        while (iter.next()) |entry| {
+            const slot = try self.pending_frees.getOrPut(entry.key_ptr.*);
+            if (!slot.found_existing) slot.value_ptr.* = entry.value_ptr.*;
+        }
     }
 
     pub fn markUsed(self: *Store, region: VarId, call_token: ?u32) !void {
@@ -549,155 +473,18 @@ pub const Store = struct {
         }
     }
 
-    pub fn markDeferredFree(self: *Store, region: VarId, call_token: ?u32, scope_node: ?u32) !void {
-        const root = self.canonical(region);
-        if (self.deferred.get(root)) |entry| {
-            if (entry.action == .free) {
-                try self.recordViolation(root, .double_free, call_token);
-            }
-        }
-        if (self.resources.get(root)) |state| {
-            if (state == .non_allocated) {
-                try self.recordViolation(root, .free_without_alloc, call_token);
-            }
-        }
-        try self.deferred.put(root, .{ .action = .free, .scope_node = scope_node });
+    /// A `defer` in the block `scope_node` frees the region later.
+    pub fn markPendingFree(self: *Store, region: VarId, scope_node: u32) !void {
+        try self.pending_frees.put(self.canonical(region), scope_node);
     }
 
-    pub fn markDeferredFreeOwned(self: *Store, region: VarId, call_token: ?u32, scope_node: ?u32) !void {
-        const root = self.canonical(region);
-        if (self.deferred.get(root)) |entry| {
-            if (entry.action == .free_owned) {
-                try self.recordViolation(root, .double_free, call_token);
-            }
-        }
-        try self.deferred.put(root, .{ .action = .free_owned, .scope_node = scope_node });
-    }
-
-    pub fn markDeferredClose(self: *Store, region: VarId, call_token: ?u32, scope_node: ?u32) !void {
-        const root = self.canonical(region);
-        if (self.deferred.get(root)) |entry| {
-            if (entry.action == .close) {
-                try self.recordViolation(root, .double_close, call_token);
-            }
-        }
-        if (self.resources.get(root)) |state| {
-            if (state != .open) {
-                try self.recordViolation(root, .close_without_open, call_token);
-            }
-        }
-        try self.deferred.put(root, .{ .action = .close, .scope_node = scope_node });
-    }
-
-    pub fn markErrdeferredFree(self: *Store, region: VarId, call_token: ?u32, scope_node: ?u32) !void {
-        const root = self.canonical(region);
-        if (self.errdeferred.get(root)) |action| {
-            if (action.action == .free) {
-                try self.recordViolation(root, .double_free, call_token);
-            }
-        }
-        try self.errdeferred.put(root, .{ .action = .free, .call_token = call_token, .scope_node = scope_node });
-    }
-
-    pub fn markErrdeferredFreeOwned(self: *Store, region: VarId, call_token: ?u32, scope_node: ?u32) !void {
-        const root = self.canonical(region);
-        if (self.errdeferred.get(root)) |action| {
-            if (action.action == .free_owned) {
-                try self.recordViolation(root, .double_free, call_token);
-            }
-        }
-        try self.errdeferred.put(root, .{ .action = .free_owned, .call_token = call_token, .scope_node = scope_node });
-    }
-
-    pub fn markErrdeferredClose(self: *Store, region: VarId, call_token: ?u32, scope_node: ?u32) !void {
-        const root = self.canonical(region);
-        if (self.errdeferred.get(root)) |action| {
-            if (action.action == .close) {
-                try self.recordViolation(root, .double_close, call_token);
-            }
-        }
-        try self.errdeferred.put(root, .{ .action = .close, .call_token = call_token, .scope_node = scope_node });
-    }
-
-    pub fn applyErrdeferredReleases(self: *Store, return_node: u32, parent_map: []const u32) !void {
-        var pending: std.ArrayList(struct {
-            region: VarId,
-            action: ErrdeferAction,
-        }) = .empty;
-        defer pending.deinit(self.allocator);
-
-        var iter = self.errdeferred.iterator();
-        while (iter.next()) |entry| {
-            if (entry.value_ptr.*.scope_node) |scope_node| {
-                if (!ast_walk.isAncestor(scope_node, return_node, parent_map)) {
-                    continue;
-                }
-            }
-            try pending.append(self.allocator, .{
-                .region = entry.key_ptr.*,
-                .action = entry.value_ptr.*,
-            });
-        }
-
-        for (pending.items) |entry| {
-            switch (entry.action.action) {
-                .free => try self.markFreed(entry.region, entry.action.call_token),
-                .free_owned => try self.markFreeOwned(entry.region, entry.action.call_token),
-                .close => try self.markClosed(entry.region, entry.action.call_token),
-            }
-            _ = self.errdeferred.remove(entry.region);
-        }
-    }
-
-    pub fn recordLeaks(self: *Store, error_path: bool) !void {
+    /// Reports each resource that is still allocated or open at the exit of the function.
+    pub fn recordLeaks(self: *Store) !void {
         var iter = self.resources.iterator();
-        while (iter.next()) |entry| {
-            switch (entry.value_ptr.*) {
-                .allocated => {
-                    if (self.deferred.get(entry.key_ptr.*)) |deferred_entry| {
-                        if (deferred_entry.action == .free) continue;
-                    }
-                    if (self.ownerHasDeferredFreeOwned(entry.key_ptr.*, error_path)) {
-                        continue;
-                    }
-                    if (error_path) {
-                        if (self.errdeferred.get(entry.key_ptr.*)) |action| {
-                            if (action.action == .free) continue;
-                        }
-                    }
-                    try self.recordViolation(entry.key_ptr.*, .resource_leak, ids.varIndex(entry.key_ptr.*));
-                },
-                .open => {
-                    if (self.deferred.get(entry.key_ptr.*)) |deferred_entry| {
-                        if (deferred_entry.action == .close) continue;
-                    }
-                    if (self.ownerHasDeferredFreeOwned(entry.key_ptr.*, error_path)) {
-                        continue;
-                    }
-                    if (error_path) {
-                        if (self.errdeferred.get(entry.key_ptr.*)) |action| {
-                            if (action.action == .close) continue;
-                        }
-                    }
-                    try self.recordViolation(entry.key_ptr.*, .resource_leak, ids.varIndex(entry.key_ptr.*));
-                },
-                else => {},
-            }
-        }
-    }
-
-    fn ownerHasDeferredFreeOwned(self: *const Store, region: VarId, error_path: bool) bool {
-        const root = self.canonical(region);
-        const owner = self.owners.get(root) orelse return false;
-        if (self.deferred.get(owner)) |entry| {
-            if (entry.action == .free_owned) return true;
-        }
-        if (error_path) {
-            if (self.errdeferred.get(owner)) |action| {
-                if (action.action == .free_owned) return true;
-            }
-        }
-        return false;
+        while (iter.next()) |entry| switch (entry.value_ptr.*) {
+            .allocated, .open => try self.recordViolation(entry.key_ptr.*, .resource_leak, ids.varIndex(entry.key_ptr.*)),
+            .unknown, .freed, .non_allocated, .closed => {},
+        };
     }
 
     pub fn violationCount(self: *const Store) usize {
@@ -708,13 +495,9 @@ pub const Store = struct {
         return self.violations.items;
     }
 
-    /// Return the AST node of the lexical scope owning the pending defer-free
-    /// for `region`, if any is queued and the scope was recorded.
-    pub fn pendingDeferredFreeScope(self: *const Store, region: VarId) ?u32 {
-        const root = self.canonical(region);
-        const entry = self.deferred.get(root) orelse return null;
-        if (entry.action != .free and entry.action != .free_owned) return null;
-        return entry.scope_node;
+    /// The block whose end frees `region` through a `defer`, if there is one.
+    pub fn pendingFreeScope(self: *const Store, region: VarId) ?u32 {
+        return self.pending_frees.get(self.canonical(region));
     }
 
     /// Record that `resource` was just appended into a container declared in a
@@ -751,15 +534,14 @@ pub const Store = struct {
         const root = self.canonical(target);
         try self.aliases.put(alias, root);
         _ = self.resources.remove(alias);
-        _ = self.deferred.remove(alias);
-        _ = self.errdeferred.remove(alias);
+        _ = self.pending_frees.remove(alias);
         _ = self.owners.remove(alias);
     }
 
     /// Widening operator for stores.
     /// Used at widening points to ensure convergence.
     /// - Resources: keep only if both agree, else set to `unknown`.
-    /// - Aliases/owners/deferred/errdeferred: keep only if both agree, else drop.
+    /// - Aliases/owners/pending frees: keep only if both agree, else drop.
     /// - Violations: union with dedup (never lose observed violations).
     pub fn widen(self: *const Store, other: *const Store, allocator: std.mem.Allocator) !Store {
         var result = Store.init(allocator);
@@ -805,28 +587,15 @@ pub const Store = struct {
             }
         }
 
-        // Deferred: keep only if both agree
-        var self_def_iter = self.deferred.iterator();
+        // Pending frees: keep only if both agree
+        var self_def_iter = self.pending_frees.iterator();
         while (self_def_iter.next()) |entry| {
             const region = entry.key_ptr.*;
             const self_entry = entry.value_ptr.*;
 
-            if (other.deferred.get(region)) |other_entry| {
-                if (deferredEntryEql(self_entry, other_entry)) {
-                    try result.deferred.put(region, self_entry);
-                }
-            }
-        }
-
-        // Errdeferred: keep only if both agree
-        var self_errdef_iter = self.errdeferred.iterator();
-        while (self_errdef_iter.next()) |entry| {
-            const region = entry.key_ptr.*;
-            const self_action = entry.value_ptr.*;
-
-            if (other.errdeferred.get(region)) |other_action| {
-                if (errdeferActionEql(self_action, other_action)) {
-                    try result.errdeferred.put(region, self_action);
+            if (other.pending_frees.get(region)) |other_entry| {
+                if (self_entry == other_entry) {
+                    try result.pending_frees.put(region, self_entry);
                 }
             }
         }
@@ -893,20 +662,12 @@ pub const Store = struct {
             if (self_target != other_target) return false;
         }
 
-        var deferred_iter = self.deferred.iterator();
-        while (deferred_iter.next()) |entry| {
+        var pending_iter = self.pending_frees.iterator();
+        while (pending_iter.next()) |entry| {
             const region = entry.key_ptr.*;
             const self_entry = entry.value_ptr.*;
-            const other_entry = other.deferred.get(region) orelse return false;
-            if (!deferredEntryEql(self_entry, other_entry)) return false;
-        }
-
-        var errdeferred_iter = self.errdeferred.iterator();
-        while (errdeferred_iter.next()) |entry| {
-            const region = entry.key_ptr.*;
-            const self_action = entry.value_ptr.*;
-            const other_action = other.errdeferred.get(region) orelse return false;
-            if (!errdeferActionEql(self_action, other_action)) return false;
+            const other_entry = other.pending_frees.get(region) orelse return false;
+            if (self_entry != other_entry) return false;
         }
 
         var owners_iter = self.owners.iterator();
@@ -1050,7 +811,7 @@ test "Store records leaks for allocated resources" {
     const region = ids.varId(16);
 
     try store.markAllocated(region);
-    try store.recordLeaks(false);
+    try store.recordLeaks();
 
     try testing.expectEqual(@as(usize, 1), store.violationCount());
     try testing.expectEqual(StoreViolationKind.resource_leak, store.getViolations()[0].kind);
@@ -1247,8 +1008,7 @@ test "Store clone copies every component and is independent of the source" {
     try store.markFreed(b, 1);
     try store.markFreed(b, 2); // double free: one violation
     try store.markAllocated(c);
-    try store.markDeferredFree(c, 3, 7);
-    try store.markErrdeferredFree(a, 4, 8);
+    try store.markPendingFree(c, 7);
     try store.recordOwnership(a, container);
     try store.aliasRegion(alias, a);
 
@@ -1259,8 +1019,7 @@ test "Store clone copies every component and is independent of the source" {
     try testing.expectEqual(store.computeHash(), copy.computeHash());
     try testing.expectEqual(@as(usize, 1), copy.violationCount());
     try testing.expectEqual(ResourceState.freed, copy.getState(b).?);
-    try testing.expectEqual(@as(?u32, 7), copy.pendingDeferredFreeScope(c));
-    try testing.expectEqual(@as(usize, 1), copy.errdeferred.count());
+    try testing.expectEqual(@as(?u32, 7), copy.pendingFreeScope(c));
     try testing.expectEqual(container, copy.owners.get(a).?);
     try testing.expectEqual(a, copy.aliases.get(alias).?);
 

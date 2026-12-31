@@ -286,6 +286,17 @@ pub const ProgramState = struct {
         self.invalidateCache();
     }
 
+    /// Forget the state of a resource that is still referred to.
+    pub fn trackUnknown(self: *ProgramState, region: VarId) !void {
+        try self.store.markUnknown(region);
+        self.invalidateCache();
+    }
+
+    pub fn adoptPendingFrees(self: *ProgramState, other: *const ProgramState) !void {
+        try self.store.adoptPendingFrees(&other.store);
+        self.invalidateCache();
+    }
+
     pub fn resetRegion(self: *ProgramState, region: VarId) void {
         self.store.resetRegion(region);
         self.invalidateCache();
@@ -312,41 +323,9 @@ pub const ProgramState = struct {
         self.invalidateCache();
     }
 
-    /// Track a deferred free for a region.
-    pub fn trackDeferredFree(self: *ProgramState, region: VarId, call_token: ?u32, scope_node: ?u32) !void {
-        try self.store.markDeferredFree(region, call_token, scope_node);
-        self.invalidateCache();
-    }
-
-    /// Track a deferred free-owned for a region.
-    pub fn trackDeferredFreeOwned(self: *ProgramState, region: VarId, call_token: ?u32, scope_node: ?u32) !void {
-        try self.store.markDeferredFreeOwned(region, call_token, scope_node);
-        self.invalidateCache();
-    }
-
-    /// Track a deferred close for a region.
-    pub fn trackDeferredClose(self: *ProgramState, region: VarId, call_token: ?u32, scope_node: ?u32) !void {
-        try self.store.markDeferredClose(region, call_token, scope_node);
-        self.invalidateCache();
-    }
-
-    pub fn trackErrdeferredFree(self: *ProgramState, region: VarId, call_token: ?u32, scope_node: ?u32) !void {
-        try self.store.markErrdeferredFree(region, call_token, scope_node);
-        self.invalidateCache();
-    }
-
-    pub fn trackErrdeferredFreeOwned(self: *ProgramState, region: VarId, call_token: ?u32, scope_node: ?u32) !void {
-        try self.store.markErrdeferredFreeOwned(region, call_token, scope_node);
-        self.invalidateCache();
-    }
-
-    pub fn trackErrdeferredClose(self: *ProgramState, region: VarId, call_token: ?u32, scope_node: ?u32) !void {
-        try self.store.markErrdeferredClose(region, call_token, scope_node);
-        self.invalidateCache();
-    }
-
-    pub fn applyErrdeferredReleases(self: *ProgramState, return_node: u32, parent_map: []const u32) !void {
-        try self.store.applyErrdeferredReleases(return_node, parent_map);
+    /// A `defer` in the block `scope_node` frees the region later.
+    pub fn trackPendingFree(self: *ProgramState, region: VarId, scope_node: u32) !void {
+        try self.store.markPendingFree(region, scope_node);
         self.invalidateCache();
     }
 
@@ -363,7 +342,7 @@ pub const ProgramState = struct {
 
     /// Track resource leaks in the current state.
     pub fn trackLeaks(self: *ProgramState) !void {
-        try self.store.recordLeaks(self.isErrorPath());
+        try self.store.recordLeaks();
         self.invalidateCache();
     }
 

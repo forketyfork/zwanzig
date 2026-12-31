@@ -11,6 +11,7 @@ const ast_walk = @import("../../ast_walk.zig");
 const call_utils = @import("../../analysis/call_utils.zig");
 const control_flow = @import("../../analysis/control_flow.zig");
 const branch_constraints_mod = @import("branch_constraints.zig");
+const resource_calls_mod = @import("resource_calls.zig");
 const var_resolution_mod = @import("var_resolution.zig");
 const Source = @import("../../source.zig").Source;
 const BuildMetadata = @import("../../build_metadata.zig").BuildMetadata;
@@ -92,6 +93,8 @@ pub const AnalysisEngine = struct {
     type_context: ?*TypeContext,
     /// Config for resource models (optional, not owned).
     config: ?*const Config,
+    /// What each call of the function does to a resource, by its AST node
+    resource_calls_by_node: std.AutoHashMap(u32, ?resource_calls_mod.ResourceCall),
     /// Whether widening is enabled.
     use_widening: bool,
     /// Cached CFG artifacts for this source (optional, not owned).
@@ -101,6 +104,7 @@ pub const AnalysisEngine = struct {
     /// Scratch buffer for FQN construction
     fqn_buffer: [256]u8 = undefined,
 
+    pub const regions = @import("regions.zig").mixin(@This());
     pub const resource_calls = @import("resource_calls.zig").mixin(@This());
     pub const literals = @import("literals.zig").mixin(@This());
     pub const compound_assign = @import("compound_assign.zig").mixin(@This());
@@ -145,6 +149,7 @@ pub const AnalysisEngine = struct {
             .checker_name = null,
             .type_context = null,
             .config = null,
+            .resource_calls_by_node = std.AutoHashMap(u32, ?resource_calls_mod.ResourceCall).init(allocator),
             .use_widening = limits.use_widening,
             .cached_artifacts = null,
             .parent_map = null,
@@ -177,6 +182,7 @@ pub const AnalysisEngine = struct {
             field_vars.deinit(self.allocator);
         }
         self.field_vars.deinit();
+        self.resource_calls_by_node.deinit();
         if (self.parent_map) |map| {
             self.allocator.free(map);
         }
@@ -467,6 +473,11 @@ pub const AnalysisEngine = struct {
                         if (node.ir_node.ast_node) |ast_node| {
                             ownership.trackEscapesFromCall(self, &state_copy, ast_node, current_cfg);
                             try ownership.recordOwnershipFromCall(self, &state_copy, ast_node, current_cfg);
+                            // The parameters of an inlined function are variables of their own, so
+                            // what it stores through them is not seen here.
+                            if (!resource_calls.isReleaseCall(self, ast_node)) {
+                                try regions.forgetPassedToCalls(self, &state_copy, ast_node, current_cfg);
+                            }
                         }
 
                         const inline_result = try self.handleCallNode(node_index, node, &state_copy, current_cfg);
@@ -528,17 +539,25 @@ pub const AnalysisEngine = struct {
                                 // Continue on normal path
                             },
                             .catch_error => {
-                                // Entering catch block - error is being handled
-                                succ_state.setErrorState(.error_handled);
+                                // Entering catch block - error is being handled. A `catch` in an
+                                // `errdefer` does not handle the error that the function returns.
+                                if (!succ_state.isErrorPath()) succ_state.setErrorState(.error_handled);
+                                if (cfg_node) |node| {
+                                    if (node.ir_node.ast_node) |ast_node| {
+                                        try resource_calls.forgetFailedCloses(self, &succ_state, ast_node, current_cfg);
+                                    }
+                                }
                             },
                             .catch_success => {
                                 // Exiting catch block - return to normal
-                                succ_state.setErrorState(.normal);
+                                if (!succ_state.isErrorPath()) succ_state.setErrorState(.normal);
                             },
                             .errdefer_edge => {
                                 // Errdefer only executes on error path
                                 if (!succ_state.isErrorPath()) continue;
                             },
+                            // A `return` of an error takes the errdefer edge, if there is one.
+                            .jump => if (succ_state.isErrorPath() and hasErrdeferEdge(current_cfg, edge.from)) continue,
                             else => {},
                         }
 
@@ -824,6 +843,13 @@ pub const AnalysisEngine = struct {
         try self.graph.addEdge(exploded_node_index, result.index);
     }
 
+    fn hasErrdeferEdge(cfg: *const Cfg, node_index: CfgNodeId) bool {
+        for (cfg.edges.items) |edge| {
+            if (edge.from == node_index and edge.kind == .errdefer_edge) return true;
+        }
+        return false;
+    }
+
     fn hasMultiplePredecessors(cfg: *const Cfg, node_index: CfgNodeId) bool {
         var count: u32 = 0;
         for (cfg.edges.items) |edge| {
@@ -848,29 +874,31 @@ pub const AnalysisEngine = struct {
             .var_decl => {
                 if (ir_node.ast_node) |ast_node| {
                     const var_id = var_resolution.resolveVarIdFromVarDecl(self, ast_node) orelse ids.varId(ast_node);
-                    new_state.resetRegion(var_id);
+                    const init_expr = var_resolution.resolveVarDeclInitNode(self, ast_node);
+                    if (init_expr) |init_node| try resource_calls.releaseOrUseValue(self, &new_state, init_node, current_cfg);
+                    try regions.rebind(self, &new_state, var_id, current_cfg);
                     // Try to evaluate literal value from init expression, fall back to unknown
-                    const init_value = if (var_resolution.resolveVarDeclInitNode(self, ast_node)) |init_node|
+                    const init_value = if (init_expr) |init_node|
                         literals.evaluateLiteral(self, init_node)
                     else
                         null;
                     try new_state.setVar(var_id, init_value orelse .unknown);
-                    if (var_resolution.resolveVarDeclInitNode(self, ast_node)) |init_node| {
+                    if (init_expr) |init_node| {
                         if (resource_calls.resolveResourceCall(self, init_node)) |call_info| {
                             switch (call_info.kind) {
                                 .alloc => try new_state.trackAllocation(var_id),
                                 .open => try new_state.trackOpen(var_id),
                                 else => {},
                             }
-                        } else if (var_resolution.resolveVarIdFromExpr(self, init_node, current_cfg)) |alias_target| {
+                        } else if (var_resolution.resolveResourceVar(self, init_node, current_cfg)) |alias_target| {
                             if (alias_target != var_id) {
                                 try new_state.trackAlias(var_id, alias_target);
                             }
                         } else if (resource_calls.isDefinitelyNonAlloc(self, init_node)) {
                             try new_state.trackNonAllocation(var_id);
                         }
+                        try regions.forgetPointedInto(self, &new_state, init_node, current_cfg);
                         try ownership.recordOwnershipFromExpr(self, &new_state, init_node, var_id, current_cfg);
-                        try ownership.checkUseAfterFreeInExpr(self, &new_state, init_node, current_cfg);
                     }
                 }
             },
@@ -886,7 +914,14 @@ pub const AnalysisEngine = struct {
 
                     if (lhs_is_identifier) {
                         const var_id = var_resolution.resolveVarIdFromIdentifier(self, lhs_node, current_cfg) orelse ids.varId(lhs_node);
-                        new_state.resetRegion(var_id);
+                        const rhs_var = if (ir_node.operand2_node) |rhs| var_resolution.resolveResourceVar(self, rhs, current_cfg) else null;
+                        if (ir_node.operand2_node) |rhs| try resource_calls.releaseOrUseValue(self, &new_state, rhs, current_cfg);
+                        if (rhs_var == var_id) {
+                            // `buf = buf[1..]` keeps the resource and moves its elements.
+                            try regions.forgetParts(self, &new_state, var_id, current_cfg);
+                        } else {
+                            try regions.rebind(self, &new_state, var_id, current_cfg);
+                        }
                         // Try to evaluate literal value from RHS, fall back to unknown
                         const rhs_value = if (ir_node.operand2_node) |rhs|
                             literals.evaluateLiteral(self, rhs)
@@ -903,15 +938,16 @@ pub const AnalysisEngine = struct {
                                     .open => try new_state.trackOpen(var_id),
                                     else => {},
                                 }
-                            } else if (var_resolution.resolveVarIdFromExpr(self, rhs_node, current_cfg)) |alias_target| {
-                                if (alias_target != var_id) {
+                            } else if (rhs_var) |alias_target| {
+                                // After `node = node.next`, the name `node.next` stands for another value.
+                                if (alias_target != var_id and !try regions.isPartOf(self, alias_target, var_id, current_cfg)) {
                                     try new_state.trackAlias(var_id, alias_target);
                                 }
                             } else if (resource_calls.isDefinitelyNonAlloc(self, rhs_node)) {
                                 try new_state.trackNonAllocation(var_id);
                             }
+                            try regions.forgetPointedInto(self, &new_state, rhs_node, current_cfg);
                             try ownership.recordOwnershipFromExpr(self, &new_state, rhs_node, var_id, current_cfg);
-                            try ownership.checkUseAfterFreeInExpr(self, &new_state, rhs_node, current_cfg);
                         }
                     } else if (ir_node.operand2_node) |rhs_node| {
                         if (var_resolution.resolveAssignedVarId(self, lhs_node, current_cfg)) |target_var| {
@@ -921,7 +957,8 @@ pub const AnalysisEngine = struct {
                             try new_state.forgetVar(target_var);
                             try self.forgetFieldsOf(&new_state, target_var, current_cfg);
                         }
-                        try ownership.checkUseAfterFreeInExpr(self, &new_state, rhs_node, current_cfg);
+                        try resource_calls.releaseOrUseValue(self, &new_state, rhs_node, current_cfg);
+                        try regions.rebindTarget(self, &new_state, lhs_node, current_cfg);
                         try ownership.markEscapedInExpr(self, &new_state, rhs_node, current_cfg);
                         try ownership.recordOwnershipFromFieldAssign(self, &new_state, lhs_node, rhs_node, current_cfg);
                         if (resource_calls.resolveResourceCall(self, rhs_node)) |call_info| {
@@ -931,7 +968,7 @@ pub const AnalysisEngine = struct {
                                         const tags = tree.nodes.items(.tag);
                                         const datas = tree.nodes.items(.data);
                                         if (lhs_node < tags.len and tags[lhs_node] == .field_access) {
-                                            if (var_resolution.resolveVarIdFromExpr(self, lhs_node, current_cfg)) |field_var| {
+                                            if (var_resolution.resolveResourceVar(self, lhs_node, current_cfg)) |field_var| {
                                                 switch (call_info.kind) {
                                                     .alloc => try new_state.trackAllocation(field_var),
                                                     .open => try new_state.trackOpen(field_var),
@@ -939,7 +976,7 @@ pub const AnalysisEngine = struct {
                                                 }
                                                 const field_access_data = datas[lhs_node].node_and_token;
                                                 const base_node = @intFromEnum(field_access_data[0]);
-                                                if (var_resolution.resolveVarIdFromExpr(self, base_node, current_cfg)) |container_var| {
+                                                if (var_resolution.resolveResourceVar(self, base_node, current_cfg)) |container_var| {
                                                     try new_state.trackOwnership(field_var, container_var);
                                                     try ownership.escapeOwnedFromFieldBase(self, &new_state, tree, base_node, container_var, field_var);
                                                 }
@@ -963,40 +1000,7 @@ pub const AnalysisEngine = struct {
                 // The call node itself doesn't change the abstract state significantly,
                 // but the return value (if captured) would be unknown.
                 if (ir_node.ast_node) |ast_node| {
-                    if (resource_calls.resolveResourceCall(self, ast_node)) |call_info| {
-                        switch (call_info.kind) {
-                            .free => {
-                                if (call_info.target_expr) |arg_node| {
-                                    if (var_resolution.resolveVarIdFromExpr(self, arg_node, current_cfg)) |var_id| {
-                                        const call_token = ownership.resolveCallToken(self, call_info.call_node);
-                                        try new_state.trackFree(var_id, call_token);
-                                    }
-                                }
-                            },
-                            .free_owned => {
-                                if (call_info.target_expr) |arg_node| {
-                                    if (var_resolution.resolveVarIdFromExpr(self, arg_node, current_cfg)) |var_id| {
-                                        const call_token = ownership.resolveCallToken(self, call_info.call_node);
-                                        try new_state.trackFreeOwned(var_id, call_token);
-                                    }
-                                }
-                            },
-                            .close => {
-                                if (call_info.target_expr) |arg_node| {
-                                    if (var_resolution.resolveVarIdFromExpr(self, arg_node, current_cfg)) |var_id| {
-                                        const call_token = ownership.resolveCallToken(self, call_info.call_node);
-                                        try new_state.trackClose(var_id, call_token);
-                                    }
-                                }
-                            },
-                            else => {},
-                        }
-                        if (call_info.kind != .free and call_info.kind != .free_owned and call_info.kind != .close) {
-                            try ownership.checkUseAfterFreeInCall(self, &new_state, ast_node, current_cfg);
-                        }
-                    } else {
-                        try ownership.checkUseAfterFreeInCall(self, &new_state, ast_node, current_cfg);
-                    }
+                    try resource_calls.releaseOrUse(self, &new_state, ast_node, current_cfg);
                     ownership.trackEscapesFromCall(self, &new_state, ast_node, current_cfg);
                     try ownership.recordOwnershipFromCall(self, &new_state, ast_node, current_cfg);
 
@@ -1005,25 +1009,18 @@ pub const AnalysisEngine = struct {
             },
             .defer_stmt => {
                 if (ir_node.ast_node) |ast_node| {
-                    try defer_scan.applyDeferredReleases(self, &new_state, ast_node, current_cfg);
-                }
-            },
-            .errdefer_stmt => {
-                if (ir_node.ast_node) |ast_node| {
-                    try defer_scan.applyErrdeferredReleases(self, &new_state, ast_node, current_cfg);
+                    try defer_scan.recordPendingFrees(self, &new_state, ast_node, current_cfg);
                 }
             },
             .ret => {
                 if (ir_node.ast_node) |ast_node| {
-                    var tree_opt: ?*const std.zig.Ast = null;
                     if (try self.sourceTree()) |tree| {
-                        tree_opt = tree;
                         const data = tree.nodes.items(.data);
                         const tags = tree.nodes.items(.tag);
                         if (ast_node < data.len) {
                             if (data[ast_node].opt_node.unwrap()) |ret_expr| {
                                 const ret_expr_idx = @intFromEnum(ret_expr);
-                                try ownership.checkUseAfterFreeInExpr(self, &new_state, ret_expr_idx, current_cfg);
+                                try resource_calls.releaseOrUseValue(self, &new_state, ret_expr_idx, current_cfg);
 
                                 // Fast path: expression that is definitely an error value
                                 if (isDefinitelyErrorExpr(tree, ret_expr_idx)) {
@@ -1067,7 +1064,7 @@ pub const AnalysisEngine = struct {
                                     }
                                 }
 
-                                if (var_resolution.resolveVarIdFromExpr(self, ret_expr_idx, current_cfg)) |var_id| {
+                                if (var_resolution.resolveResourceVar(self, ret_expr_idx, current_cfg)) |var_id| {
                                     try new_state.trackEscapeOwned(var_id);
                                     new_state.trackEscape(var_id);
                                 }
@@ -1075,17 +1072,11 @@ pub const AnalysisEngine = struct {
                             }
                         }
                     }
-                    if (new_state.isErrorPath()) {
-                        if (tree_opt) |tree| {
-                            const parent_map = try self.getParentMap(tree);
-                            try new_state.applyErrdeferredReleases(ast_node, parent_map);
-                        }
-                    }
                 }
             },
             .try_expr, .catch_expr => {
                 if (ir_node.ast_node) |ast_node| {
-                    try ownership.checkUseAfterFreeInExpr(self, &new_state, ast_node, current_cfg);
+                    try resource_calls.releaseOrUse(self, &new_state, ast_node, current_cfg);
                     ownership.trackEscapesInExpr(self, &new_state, ast_node, current_cfg);
                     try self.assumeAssertion(ast_node, &new_state, current_cfg);
                 }
@@ -1095,8 +1086,13 @@ pub const AnalysisEngine = struct {
                     try self.forgetDestructuredTargets(&new_state, ast_node, current_cfg);
                     try compound_assign.applyCompoundAssign(self, &new_state, ast_node, current_cfg);
                     try self.applyJump(&new_state, ast_node, current_cfg);
-                    try ownership.checkUseAfterFreeInExpr(self, &new_state, ast_node, current_cfg);
+                    try resource_calls.releaseOrUse(self, &new_state, ast_node, current_cfg);
                     ownership.trackEscapesInExpr(self, &new_state, ast_node, current_cfg);
+                }
+            },
+            .branch, .loop_header => {
+                if (ir_node.ast_node) |ast_node| {
+                    try resource_calls.releaseInCondition(self, &new_state, ast_node, current_cfg);
                 }
             },
             .fn_exit => {
@@ -1165,6 +1161,11 @@ pub const AnalysisEngine = struct {
                 var_resolution.resolveVarIdFromVarDecl(self, target_node)
             else
                 var_resolution.resolveAssignedVarId(self, target_node, current_cfg);
+            if (tree.fullVarDecl(target) != null) {
+                if (target_var) |var_id| try regions.rebind(self, state, var_id, current_cfg);
+            } else {
+                try regions.rebindTarget(self, state, target_node, current_cfg);
+            }
             if (target_var) |var_id| {
                 try state.forgetVar(var_id);
                 try self.forgetFieldsOf(state, var_id, current_cfg);
