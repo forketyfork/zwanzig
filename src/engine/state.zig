@@ -385,7 +385,7 @@ pub const ProgramState = struct {
         // Refine the relevant variable's value based on the constraint
         const var_id: ?VarId = switch (constraint) {
             .int_compare => |ic| ic.var_id,
-            .null_check => |nc| nc.var_id,
+            .null_check => |nc| if (nc.weak) null else nc.var_id,
             .bool_check => |bc| bc.var_id,
             .var_compare => |vc| vc.var1_id,
             .literal_bool => null, // No variable to refine for literal bool constraints
@@ -416,18 +416,34 @@ pub const ProgramState = struct {
         self.dropConstraintsOn(var_id);
     }
 
-    /// Adds constraints that are proven here, also when the state contradicts them. The state can
-    /// be out of date, because a call can change a variable through a pointer, so a contradiction
-    /// does not show an infeasible path: it voids what the state knew about the variable.
+    /// Adds what one condition says.
+    pub fn addConstraints(self: *ProgramState, constraints: []const Constraint) !void {
+        for (constraints) |constraint| try self.addConstraint(constraint);
+    }
+
+    /// Adds what one condition says, also when the state contradicts it. The state can be out of
+    /// date, because a call can change a variable through a pointer, so a contradiction does not
+    /// show an infeasible path: it voids what the state knew about the variable.
     pub fn assumeProven(self: *ProgramState, constraints: []const Constraint) !void {
         for (constraints) |constraint| {
             if (!self.constraints.contradicts(constraint, &self.env)) continue;
-            for (constraint.variables()) |variable| {
-                if (variable) |var_id| try self.forgetVar(var_id);
-            }
+            try self.forgetVariablesOf(constraint);
         }
+        try self.addConstraints(constraints);
+    }
+
+    /// Adds what one condition says in place of everything that the state knew about its variables.
+    pub fn replaceKnowledge(self: *ProgramState, constraints: []const Constraint) !void {
         for (constraints) |constraint| {
-            try self.addConstraint(constraint);
+            const is_weak = constraint == .null_check and constraint.null_check.weak;
+            if (!is_weak) try self.forgetVariablesOf(constraint);
+        }
+        try self.addConstraints(constraints);
+    }
+
+    fn forgetVariablesOf(self: *ProgramState, constraint: Constraint) !void {
+        for (constraint.variables()) |variable| {
+            if (variable) |var_id| try self.forgetVar(var_id);
         }
     }
 
