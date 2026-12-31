@@ -4,6 +4,7 @@
 const std = @import("std");
 const compat = @import("compat.zig");
 const diagnostic_mod = @import("diagnostic.zig");
+const read_failure = @import("read_failure.zig");
 
 const log = std.log.scoped(.source_lines);
 const byte_order_mark = "\xEF\xBB\xBF";
@@ -83,11 +84,10 @@ pub const SourceLines = struct {
     fn load(self: *SourceLines, file_path: []const u8) !?File {
         if (self.files.get(file_path)) |file| return file;
 
-        // The parser counts offsets in `u32`, so no analyzed file is larger.
-        const content = compat.readFileAlloc(self.io_context, self.allocator, file_path, std.math.maxInt(u32)) catch |err| {
-            if (err == error.OutOfMemory or err == error.Canceled) return err;
+        const content = read_failure.readSource(self.io_context, self.allocator, file_path) catch |err| {
+            try read_failure.endIfNotAboutFile(err);
             log.warn(
-                "cannot read {s} again ({s}): its reports have no source line, and their SARIF columns count bytes",
+                "cannot read {s} again ({s}): its reports have no source line, and their SARIF and GitHub columns count bytes",
                 .{ file_path, @errorName(err) },
             );
             try self.remember(file_path, null);

@@ -7,12 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A JSON Schema of the config file, `zwanzig.schema.json`, so that an editor can complete and check `.zwanzig.json`. The file can name it with the key `$schema`. (#286)
+- `rules` in the config file sets the severity of a rule, for example `"rules": { "todo": { "severity": "error" } }`. For `divide-by-zero-engine` and `slice-bounds-engine`, `possible` sets the severity of the findings that hold on some paths only, or turns them off. (#285)
+- `--fail-on <severity>` sets the lowest severity of a finding that fails the run. With `--fail-on error`, warnings and hints are reported and zwanzig exits with status 0. (#285)
+
+- `--format github` writes GitHub Actions workflow commands, so that a workflow shows the findings as annotations on a pull request without code scanning. (#284)
+- The `errdefer-without-error` rule reports an `errdefer` in a function whose return type cannot hold an error, such as `?[]u8` or `void`. It never runs, so its cleanup does not happen. The rule is on by default and gives a warning; turn it off with `--skip errdefer-without-error` or `disabled_rules`. (#342)
+- `stack-escape-engine` now knows where the memory of a standard allocator or container lies. It reports a returned `FixedBufferAllocator`, arena or `ArrayList.initBuffer` list over a local buffer, memory from such an allocator also through struct fields, reassignments and called functions, memory of `stackFallback`, and an allocator that points to a local arena, as in `return .{ .arena = arena, .gpa = arena.allocator() };`. A local with the name `allocator` is no longer taken for one with heap memory by its name. (#237)
+- The `suspicious-expression` rule reports code that compiles and is nearly always a typo: the same expression on both sides of an operator (`a.len == a.len`), `x != 1 or x != 2`, an assignment of a value to itself, an `if` with two equal branches, a condition that repeats an earlier one of the same `else if` chain, and `x >= 0` or `x < 0` for an unsigned value, as in `while (i >= 0) : (i -= 1)`. The rule is on by default and gives a warning; turn it off with `--skip suspicious-expression` or `disabled_rules`. (#328)
+
 ### Changed
 
+- `swallowed-error` no longer reports a handler that is one value or one jump, such as `catch null`, `catch 0` or `catch continue`, also as the prong of a `switch`. The rule option `report_defaults` brings these reports back. (#363)
+- A path that does not exist or cannot be read no longer stops the run. Zwanzig analyzes the other files, names the path and the cause on stderr, and exits with 1. The `json` output has the new array `read_failures`, and `sarif` reports a notification with the id `read-error`. (#274)
 - Every finding now has the range of the code that it is about, with the end after its last character. Before, many findings had an empty range at their first character, so the text output drew one caret and SARIF marked nothing. A finding that pointed at the `(` or `=` in the middle of a call or statement now starts where that call or statement starts on the same line, so its column can differ; its line does not. A finding about a whole file is an empty range at its start. (#293)
 
 ### Fixed
 
+- `store-violations-engine` now recognizes a close with an argument (`file.close(io)`), through the type (`std.Io.File.close(file, io)`), through an alias (`posix.close(fd)`), of the raw handle (`posix.close(file.handle)`), as the argument of a method (`loop.close(file)`), and inside another expression (`if (linux.close(fd) != 0)`). It no longer reports a leak for these, and it now reports a double close and a use after close with them. A method named `close` of a type that is not a handle, such as a path of a drawing, no longer counts as the close of a resource. (#292)
+- `store-violations-engine` no longer takes an element, a pointee or a field for the resource that holds it. `free(list[0]); free(list[1]); free(list);`, `free(p.*); destroy(p);`, the free of each node of a linked list, and a free after the field got a new value are no longer reported as double frees. A double free or a use of the same element or field (`free(node.name); return node.name;`) is reported. (#300)
+- `swallowed-error` no longer reports a handler that keeps the error value, passes on another error, or asserts with `unreachable` or `@panic` that the error does not happen (#321). `empty-catch-engine`, `empty-errdefer` and `empty-defer` accept a block that has a comment, and `swallowed-error` a handler with one (#322). The messages say that a comment inside the handler explains an ignored error.
+- `identifier-style` asks what a name holds instead of guessing from its spelling: captures and parameters that hold a type are PascalCase (#318), a TitleCase field or function no longer makes a constant a "type alias" (#319), an annotated constant such as `const allocator: std.mem.Allocator = ...` is not reported as a type, also in the message of `unused-decl` (#320), and names of functions may be camelCase. An underscore between two digits is accepted in a PascalCase name (`Sha3_256`).
+- A block with more than 64 statements is now analyzed completely. Before, `optional-unwrap` ignored a guard or an assignment after the 64th statement, `stack-escape-engine` ignored a `join()` there, and zwanzig printed the warning `processing may be incomplete`. (#313)
+- Files larger than 10 MB are now analyzed. Before, one such file ended the run with `error: StreamTooLong` and no file name. (#274)
+- On a file that does not parse, only the rules that read its text or tokens report: `todo`, `dupe-import` and `unknown-suppression`. The other rules reported names as unused because the parser had dropped their uses. `unused-decl` now counts every name in such a file as used in the other files too. (#317)
 - The range of an `unreachable-code-engine` finding no longer includes the blank lines after the code. (#293)
 - The text output no longer draws one caret more than the range is long, and its carets stay under the code after tabs and non-ASCII characters. (#294)
 - SARIF columns count Unicode code points, so a finding after a non-ASCII character is marked at the right place. (#294)

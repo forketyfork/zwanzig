@@ -20,6 +20,8 @@ pub const Source = struct {
     allocator: std.mem.Allocator,
     file_path: []const u8,
     content: [:0]const u8,
+    /// The config file of the run, for the options of a rule. Null without one.
+    config: ?*const @import("config.zig").Config = null,
 
     cached_ast: ?std.zig.Ast = null,
     cached_location_mapper: ?LocationMapper = null,

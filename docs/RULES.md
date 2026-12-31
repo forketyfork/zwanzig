@@ -183,7 +183,7 @@ fn bar(x: i32) void {
 
 ### empty-defer
 
-Flags empty `defer {}` blocks.
+Flags empty `defer {}` blocks. A block with a comment is not empty: the comment says why there is nothing to do.
 
 **Bad:**
 ```zig
@@ -202,7 +202,7 @@ fn foo() !void {
 
 ### empty-errdefer
 
-Flags empty `errdefer {}` blocks.
+Flags empty `errdefer {}` blocks. A block with a comment is not empty: the comment says why there is nothing to do.
 
 **Bad:**
 ```zig
@@ -220,6 +220,36 @@ fn foo() !void {
     // ...
 }
 ```
+
+### errdefer-without-error
+
+Reports an `errdefer` in a function that cannot return an error. It never runs. The compiler accepts it, and the resource leaks when the function leaves early.
+
+**Bad:**
+```zig
+fn read(allocator: std.mem.Allocator) ?[]u8 {
+    const buf = allocator.alloc(u8, 4) catch return null;
+    errdefer allocator.free(buf); // never runs
+    if (buf[0] == 0) return null; // leaks `buf`
+    return buf;
+}
+```
+
+**Good:**
+```zig
+fn read(allocator: std.mem.Allocator) ?[]u8 {
+    const buf = allocator.alloc(u8, 4) catch return null;
+    if (buf[0] == 0) {
+        allocator.free(buf);
+        return null;
+    }
+    return buf;
+}
+```
+
+The rule reads the return type of the innermost function around the `errdefer`, also through aliases. It reports a scalar, a pointer, a slice, an array, `void`, `type`, a container, and an optional of one of these. It reports nothing for an error union, an error set or an optional of one, and nothing for a type that zwanzig cannot find, such as a generic `T` or a type of another package.
+
+`errdefer unreachable;`, `errdefer comptime unreachable;`, and an `errdefer` with only `@compileError` or `@panic` are not reported: they state that no error follows. An `errdefer` in a `test` is not reported either.
 
 ### shadowed-variable
 
@@ -367,28 +397,24 @@ fn run() !void {
 Enforces the naming conventions of the [Zig style guide](https://ziglang.org/documentation/master/#Names):
 
 - Types and other type-valued names: PascalCase. This covers:
-  - functions whose return type is `type` (`fn ArrayList(comptime T: type) type`);
+  - functions whose return type is `type` (`fn ArrayList(comptime T: type) type`), and parameters that are such functions;
   - parameters of type `type`, with or without `comptime` (`T: type`);
-  - constants holding a type, local or container-level (`const Child = @typeInfo(P).pointer.child;`, `const Field = @FieldType(S, "a");`, `const Chosen: type = ...`); a C-style `*_t` name is also accepted.
-- Functions: camelCase. A function whose every `return` gives a struct with no fields (a namespace, as `std.log.scoped` does) may also use camelCase.
-- Variables/constants/parameters/payloads: snake_case (lowercase); SCREAMING_SNAKE_CASE only when mirroring established external conventions (e.g., `std.posix.ENOENT`)
-- Namespaces/modules declared as `const` structs may use lowercase (e.g., `std.mem`)
+  - constants and payloads that hold a type, local or container-level (`const Child = @typeInfo(P).pointer.child;`, `inline for (.{ u8, u16 }) |T|`, `if (maybe_type) |Inner|`, `switch (T) { u8 => |Int| ... }`); a C-style `*_t` name is also accepted.
+- Callables: camelCase. This covers functions, and parameters, payloads and constants that hold a function (`comptime lessThan: fn (u8, u8) bool`, `if (self.on_end) |onEnd| onEnd();`). A function whose every `return` gives a struct with no fields (a namespace, as `std.log.scoped` does) may also use camelCase. A callable parameter, payload or constant may also use snake_case.
+- Other variables, constants, parameters and payloads: snake_case (lowercase); SCREAMING_SNAKE_CASE only when mirroring established external conventions (e.g., `std.posix.ENOENT`)
+- Namespaces (a struct or an imported file without fields) may use snake_case or PascalCase
+- An underscore between two digits separates numbers in a PascalCase name (`Sha3_256`)
 - Quoted identifiers (e.g., `@"weird-name"`) are exempt from these checks
 - Names that the author cannot choose are exempt:
   - the name of an `extern` or `export` variable, constant or function, which is a linker symbol (`extern var kCFAllocatorDefault`). A Zig alias of such a symbol is checked, and so are the parameters of an `export fn`;
-  - the `pub` root declarations that `std` looks up by a name outside the style: `DllMain`, `EfiMain`, `WinMain`, `WinMainCRTStartup`, `std_options_FilePermissions`, `std_options_cwd`, `std_options_elf_debug_info_search_paths`, and `PATH_MAX` and `NAME_MAX` of `pub const os`
-- When type info is available, type aliases and function type aliases are treated as types and should use PascalCase; heuristics also treat C-style `*_t` aliases as types (lowercase `*_t` names are allowed when mirroring external conventions like `fd_t`)
+  - the `pub` root declarations that `std` looks up by a name outside the style: `DllMain`, `EfiMain`, `WinMain`, `WinMainCRTStartup`, `std_options_FilePermissions`, `std_options_cwd`, `std_options_elf_debug_info_search_paths`, and `PATH_MAX` and `NAME_MAX` of `pub const os`;
+  - a constant that re-exports a declaration under its own name (`pub const uint8_T = c.uint8_T;`). The name is checked where it is declared.
 
-The rule works on syntax, so it recognizes a type-valued initializer only by its form: a container or type literal, a TitleCase name, field or callee, a TitleCase builtin (`@TypeOf`, `@FieldType`, `@Int`, ...), a type-valued field of `@typeInfo(...)` (`child`, `type`, `return_type`, `payload`, `error_set`, `tag_type`, `backing_integer`), or a `switch`/`if` whose branches are all types. Likewise, a lowercase name, field or callee is taken to be a value, because the style guide reserves TitleCase for types.
+What a name holds comes from the syntax and the declarations, also those of files imported by path: an annotation decides, then the initializer or the operand of the capture. Files of packages, including `std`, are not read. For a reference to a declaration that zwanzig does not find, the spelling of its name is read by the style guide: a lowercase name is a value and a camelCase name a function. A TitleCase or ALL-CAPS name may be a type or a value, and so may a `*_t` name. For these, and for every other constant whose kind it cannot tell, the rule accepts snake_case, camelCase and PascalCase. A constant annotated with a type that is not found may hold a function and may be camelCase. A runtime `var` cannot hold a type. A constant, parameter or payload that the file calls is callable.
 
-When it cannot tell whether a `const` (or `comptime var`) holds a type, the rule accepts a PascalCase name instead of guessing. It skips:
+The branches of an `if`, a `switch` or a labeled block and the elements of a tuple need not have one kind, so the kind is known only when each of them has it. A branch that is `void`, `{}`, `null`, `undefined` or never returns does not count. A SCREAMING_SNAKE_CASE constant also mirrors an external convention when one of the branches refers to such a name, or when an ALL-CAPS function computes it, as the port of a C macro does (`const TIOCEXCL = IOCTL.IO('t', 13);`).
 
-- `@import`, `@cImport`, `@field`, `@call` and `@compileError` results;
-- labeled blocks, array elements (`types[0]`) and other expressions it does not classify;
-- type-valued field names on a base it cannot resolve (`field.type` inside `inline for (@typeInfo(S).@"struct".fields) |field|`);
-- calls and references to ALL-CAPS names, which may be C types (`HANDLE`) or C constants (`IOR(...)`).
-
-A runtime `var` cannot hold a type, so PascalCase `var` names are always reported.
+A capture can hold a type when it comes from `inline for`, `inline while`, `if`, `switch`, or a loop under `comptime`, outside functions or in a function that returns `type`. When its kind is unknown there, PascalCase is accepted too.
 
 **Bad:**
 ```zig
@@ -421,6 +447,45 @@ fn Wrapper(comptime T: type) type {
     return struct { value: Elem };
 }
 ```
+
+### suspicious-expression
+
+Reports code that compiles and is nearly always a typo. The rule compares expressions by their tokens.
+
+**Bad:**
+```zig
+if (a.len == a.len and std.mem.eql(u8, a, b)) {}   // the same operand twice
+if (c != ' ' or c != '\t') {}                      // always true
+if (kind == .file and kind == .dir) {}             // always false
+self.y = self.y;                                   // no effect
+const n = if (wide) a + b else a + b;              // equal branches
+if (x == 1) one() else if (x == 2) two() else if (x == 1) three(); // three() never runs
+while (i >= 0) : (i -= 1) sum += items[i];         // always true for a usize
+```
+
+**Good:**
+```zig
+if (a.len == b.len and std.mem.eql(u8, a, b)) {}
+if (c != ' ' and c != '\t') {}
+self.y = y;
+var i = items.len;
+while (i > 0) {
+    i -= 1;
+    sum += items[i];
+}
+```
+
+What counts:
+
+- **Equal operands** of a comparison, `-`, `-%`, `-|`, `/`, `%`, `^`, and a repeated operand in a chain of `and`, `or`, `&` or `|` (`a and b and a`). `x == x`, `x != x`, `x - x`, `x / x` and `x % x` are reported only when the declared type is known and is not a float or an optional float, because numeric code tests for NaN and makes NaN this way.
+- **Two constants** compared with one value: integer, character, enum and error literals. A float is not judged. Named constants are not judged, because two names can have the same value.
+- **Unsigned values:** the type comes from a declaration that zwanzig can read (a parameter, a field, an annotation), also through an alias, or the compared value is itself the length of a slice or an array. A variable without an annotation, such as `var i = items.len - 1;`, is not known to be unsigned. A value of a generic type `T` is not reported. `assert(x >= 0)` is not reported either: it states the range for the reader. `assert(x < 0)` is.
+
+Not reported:
+
+- An expression with a call, an atomic operation or another effect, or with a read through a `*volatile` pointer. A second evaluation can give another value. Zwanzig takes a pointer whose type it cannot find for one that is not volatile.
+- Operands of `@TypeOf`, which are never evaluated, and two equal number literals.
+- Equal branches with a comment before or in one of them, or after the last one on the same line, equal branches of an `if` with a capture, and two empty blocks.
 
 ### unknown-suppression
 
@@ -697,6 +762,8 @@ The checker is path-sensitive and tracks:
 - branch constraints such as `x == 0`, `x != 0`, `x > 0`, `x <= -1`
 - mixed-path outcomes (reports "possible" when some paths are safe and some are unsafe)
 
+A definite finding is an error and a possible one a warning. The config key [`possible`](CONFIG.md#settings-of-a-rule) sets the severity of the possible findings or turns them off.
+
 Supported operations:
 - binary operators: `/` and `%`
 - builtins: `@divTrunc`, `@divFloor`, `@divExact`, `@mod`, `@rem`
@@ -737,7 +804,7 @@ Limitations:
 
 ### empty-catch-engine
 
-Detects empty `catch {}` blocks.
+Detects empty `catch {}` blocks. A comment between `catch` and the end of the block says why the error is ignored, and such a block is not reported. A comment above or behind the statement does not count.
 
 **Bad:**
 ```zig
@@ -752,6 +819,12 @@ const file = std.fs.cwd().openFile("test.txt", .{}) catch |err| {
 };
 ```
 
+```zig
+wakeup.notify() catch {
+    // The reader polls again after a second, so a lost wakeup is harmless.
+};
+```
+
 ### swallowed-error
 
 Detects catch blocks that ignore errors without rethrowing or logging. An error is "swallowed" when the handler:
@@ -760,6 +833,20 @@ Detects catch blocks that ignore errors without rethrowing or logging. An error 
 - Doesn't rethrow the error
 - Doesn't call any functions (potential logging)
 - Simply continues execution
+
+A handler that was written on purpose is not reported:
+
+- It has a comment, between `catch` and the end of the handler, that says why. A comment above or behind the statement does not count.
+- It reads the captured error as a value: stores it (`out.* = err;`), puts it in a struct (`.{ .failed = err }`), yields it, or passes it on, also through the capture of a `switch` prong (`else => |e| e`). A `switch (err)` or a comparison only chooses what to do, and `_ = err;` drops the error.
+- On every path it returns, yields another error (`catch error.InvalidAddress`) or asserts that it is not reached (`catch |err| switch (err) { error.WriteFailed => unreachable }`). A handler with a `break` or a `continue` that leaves it goes on in the function and does not count.
+
+So `catch |err| switch (err) { error.NotFound => {} }` is reported, until the prong or the handler has a comment.
+
+A handler that is one value or one jump states the outcome where the call is, and is not reported either: `catch null`, `catch 0`, `catch ""`, `catch .empty`, `catch continue`, `catch break`. The same holds for a `switch` or an `if` whose every branch is one of these or a failure (`error.Overflow => 255`). A block, an assignment (`error.Bad => failed = true`) and an empty prong are not. To have each default carry a comment, set the option `report_defaults`:
+
+```json
+{ "rules": { "swallowed-error": { "report_defaults": true } } }
+```
 
 **Bad:**
 ```zig
@@ -797,7 +884,11 @@ Detects allocator/resource misuse: double-free, free-without-alloc, close-withou
 
 **Error-path leak policy:** Leak checks run only on normal return paths. When a function returns an error (detected by literal error values or type-based analysis), leak reports are suppressed. This avoids false positives in code that cleans up via `errdefer`.
 
-**Tracking scope:** The rule only tracks resources created by known alloc/open APIs (including built-in models for common std allocator and file/posix patterns). Closing a value that was not opened by a tracked API is reported as "close without tracked open". This includes manually constructed handles (for example, `std.fs.File{ .handle = fd }`) or values provided by external code, unless you model ownership with `resource_models`.
+**Tracking scope:** The rule only tracks resources created by known alloc/open APIs (including built-in models for common std allocator and file/posix patterns). Closing a handle that is built from literals only (for example, `std.fs.File{ .handle = 0 }`) is reported as "close without tracked open". A handle that wraps another value, as in `std.fs.File{ .handle = fd }`, or that comes from other code is not known to be open or closed, and closing it once is not reported.
+
+**What counts as a close:** `file.close()` and `file.close(io)` on a tracked resource or on a value whose declared type is a handle of the standard library (`std.Io.File`, `std.Io.Dir`, `std.fs.File`, `std.posix.fd_t` and similar); the functions of the standard library that close their first argument, such as `std.posix.close(fd)` and `std.Io.File.close(file, io)`, also through an alias; and a method named `close` that gets a tracked resource as an argument, as in `loop.close(file)`. Closing the raw handle (`posix.close(file.handle)`) closes the resource that holds it. A close counts wherever it is always evaluated, also inside another expression, as in `if (linux.close(fd) != 0)` or `posix.errno(linux.close(fd))`. The condition of an `if` that is used as a value is not followed yet. When a close fails and its `catch` handler runs, the state of the handle is unknown. A method named `close` of any other type says nothing about resources.
+
+**Parts of a resource:** An element (`list[0]`), a pointee (`p.*`) and a field (`node.name`) are resources of their own, so freeing the elements and then the slice is correct. A slice of a slice (`list[0..n]`) and `list.ptr` name the same memory as `list`. An element is told apart by a literal index, a parameter or a local `const`; with any other index it is not known which element it is. A part has no known state after its holder gets another value, and after a call that gets the holder. A pointer into an allocation (`const first = &buf[0];`) is not followed, so a leak of that allocation is not reported.
 
 **Diagnostics per path:** When multiple control-flow paths violate the rule, multiple diagnostics can be emitted for the same source line.
 
@@ -917,6 +1008,14 @@ A value whose declared type holds no pointer points nowhere, whatever it was rea
 
 The result of an allocating method of an allocator is new memory, so `return allocator.dupe(u8, &buf);` is not reported. `dupe` copies the elements only: `gpa.dupe([]u8, &.{&buf})` still holds a pointer to `buf` and is reported.
 
+Memory of an allocator lies where the allocator gets it from. The checker follows this for the allocators and lists of the standard library:
+- memory of a `FixedBufferAllocator` lies in its buffer, also when an `ArenaAllocator` or a struct field is in between: `return arena.allocator().create(Node);` with an arena over `fba.allocator()` is reported when `fba` has a local buffer;
+- memory of `stackFallback` may lie in the frame, because small allocations come from its own buffer;
+- `x.allocator()` points to `x`, so an allocator of a local arena must not be returned or stored, not even together with the arena: `return .{ .arena = arena, .gpa = arena.allocator() };` moves the arena and leaves the pointer behind;
+- a list that is made with `initBuffer(&buf)`, or that grew with such an allocator, points to the same memory as the allocator.
+
+Memory of an allocator that the function receives outlives the function. For any other allocator, the place of the memory is not known and nothing is reported, whatever the allocator is named.
+
 The checker includes the former rule `return-local-ptr`. That name is still accepted in this release: `--do` and `enabled_rules` select `stack-escape-engine` for it, a suppression comment that has it suppresses `stack-escape-engine`, and in `--skip` and `disabled_rules` it has no effect. Zwanzig prints a warning when a flag or the config file has it.
 
 A store is reported when its target outlives the function: storage under a parameter (a parameter cannot be assigned, so such a store goes through a pointer), a container-level variable, or a local `const` derived from one of them (`const self: *Self = @ptrCast(@alignCast(ctx));`). It is not reported when:
@@ -977,6 +1076,8 @@ The checker tracks index values and array/slice lengths through the dataflow eng
 
 - **Definite OOB**: index is provably outside the valid range on all reaching paths
 - **Possible OOB**: index may be outside the valid range on some paths
+
+Both are errors. The config key [`possible`](CONFIG.md#settings-of-a-rule) sets the severity of the possible findings or turns them off.
 
 Supported sources of length information:
 - Array literals (e.g., `[_]u8{ 1, 2, 3 }` — length 3)

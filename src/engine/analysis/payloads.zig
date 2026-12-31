@@ -8,25 +8,24 @@ pub fn mixin(comptime _Engine: type) type {
     return struct {
         pub fn bindPayloadAlias(self: *_Engine, state: *ProgramState, payload_token: u32, expr_node: u32, current_cfg: *const Cfg) !void {
             const var_id = ids.varId(payload_token);
-            state.resetRegion(var_id);
+            try _Engine.regions.rebind(self, state, var_id, current_cfg);
             state.dropConstraintsOn(var_id);
             try state.setVar(var_id, .unknown);
-            if (_Engine.var_resolution.resolveVarIdFromExpr(self, expr_node, current_cfg)) |alias_target| {
+            if (_Engine.var_resolution.resolveResourceVar(self, expr_node, current_cfg)) |alias_target| {
                 if (alias_target != var_id) {
                     try state.trackAlias(var_id, alias_target);
                 }
             }
         }
 
-        pub fn bindPayloadUnknown(self: *_Engine, state: *ProgramState, payload_token: u32) !void {
-            _ = self;
+        pub fn bindPayloadUnknown(self: *_Engine, state: *ProgramState, payload_token: u32, current_cfg: *const Cfg) !void {
             const var_id = ids.varId(payload_token);
-            state.resetRegion(var_id);
+            try _Engine.regions.rebind(self, state, var_id, current_cfg);
             state.dropConstraintsOn(var_id);
             try state.setVar(var_id, .unknown);
         }
 
-        pub fn bindForPayloads(self: *_Engine, state: *ProgramState, payload_token: u32) !void {
+        pub fn bindForPayloads(self: *_Engine, state: *ProgramState, payload_token: u32, current_cfg: *const Cfg) !void {
             const src = self.source orelse return;
             const tree = src.ast() catch return;
             const token_tags = tree.tokens.items(.tag);
@@ -42,10 +41,10 @@ pub fn mixin(comptime _Engine: type) type {
                 if (tag == .asterisk) {
                     idx += 1;
                     if (idx < token_tags.len and token_tags[idx] == .identifier) {
-                        try bindPayloadUnknown(self, state, idx);
+                        try bindPayloadUnknown(self, state, idx, current_cfg);
                     }
                 } else if (tag == .identifier) {
-                    try bindPayloadUnknown(self, state, idx);
+                    try bindPayloadUnknown(self, state, idx, current_cfg);
                 }
             }
         }
@@ -67,7 +66,7 @@ pub fn mixin(comptime _Engine: type) type {
                         }
                     } else if (edge_kind == .branch_false) {
                         if (full_if.error_token) |tok| {
-                            try bindPayloadUnknown(self, state, tok);
+                            try bindPayloadUnknown(self, state, tok, current_cfg);
                         }
                     }
                 },
@@ -82,7 +81,7 @@ pub fn mixin(comptime _Engine: type) type {
                 .@"for", .for_simple => {
                     if (edge_kind != .branch_true) return;
                     const full_for = tree.fullFor(@enumFromInt(ast_node)) orelse return;
-                    try bindForPayloads(self, state, full_for.payload_token);
+                    try bindForPayloads(self, state, full_for.payload_token, current_cfg);
                 },
                 else => {},
             }

@@ -9,11 +9,13 @@ const UnusedDeclRule = @import("../rules/unused_decl.zig").UnusedDeclRule;
 const UnreachableCodeRule = @import("../rules/unreachable_code.zig").UnreachableCodeRule;
 const EmptyDeferRule = @import("../rules/empty_defer.zig").EmptyDeferRule;
 const EmptyErrdeferRule = @import("../rules/empty_errdefer.zig").EmptyErrdeferRule;
+const ErrdeferWithoutErrorRule = @import("../rules/errdefer_without_error.zig").ErrdeferWithoutErrorRule;
 const ShadowedVariableRule = @import("../rules/shadowed_variable.zig").ShadowedVariableRule;
 const IdentifierStyleRule = @import("../rules/identifier_style.zig").IdentifierStyleRule;
 const SentinelAllocRule = @import("../rules/sentinel_alloc.zig").SentinelAllocRule;
 const UnusedParameterRule = @import("../rules/unused_parameter.zig").UnusedParameterRule;
 const DeinitLifecycleRule = @import("../rules/deinit_lifecycle.zig").DeinitLifecycleRule;
+const SuspiciousExpressionRule = @import("../rules/suspicious_expression.zig").SuspiciousExpressionRule;
 const UnknownSuppressionRule = @import("../rules/unknown_suppression.zig").UnknownSuppressionRule;
 const EmptyCatchEngineChecker = @import("../checkers/empty_catch_engine.zig").EmptyCatchEngineChecker;
 const OptionalUnwrapEngineChecker = @import("../checkers/optional_unwrap_engine.zig").OptionalUnwrapEngineChecker;
@@ -34,11 +36,13 @@ const rules = [_]*const Rule{
     &UnreachableCodeRule.rule,
     &EmptyDeferRule.rule,
     &EmptyErrdeferRule.rule,
+    &ErrdeferWithoutErrorRule.rule,
     &ShadowedVariableRule.rule,
     &IdentifierStyleRule.rule,
     &SentinelAllocRule.rule,
     &UnusedParameterRule.rule,
     &DeinitLifecycleRule.rule,
+    &SuspiciousExpressionRule.rule,
     &UnknownSuppressionRule.rule,
 };
 

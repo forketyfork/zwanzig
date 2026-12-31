@@ -23,6 +23,7 @@ pub const rules = struct {
     pub const dupe_import = @import("rules/dupe_import.zig");
     pub const todo_comment = @import("rules/todo_comment.zig");
     pub const empty_errdefer = @import("rules/empty_errdefer.zig");
+    pub const errdefer_without_error = @import("rules/errdefer_without_error.zig");
     pub const empty_defer = @import("rules/empty_defer.zig");
     pub const unreachable_code = @import("rules/unreachable_code.zig");
     pub const file_as_struct = @import("rules/file_as_struct.zig");
@@ -32,6 +33,7 @@ pub const rules = struct {
     pub const sentinel_alloc = @import("rules/sentinel_alloc.zig");
     pub const unused_parameter = @import("rules/unused_parameter.zig");
     pub const deinit_lifecycle = @import("rules/deinit_lifecycle.zig");
+    pub const suspicious_expression = @import("rules/suspicious_expression.zig");
     pub const unknown_suppression = @import("rules/unknown_suppression.zig");
 };
 
@@ -42,4 +44,6 @@ pub const checkers = struct {
     pub const stack_escape_engine = @import("checkers/stack_escape_engine.zig");
     pub const divide_by_zero_engine = @import("checkers/divide_by_zero_engine.zig");
     pub const slice_bounds_engine = @import("checkers/slice_bounds_engine.zig");
+    pub const swallowed_error = @import("checkers/swallowed_error.zig");
+    pub const empty_catch_engine = @import("checkers/empty_catch_engine.zig");
 };
