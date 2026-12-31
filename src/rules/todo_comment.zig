@@ -15,6 +15,7 @@ pub const TodoCommentRule = struct {
     pub const rule: Rule = Rule{
         .name = "todo",
         .default_severity = .hint,
+        .needs_syntax_tree = false,
         .checkFn = check,
     };
 

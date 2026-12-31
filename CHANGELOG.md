@@ -13,10 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A path that does not exist or cannot be read no longer stops the run. Zwanzig analyzes the other files, names the path and the cause on stderr, and exits with 1. The `json` output has the new array `read_failures`, and `sarif` reports a notification with the id `read-error`. (#274)
 - Every finding now has the range of the code that it is about, with the end after its last character. Before, many findings had an empty range at their first character, so the text output drew one caret and SARIF marked nothing. A finding that pointed at the `(` or `=` in the middle of a call or statement now starts where that call or statement starts on the same line, so its column can differ; its line does not. A finding about a whole file is an empty range at its start. (#293)
 
 ### Fixed
 
+- Files larger than 10 MB are now analyzed. Before, one such file ended the run with `error: StreamTooLong` and no file name. (#274)
+- On a file that does not parse, only the rules that read its text or tokens report: `todo`, `dupe-import` and `unknown-suppression`. The other rules reported names as unused because the parser had dropped their uses. `unused-decl` now counts every name in such a file as used in the other files too. (#317)
 - The range of an `unreachable-code-engine` finding no longer includes the blank lines after the code. (#293)
 - The text output no longer draws one caret more than the range is long, and its carets stay under the code after tabs and non-ASCII characters. (#294)
 - SARIF columns count Unicode code points, so a finding after a non-ASCII character is marked at the right place. (#294)

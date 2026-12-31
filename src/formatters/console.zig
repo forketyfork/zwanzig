@@ -12,6 +12,8 @@ pub const ConsoleFormatter = struct {
     lines: *SourceLines,
     /// Files that do not parse. A clean run must not claim that they have no issues.
     unparsed_file_count: usize = 0,
+    /// Files and directories that could not be read, for the same reason.
+    unread_path_count: usize = 0,
 
     pub fn init(lines: *SourceLines) ConsoleFormatter {
         return .{ .lines = lines };
@@ -19,10 +21,15 @@ pub const ConsoleFormatter = struct {
 
     pub fn write(self: *ConsoleFormatter, writer: anytype, diagnostics: []const Diagnostic) !void {
         if (diagnostics.len == 0) {
-            try writer.writeAll(if (self.unparsed_file_count == 0)
-                "No issues found.\n"
+            try writer.writeAll(if (self.unread_path_count > 0)
+                if (self.unparsed_file_count > 0)
+                    "No issues found in the files that could be read and parsed.\n"
+                else
+                    "No issues found in the files that could be read.\n"
+            else if (self.unparsed_file_count > 0)
+                "No issues found in the files that parse.\n"
             else
-                "No issues found in the files that parse.\n");
+                "No issues found.\n");
             return;
         }
 

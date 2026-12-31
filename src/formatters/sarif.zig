@@ -5,6 +5,7 @@ const Diagnostic = diagnostic_mod.Diagnostic;
 const Location = diagnostic_mod.Location;
 const SourceRange = diagnostic_mod.SourceRange;
 const ParseFailure = @import("../parse_failure.zig").ParseFailure;
+const ReadFailure = @import("../read_failure.zig").ReadFailure;
 const SourceLines = @import("../source_lines.zig").SourceLines;
 const compat = @import("../compat.zig");
 
@@ -17,6 +18,8 @@ pub const SarifFormatter = struct {
     lines: *SourceLines,
     /// Files that do not parse. They fail the run, so the run reports an unsuccessful invocation.
     parse_failures: []const ParseFailure = &.{},
+    /// Files and directories that could not be read. They fail the run as well.
+    read_failures: []const ReadFailure = &.{},
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -125,7 +128,7 @@ pub const SarifFormatter = struct {
 
         try jw.endArray(); // results
 
-        if (self.parse_failures.len > 0) {
+        if (self.parse_failures.len > 0 or self.read_failures.len > 0) {
             try jw.objectField("invocations");
             try jw.beginArray();
             try jw.beginObject();
@@ -138,6 +141,9 @@ pub const SarifFormatter = struct {
                 var converted = failure;
                 converted.column = (try self.lines.inCodePoints(failure.file_path, at)).start.column;
                 try converted.writeSarifNotification(&jw);
+            }
+            for (self.read_failures) |failure| {
+                try failure.writeSarifNotification(&jw);
             }
             try jw.endArray();
             try jw.endObject();
@@ -282,6 +288,33 @@ test "SarifFormatter has no invocations when every file parses" {
     try formatter.write(&output.writer);
 
     try testing.expect(std.mem.indexOf(u8, output.written(), "invocations") == null);
+}
+
+test "SarifFormatter reports a file that cannot be read as an unsuccessful invocation" {
+    const allocator = std.testing.allocator;
+    var manager = CheckerManagerWithRules.init(allocator);
+    defer manager.deinit();
+
+    const path = try allocator.dupe(u8, "src/closed.zig");
+    defer allocator.free(path);
+    var lines = SourceLines.init(allocator, compat.defaultContext());
+    defer lines.deinit();
+    var formatter = SarifFormatter.init(allocator, &manager, "1.0.0", &.{}, &lines);
+    formatter.read_failures = &.{.{ .path = path, .cause = error.AccessDenied }};
+
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    try formatter.write(&output.writer);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, output.written(), .{});
+    defer parsed.deinit();
+    const run = (try member(parsed.value, "runs")).array.items[0];
+    const invocation = (try member(run, "invocations")).array.items[0];
+    try std.testing.expect(!(try member(invocation, "executionSuccessful")).bool);
+    const notification = (try member(invocation, "toolExecutionNotifications")).array.items[0];
+    try std.testing.expectEqualStrings("cannot read the file: access denied", (try member(try member(notification, "message"), "text")).string);
+    const location = try member((try member(notification, "locations")).array.items[0], "physicalLocation");
+    try std.testing.expectEqualStrings("src/closed.zig", (try member(try member(location, "artifactLocation"), "uri")).string);
 }
 
 test "SarifFormatter counts columns in code points and says so" {

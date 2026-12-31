@@ -28,10 +28,11 @@ const suppression = @import("suppression.zig");
 const project_unused_decl = @import("project_unused_decl.zig");
 const Project = @import("semantic/project.zig").Project;
 const ParseFailure = @import("parse_failure.zig").ParseFailure;
+const read_failure = @import("read_failure.zig");
 
 /// A project written for another Zig release can have hundreds of files that do not parse;
 /// the first ones show the cause.
-const max_listed_unparsed_files = 20;
+const max_listed_failures = 20;
 
 pub const Analyzer = struct {
     allocator: std.mem.Allocator,
@@ -52,6 +53,8 @@ pub const Analyzer = struct {
     io_context: ?*compat.Context = null,
     /// Files that do not parse, in the order of analysis until `sortedUnparsedFiles` runs.
     unparsed_files: std.ArrayList(ParseFailure) = .empty,
+    /// Files and directories that could not be read.
+    read_failures: read_failure.ReadFailures = .{},
     /// The files of the run, among which the imports of a file resolve.
     project: ?Project = null,
 
@@ -94,6 +97,7 @@ pub const Analyzer = struct {
         self.diagnostics.deinit(self.allocator);
         for (self.unparsed_files.items) |*failure| failure.deinit(self.allocator);
         self.unparsed_files.deinit(self.allocator);
+        self.read_failures.deinit(self.allocator);
         if (self.build_metadata) |*meta| {
             var meta_mut = meta.*;
             meta_mut.deinit(self.allocator);
@@ -244,17 +248,18 @@ pub const Analyzer = struct {
 
     pub fn analyzeProjectUnusedDecls(self: *Analyzer, files: []const []const u8) !void {
         if (!self.shouldRunProjectUnusedDecls()) return;
-        try project_unused_decl.analyze(self.getIoContext(), self.allocator, files, &self.diagnostics);
+        try project_unused_decl.analyze(self.getIoContext(), self.allocator, files, &self.diagnostics, &self.read_failures);
         std.mem.sort(Diagnostic, self.diagnostics.items, {}, Diagnostic.lessThan);
     }
 
     pub fn analyzeFile(self: *Analyzer, file_path: []const u8) !void {
         var result = try self.analyzeFileResult(file_path);
         errdefer result.deinit(self.allocator);
-        try self.mergeResult(&result);
+        try self.mergeResult(file_path, &result);
     }
 
-    pub fn mergeResult(self: *Analyzer, result: *AnalysisResult) !void {
+    pub fn mergeResult(self: *Analyzer, file_path: []const u8, result: *AnalysisResult) !void {
+        if (result.read_error) |cause| try self.read_failures.add(self.allocator, file_path, cause);
         self.analysis_stats.merge(result.stats);
         // Reserve capacity upfront so append can't fail mid-way.
         // This prevents use-after-free on error: if ensureUnusedCapacity fails,
@@ -293,10 +298,14 @@ pub const Analyzer = struct {
     ) !AnalysisResult {
         log.debug("analyzeResult: start {s}", .{file_path});
 
-        const max_size = 10 * 1024 * 1024;
         // Sentinel needed for Source.init; free accounts for sentinel byte below
         // zwanzig-disable-next-line: sentinel-alloc
-        const content = try compat.readFileAlloc(self.getIoContext(), scratch_allocator, file_path, max_size);
+        const content = read_failure.readSource(self.getIoContext(), scratch_allocator, file_path) catch |err| {
+            try read_failure.endIfNotAboutFile(err);
+            var unread = AnalysisResult.init();
+            unread.read_error = err;
+            return unread;
+        };
         defer scratch_allocator.free(content.ptr[0 .. content.len + 1]);
 
         var source = Source.init(scratch_allocator, file_path, content);
@@ -437,6 +446,8 @@ pub const Analyzer = struct {
         diagnostics: *std.ArrayList(Diagnostic),
         analysis_stats: *checker_mod.AnalysisStats,
     ) !void {
+        const parses = (try source.ast()).errors.len == 0;
+
         var type_ctx = TypeContext.init(scratch_allocator, source);
         defer type_ctx.deinit();
         log.debug("type context: created for {s}, available={}", .{
@@ -462,7 +473,7 @@ pub const Analyzer = struct {
         var engine_scan_checkers: std.ArrayList(*const checker_mod.Checker) = .empty;
         defer engine_scan_checkers.deinit(scratch_allocator);
         for (self.checker_manager.checkers.items) |chkr| {
-            if (self.isRuleEnabled(chkr.name)) {
+            if (parses and self.isRuleEnabled(chkr.name)) {
                 if (chkr.engine_scan != null) {
                     try engine_scan_checkers.append(scratch_allocator, chkr);
                     continue;
@@ -480,7 +491,7 @@ pub const Analyzer = struct {
 
         // Run adapted rules
         for (self.checker_manager.adapted_rules.items) |rule| {
-            if (self.isRuleEnabled(rule.name)) {
+            if ((parses or !rule.needs_syntax_tree) and self.isRuleEnabled(rule.name)) {
                 log.debug("rule: start {s} ({s})", .{ source.getFilePath(), rule.name });
                 try rule.check(source, scratch_allocator, diagnostics);
                 log.debug("rule: done {s} ({s})", .{ source.getFilePath(), rule.name });
@@ -508,6 +519,7 @@ pub const Analyzer = struct {
             .text => {
                 var formatter = ConsoleFormatter.init(&lines);
                 formatter.unparsed_file_count = self.unparsed_files.items.len;
+                formatter.unread_path_count = self.read_failures.count();
                 try formatter.write(writer, self.diagnostics.items);
             },
             .sarif => {
@@ -519,6 +531,7 @@ pub const Analyzer = struct {
                     &lines,
                 );
                 formatter.parse_failures = self.sortedUnparsedFiles();
+                formatter.read_failures = self.read_failures.sorted();
                 try formatter.write(writer);
             },
         }
@@ -549,6 +562,12 @@ pub const Analyzer = struct {
             try failure.writeJsonValue(&jw);
         }
         try jw.endArray();
+        try jw.objectField("read_failures");
+        try jw.beginArray();
+        for (self.read_failures.sorted()) |failure| {
+            try failure.writeJsonValue(&jw);
+        }
+        try jw.endArray();
         try jw.endObject();
 
         try writer.writeAll(alloc_writer.written());
@@ -564,12 +583,26 @@ pub const Analyzer = struct {
             "error: {d} file(s) do not parse; rules that need the syntax tree skipped them:\n",
             .{self.unparsed_files.items.len},
         );
-        const listed = @min(self.unparsed_files.items.len, max_listed_unparsed_files);
+        const listed = @min(self.unparsed_files.items.len, max_listed_failures);
         for (self.unparsed_files.items[0..listed]) |failure| {
             try writer.print("  {s}:{d}:{d}: {s}\n", .{ failure.file_path, failure.line, failure.column, failure.message });
         }
         if (listed < self.unparsed_files.items.len) {
             try writer.print("  ... and {d} more\n", .{self.unparsed_files.items.len - listed});
+        }
+    }
+
+    /// Lists the files and directories that could not be read. Writes nothing when there are none.
+    pub fn writeUnreadPaths(self: *Analyzer, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const failures = self.read_failures.sorted();
+        if (failures.len == 0) return;
+        try writer.print("error: {d} path(s) cannot be read and are not analyzed:\n", .{failures.len});
+        const listed = @min(failures.len, max_listed_failures);
+        for (failures[0..listed]) |failure| {
+            try writer.print("  {s}: {s}\n", .{ failure.path, failure.message() });
+        }
+        if (listed < failures.len) {
+            try writer.print("  ... and {d} more\n", .{failures.len - listed});
         }
     }
 
@@ -580,9 +613,10 @@ pub const Analyzer = struct {
         return self.unparsed_files.items;
     }
 
-    /// True when the run does not end clean: it found issues or a file does not parse.
+    /// True when the run does not end clean: it found issues, or a file cannot be read or does
+    /// not parse.
     pub fn hasFailures(self: *const Analyzer) bool {
-        return self.diagnostics.items.len > 0 or self.unparsed_files.items.len > 0;
+        return self.diagnostics.items.len > 0 or self.unparsed_files.items.len > 0 or self.read_failures.count() > 0;
     }
 
     pub fn hasDiagnostics(self: *Analyzer) bool {
@@ -965,6 +999,12 @@ test "text output does not claim that unparsed files have no issues" {
     partial.unparsed_file_count = 1;
     try partial.write(&partial_writer, &.{});
     try std.testing.expectEqualStrings("No issues found in the files that parse.\n", partial_writer.buffered());
+
+    var unread_writer: std.Io.Writer = .fixed(&buffer);
+    var unread = ConsoleFormatter.init(&lines);
+    unread.unread_path_count = 1;
+    try unread.write(&unread_writer, &.{});
+    try std.testing.expectEqualStrings("No issues found in the files that could be read.\n", unread_writer.buffered());
 }
 
 test "a long list of unparsed files is cut" {
@@ -972,7 +1012,7 @@ test "a long list of unparsed files is cut" {
     var project = try ParseFailureProject.init(allocator);
     defer project.deinit();
 
-    const count = max_listed_unparsed_files + 3;
+    const count = max_listed_failures + 3;
     for (0..count) |i| {
         var name_buffer: [32]u8 = undefined;
         const name = try std.fmt.bufPrint(&name_buffer, "broken{d:0>2}.zig", .{i});
@@ -1031,4 +1071,81 @@ test "the json output of a project that parses has no parse failures" {
     try project.analyzer.printJsonResults(&output.writer);
 
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "\"parse_failures\": []") != null);
+}
+
+test "a file that cannot be read does not stop the analysis of the others" {
+    const allocator = std.testing.allocator;
+    var project = try ParseFailureProject.init(allocator);
+    defer project.deinit();
+    project.analyzer.setIoContext(&project.io_context);
+
+    const missing = try std.fs.path.join(allocator, &.{ project.dir.path(), "missing.zig" });
+    defer allocator.free(missing);
+    try project.analyzer.analyzeFile(missing);
+    try project.analyze("broken.zig", "const x = ;\n");
+
+    try std.testing.expect(project.analyzer.hasFailures());
+    try std.testing.expectEqual(@as(usize, 1), project.analyzer.unparsed_files.items.len);
+
+    var buffer: [1024]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try project.analyzer.writeUnreadPaths(&writer);
+    try std.testing.expect(std.mem.startsWith(u8, writer.buffered(), "error: 1 path(s) cannot be read and are not analyzed:\n"));
+    try std.testing.expect(std.mem.endsWith(u8, writer.buffered(), "missing.zig: no such file or directory\n"));
+
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    try project.analyzer.printJsonResults(&output.writer);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, output.written(), .{});
+    defer parsed.deinit();
+    const failures = (try jsonMember(parsed.value, "read_failures")).array.items;
+    try std.testing.expectEqual(@as(usize, 1), failures.len);
+    try std.testing.expectEqualStrings(missing, (try jsonMember(failures[0], "file")).string);
+    try std.testing.expectEqualStrings("no such file or directory", (try jsonMember(failures[0], "message")).string);
+}
+
+test "a file larger than 10 MB is analyzed" {
+    const allocator = std.testing.allocator;
+    var project = try ParseFailureProject.init(allocator);
+    defer project.deinit();
+
+    const line = "// A comment line of the large file.\n";
+    const content = try allocator.alloc(u8, line.len * 300_000);
+    defer allocator.free(content);
+    for (0..300_000) |i| @memcpy(content[i * line.len ..][0..line.len], line);
+    // The error at the end shows that the whole file is read.
+    @memcpy(content[content.len - 13 ..], "\nconst x = ;\n");
+
+    try project.analyze("large.zig", content);
+    try std.testing.expectEqual(@as(usize, 0), project.analyzer.read_failures.count());
+    try std.testing.expectEqual(@as(usize, 1), project.analyzer.unparsed_files.items.len);
+}
+
+test "only the rules that read the text or the tokens run on a file that does not parse" {
+    const allocator = std.testing.allocator;
+    var project = try ParseFailureProject.init(allocator);
+    defer project.deinit();
+    try @import("cli/registry.zig").registerDefaults(&project.analyzer);
+
+    // The parser drops the only uses of `double` and `count`.
+    try project.analyze("newer.zig",
+        \\// TODO: port
+        \\const a = @import("a.zig");
+        \\const b = @import("a.zig");
+        \\fn double(x: u32) u32 {
+        \\    return x * 2;
+        \\}
+        \\pub fn size(count: u32) u32 {
+        \\    const s: newer struct { n: u32 } = .{ .n = double(count) };
+        \\    return s.n;
+        \\}
+        \\
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), project.analyzer.unparsed_files.items.len);
+    try std.testing.expectEqual(@as(usize, 2), project.analyzer.diagnostics.items.len);
+    for (project.analyzer.diagnostics.items) |diag| {
+        errdefer std.debug.print("reported by {s}\n", .{diag.rule_id});
+        try std.testing.expect(std.mem.eql(u8, diag.rule_id, "todo") or std.mem.eql(u8, diag.rule_id, "dupe-import"));
+    }
 }
