@@ -6,6 +6,8 @@ const Cfg = @import("../../cfg.zig").Cfg;
 const AnalysisEngine = @import("../../engine.zig").AnalysisEngine;
 const ResolutionStack = @import("../../resolution_stack.zig").ResolutionStack;
 
+const Error = std.mem.Allocator.Error;
+
 const BoundsRisk = enum {
     safe,
     definitely_oob,
@@ -27,43 +29,60 @@ const PathState = struct {
 };
 
 pub fn assessBoundsRiskWithState(
+    allocator: std.mem.Allocator,
     tree: *const std.zig.Ast,
     site: BoundsSite,
     state: *const ProgramState,
     engine: *AnalysisEngine,
     cfg: *const Cfg,
-) BoundsRisk {
-    return assessBoundsRisk(tree, site, .{ .state = state, .engine = engine, .cfg = cfg });
+) Error!BoundsRisk {
+    return assessBoundsRisk(allocator, tree, site, .{ .state = state, .engine = engine, .cfg = cfg });
 }
 
-pub fn assessBoundsRiskWithoutState(tree: *const std.zig.Ast, site: BoundsSite) BoundsRisk {
-    return assessBoundsRisk(tree, site, null);
+pub fn assessBoundsRiskWithoutState(allocator: std.mem.Allocator, tree: *const std.zig.Ast, site: BoundsSite) Error!BoundsRisk {
+    return assessBoundsRisk(allocator, tree, site, null);
 }
 
-fn assessBoundsRisk(tree: *const std.zig.Ast, site: BoundsSite, path: ?PathState) BoundsRisk {
-    var evaluator: Evaluator = .{ .tree = tree, .path = path };
-    return compareBounds(evaluator.valueOf(site.index_node), evaluator.lengthOf(site.array_or_slice_node));
+fn assessBoundsRisk(allocator: std.mem.Allocator, tree: *const std.zig.Ast, site: BoundsSite, path: ?PathState) Error!BoundsRisk {
+    var evaluator: Evaluator = .{ .allocator = allocator, .tree = tree, .path = path };
+    defer evaluator.deinit();
+    return compareBounds(try evaluator.valueOf(site.index_node), try evaluator.lengthOf(site.array_or_slice_node));
 }
 
 /// Evaluates integer expressions and the lengths of arrays, following the initializers of the
 /// declarations that they name.
 const Evaluator = struct {
+    allocator: std.mem.Allocator,
     tree: *const std.zig.Ast,
     /// Null when nothing is known about the path to the expression.
     path: ?PathState,
     open_questions: OpenQuestions = .{},
+    /// The answers for the initializers that names lead to. Without them, a constant that names
+    /// the one before it twice would double the work at each step.
+    initializer_answers: std.AutoHashMapUnmanaged(Question, AbstractValue) = .empty,
 
-    /// An operator evaluates two operands, and each can name a constant that has an operator in
-    /// its initializer. The depth therefore also bounds the work, which can double at every
-    /// second level.
-    const OpenQuestions = ResolutionStack(Question, 24);
+    const OpenQuestions = ResolutionStack(Question, 256);
 
     const Question = struct {
         node: u32,
         asks_for: enum { value, length },
     };
 
-    fn valueOf(self: *Evaluator, node: u32) AbstractValue {
+    fn deinit(self: *Evaluator) void {
+        self.initializer_answers.deinit(self.allocator);
+    }
+
+    fn ofInitializer(self: *Evaluator, question: Question) Error!AbstractValue {
+        if (self.initializer_answers.get(question)) |answer| return answer;
+        const answer = switch (question.asks_for) {
+            .value => try self.valueOf(question.node),
+            .length => try self.lengthOf(question.node),
+        };
+        try self.initializer_answers.put(self.allocator, question, answer);
+        return answer;
+    }
+
+    fn valueOf(self: *Evaluator, node: u32) Error!AbstractValue {
         const tree = self.tree;
         const tags = tree.nodes.items(.tag);
         const datas = tree.nodes.items(.data);
@@ -87,25 +106,25 @@ const Evaluator = struct {
             .identifier => {
                 // The value of a `var` can be another one by now.
                 if (self.initializerFromPath(node)) |resolved| {
-                    if (resolved.is_const) return self.valueOf(resolved.init_node);
+                    if (resolved.is_const) return self.ofInitializer(.{ .node = resolved.init_node, .asks_for = .value });
                 }
                 if (resolveIdentifierInitWithoutEngine(tree, node)) |resolved| {
-                    if (resolved.is_const) return self.valueOf(resolved.init_node);
+                    if (resolved.is_const) return self.ofInitializer(.{ .node = resolved.init_node, .asks_for = .value });
                 }
                 return .unknown;
             },
             .grouped_expression, .unwrap_optional => return self.valueOf(@intFromEnum(datas[node].node_and_token[0])),
             .@"try" => return self.valueOf(@intFromEnum(datas[node].node)),
-            .negation, .negation_wrap => return negateValue(self.valueOf(@intFromEnum(datas[node].node))),
+            .negation, .negation_wrap => return negateValue(try self.valueOf(@intFromEnum(datas[node].node))),
             .@"catch" => return self.valueOf(@intFromEnum(datas[node].node_and_node[0])),
             .@"orelse" => {
                 const optional, const other = datas[node].node_and_node;
-                const value = self.valueOf(@intFromEnum(optional));
-                return if (value != .unknown) value else self.valueOf(@intFromEnum(other));
+                // An optional that is not known can hold a value as well as null.
+                return self.valueOf(@intFromEnum(if (isNullLiteral(tree, optional)) other else optional));
             },
             .add, .sub => {
                 const lhs, const rhs = datas[node].node_and_node;
-                return evalBinaryOp(tags[node], self.valueOf(@intFromEnum(lhs)), self.valueOf(@intFromEnum(rhs)));
+                return evalBinaryOp(tags[node], try self.valueOf(@intFromEnum(lhs)), try self.valueOf(@intFromEnum(rhs)));
             },
             .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
                 const builtin_name = builtinName(tree, node) orelse return .unknown;
@@ -125,7 +144,7 @@ const Evaluator = struct {
         }
     }
 
-    fn lengthOf(self: *Evaluator, node: u32) AbstractValue {
+    fn lengthOf(self: *Evaluator, node: u32) Error!AbstractValue {
         const tree = self.tree;
         const tags = tree.nodes.items(.tag);
         const datas = tree.nodes.items(.data);
@@ -142,7 +161,7 @@ const Evaluator = struct {
             .identifier => {
                 const resolved = self.initializerFromPath(node) orelse
                     resolveIdentifierInitWithoutEngine(tree, node) orelse return .unknown;
-                return self.lengthOf(resolved.init_node);
+                return self.ofInitializer(.{ .node = resolved.init_node, .asks_for = .length });
             },
             .field_access => {
                 const base, const field_token = datas[node].node_and_token;
@@ -154,8 +173,7 @@ const Evaluator = struct {
             .@"catch" => return self.lengthOf(@intFromEnum(datas[node].node_and_node[0])),
             .@"orelse" => {
                 const optional, const other = datas[node].node_and_node;
-                const length = self.lengthOf(@intFromEnum(optional));
-                return if (length != .unknown) length else self.lengthOf(@intFromEnum(other));
+                return self.lengthOf(@intFromEnum(if (isNullLiteral(tree, optional)) other else optional));
             },
             .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
                 const builtin_name = builtinName(tree, node) orelse return .unknown;
@@ -301,6 +319,10 @@ fn evalBinaryOp(op: std.zig.Ast.Node.Tag, lhs: AbstractValue, rhs: AbstractValue
     }
 
     return .unknown;
+}
+
+fn isNullLiteral(tree: *const std.zig.Ast, node: std.zig.Ast.Node.Index) bool {
+    return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "null");
 }
 
 const IdentifierInit = struct {
