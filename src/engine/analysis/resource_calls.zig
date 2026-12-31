@@ -6,6 +6,7 @@ const allocator_utils = @import("../../analysis/allocator_utils.zig");
 const Config = @import("../../config.zig").Config;
 const Cfg = @import("../../cfg.zig").Cfg;
 const ids = @import("../../ids.zig");
+const acquisitions = @import("../../semantic/acquisitions.zig");
 const carried_values = @import("../../semantic/carried_values.zig");
 const std_handles = @import("../../semantic/std_handles.zig");
 const Expr = @import("../../semantic/types.zig").Expr;
@@ -401,6 +402,7 @@ pub fn mixin(comptime _Engine: type) type {
                         std.mem.eql(u8, call_info.method_name, "dupe") or
                         std.mem.eql(u8, call_info.method_name, "create"))
                     {
+                        if (try isReleasedAtOnce(self, base_node)) return null;
                         return .{ .kind = .alloc, .target_expr = null, .call_node = call_ast_node };
                     }
                     if (std.mem.eql(u8, call_info.method_name, "free") or std.mem.eql(u8, call_info.method_name, "destroy")) {
@@ -412,6 +414,7 @@ pub fn mixin(comptime _Engine: type) type {
             if (std.mem.eql(u8, call_info.method_name, "allocPrint")) {
                 if (first_arg) |arg_node| {
                     if (allocator_utils.isAllocatorExpr(tree, self.type_context, arg_node)) {
+                        if (try isReleasedAtOnce(self, arg_node)) return null;
                         return .{ .kind = .alloc, .target_expr = null, .call_node = call_ast_node };
                     }
                 }
@@ -449,6 +452,10 @@ pub fn mixin(comptime _Engine: type) type {
                 }
             }
             return null;
+        }
+
+        fn isReleasedAtOnce(self: *_Engine, allocator_node: u32) EngineError!bool {
+            return acquisitions.isReleasedAtOnce((try exprOf(self, allocator_node)) orelse return false);
         }
 
         fn receiverTypeName(self: *_Engine, base_node: ?u32) EngineError!?[]const u8 {

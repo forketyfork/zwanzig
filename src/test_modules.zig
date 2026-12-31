@@ -67,6 +67,7 @@ test {
     _ = @import("rules/identifier_style.zig");
     _ = @import("rules/sentinel_alloc.zig");
     _ = @import("rules/shadowed_variable.zig");
+    _ = @import("semantic/acquisitions.zig");
     _ = @import("semantic/argument_use.zig");
     _ = @import("semantic/carried_values.zig");
     _ = @import("rules/suspicious_expression.zig");
