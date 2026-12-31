@@ -31,6 +31,9 @@ pub const Constraint = union(enum) {
     null_check: struct {
         var_id: VarId,
         is_null: bool, // true = var is null, false = var is non-null
+        /// The check was about a value that shares its id with other values, such as an element
+        /// of an array. It counts as a guard, but it contradicts nothing.
+        weak: bool = false,
     },
     /// Variable compared to another variable: var1 <op> var2
     var_compare: struct {
@@ -56,7 +59,7 @@ pub const Constraint = union(enum) {
                 else => false,
             },
             .null_check => |nc1| switch (other) {
-                .null_check => |nc2| nc1.var_id == nc2.var_id and nc1.is_null == nc2.is_null,
+                .null_check => |nc2| nc1.var_id == nc2.var_id and nc1.is_null == nc2.is_null and nc1.weak == nc2.weak,
                 else => false,
             },
             .var_compare => |vc1| switch (other) {
@@ -94,7 +97,7 @@ pub const Constraint = union(enum) {
             .null_check => |nc| {
                 const var_id = ids.varIndex(nc.var_id);
                 hasher.update(std.mem.asBytes(&var_id));
-                hasher.update(std.mem.asBytes(&nc.is_null));
+                hasher.update(&[_]u8{ @intFromBool(nc.is_null), @intFromBool(nc.weak) });
             },
             .var_compare => |vc| {
                 const var1_id = ids.varIndex(vc.var1_id);
@@ -171,6 +174,7 @@ pub const Constraint = union(enum) {
             .null_check => |nc| .{ .null_check = .{
                 .var_id = nc.var_id,
                 .is_null = !nc.is_null,
+                .weak = nc.weak,
             } },
             .var_compare => |vc| .{ .var_compare = .{
                 .var1_id = vc.var1_id,
@@ -275,6 +279,9 @@ pub const ConstraintManager = struct {
     /// If the maximum constraint limit is reached, the constraint is silently dropped
     /// to prevent state explosion in loops (safe over-approximation).
     pub fn addConstraint(self: *ConstraintManager, constraint: Constraint) !void {
+        if (constraint == .null_check and constraint.null_check.weak) {
+            return self.addWeakNullCheck(constraint.null_check.var_id, constraint.null_check.is_null);
+        }
         // Limit constraints to prevent state explosion
         if (self.constraints.items.len >= max_constraints) {
             return;
@@ -285,6 +292,17 @@ pub const ConstraintManager = struct {
         }
         try self.updateContradictionState(constraint);
         try self.constraints.append(self.allocator, constraint);
+    }
+
+    /// Adds that a value which shares the id of others is not null. That such a value is null says
+    /// nothing about the others, so it is not a constraint.
+    fn addWeakNullCheck(self: *ConstraintManager, var_id: VarId, is_null: bool) !void {
+        if (is_null or self.constraints.items.len >= max_constraints) return;
+        const guard: Constraint = .{ .null_check = .{ .var_id = var_id, .is_null = false, .weak = true } };
+        for (self.constraints.items) |existing| {
+            if (existing.eql(guard)) return;
+        }
+        try self.constraints.append(self.allocator, guard);
     }
 
     /// Removes the constraints that mention the variable. A constraint describes the value that
@@ -405,6 +423,7 @@ pub const ConstraintManager = struct {
                 return true; // Unknown variable, constraint might be satisfiable
             },
             .null_check => |nc| {
+                if (nc.weak) return true;
                 if (env.get(nc.var_id)) |val| {
                     return isValueCompatibleWithNullCheck(val, nc.is_null);
                 }
@@ -443,7 +462,7 @@ pub const ConstraintManager = struct {
                 switch (c2) {
                     .null_check => |nc2| {
                         // x == null AND x != null is contradictory
-                        return nc1.var_id == nc2.var_id and nc1.is_null != nc2.is_null;
+                        return nc1.var_id == nc2.var_id and nc1.is_null != nc2.is_null and !nc1.weak and !nc2.weak;
                     },
                     else => return false,
                 }
@@ -499,36 +518,42 @@ pub const ConstraintManager = struct {
 
     /// Returns true if `self` is at least as general as `other`.
     /// For constraints, fewer constraints means more general, so we require
-    /// that every constraint in `self` is present in `other`.
+    /// that `other` implies every constraint in `self`.
     pub fn subsumes(self: *const ConstraintManager, other: *const ConstraintManager) bool {
-        for (self.constraints.items) |c1| {
-            var found = false;
-            for (other.constraints.items) |c2| {
-                if (c1.eql(c2)) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) return false;
+        for (self.constraints.items) |constraint| {
+            if (!other.implies(constraint)) return false;
         }
         return true;
     }
 
+    /// True when the constraint is in the set, or is a weak null check and the set has the
+    /// strong one.
+    fn implies(self: *const ConstraintManager, constraint: Constraint) bool {
+        for (self.constraints.items) |known| {
+            if (known.eql(constraint) or weakened(known).eql(constraint)) return true;
+        }
+        return false;
+    }
+
+    fn weakened(constraint: Constraint) Constraint {
+        var result = constraint;
+        if (constraint == .null_check and !constraint.null_check.is_null) result.null_check.weak = true;
+        return result;
+    }
+
     /// Widening operator for constraint managers.
     /// Used at widening points to ensure convergence.
-    /// This implements a sound but simple policy: keep only constraints that appear in both.
+    /// This implements a sound but simple policy: keep only constraints that hold in both.
     /// This is the intersection of constraints, which is sound (over-approximation).
     pub fn widen(self: *const ConstraintManager, other: *const ConstraintManager) !ConstraintManager {
         var result = ConstraintManager.init(self.allocator);
         errdefer result.deinit();
 
-        // Keep only constraints that appear in both managers (intersection)
-        for (self.constraints.items) |c1| {
-            for (other.constraints.items) |c2| {
-                if (c1.eql(c2)) {
-                    try result.addConstraint(c1);
-                    break;
-                }
+        for (self.constraints.items) |constraint| {
+            if (other.implies(constraint)) {
+                try result.addConstraint(constraint);
+            } else if (other.implies(weakened(constraint))) {
+                try result.addConstraint(weakened(constraint));
             }
         }
 
@@ -623,14 +648,14 @@ fn isValueCompatibleWithNullCheck(val: AbstractValue, is_null: bool) bool {
 fn isValueCompatibleWithBoolCheck(val: AbstractValue, expected: bool) bool {
     return switch (val) {
         .concrete_bool => |b| b == expected,
-        .unknown => true, // Conservatively compatible
-        else => false, // Ints, ranges, null, non_null are not boolean values
+        .unknown, .non_null => true,
+        else => false, // Ints, ranges and null are not boolean values
     };
 }
 
 fn refineValueWithBoolCheck(value: AbstractValue, expected: bool) ?AbstractValue {
     return switch (value) {
-        .unknown => .{ .concrete_bool = expected },
+        .unknown, .non_null => .{ .concrete_bool = expected },
         .concrete_bool => |b| if (b == expected) value else null, // Contradiction if different
         else => null, // Can't refine int/null to boolean - contradiction
     };
@@ -729,6 +754,48 @@ fn refineValueWithIntConstraint(value: AbstractValue, op: CompareOp, constraint_
         },
         .null_val, .non_null, .concrete_bool => return value,
     }
+}
+
+test "a weak null check guards, and contradicts nothing" {
+    const testing = std.testing;
+    var env = Environment.init(testing.allocator);
+    defer env.deinit();
+    var cm = ConstraintManager.init(testing.allocator);
+    defer cm.deinit();
+    const list = ids.varId(1);
+    const element_set: Constraint = .{ .null_check = .{ .var_id = list, .is_null = false, .weak = true } };
+    try env.set(list, .null_val);
+
+    try cm.addConstraint(element_set);
+    try cm.addConstraint(element_set);
+    try testing.expectEqual(@as(usize, 1), cm.size());
+    try testing.expect(cm.isSatisfiable(&env));
+
+    // Another element is null.
+    try cm.addConstraint(element_set.negate());
+    try testing.expectEqual(@as(usize, 1), cm.size());
+    try testing.expect(cm.isSatisfiable(&env));
+}
+
+test "a weak and a strong null check have the weak one in common" {
+    const testing = std.testing;
+    const list = ids.varId(1);
+    const weak: Constraint = .{ .null_check = .{ .var_id = list, .is_null = false, .weak = true } };
+    var checked = ConstraintManager.init(testing.allocator);
+    defer checked.deinit();
+    try checked.addConstraint(Constraint.nullCheck(list, false));
+    var changed = ConstraintManager.init(testing.allocator);
+    defer changed.deinit();
+    try changed.addConstraint(weak);
+
+    for ([_][2]*const ConstraintManager{ .{ &checked, &changed }, .{ &changed, &checked } }) |pair| {
+        var common = try pair[0].widen(pair[1]);
+        defer common.deinit();
+        try testing.expectEqual(@as(usize, 1), common.size());
+        try testing.expect(common.constraints.items[0].eql(weak));
+    }
+    try testing.expect(changed.subsumes(&checked));
+    try testing.expect(!checked.subsumes(&changed));
 }
 
 test "Constraint creation and equality" {
@@ -1127,6 +1194,10 @@ test "isValueCompatibleWithBoolCheck" {
     // Unknown is conservatively compatible
     try testing.expect(isValueCompatibleWithBoolCheck(.unknown, true));
     try testing.expect(isValueCompatibleWithBoolCheck(.unknown, false));
+
+    // `x = load() orelse return;` leaves a bool that is only known not to be null
+    try testing.expect(isValueCompatibleWithBoolCheck(.non_null, true));
+    try testing.expect(isValueCompatibleWithBoolCheck(.non_null, false));
 
     // Ints are not compatible with bool checks
     try testing.expect(!isValueCompatibleWithBoolCheck(.{ .concrete_int = 1 }, true));
