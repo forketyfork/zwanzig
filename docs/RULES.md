@@ -988,6 +988,14 @@ A value whose declared type holds no pointer points nowhere, whatever it was rea
 
 The result of an allocating method of an allocator is new memory, so `return allocator.dupe(u8, &buf);` is not reported. `dupe` copies the elements only: `gpa.dupe([]u8, &.{&buf})` still holds a pointer to `buf` and is reported.
 
+Memory of an allocator lies where the allocator gets it from. The checker follows this for the allocators and lists of the standard library:
+- memory of a `FixedBufferAllocator` lies in its buffer, also when an `ArenaAllocator` or a struct field is in between: `return arena.allocator().create(Node);` with an arena over `fba.allocator()` is reported when `fba` has a local buffer;
+- memory of `stackFallback` may lie in the frame, because small allocations come from its own buffer;
+- `x.allocator()` points to `x`, so an allocator of a local arena must not be returned or stored, not even together with the arena: `return .{ .arena = arena, .gpa = arena.allocator() };` moves the arena and leaves the pointer behind;
+- a list that is made with `initBuffer(&buf)`, or that grew with such an allocator, points to the same memory as the allocator.
+
+Memory of an allocator that the function receives outlives the function. For any other allocator, the place of the memory is not known and nothing is reported, whatever the allocator is named.
+
 The checker includes the former rule `return-local-ptr`. That name is still accepted in this release: `--do` and `enabled_rules` select `stack-escape-engine` for it, a suppression comment that has it suppresses `stack-escape-engine`, and in `--skip` and `disabled_rules` it has no effect. Zwanzig prints a warning when a flag or the config file has it.
 
 A store is reported when its target outlives the function: storage under a parameter (a parameter cannot be assigned, so such a store goes through a pointer), a container-level variable, or a local `const` derived from one of them (`const self: *Self = @ptrCast(@alignCast(ctx));`). It is not reported when:
