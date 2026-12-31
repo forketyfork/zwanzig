@@ -334,7 +334,17 @@ pub const Analyzer = struct {
             return unread;
         };
         defer scratch_allocator.free(content.ptr[0 .. content.len + 1]);
+        return self.analyzeContent(file_path, content, scratch_allocator);
+    }
 
+    /// Analyzes `content` as the file `file_path`, which is not read. Deeply nested code needs the
+    /// stack that `compat.runOnAnalysisStack` gives.
+    pub fn analyzeContent(
+        self: *Analyzer,
+        file_path: []const u8,
+        content: [:0]const u8,
+        scratch_allocator: std.mem.Allocator,
+    ) !AnalysisResult {
         var source = Source.init(scratch_allocator, file_path, content);
         defer source.deinit();
         if (self.project) |*project| source.project = project;
@@ -393,7 +403,7 @@ pub const Analyzer = struct {
         var result = AnalysisResult.init();
         errdefer result.deinit(self.allocator);
 
-        if (try ParseFailure.fromTree(scratch_allocator, file_path, try source.ast())) |scratch_failure| {
+        if (try source.parseFailure(scratch_allocator)) |scratch_failure| {
             var failure = scratch_failure;
             defer failure.deinit(scratch_allocator);
             log.debug("analyzeResult: {s} does not parse: {s}", .{ file_path, failure.message });

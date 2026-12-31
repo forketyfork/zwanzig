@@ -13,6 +13,10 @@ pub const std_options = std.Options{
 };
 
 pub fn main(init: std.process.Init) !void {
+    try compat.runOnAnalysisStack(run, .{init});
+}
+
+fn run(init: std.process.Init) !void {
     const allocator = init.gpa;
     const args: []const []const u8 = try init.minimal.args.toSlice(init.arena.allocator());
 

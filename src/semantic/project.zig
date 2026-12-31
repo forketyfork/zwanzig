@@ -4,6 +4,7 @@
 const std = @import("std");
 const compat = @import("../compat.zig");
 const read_failure = @import("../read_failure.zig");
+const syntax = @import("../syntax.zig");
 const import_resolver = @import("../analysis/import_resolver.zig");
 const bindings_mod = @import("../bindings.zig");
 const types = @import("types.zig");
@@ -132,7 +133,7 @@ pub const Project = struct {
         const allocator = self.allocator;
         errdefer allocator.free(content);
 
-        var tree = try compat.parseAst(allocator, content);
+        var tree = (try syntax.parse(allocator, content)).tree;
         errdefer tree.deinit(allocator);
         if (tree.errors.len != 0) {
             tree.deinit(allocator);
