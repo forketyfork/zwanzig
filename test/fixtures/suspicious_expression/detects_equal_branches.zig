@@ -19,3 +19,16 @@ fn work() void {}
 // EXPECT: line=2 rule=suspicious-expression severity=warning message=both branches
 // EXPECT: line=6 rule=suspicious-expression severity=warning message=both branches
 // EXPECT: line=14 rule=suspicious-expression severity=warning message=both branches
+
+fn commentOnTheNextStatement(c: bool, n: *u32) void {
+    if (c) {
+        n.* += 1;
+    } else {
+        n.* += 1;
+    }
+
+    // This is about the next statement.
+    n.* += 2;
+}
+
+// EXPECT: line=24 rule=suspicious-expression severity=warning message=both branches

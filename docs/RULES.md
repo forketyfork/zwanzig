@@ -434,7 +434,7 @@ if (kind == .file and kind == .dir) {}             // always false
 self.y = self.y;                                   // no effect
 const n = if (wide) a + b else a + b;              // equal branches
 if (x == 1) one() else if (x == 2) two() else if (x == 1) three(); // three() never runs
-while (i >= 0) : (i -= 1) sum += items[i];         // i is a usize: `i -= 1` overflows at 0
+while (i >= 0) : (i -= 1) sum += items[i];         // always true for a usize
 ```
 
 **Good:**
@@ -451,15 +451,15 @@ while (i > 0) {
 
 What counts:
 
-- **Equal operands** of a comparison, `-`, `-%`, `-|`, `/`, `%`, `^`, and a repeated operand in a chain of `and`, `or`, `&` or `|` (`a and b and a`). `x == x`, `x != x`, `x - x`, `x / x` and `x % x` are reported only when the declared type shows that `x` is not a float, because numeric code tests for NaN and makes NaN this way.
-- **Two constants** compared with one value: number, character, enum and error literals. Named constants are not judged, because two names can have the same value.
-- **Unsigned values:** the type comes from a declaration that zwanzig can read (a parameter, a field, an annotation, the length of a slice or an array), also through an alias. A value of a generic type `T` is not reported. `assert(x >= 0)` is not reported either: it states the range for the reader. `assert(x < 0)` is.
+- **Equal operands** of a comparison, `-`, `-%`, `-|`, `/`, `%`, `^`, and a repeated operand in a chain of `and`, `or`, `&` or `|` (`a and b and a`). `x == x`, `x != x`, `x - x`, `x / x` and `x % x` are reported only when the declared type is known and is not a float or an optional float, because numeric code tests for NaN and makes NaN this way.
+- **Two constants** compared with one value: integer, character, enum and error literals. A float is not judged. Named constants are not judged, because two names can have the same value.
+- **Unsigned values:** the type comes from a declaration that zwanzig can read (a parameter, a field, an annotation), also through an alias, or the compared value is itself the length of a slice or an array. A variable without an annotation, such as `var i = items.len - 1;`, is not known to be unsigned. A value of a generic type `T` is not reported. `assert(x >= 0)` is not reported either: it states the range for the reader. `assert(x < 0)` is.
 
 Not reported:
 
 - An expression with a call, an atomic operation or another effect, or with a read through a `*volatile` pointer. A second evaluation can give another value. Zwanzig takes a pointer whose type it cannot find for one that is not volatile.
 - Operands of `@TypeOf`, which are never evaluated, and two equal number literals.
-- Equal branches with a comment in them, equal branches of an `if` with a capture, and two empty blocks.
+- Equal branches with a comment before or in one of them, or after the last one on the same line, equal branches of an `if` with a capture, and two empty blocks.
 
 ### unknown-suppression
 

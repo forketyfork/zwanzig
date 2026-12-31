@@ -20,6 +20,11 @@ fn errors(err: anyerror) bool {
     return err != error.A or err != error.B;
 }
 
+fn negative(x: i32) bool {
+    return x != -1 or x != 1;
+}
+
+// EXPECT: line=24 rule=suspicious-expression severity=warning message=always true
 // EXPECT: line=4 rule=suspicious-expression severity=warning message=always true
 // EXPECT: line=8 rule=suspicious-expression severity=warning message=always true
 // EXPECT: line=12 rule=suspicious-expression severity=warning message=always false

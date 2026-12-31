@@ -26,3 +26,17 @@ fn empty(c: bool) void {
 fn use(x: anytype) void {
     _ = x;
 }
+
+fn commentBeforeTheFirst(c: bool) void {
+    if (c)
+        // The peer has no version yet.
+        work()
+    else
+        work();
+}
+
+fn commentAfterTheLast(c: bool) void {
+    if (c) work() else work(); // same for the old protocol
+}
+
+fn work() void {}

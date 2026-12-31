@@ -28,3 +28,12 @@ fn optional(p: ?u8) bool {
 fn named(c: u8) bool {
     return c == Limits.low and c == Limits.high;
 }
+
+const E = enum { a, b };
+fn quoted(e: E) bool {
+    return e != .a or e != .@"a";
+}
+
+fn optionalFloat(p: ?f32) bool {
+    return p != p;
+}

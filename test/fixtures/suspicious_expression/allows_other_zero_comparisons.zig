@@ -23,3 +23,9 @@ fn asserted(i: u32) void {
     assert(i >= 0);
     std.debug.assert(i >= 0 and i < 10);
 }
+
+// The result has the wider type of the two.
+fn widened(a: ?u32, b: i64) bool {
+    const v = a orelse b;
+    return (a orelse b) >= 0 or v < 0;
+}

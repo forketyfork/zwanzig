@@ -30,3 +30,17 @@ fn chain(r: *Reader) u32 {
     if (r.pos == 1) return 1 else if (r.next() == 2) return 2 else if (r.pos == 1) return 3;
     return 0;
 }
+
+const RegistersPtr = *volatile Registers;
+const Word = *volatile u32;
+const MaybeWord = ?Word;
+
+fn volatileAliases(regs: RegistersPtr, p: Word, maybe: MaybeWord) void {
+    regs.status = regs.status;
+    p.* = p.*;
+    maybe.?.* = maybe.?.*;
+}
+
+fn volatileField(regs: *volatile Registers) void {
+    @field(regs, "status") = @field(regs, "status");
+}

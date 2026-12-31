@@ -10,6 +10,7 @@ const RuleError = @import("../rule.zig").RuleError;
 const ast_walk = @import("../ast_walk.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
 const semantic_types = @import("../semantic/types.zig");
+const bindings = @import("../bindings.zig");
 
 const Ast = std.zig.Ast;
 const Node = Ast.Node;
@@ -21,9 +22,12 @@ pub const SuspiciousExpressionRule = struct {
     };
 
     fn check(src: *Source, allocator: std.mem.Allocator, diagnostics: *std.ArrayList(Diagnostic)) RuleError!void {
+        const tree = try src.ast();
+        // A tree with errors has nodes with missing parts, and tokens that are not a part of any.
+        if (tree.errors.len != 0) return;
         var context: Context = .{
             .src = src,
-            .tree = try src.ast(),
+            .tree = tree,
             .file = try src.semantics(),
             .allocator = allocator,
             .diagnostics = diagnostics,
@@ -115,7 +119,7 @@ const Context = struct {
         if (!self.collectOperands(right, tag, &operands)) return;
 
         for (operands.items[earlier..], earlier..) |operand, index| {
-            for (operands.items[0..index], 0..) |previous, previous_index| {
+            for (operands.items[0..earlier], 0..) |previous, previous_index| {
                 const finding: Finding = if (self.sameExpression(previous, operand) and !isNumber(self.tree, operand))
                     .repeated
                 else if (self.excludesEachOther(tag, previous, operand))
@@ -196,15 +200,18 @@ const Context = struct {
         }
     }
 
-    /// A comment between the start of `first` and the end of `last`.
+    /// A comment before or in the branches `first` to `last`, or after them on the same line.
     fn hasComment(self: *Context, first: Node.Index, last: Node.Index) bool {
-        var token = self.tree.firstToken(first);
-        // A comment after the last branch stands before the token that follows it.
-        const end = @min(self.tree.lastToken(last) + 1, self.tree.tokens.len - 1);
-        while (token < end) : (token += 1) {
+        const last_token = self.tree.lastToken(last);
+        // The token before the first branch closes the condition.
+        var token = self.tree.firstToken(first) - 1;
+        while (token + 1 < self.tree.tokens.len) : (token += 1) {
             const gap_start = self.tree.tokenStart(token) + self.tree.tokenSlice(token).len;
             const gap = self.tree.source[gap_start..self.tree.tokenStart(token + 1)];
-            if (std.mem.indexOf(u8, gap, "//") != null) return true;
+            const line_end = std.mem.indexOfScalar(u8, gap, '\n');
+            const relevant = if (token >= last_token) gap[0 .. line_end orelse gap.len] else gap;
+            if (std.mem.indexOf(u8, relevant, "//") != null) return true;
+            if (token >= last_token and line_end != null) return false;
         }
         return false;
     }
@@ -290,7 +297,11 @@ const Context = struct {
         const tag = self.tree.nodeTag(left);
         if (tag != self.tree.nodeTag(right)) return false;
         return switch (tag) {
-            .enum_literal, .error_value => !self.sameExpression(left, right),
+            .enum_literal, .error_value => !std.mem.eql(
+                u8,
+                bindings.normalizeName(self.tree.tokenSlice(self.tree.lastToken(left))),
+                bindings.normalizeName(self.tree.tokenSlice(self.tree.lastToken(right))),
+            ),
             else => false,
         };
     }
@@ -299,11 +310,7 @@ const Context = struct {
         const expr = self.file.expr(@intFromEnum(self.withoutParentheses(node)));
         if (expr.isLengthOfSequence()) return true;
         const declared = expr.declaredType() orelse return false;
-        const name = declared.primitiveTypeName() orelse return switch (declared.shape()) {
-            .pointer, .slice => true,
-            .pointer_free, .other => false,
-        };
-        return !(name[0] == 'f' or std.mem.eql(u8, name, "comptime_float") or std.mem.eql(u8, name, "c_longdouble"));
+        return declared.cannotBeFloat();
     }
 
     fn isUnsigned(self: *Context, node: Node.Index) bool {
@@ -374,28 +381,34 @@ const Repeatable = struct {
             .field_access => self.isVolatile(@intFromEnum(tree.nodeData(@enumFromInt(node)).node_and_token[0])),
             .array_access => self.isVolatile(@intFromEnum(tree.nodeData(@enumFromInt(node)).node_and_node[0])),
             .slice, .slice_open, .slice_sentinel => false,
-            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => !isPureBuiltin(tree, node),
+            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => self.hasEffect(tree, node),
             else => true,
         };
     }
 
+    fn hasEffect(self: *Repeatable, tree: *const Ast, builtin: u32) bool {
+        const name = type_exprs.builtinCallName(tree, builtin) orelse return true;
+        if (!std.mem.eql(u8, name, "@field")) return !isPureBuiltin(name);
+        var buffer: [2]Node.Index = undefined;
+        const params = tree.builtinCallParams(&buffer, @enumFromInt(builtin)) orelse return true;
+        return params.len == 0 or self.isVolatile(@intFromEnum(params[0]));
+    }
+
     fn isVolatile(self: *Repeatable, base: u32) bool {
         const declared = self.file.expr(base).declaredType() orelse return false;
-        const pointer = declared.file.tree.fullPtrType(@enumFromInt(declared.node)) orelse return false;
-        return pointer.volatile_token != null;
+        return declared.isVolatilePointer();
     }
 };
 
 /// Casts and arithmetic. Any other builtin counts as one with an effect.
-fn isPureBuiltin(tree: *const Ast, node: u32) bool {
+fn isPureBuiltin(name: []const u8) bool {
     const names = [_][]const u8{
-        "@as",        "@intCast", "@floatCast", "@truncate",     "@bitCast",      "@ptrCast",    "@alignCast",
-        "@constCast", "@min",     "@max",       "@abs",          "@intFromBool",  "@divTrunc",   "@divFloor",
-        "@divExact",  "@mod",     "@rem",       "@intFromEnum",  "@enumFromInt",  "@sizeOf",     "@bitSizeOf",
-        "@alignOf",   "@field",   "@tagName",   "@floatFromInt", "@intFromFloat", "@intFromPtr", "@popCount",
-        "@clz",       "@ctz",
+        "@as",        "@intCast", "@floatCast",    "@truncate",     "@bitCast",     "@ptrCast",  "@alignCast",
+        "@constCast", "@min",     "@max",          "@abs",          "@intFromBool", "@divTrunc", "@divFloor",
+        "@divExact",  "@mod",     "@rem",          "@intFromEnum",  "@enumFromInt", "@sizeOf",   "@bitSizeOf",
+        "@alignOf",   "@tagName", "@floatFromInt", "@intFromFloat", "@intFromPtr",  "@popCount", "@clz",
+        "@ctz",
     };
-    const name = type_exprs.builtinCallName(tree, node) orelse return false;
     for (names) |pure| {
         if (std.mem.eql(u8, name, pure)) return true;
     }
@@ -406,8 +419,9 @@ fn isNumber(tree: *const Ast, node: Node.Index) bool {
     return numberValue(tree, node) != null or tree.nodeTag(node) == .number_literal;
 }
 
-/// The value of an integer or character literal. Null for a float and for a number above u64.
-fn numberValue(tree: *const Ast, node: Node.Index) ?u64 {
+/// The value of an integer or character literal, also of a negative one. Null for a float and for
+/// a number above u64.
+fn numberValue(tree: *const Ast, node: Node.Index) ?i128 {
     const text = tree.tokenSlice(tree.nodeMainToken(node));
     switch (tree.nodeTag(node)) {
         .number_literal => return switch (std.zig.parseNumberLiteral(text)) {
@@ -418,6 +432,25 @@ fn numberValue(tree: *const Ast, node: Node.Index) ?u64 {
             .success => |value| value,
             .failure => null,
         },
+        .negation => return -(numberValue(tree, tree.nodeData(node).node) orelse return null),
         else => return null,
+    }
+}
+
+test "a file that does not parse gives no report and no crash" {
+    const allocator = std.testing.allocator;
+    const sources = [_][:0]const u8{
+        "const x = T == fn ();",
+        "const x = a | b | fn (u32);",
+        "fn f() void { if (a and b and fn ()) {} }",
+        "fn f(x: u32) bool { return x >= 0 and ; }",
+    };
+    for (sources) |code| {
+        var source = Source.init(allocator, "test.zig", code);
+        defer source.deinit();
+        var diagnostics: std.ArrayList(Diagnostic) = .empty;
+        defer diagnostics.deinit(allocator);
+        try SuspiciousExpressionRule.rule.check(&source, allocator, &diagnostics);
+        try std.testing.expectEqual(0, diagnostics.items.len);
     }
 }
