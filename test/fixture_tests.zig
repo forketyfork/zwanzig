@@ -33,6 +33,7 @@ const EmptyCatchEngineChecker = src.checkers.empty_catch_engine.EmptyCatchEngine
 const StoreViolationsEngineChecker = src.checkers.store_violations_engine.StoreViolationsEngineChecker;
 const StackEscapeEngineChecker = src.checkers.stack_escape_engine.StackEscapeEngineChecker;
 const DivideByZeroEngineChecker = src.checkers.divide_by_zero_engine.DivideByZeroEngineChecker;
+const InvalidatedPointerChecker = src.checkers.invalidated_pointer.InvalidatedPointerChecker;
 const SliceBoundsEngineChecker = src.checkers.slice_bounds_engine.SliceBoundsEngineChecker;
 
 fn frontendFixtureName(frontend: compat.Frontend) []const u8 {
@@ -568,6 +569,10 @@ test "stack_escape_engine fixtures" {
 
 test "divide_by_zero_engine fixtures" {
     try runCheckerFixturesInDir(std.testing.allocator, &DivideByZeroEngineChecker.checker, "test/fixtures/divide_by_zero_engine");
+}
+
+test "invalidated_pointer fixtures" {
+    try runCheckerFixturesInDir(std.testing.allocator, &InvalidatedPointerChecker.checker, "test/fixtures/invalidated_pointer");
 }
 
 test "slice_bounds_engine fixtures" {
