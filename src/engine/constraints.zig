@@ -781,7 +781,7 @@ pub const ConstraintManager = struct {
         }
     }
 
-    fn isKnownNull(self: *const ConstraintManager, var_id: VarId) bool {
+    pub fn isKnownNull(self: *const ConstraintManager, var_id: VarId) bool {
         for (self.constraints.items) |known| {
             if (known.eql(Constraint.nullCheck(var_id, true))) return true;
         }

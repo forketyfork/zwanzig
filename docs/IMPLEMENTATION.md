@@ -1458,6 +1458,8 @@ Before the transfer function runs a node, the engine forgets the assigned variab
 
 That a variable was not null stays as a weak null check: most code between a check and an unwrap leaves the optional as it is. A later check that finds the variable null removes it. It also stays where two paths join, when one path has the weak check and the other knows a value.
 
+A path where a later check finds the variable null exists only when the code in between changed it, and nothing in the source shows that it does. The engine follows this path, because a real problem can be there, and marks its state (`ProgramState.needs_unseen_change`). `optional-unwrap` judges an unwrap by the other paths, and by such a path only when there is no other. Without this, `if (a == null and b == null) return; log(); use(a orelse b.?);` would be reported: on the path where `a` was not null, nothing is known about `b`. Where such a path joins another one, the guards of the other one stay.
+
 #### Compound assignments
 
 A compound assignment such as `x -= 1` is an `expr` node of the IR, also as the continue expression of a `while`. The transfer function gives its target a new value (`src/engine/analysis/compound_assign.zig`):
