@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `optional-unwrap` no longer reports an unwrap in a `test`, or in a function that is declared in one, because the panic is the assertion there. It still reports one where a null check shows that the value is `null`. Helper functions outside of a test are checked as before. (#349)
+### Added
+
+- `stack-escape-engine` now reports memory that a `defer` frees when the function returns: `defer arena.deinit(); return arena.allocator().dupe(u8, text);` or `defer list.deinit(gpa); return list.items;`, also when it is stored in longer-lived storage. The message names the `defer`. (#347)
+- `stack-escape-engine` now reports a pointer to a local that is stored in a local list or map and leaves the function with it. (#348)
 
 ### Fixed
 
