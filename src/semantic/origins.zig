@@ -4,11 +4,15 @@
 const std = @import("std");
 const ids = @import("../ids.zig");
 
+/// Ordered from "nothing is known" up to "a part of the value may point into the frame". A join
+/// only moves up, which is what ends the dataflow.
 pub const OriginKind = enum {
     unknown,
-    stack,
     static,
     heap,
+    /// Static or heap memory, depending on the path.
+    outliving,
+    stack,
 };
 
 pub const Origin = struct {
@@ -157,6 +161,28 @@ pub const OriginState = struct {
             if (self.origins.get(path.prefix(len))) |origin| return origin;
             if (len == 0) return Origin.unknown();
         }
+    }
+
+    /// The origin of what is stored in the memory that a pointer or slice at `path.prefix(outer_len)`
+    /// reaches. The origin of the pointer tells where that memory lies, not what it holds, so only
+    /// what was stored there counts.
+    pub fn storedBehind(self: *const OriginState, path: Path, outer_len: u8) Origin {
+        var result = Origin.unknown();
+        var len = path.fields.len;
+        while (len > outer_len) : (len -= 1) {
+            if (self.origins.get(path.prefix(len))) |stored| {
+                result = stored;
+                break;
+            }
+            if (path.fields.isAllocated()) break;
+        }
+        var iter = self.origins.iterator();
+        while (iter.next()) |entry| {
+            if (entry.key_ptr.fields.len > path.fields.len and entry.key_ptr.isWithin(path)) {
+                result = mergeOrigin(result, entry.value_ptr.*);
+            }
+        }
+        return result;
     }
 
     /// The origin of the whole value at `path`: its own and that of every field under it.
@@ -347,17 +373,15 @@ pub fn originEqual(a: Origin, b: Origin) bool {
     return a.kind == b.kind and a.token == b.token;
 }
 
-/// May-escape merge: keeps any proven stack origin, otherwise preserves known safe origins.
-/// Two origins of one kind keep the earlier token whatever their order, so that a loop which
-/// moves origins between variables cannot alternate their tokens forever.
+/// May-escape join: keeps any proven stack origin, otherwise preserves known safe origins. Two
+/// origins of one kind keep the earlier token whatever their order, so that a loop which moves
+/// origins between variables cannot alternate their tokens forever.
 pub fn mergeOrigin(a: Origin, b: Origin) Origin {
-    if (a.kind == .stack and b.kind == .stack) return .{ .kind = .stack, .token = earlierToken(a.token, b.token) };
-    if (a.kind == .stack) return a;
-    if (b.kind == .stack) return b;
-    if (a.kind == .unknown) return b;
-    if (b.kind == .unknown) return a;
     if (a.kind == b.kind) return .{ .kind = a.kind, .token = earlierToken(a.token, b.token) };
-    return Origin.unknown();
+    const higher, const lower = if (@intFromEnum(a.kind) > @intFromEnum(b.kind)) .{ a, b } else .{ b, a };
+    if (higher.kind == .heap and lower.kind == .static) return .{ .kind = .outliving, .token = earlierToken(a.token, b.token) };
+    if (higher.kind == .outliving) return .{ .kind = .outliving, .token = earlierToken(a.token, b.token) };
+    return higher;
 }
 
 fn earlierToken(a: ?u32, b: ?u32) ?u32 {
@@ -378,6 +402,24 @@ test "assign joins a part cut at max_path_depth into the exact part on the same 
     try state.assign(target, &value);
     const landing = Path{ .var_id = ids.varId(1), .fields = .{ .len = 4, .names = .{ 0, 1, 2, 3 } } };
     try std.testing.expectEqual(OriginKind.stack, state.effective(landing).kind);
+}
+
+test "mergeOrigin is a join: a chain of merges gives one result in any order" {
+    const all = [_]Origin{
+        .unknown(),
+        .{ .kind = .static, .token = 3 },
+        .{ .kind = .static, .token = 9 },
+        .{ .kind = .heap, .token = 4 },
+        .{ .kind = .heap, .token = null },
+        .{ .kind = .outliving, .token = 5 },
+        .{ .kind = .stack, .token = 6 },
+        .{ .kind = .stack, .token = 2 },
+    };
+    for (all) |a| for (all) |b| for (all) |c| {
+        const left = mergeOrigin(mergeOrigin(a, b), c);
+        try std.testing.expect(originEqual(left, mergeOrigin(a, mergeOrigin(b, c))));
+        try std.testing.expect(originEqual(left, mergeOrigin(left, a)));
+    };
 }
 
 test "mergeOrigin does not depend on the order of its operands" {

@@ -91,6 +91,7 @@ const allocating_functions = [_]struct { path: []const []const u8, allocator_ind
     .{ .path = &.{ "fs", "path", "join" } },
     .{ .path = &.{ "fs", "path", "joinZ" } },
     .{ .path = &.{ "fs", "path", "resolve" } },
+    .{ .path = &.{ "fs", "path", "resolveAlloc" } },
 };
 
 /// What the result of `call` holds of its receiver and arguments, or null when the call is not
@@ -138,11 +139,19 @@ fn constructorParts(type_expr: Expr, name: []const u8, param_count: usize) ?[]co
                 .{ .into = &.{allocated_name}, .from = .{ .argument = 0 }, .what = .value },
             },
             .arena => return comptime keepsAllocatorIn("child_allocator"),
+            .buffer_first => return &.{
+                .{ .from = .{ .argument = 0 }, .what = .value },
+                .{ .into = &.{allocated_name}, .from = .{ .argument = 0 }, .what = .value },
+                .{ .into = &.{"fallback_allocator"}, .from = .{ .argument = 1 }, .what = .value },
+            },
             .stack_fallback, .other => return null,
         };
     }
+    if (isAllocatingWriter(type_expr)) return if (std.mem.startsWith(u8, name, "init")) comptime keepsAllocatorIn("allocator") else null;
     const container = containerOf(type_expr) orelse return null;
     if (std.mem.eql(u8, name, "initBuffer")) return keeps_first_argument;
+    // A priority queue has no allocator there.
+    if (std.mem.eql(u8, name, "initContext") and container.kind == .sequence) return null;
     if (std.mem.startsWith(u8, name, "fromOwnedSlice")) {
         if (container.kind != .sequence or !container.has_items) return null;
         if (!container.keeps_allocator) return if (param_count == 1) keeps_first_argument else null;
@@ -156,6 +165,11 @@ fn constructorParts(type_expr: Expr, name: []const u8, param_count: usize) ?[]co
     // `init(gpa, keys, values)` makes a map that does not keep the allocator.
     if (container.keeps_allocator and param_count <= 2) return comptime keepsAllocatorIn("allocator");
     return &.{.{ .from = .{ .argument = 0 }, .what = .pointer_into_memory }};
+}
+
+/// The writer that keeps what is written in memory of an allocator.
+fn isAllocatingWriter(type_expr: Expr) bool {
+    return type_expr.pointeeOrSelf().isStdPath(&.{ "Io", "Writer", "Allocating" });
 }
 
 fn isConstructorName(name: []const u8) bool {
@@ -188,8 +202,21 @@ fn methodParts(call: Expr, receiver: Expr, name: []const u8, param_count: usize)
         if (!state_type.pointeeOrSelf().isStdPath(&.{ "heap", "ArenaAllocator", "State" })) return null;
         return comptime keepsAllocatorIn("child_allocator");
     }
-    if (std.mem.eql(u8, name, "toOwnedSlice") or std.mem.eql(u8, name, "toOwnedSliceSentinel")) {
-        const container = containerOf(receiver.declaredType() orelse return null) orelse return null;
+    for ([_][]const u8{ "realloc", "reallocAdvanced", "remap" }) |method| {
+        if (std.mem.eql(u8, name, method)) return if (isAllocator(receiver)) comptime memoryOf(.receiver) else null;
+    }
+    const is_owned_slice = std.mem.eql(u8, name, "toOwnedSlice") or std.mem.eql(u8, name, "toOwnedSliceSentinel");
+    if (is_owned_slice or std.mem.eql(u8, name, "written") or std.mem.eql(u8, name, "clone") or std.mem.eql(u8, name, "toManaged")) {
+        const receiver_type = receiver.declaredType() orelse return null;
+        if (isAllocatingWriter(receiver_type)) return if (std.mem.eql(u8, name, "clone")) null else comptime memoryOf(.receiver);
+        const container = containerOf(receiver_type) orelse return null;
+        if (std.mem.eql(u8, name, "clone") and param_count == 1) return &.{.{ .from = .{ .argument = 0 }, .what = .pointer_into_memory }};
+        if (std.mem.eql(u8, name, "toManaged") and param_count == 1 and container.has_items) return &.{
+            .{ .from = .receiver, .what = .value },
+            .{ .into = &.{"allocator"}, .from = .{ .argument = 0 }, .what = .value },
+            .{ .into = &.{allocated_name}, .from = .{ .argument = 0 }, .what = .memory },
+        };
+        if (!is_owned_slice) return null;
         if (container.kind != .sequence or !container.has_items) return null;
         return if (container.keeps_allocator) comptime memoryOf(.receiver) else comptime memoryOf(.{ .argument = 0 });
     }
@@ -204,6 +231,9 @@ pub const Allocator = enum {
     fixed_buffer,
     /// Hands out memory of its child allocator.
     arena,
+    /// Hands out parts of the buffer that it is made with, and memory of another allocator when
+    /// these are used up.
+    buffer_first,
     /// Hands out parts of itself, and memory of another allocator when these are used up.
     stack_fallback,
     /// Hands out memory that it does not get from an argument.
@@ -217,6 +247,7 @@ pub fn allocatorOf(type_expr: Expr) ?Allocator {
     const value_type = type_expr.pointeeOrSelf();
     if (value_type.isStdPath(&.{ "heap", "FixedBufferAllocator" })) return .fixed_buffer;
     if (value_type.isStdPath(&.{ "heap", "ArenaAllocator" })) return .arena;
+    if (value_type.isStdPath(&.{ "heap", "BufferFirstAllocator" })) return .buffer_first;
     const named = value_type.genericFunction() orelse value_type;
     if (named.isStdPath(&.{ "heap", "StackFallbackAllocator" })) return .stack_fallback;
     for (other_allocators) |name| {
@@ -272,6 +303,18 @@ pub fn isAllocator(expr: Expr) bool {
     return isAllocatorAt(expr, max_depth);
 }
 
+/// The allocators that the standard library declares as constants.
+const std_allocators = [_][]const []const u8{
+    &.{ "heap", "page_allocator" },
+    &.{ "heap", "c_allocator" },
+    &.{ "heap", "raw_c_allocator" },
+    &.{ "heap", "smp_allocator" },
+    &.{ "heap", "wasm_allocator" },
+    &.{ "heap", "brk_allocator" },
+    &.{ "testing", "allocator" },
+    &.{ "testing", "failing_allocator" },
+};
+
 fn isAllocatorAt(expr: Expr, depth: u32) bool {
     if (depth == 0) return false;
     if (expr.declaredType()) |declared| return declared.isStdAllocator();
@@ -287,6 +330,13 @@ fn isAllocatorAt(expr: Expr, depth: u32) bool {
             if (callee.tag() != .field_access) return false;
             const receiver, const name_token = callee.data().node_and_token;
             return std.mem.eql(u8, expr.file.tree.tokenSlice(name_token), "get") and allocatorOfValue(expr.at(receiver)) == .stack_fallback;
+        },
+        .field_access => {
+            const name = expr.file.tree.tokenSlice(expr.data().node_and_token[1]);
+            for (std_allocators) |path| {
+                if (std.mem.eql(u8, name, path[path.len - 1]) and expr.isStdPath(path)) return true;
+            }
+            return false;
         },
         .@"if", .if_simple => {
             const full = expr.file.tree.fullIf(@enumFromInt(expr.node)) orelse return false;
@@ -315,13 +365,31 @@ pub fn constructedType(call: Expr) ?Expr {
     const base, const name_token = callee.data().node_and_token;
     if (!isConstructorName(call.file.tree.tokenSlice(name_token))) return null;
     const type_expr = call.at(base);
-    return if (allocatorOf(type_expr) != null or containerOf(type_expr) != null) type_expr else null;
+    return if (allocatorOf(type_expr) != null or containerOf(type_expr) != null or isAllocatingWriter(type_expr)) type_expr else null;
 }
 
-/// True when the variable type is one whose value is set up once and then changed in place, so
-/// that the initializer of a `var` tells what it holds.
-pub fn isSetUpOnce(value: Expr) bool {
-    return allocatorOfValue(value) != null;
+/// The name of the function that `call` calls, without what is before the dot.
+pub fn calledName(call: Expr) ?[]const u8 {
+    const callee = call.at(calleeNode(call) orelse return null);
+    return switch (callee.tag()) {
+        .identifier => types.identifierName(call.file.tree, call.file.tree.nodeMainToken(@enumFromInt(callee.node))),
+        .field_access => types.identifierName(call.file.tree, callee.data().node_and_token[1]),
+        else => null,
+    };
+}
+
+/// True when the variable `ident` holds an allocator implementation that no statement replaces.
+/// It is a `var` because its methods change it, but its initializer tells what it holds.
+pub fn isSetUpOnce(ident: Expr) bool {
+    if (allocatorOfValue(ident) == null) return false;
+    const file = ident.file;
+    const decl = file.bindings.resolve(ident.node) orelse return false;
+    for (file.tree.nodes.items(.tag), 0..) |tag, i| {
+        if (tag != .assign) continue;
+        const target = types.storageRoot(file.tree, @intFromEnum(file.tree.nodes.items(.data)[i].node_and_node[0])) orelse continue;
+        if (file.bindings.resolve(target) == decl) return false;
+    }
+    return true;
 }
 
 // Containers.
@@ -331,7 +399,8 @@ pub const Container = struct {
     namespace: ?[]const u8 = null,
     name: []const u8,
     kind: Kind,
-    /// The container keeps the allocator that it is made with.
+    /// The container keeps the allocator that `init` gets. Priority queues do so in Zig 0.15.2
+    /// only, and later releases have no `init` function for them.
     keeps_allocator: bool = false,
     /// The elements are the slice `items`.
     has_items: bool = false,
@@ -400,6 +469,21 @@ pub fn itemsElementType(access: Expr, depth: u32) ?Expr {
     if (!(containerOf(list_type) orelse return null).has_items) return null;
     const instance = list_type.pointeeOrSelf().genericCall() orelse return null;
     return (Operand{ .argument = 0 }).of(instance);
+}
+
+/// True when the expression reads a number that a standard container or allocator counts with.
+/// The type of such a field is declared in the standard library.
+pub fn isCount(access: Expr) bool {
+    if (access.tag() != .field_access) return false;
+    const base, const name_token = access.data().node_and_token;
+    const name = access.file.tree.tokenSlice(name_token);
+    const is_buffer_position = std.mem.eql(u8, name, "end_index");
+    const is_size = for ([_][]const u8{ "capacity", "len", "size", "available", "head", "cap" }) |candidate| {
+        if (std.mem.eql(u8, name, candidate)) break true;
+    } else false;
+    if (!is_buffer_position and !is_size) return false;
+    const holder = access.at(base).declaredType() orelse return false;
+    return if (is_buffer_position) allocatorOf(holder) == .fixed_buffer else containerOf(holder) != null;
 }
 
 /// Methods that release memory or give it away instead of taking some.

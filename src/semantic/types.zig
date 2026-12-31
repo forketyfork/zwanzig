@@ -546,7 +546,7 @@ pub const Expr = struct {
     /// True when a read of the expression copies only scalars, however many pointers the
     /// container it is read from holds.
     pub fn isPointerFreeRead(self: Expr) bool {
-        if (views.isPointerFreeRead(self)) return true;
+        if (views.isPointerFreeRead(self) or std_models.isCount(self)) return true;
         if (self.tag() == .field_access) {
             const base_node, const name_token = self.data().node_and_token;
             if (std.mem.eql(u8, self.file.tree.tokenSlice(name_token), "len")) {
