@@ -48,7 +48,7 @@ pub const SwallowedErrorChecker = struct {
         src: *Source,
         allocator: std.mem.Allocator,
         diagnostics: *std.ArrayList(Diagnostic),
-        _: checker_mod.CheckerContext,
+        context: checker_mod.CheckerContext,
         _: AstNodeId,
         run: engine_scan.Run,
     ) CheckerError!void {
@@ -56,6 +56,7 @@ pub const SwallowedErrorChecker = struct {
         const engine_ok = run.completed;
         const tree = src.ast() catch return;
         const data = tree.nodes.items(.data);
+        const report_defaults = reportsDefaults(context);
 
         // Examine CFG nodes for catch_expr with swallowed errors
         for (cfg.nodes.items) |cfg_node| {
@@ -63,6 +64,7 @@ pub const SwallowedErrorChecker = struct {
                 const catch_ast = cfg_node.ir_node.ast_node orelse continue;
                 const handler_node: u32 = @intFromEnum(data[catch_ast].node_and_node[1]);
                 if (isProngLessSwitch(tree, handler_node)) continue;
+                if (!report_defaults and handlers.isStatedDefault(tree, @enumFromInt(handler_node))) continue;
                 const handler_ast = ids.astId(handler_node);
                 const engine_ptr: ?*const AnalysisEngine = if (engine_ok) run.engine else null;
                 if (try isErrorSwallowed(cfg, cfg_node.index, handler_ast, tree, engine_ptr, allocator)) {
@@ -85,6 +87,12 @@ pub const SwallowedErrorChecker = struct {
                 }
             }
         }
+    }
+
+    fn reportsDefaults(context: checker_mod.CheckerContext) bool {
+        const config = context.config orelse return false;
+        const settings = config.ruleSettings("swallowed-error") orelse return false;
+        return settings.report_defaults;
     }
 
     /// `catch |err| switch (err) {}` is how code discards an empty error set: the compiler
