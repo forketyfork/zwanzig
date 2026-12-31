@@ -95,10 +95,18 @@ fn runTheRest() noreturn {
         checks.actual.record(events_mod.end);
         checks.finishRun(if (checks.actual.is_exhausted) .stopped else .returned);
     }
-    std.debug.print("seed {d}: {d} functions, {d} equal traces, {d} endless runs left out\n", .{
+    printSummary() catch |err| std.debug.panic("cannot write the summary: {t}", .{err});
+    std.process.exit(0);
+}
+
+fn printSummary() !void {
+    var output: compat.OutputWriter = undefined;
+    output.init(compat.defaultContext(), false);
+    defer output.deinit();
+    try output.writer().print("seed {d}: {d} functions, {d} equal traces, {d} endless runs left out\n", .{
         generated.seed, generated.functions.len, checks.compared, checks.stuck,
     });
-    std.process.exit(0);
+    try output.flush();
 }
 
 pub fn main() !void {

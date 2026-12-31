@@ -4,8 +4,6 @@
 //! A pair that a run has and the graph does not have is a defect of the graph builder. A pair
 //! that only the graph has is a hint at most: a rare path may not have run, and the graph does
 //! not know which conditions exclude each other.
-//!
-//! `build.zig` does not build this program yet, so `zig build test` does not run it.
 
 const std = @import("std");
 const zwanzig = @import("zwanzig");
@@ -66,9 +64,14 @@ fn run(allocator: std.mem.Allocator, args: []const []const u8) anyerror!void {
         }
     }
 
-    std.debug.print("seed {d}: {d} functions, {d} of them with a wrong graph, {d} pairs missing, {d} pairs only in the graph\n", .{
+    // A test step shows what a program writes to stderr, also when it succeeds.
+    var output: compat.OutputWriter = undefined;
+    output.init(compat.defaultContext(), report.wrong_functions != 0);
+    defer output.deinit();
+    try output.writer().print("seed {d}: {d} functions, {d} of them with a wrong graph, {d} pairs missing, {d} pairs only in the graph\n", .{
         options.seed, report.functions, report.wrong_functions, report.missing_pairs, report.extra_pairs,
     });
+    try output.flush();
     if (report.wrong_functions != 0) std.process.exit(1);
 }
 

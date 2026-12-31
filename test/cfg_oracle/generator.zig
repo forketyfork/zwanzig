@@ -13,6 +13,8 @@
 //! - A run-time `break` of an inline loop out of another construct in it, such as
 //!   `l1: inline for (0..2) |_| while (true) { step(3); break :l1; }`: all compilers drop the code
 //!   before the `break`, or crash.
+//! - A destructuring that declares a target without a type: Zig 0.17.1 crashes at run time when a
+//!   later element of the value never completes.
 
 const std = @import("std");
 const compat = @import("zwanzig").compat;
@@ -476,7 +478,7 @@ const Generator = struct {
             0 => return self.print("_ = {s};", .{try self.flowInt(depth)}),
             1 => return self.print("use({s});", .{try self.flowInt(depth)}),
             2 => return self.print("const k{d} = {s}; use(k{d});", .{ id, try self.flowInt(depth), id }),
-            3 => return self.print("const k{d}, const m{d} = .{{ {s}, {s} }}; use(k{d} +% m{d});", .{ id, id, try self.flowInt(depth), try self.flowInt(depth), id, id }),
+            3 => return self.print("const k{d}: u32, const m{d}: u32 = .{{ {s}, {s} }}; use(k{d} +% m{d});", .{ id, id, try self.flowInt(depth), try self.flowInt(depth), id, id }),
             4 => return self.print("const k{d}: bool, var m{d}: u32 = .{{ ({s}) > 1, {s} }}; _ = &m{d}; if (k{d}) {s};", .{ id, id, try self.flowInt(depth), try self.flowInt(depth), id, id, try self.jump(depth) }),
             5 => return self.print("x = (errInt({d}) catch |err{d}| switch (err{d}) {{ error.A => {s}, else => {s}, }});", .{ self.event(), id, id, try self.nodeInt(depth), try self.jump(depth) }),
             6 => return self.print("x = (if (({s}) > 1) @as(?u32, {s}) else null) orelse {s};", .{ try self.flowInt(depth), try self.flowInt(depth), try self.jump(depth) }),
@@ -500,7 +502,7 @@ const Generator = struct {
             3 => self.print("x, arr[({s}) & 3] = .{{ 1, 2 }};", .{try self.flowInt(depth)}),
             4 => self.print("x, arr[({s}) & 3] = .{{ {s}, {s} }};", .{ try self.flowInt(depth), try self.flowInt(depth), try self.flowInt(depth) }),
             5 => self.print("arr[({s}) & 3], arr[({s}) & 3] = .{{ {s}, 2 }};", .{ try self.flowInt(depth), try self.flowInt(depth), try self.flowInt(depth) }),
-            else => self.print("const k{d}, x = .{{ {s}, {s} }}; use(k{d});", .{ id, try self.flowInt(depth), try self.flowInt(depth), id }),
+            else => self.print("const k{d}: u32, x = .{{ {s}, {s} }}; use(k{d});", .{ id, try self.flowInt(depth), try self.flowInt(depth), id }),
         };
     }
 

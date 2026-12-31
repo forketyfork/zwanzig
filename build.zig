@@ -84,9 +84,69 @@ pub fn build(b: *std.Build) void {
     // Also run fixture tests as part of the main test step
     test_step.dependOn(&run_fixture_tests.step);
 
+    addCfgOracle(b, test_step, target);
+
     // Check fixtures compile (validates that all fixtures are valid Zig code)
     const check_fixtures_step = b.step("check-fixtures", "Verify all test fixtures compile");
     addFixtureChecks(b, check_fixtures_step, target, optimize);
+}
+
+/// The random test of the control-flow graph; see "Checking the control-flow graph" in
+/// `docs/DEVELOPMENT.md`. A part of the functions is also compiled, to check the interpreter that
+/// the test compares the graph with.
+fn addCfgOracle(b: *std.Build, test_step: *std.Build.Step, target: std.Build.ResolvedTarget) void {
+    // The Debug build needs ten times as long. This is also the build with the LLVM backend.
+    const optimize: std.builtin.OptimizeMode = .ReleaseSafe;
+    const api_module = b.createModule(.{
+        .root_source_file = b.path("src/cfg_test_api.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+
+    const oracle = b.addExecutable(.{
+        .name = "cfg-oracle",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/cfg_oracle/main.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    oracle.root_module.addImport("zwanzig", api_module);
+
+    const run_test = b.addRunArtifact(oracle);
+    run_test.addArgs(&.{ "--seed", "1", "--functions", "500" });
+    run_test.expectExitCode(0);
+    test_step.dependOn(&run_test.step);
+
+    const run_by_hand = b.addRunArtifact(oracle);
+    if (builtin.zig_version.minor >= 17) {
+        run_by_hand.addPassthruArgs();
+    } else if (b.args) |args| {
+        run_by_hand.addArgs(args);
+    }
+    b.step("cfg-oracle", "Check the control-flow graph of random functions, with the options after --").dependOn(&run_by_hand.step);
+
+    const emit = b.addRunArtifact(oracle);
+    emit.addArgs(&.{ "--seed", "1", "--functions", "60", "--emit" });
+    const generated = emit.addOutputFileArg("generated.zig");
+    const compiled_check = b.addExecutable(.{
+        .name = "cfg-oracle-compiled-check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/cfg_oracle/compiled_check.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    compiled_check.root_module.addImport("zwanzig", api_module);
+    compiled_check.root_module.addAnonymousImport("generated", .{
+        .root_source_file = generated,
+        .target = target,
+        .optimize = optimize,
+    });
+    const run_compiled_check = b.addRunArtifact(compiled_check);
+    run_compiled_check.expectExitCode(0);
+    b.step("cfg-oracle-compiled", "Compare the interpreter of cfg-oracle with the compiler").dependOn(&run_compiled_check.step);
 }
 
 /// Directory of this package's build root. When zwanzig is built as a
