@@ -70,6 +70,9 @@ pub const AnalysisEngine = struct {
     function_cfgs: std.AutoHashMap(AstNodeId, FunctionCfgEntry),
     /// Map from function name to AST node index
     function_names: std.StringHashMap(AstNodeId),
+    /// Cache of what the conditions of the file say; the slices are in `condition_arena`
+    condition_cases: std.AutoHashMap(branch_constraints_mod.CaseKey, branch_constraints_mod.Cases),
+    condition_arena: std.heap.ArenaAllocator,
     /// Cache of the fields that each function names, by the variable that holds them
     field_vars: std.AutoHashMap(AstNodeId, var_resolution_mod.FieldVars),
     /// Count of inlined calls (for testing/debugging)
@@ -135,6 +138,8 @@ pub const AnalysisEngine = struct {
             .source = null,
             .function_cfgs = std.AutoHashMap(AstNodeId, FunctionCfgEntry).init(allocator),
             .function_names = std.StringHashMap(AstNodeId).init(allocator),
+            .condition_cases = std.AutoHashMap(branch_constraints_mod.CaseKey, branch_constraints_mod.Cases).init(allocator),
+            .condition_arena = std.heap.ArenaAllocator.init(allocator),
             .field_vars = std.AutoHashMap(AstNodeId, var_resolution_mod.FieldVars).init(allocator),
             .inlined_call_count = 0,
             .summary_cache = SummaryCache.init(allocator),
@@ -170,6 +175,8 @@ pub const AnalysisEngine = struct {
         }
         self.function_cfgs.deinit();
         self.function_names.deinit();
+        self.condition_cases.deinit();
+        self.condition_arena.deinit();
         var field_vars_iter = self.field_vars.valueIterator();
         while (field_vars_iter.next()) |field_vars| {
             field_vars.deinit(self.allocator);
@@ -424,6 +431,14 @@ pub const AnalysisEngine = struct {
         return null;
     }
 
+    pub const Cases = branch_constraints_mod.Cases;
+
+    /// The ways in which the statement `statement` gets to its operand `expr_node`; see
+    /// `branch_constraints.operandCases`.
+    pub fn operandCases(self: *AnalysisEngine, expr_node: u32, statement: u32, parent_map: []const u32, current_cfg: *const Cfg) std.mem.Allocator.Error!Cases {
+        return branch_constraints.operandCases(self, expr_node, statement, parent_map, current_cfg);
+    }
+
     pub fn resolveVarIdFromExpr(self: *AnalysisEngine, expr_node: u32, current_cfg: *const Cfg) ?ids.VarId {
         return var_resolution.resolveVarIdFromExpr(self, expr_node, current_cfg);
     }
@@ -509,19 +524,10 @@ pub const AnalysisEngine = struct {
                     }
                 }
 
-                // Check if this is a branch node - if so, we need to extract constraints
-                var branch_constraint_buf: [4]?Constraint = .{ null, null, null, null };
-                const branch_constraint_count: usize = if (cfg_node) |node| blk: {
-                    if (node.ir_node.tag == .branch) {
-                        break :blk branch_constraints.extractBranchConstraints(self, node, current_cfg, &branch_constraint_buf);
-                    }
-                    break :blk 0;
-                } else 0;
-
                 for (current_cfg.edges.items) |edge| {
                     if (edge.from == point.node_index) {
-                        const succ_point = ProgramPoint.initPre(edge.to, current_cfg);
                         var succ_state = try state_copy.clone(self.allocator);
+                        defer succ_state.deinit();
 
                         // Handle error state transitions based on edge kind
                         switch (edge.kind) {
@@ -546,10 +552,7 @@ pub const AnalysisEngine = struct {
                             },
                             .errdefer_edge => {
                                 // Errdefer only executes on error path
-                                if (!succ_state.isErrorPath()) {
-                                    succ_state.deinit();
-                                    continue;
-                                }
+                                if (!succ_state.isErrorPath()) continue;
                             },
                             else => {},
                         }
@@ -558,68 +561,27 @@ pub const AnalysisEngine = struct {
                             try payloads.applyPayloadBindings(self, node, edge.kind, &succ_state, current_cfg);
                         }
 
-                        // Apply all branch constraints based on the edge kind
-                        var path_pruned = false;
-                        if (branch_constraint_count > 0) {
-                            for (branch_constraint_buf[0..branch_constraint_count]) |maybe_constraint| {
-                                if (maybe_constraint) |bc| {
-                                    const constraint_to_apply = if (edge.kind == .branch_true)
-                                        bc
-                                    else if (edge.kind == .branch_false)
-                                        bc.negate()
-                                    else
-                                        continue;
-
-                                    try succ_state.addConstraint(constraint_to_apply);
-                                    if (!succ_state.isSatisfiable()) {
-                                        self.pruned_path_count += 1;
-                                        succ_state.deinit();
-                                        path_pruned = true;
-                                        break;
-                                    }
+                        const cases = try self.edgeCases(cfg_node, edge.kind, current_cfg);
+                        const is_loop = cfg_node != null and cfg_node.?.ir_node.tag == .loop_header;
+                        for (cases) |facts| {
+                            var case_state = try succ_state.clone(self.allocator);
+                            const is_feasible = feasible: {
+                                errdefer case_state.deinit();
+                                if (is_loop) {
+                                    // A contradiction does not show an infeasible path here: a call
+                                    // in the body can have changed the variable through a pointer.
+                                    try case_state.replaceKnowledge(facts);
+                                    break :feasible true;
                                 }
+                                try case_state.addConstraints(facts);
+                                break :feasible facts.len == 0 or case_state.isSatisfiable();
+                            };
+                            if (!is_feasible) {
+                                self.pruned_path_count += 1;
+                                case_state.deinit();
+                                continue;
                             }
-                        }
-                        if (path_pruned) continue;
-
-                        if (cfg_node) |node| {
-                            try self.applyLoopCondition(node, edge.kind, &succ_state, current_cfg);
-                        }
-
-                        // Determine if widening should be applied at this point.
-                        // Widening triggers on loop-back edges into loop headers and on other join points
-                        // when widening is enabled.
-                        const widening_options = blk: {
-                            if (self.use_widening) {
-                                const is_loop_header = blk_loop: {
-                                    if (edge.kind != .loop_back) break :blk_loop false;
-                                    if (current_cfg.getNode(edge.to)) |succ_cfg_node| {
-                                        break :blk_loop succ_cfg_node.ir_node.tag == .loop_header;
-                                    }
-                                    break :blk_loop false;
-                                };
-                                const is_join = AnalysisEngine.hasMultiplePredecessors(current_cfg, edge.to);
-
-                                if (is_loop_header or is_join) {
-                                    // succ_point is already a pre-state (from ProgramPoint.initPre above)
-                                    const widening_key = WideningKey.init(succ_point, &succ_state);
-                                    break :blk ExplodedGraph.WideningOptions{
-                                        .apply_widening = true,
-                                        .widening_key = widening_key,
-                                    };
-                                }
-                            }
-                            break :blk ExplodedGraph.WideningOptions{};
-                        };
-
-                        const result = try self.graph.getOrCreateNodeWithWidening(succ_point, &succ_state, widening_options);
-                        if (result.caller_should_deinit) {
-                            succ_state.deinit();
-                        }
-                        try self.graph.addEdge(node_index, result.index);
-
-                        if (result.is_new or result.state_updated) {
-                            try self.worklist.append(self.allocator, .{ .node_index = result.index, .edge_kind = edge.kind, .pending_constraint = null, .cfg = current_cfg });
+                            try self.enterSuccessor(node_index, edge, case_state, current_cfg);
                         }
                     }
                 }
@@ -627,32 +589,84 @@ pub const AnalysisEngine = struct {
         }
     }
 
-    /// Applies what the condition of a `while` says about null to the state on an edge from the
-    /// loop header: the first operand of the header is the condition where the code enters the
-    /// body, the second one where it leaves through the header. This replaces what the state knew
-    /// about the variable. That knowledge can be out of date, because a call in the body can
-    /// change a variable through a pointer, so a contradiction does not show an infeasible path.
-    fn applyLoopCondition(
+    /// Adds the state at the start of the node that the edge leads to, and takes it over.
+    fn enterSuccessor(
         self: *AnalysisEngine,
-        header: *const CfgNode,
-        edge_kind: EdgeKind,
-        state: *ProgramState,
+        node_index: u32,
+        edge: cfg_mod.CfgEdge,
+        succ_state: ProgramState,
         current_cfg: *const Cfg,
     ) EngineError!void {
-        if (header.ir_node.tag != .loop_header) return;
-        const truth = switch (edge_kind) {
-            .branch_true => true,
-            .loop_exit => false,
-            else => return,
-        };
-        const cond_node = (if (truth) header.ir_node.operand_node else header.ir_node.operand2_node) orelse return;
+        var state = succ_state;
+        const succ_point = ProgramPoint.initPre(edge.to, current_cfg);
 
-        var facts: [branch_constraints_mod.max_null_facts]branch_constraints_mod.NullFact = undefined;
-        const count = branch_constraints.collectNullFacts(self, cond_node, truth, current_cfg, &facts);
-        for (facts[0..count]) |fact| {
-            try state.forgetVar(fact.var_id);
-            try state.addConstraint(Constraint.nullCheck(fact.var_id, fact.is_null));
+        // Determine if widening should be applied at this point.
+        // Widening triggers on loop-back edges into loop headers and on other join points
+        // when widening is enabled.
+        const widening_options = blk: {
+            if (self.use_widening) {
+                const is_loop_header = blk_loop: {
+                    if (edge.kind != .loop_back) break :blk_loop false;
+                    if (current_cfg.getNode(edge.to)) |succ_cfg_node| {
+                        break :blk_loop succ_cfg_node.ir_node.tag == .loop_header;
+                    }
+                    break :blk_loop false;
+                };
+                const is_join = AnalysisEngine.hasMultiplePredecessors(current_cfg, edge.to);
+
+                if (is_loop_header or is_join) {
+                    // succ_point is already a pre-state (from ProgramPoint.initPre above)
+                    const widening_key = WideningKey.init(succ_point, &state);
+                    break :blk ExplodedGraph.WideningOptions{
+                        .apply_widening = true,
+                        .widening_key = widening_key,
+                    };
+                }
+            }
+            break :blk ExplodedGraph.WideningOptions{};
+        };
+
+        try self.worklist.ensureUnusedCapacity(self.allocator, 1);
+        const result = try self.graph.getOrCreateNodeWithWidening(succ_point, &state, widening_options);
+        if (result.is_new or result.state_updated) {
+            self.worklist.appendAssumeCapacity(.{ .node_index = result.index, .edge_kind = edge.kind, .pending_constraint = null, .cfg = current_cfg });
         }
+        if (result.caller_should_deinit) {
+            state.deinit();
+        }
+        try self.graph.addEdge(node_index, result.index);
+    }
+
+    /// What the condition of a branch or of a `while` says on an edge from its node. The first
+    /// operand of a loop header is the condition where the code enters the body, the second one
+    /// where it leaves through the header.
+    fn edgeCases(self: *AnalysisEngine, cfg_node: ?*const CfgNode, edge_kind: EdgeKind, current_cfg: *const Cfg) EngineError!branch_constraints_mod.Cases {
+        const node = cfg_node orelse return branch_constraints_mod.no_facts;
+        switch (node.ir_node.tag) {
+            .branch => switch (edge_kind) {
+                .branch_true => return branch_constraints.branchCases(self, node, true, current_cfg),
+                .branch_false => return branch_constraints.branchCases(self, node, false, current_cfg),
+                else => {},
+            },
+            .loop_header => switch (edge_kind) {
+                .branch_true => if (node.ir_node.operand_node) |cond_node| {
+                    return branch_constraints.conditionCases(self, cond_node, true, current_cfg);
+                },
+                .loop_exit => if (node.ir_node.operand2_node) |cond_node| {
+                    return branch_constraints.conditionCases(self, cond_node, false, current_cfg);
+                },
+                else => {},
+            },
+            else => {},
+        }
+        return branch_constraints_mod.no_facts;
+    }
+
+    /// Adds to the state what an assertion proves, when the node is an assertion call. An
+    /// assertion that holds in more than one way proves nothing here.
+    fn assumeAssertion(self: *AnalysisEngine, node: u32, state: *ProgramState, current_cfg: *const Cfg) EngineError!void {
+        const cases = try branch_constraints.assertionCases(self, node, current_cfg) orelse return;
+        if (cases.len == 1) try state.assumeProven(cases[0]);
     }
 
     const InlineResult = struct {
@@ -986,11 +1000,7 @@ pub const AnalysisEngine = struct {
                 if (ir_node.ast_node) |ast_node| {
                     try resource_calls.releaseOrUse(self, &new_state, ast_node, current_cfg);
 
-                    // Check for assertion calls like testing.expect(x != null)
-                    // and add non-null constraints for the asserted variables
-                    if (try branch_constraints.extractAssertionConstraint(self, ast_node, current_cfg)) |constraint| {
-                        try new_state.assumeProven(&.{constraint});
-                    }
+                    try self.assumeAssertion(ast_node, &new_state, current_cfg);
                 }
             },
             .defer_stmt => {
@@ -1074,11 +1084,7 @@ pub const AnalysisEngine = struct {
             .try_expr, .catch_expr => {
                 if (ir_node.ast_node) |ast_node| {
                     try resource_calls.releaseOrUse(self, &new_state, ast_node, current_cfg);
-
-                    // Check for assertion calls wrapped in try (try testing.expect(...))
-                    if (try branch_constraints.extractTryAssertionConstraint(self, ast_node, current_cfg)) |constraint| {
-                        try new_state.assumeProven(&.{constraint});
-                    }
+                    try self.assumeAssertion(ast_node, &new_state, current_cfg);
                 }
             },
             .expr => {
@@ -2490,4 +2496,68 @@ test "AnalysisEngine follows a compound assignment on a variable that the loop b
     for (states.items) |state| {
         try std.testing.expectEqual(@as(?i64, 2), state.value.toConcreteInt());
     }
+}
+
+/// Passes every request to an arena and fails the test when memory is freed that is not live. It
+/// accepts a leak: the graph has no owner for a state that it fails to store.
+const SingleFreeAllocator = struct {
+    arena: std.heap.ArenaAllocator,
+    live: std.AutoHashMapUnmanaged([*]u8, usize) = .empty,
+
+    fn allocator(self: *SingleFreeAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
+    }
+
+    fn deinit(self: *SingleFreeAllocator) void {
+        self.live.deinit(std.testing.allocator);
+        self.arena.deinit();
+    }
+
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, return_address: usize) ?[*]u8 {
+        const self: *SingleFreeAllocator = @ptrCast(@alignCast(context));
+        const memory = self.arena.allocator().rawAlloc(len, alignment, return_address) orelse return null;
+        self.live.put(std.testing.allocator, memory, len) catch return null;
+        return memory;
+    }
+
+    fn free(context: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
+        const self: *SingleFreeAllocator = @ptrCast(@alignCast(context));
+        const live = self.live.fetchRemove(memory.ptr) orelse @panic("memory is freed twice");
+        std.debug.assert(live.value == memory.len);
+    }
+};
+
+test "AnalysisEngine frees each state once when an allocation fails" {
+    const testing = std.testing;
+    const code =
+        \\pub fn f(a: ?u8, b: ?u8) u8 {
+        \\    while (a == null) {
+        \\        if (b != null) return 1;
+        \\    }
+        \\    if (a == null and b == null) return 0;
+        \\    return 2;
+        \\}
+    ;
+    var source = Source.init(testing.allocator, "test.zig", code);
+    defer source.deinit();
+    const tree = try source.ast();
+    var builder = CfgBuilder.init(testing.allocator);
+    var cfg = (try builder.buildFromFn(&source, ids.astId(@intFromEnum(tree.rootDecls()[0])))) orelse return error.TestUnexpectedResult;
+    defer cfg.deinit();
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var tracking: SingleFreeAllocator = .{ .arena = .init(testing.allocator) };
+        defer tracking.deinit();
+        var failing = testing.FailingAllocator.init(tracking.allocator(), .{ .fail_index = fail_index });
+        var engine = AnalysisEngine.initWithSource(failing.allocator(), &cfg, &source);
+        defer engine.deinit();
+        engine.setUseWidening(true);
+        engine.run() catch |err| switch (err) {
+            error.OutOfMemory => continue,
+            error.AnalysisLimitExceeded => return err,
+        };
+        if (!failing.has_induced_failure) break;
+    }
+    try testing.expect(fail_index > 0);
 }
