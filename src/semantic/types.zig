@@ -306,6 +306,12 @@ pub const Container = struct {
         return tree.tokenTag(tree.nodeMainToken(@enumFromInt(self.node))) == .keyword_union;
     }
 
+    pub fn isEnum(self: Container) bool {
+        if (self.node == 0) return false;
+        const tree = self.file.tree;
+        return tree.tokenTag(tree.nodeMainToken(@enumFromInt(self.node))) == .keyword_enum;
+    }
+
     pub fn members(self: Container, buffer: *[2]Ast.Node.Index) []const Ast.Node.Index {
         if (self.node == 0) return self.file.tree.rootDecls();
         const container = self.file.tree.fullContainerDecl(buffer, @enumFromInt(self.node)) orelse return &.{};
@@ -1418,6 +1424,26 @@ pub const Expr = struct {
             },
             else => return null,
         }
+    }
+
+    /// For a type expression that is a slice, also behind `?T`, `E!T` and aliases: whether
+    /// the slice type has a sentinel. Null for every other type, and for a type that does
+    /// not resolve.
+    pub fn sliceSentinel(self: Expr) ?bool {
+        var current = self;
+        for (0..max_depth) |_| {
+            const tree = current.file.tree;
+            switch (current.tag()) {
+                .error_union => current = current.at(current.data().node_and_node[1]),
+                .optional_type => current = current.at(current.data().node),
+                .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
+                    const ptr = tree.fullPtrType(@enumFromInt(current.node)) orelse return null;
+                    return if (ptr.size == .slice) ptr.ast.sentinel != .none else null;
+                },
+                else => current = current.aliasTargetAt(max_depth) orelse return null,
+            }
+        }
+        return null;
     }
 
     /// The type of a value without what may wrap it: `T` for `T`, `?T`, `E!T` and `E!?T`.

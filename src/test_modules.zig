@@ -80,6 +80,7 @@ test {
     _ = @import("semantic/std_handles.zig");
     _ = @import("semantic/std_models.zig");
     _ = @import("semantic/types.zig");
+    _ = @import("semantic/unseen_writes.zig");
     _ = @import("semantic/views.zig");
     _ = @import("source.zig");
     _ = @import("source_lines.zig");

@@ -312,31 +312,37 @@ fn readFileNoSentinel(allocator: std.mem.Allocator, file: std.fs.File) ![]u8 {
 }
 ```
 
-Detected functions:
-- `dupeZ` - always creates null-terminated copy
-- `allocSentinel` - always creates sentinel-terminated allocation
-- `allocPrintSentinel` - always creates sentinel-terminated string
-- `allocWithOptions` with non-null sentinel parameter
-- `readToEndAllocOptions` with non-null sentinel parameter
+Allocations that the rule checks:
+- `dupeZ` and `allocSentinel`
+- `allocPrintSentinel`
+- `allocWithOptions` and `readToEndAllocOptions` with a number or a character, or a constant that is one, as the sentinel
 
-The rule uses shared result-location resolution for casts, variable declarations, assignments, and returns, so preserving `[:sentinel]T` through common factory and wrapper patterns suppresses the diagnostic.
+The rule reports the allocation when a slice without the sentinel receives it:
 
-The rule reports at the allocation site. A declaration without a type annotation keeps the allocation's sentinel type, so the rule follows the local through the block that declares it and reports only when a use hides the sentinel:
+- The result of the call goes into a variable, field, element, `@as` target or return type that is such a slice, or into a `std` container of such slices with a method like `append` or `put`. An alias and an optional of the type count too.
+- The result takes its type from another branch that is such a slice, as in `a.dupeZ(u8, x) catch fallback` with `fallback: []u8`.
+- A local keeps the sentinel, but the function returns its value, or a part of it, as such a slice. Or the function stores the value in a field, a global, an element or a container of such slices, and does not free the local.
+- A copy of the local with a type such as `[]u8` is freed, and the local is not. A function of the same file that always frees its parameter counts as a `free`.
 
 ```zig
-const path_z = try allocator.dupeZ(u8, path);   // not reported: freed and passed as [:0]u8
+const path_z = try allocator.dupeZ(u8, path);   // not reported: the local frees it
 defer allocator.free(path_z);
-try openC(path_z);
+const view: []const u8 = path_z;
 
-const content = try allocator.dupeZ(u8, "hi");  // reported: returned from a function that returns []u8
+const content = try allocator.dupeZ(u8, "hi");  // reported: the caller gets a []u8
 return content;
 ```
 
-Uses that count as losing the sentinel: returning the local from a function whose return type has no sentinel, assigning or initialising it into a variable, field or `@as` target without a sentinel (also through an un-annotated alias), passing it to a container method that stores it (`append`, `put`, `push`, ...) or to a same-file function whose parameter is a plain `[]T`, and `@ptrCast`-style casts. A use the rule cannot classify counts as a loss, so it keeps reporting what it cannot prove safe. Reads, indexing, `for` loops, `free` and other calls (for example a `[:0]const u8` parameter in another file) do not. An explicit annotation also silences the report:
+A use of the local that the rule does not know ends the search without a report. Known uses are the ones above, a read of `len` or of an element, a loop, a comparison, `@memcpy` and `@memset`, an argument of a function of the same file that only reads it, and of some functions of `std`, such as `std.debug.print` and `std.mem.eql`. An argument of an `extern fn` counts as known only when the function also returns the value, because C code can keep or free the pointer. So `&s`, `s.ptr[0..n :0]` or `s.len += 1` give no report.
 
-```zig
-const path_z: [:0]u8 = try allocator.dupeZ(u8, path);  // not reported
-```
+Also not reported:
+
+- An allocator that the rule does not know. It knows a parameter or a field of the type `std.mem.Allocator`, `std.testing.allocator`, and `page_allocator`, `c_allocator`, `raw_c_allocator`, `smp_allocator` and `wasm_allocator` of `std.heap`. It does not know the result of a call, such as `gpa.allocator()`, or an allocator in a `var`.
+- An allocator with `arena` in its name or path. An arena frees all its memory at once.
+- A type that comes only from another branch, when the condition is not read from a `var` or from a parameter of a function that is not `inline`. The condition can be known at compile time, and then the branches do not share a type.
+- `free(s[0..n])`, and a local with an explicit type such as `[:0]u8`.
+
+The rule does not see code that restores the sentinel of a field, an element or a global before it frees the memory. Suppress the report there, or give the field a type with the sentinel.
 
 Without a config file and without `--do`/`--skip`, the rule is skipped.
 
@@ -1152,3 +1158,63 @@ Limitations:
 - Handles basic `+`/`-` arithmetic in index expressions only
 - An index that changes through a compound assignment, such as `idx += 1`, is computed for a local integer variable with a known value. A compound assignment that a loop repeats gives an index that the checker does not know
 - Loop-derived index ranges may be too imprecise to report in all cases
+
+### invalidated-pointer
+
+Reports a pointer or slice into a standard container that is used after a call that can have moved the elements. A list or a map that needs more memory copies its elements and releases the old memory, so every older pointer into it is invalid. Tests rarely show this, because most calls do not move anything.
+
+**Bad:**
+```zig
+const p = &list.items[0];
+try list.append(gpa, 2);
+p.* = 1; // `append` can have released this memory
+
+for (list.items) |x| {
+    if (x > 9) try list.append(gpa, x / 10); // the loop goes on over the old elements
+}
+
+const first = try map.getOrPut(gpa, "a");
+const second = try map.getOrPut(gpa, "b");
+first.value_ptr.* = 1; // the second call can have moved the first value
+
+try list.appendSlice(gpa, list.items[0..2]); // copies from its own old memory
+```
+
+**Good:**
+```zig
+try list.append(gpa, 2);
+list.items[0] = 1; // read `items` again after the growth
+
+const p = &list.items[0];
+list.appendAssumeCapacity(2); // never moves the elements
+p.* = 1;
+
+var i: usize = 0;
+while (i < list.items.len) : (i += 1) {
+    const x = list.items[i];
+    if (x > 9) try list.append(gpa, x / 10);
+}
+```
+
+What it follows:
+
+- **Containers:** the lists, deques, priority queues, hash maps, array hash maps and multi array lists of `std`, whose type zwanzig finds in a declaration. A `SegmentedList` never moves its elements.
+- **Pointers in a local or a capture:** `&list.items[i]`, `list.items`, a slice of it, a field or an array element inside an element, the results of `addOne`, `getPtr`, `getEntry`, `getOrPut`, `keys`, `values` and the iterators, and copies of these. An element that is read by value (`const node = list.items[i];`) is a copy for every type. A pointer in it leads elsewhere and stays valid.
+- **Growing calls:** the methods whose documentation in `std` says that they invalidate pointers when more memory is needed. A call that fails moves nothing, so an `errdefer` or a `catch` of that call may use the pointer.
+
+A finding is *definite* when the container has grown on every path to the use, and *possible* when it has on some of them, or when the variable can point elsewhere (`const p = if (c) &list.items[0] else other;`). Both are warnings. The config key [`possible`](CONFIG.md#settings-of-a-rule) sets the severity of the possible findings or turns them off.
+
+Not reported:
+
+- A read of what the variable itself holds, such as the `len` of a slice or the `found_existing` of a `getOrPut` result.
+- A pointer after a method that keeps the memory: `orderedRemove`, `swapRemove`, `pop`, `insertAssumeCapacity` and the like. It stays valid, but it can show another element. `HashMap.remove` moves nothing.
+- A pointer after `deinit`, `clearAndFree` or `toOwnedSlice`. This is a use after free and not a matter of growth.
+- Growth in a function that also reserves capacity for the container (`ensureUnusedCapacity`, `initCapacity`, ...), reads its `capacity`, or empties it with `clearRetainingCapacity`. The rule does not know how much memory there is. A reserving call itself counts as growth.
+- A pointer after the name of the container got another value (`const old = self.list.items; self.list = .empty;`), or after `move()`. The old memory no longer depends on that name.
+- A container whose address goes to another function after the growth, or that is a part of something whose address does.
+- A variable whose own address is taken, or that is assigned in a `defer`.
+
+Known limits:
+
+- Growth inside a called function is not seen, such as `self.add(x)` where `add` appends to `self.list`.
+- A container is recognized by a type that is written down: `var list: std.ArrayList(u32) = .empty;`, but not `var list = std.ArrayList(u32).empty;`.

@@ -5,6 +5,7 @@ const Cfg = @import("../cfg.zig").Cfg;
 const AbstractValue = @import("value.zig").AbstractValue;
 const Constraint = @import("constraints.zig").Constraint;
 const ConstraintManager = @import("constraints.zig").ConstraintManager;
+const ChangedVars = @import("constraints.zig").ChangedVars;
 const Environment = @import("env.zig").Environment;
 const store_mod = @import("store.zig");
 const VarId = ids.VarId;
@@ -138,6 +139,10 @@ pub const ProgramState = struct {
     store: Store,
     /// Error state tracking (normal, error_active, error_handled)
     error_state: ErrorState,
+    /// The path checked an optional, ran code that can change it, and finds it null now. So it
+    /// exists only when that code did change the optional, which nothing in the source shows. A
+    /// checker that needs evidence takes it from the other paths.
+    needs_unseen_change: bool,
     /// Cached hash for efficient deduplication
     cached_hash: ?u64,
     /// Current inlining depth (0 = top-level function)
@@ -153,6 +158,7 @@ pub const ProgramState = struct {
             .constraints = ConstraintManager.init(allocator),
             .store = Store.init(allocator),
             .error_state = .normal,
+            .needs_unseen_change = false,
             .cached_hash = null,
             .inline_depth = 0,
             .call_stack = .empty,
@@ -173,6 +179,7 @@ pub const ProgramState = struct {
         if (!self.constraints.eql(&other.constraints)) return false;
         if (!self.store.eql(&other.store)) return false;
         if (self.error_state != other.error_state) return false;
+        if (self.needs_unseen_change != other.needs_unseen_change) return false;
         // Compare call stacks to distinguish different calling contexts
         if (self.call_stack.items.len != other.call_stack.items.len) return false;
         for (self.call_stack.items, other.call_stack.items) |cs1, cs2| {
@@ -196,6 +203,7 @@ pub const ProgramState = struct {
         const store_hash = self.store.computeHash();
         hasher.update(std.mem.asBytes(&store_hash));
         hasher.update(std.mem.asBytes(&self.error_state));
+        hasher.update(std.mem.asBytes(&self.needs_unseen_change));
         hasher.update(std.mem.asBytes(&self.inline_depth));
         // Include call stack in hash to distinguish different calling contexts
         for (self.call_stack.items) |cs| {
@@ -227,6 +235,7 @@ pub const ProgramState = struct {
             .constraints = new_constraints,
             .store = new_store,
             .error_state = self.error_state,
+            .needs_unseen_change = self.needs_unseen_change,
             .cached_hash = self.cached_hash,
             .inline_depth = self.inline_depth,
             .call_stack = new_call_stack,
@@ -401,6 +410,9 @@ pub const ProgramState = struct {
 
     /// Add a constraint to this state and refine variable values accordingly.
     pub fn addConstraint(self: *ProgramState, constraint: Constraint) !void {
+        if (constraint == .null_check and constraint.null_check.is_null and !constraint.null_check.weak) {
+            if (self.constraints.hasWeakGuard(constraint.null_check.var_id)) self.needs_unseen_change = true;
+        }
         try self.constraints.addConstraint(constraint);
         self.invalidateCache();
 
@@ -453,8 +465,11 @@ pub const ProgramState = struct {
 
     /// Adds what one condition says, also when the state contradicts it. The state can be out of
     /// date, because a call can change a variable through a pointer, so a contradiction does not
-    /// show an infeasible path: it voids what the state knew about the variable.
+    /// show an infeasible path: it voids what the state knew about the variable. The source says
+    /// that the condition holds, so a variable that changed is no doubt about the path.
     pub fn assumeProven(self: *ProgramState, constraints: []const Constraint) !void {
+        const needed_unseen_change = self.needs_unseen_change;
+        defer self.needs_unseen_change = needed_unseen_change;
         for (constraints) |constraint| {
             if (!self.constraints.contradicts(constraint, &self.env)) continue;
             try self.forgetVariablesOf(constraint);
@@ -475,6 +490,31 @@ pub const ProgramState = struct {
         for (constraint.variables()) |variable| {
             if (variable) |var_id| try self.forgetVar(var_id);
         }
+    }
+
+    /// Forgets the values of the variables of `changed`: code that the engine does not follow can
+    /// have changed them. A variable that was not null keeps that as a weak null check.
+    pub fn forgetUnseen(self: *ProgramState, changed: *const ChangedVars) !void {
+        self.constraints.weakenConstraintsOn(changed);
+        var values = self.env.bindings.iterator();
+        while (values.next()) |entry| {
+            if (!changed.contains(entry.key_ptr.*)) continue;
+            const was_non_null = isNonNullValue(entry.value_ptr.*);
+            entry.value_ptr.* = .unknown;
+            if (was_non_null) try self.constraints.addGuardForValue(entry.key_ptr.*);
+        }
+        self.invalidateCache();
+    }
+
+    fn isNonNullValue(value: AbstractValue) bool {
+        return switch (value) {
+            .non_null, .int_range, .concrete_int, .concrete_bool => true,
+            .unknown, .null_val => false,
+        };
+    }
+
+    fn weakGuard(var_id: VarId) Constraint {
+        return .{ .null_check = .{ .var_id = var_id, .is_null = false, .weak = true } };
     }
 
     /// Check if this state's constraints are satisfiable.
@@ -609,6 +649,11 @@ pub const ProgramState = struct {
 
         var new_constraints = try self.constraints.widen(&other.constraints);
         errdefer new_constraints.deinit();
+        try addCommonGuards(&new_constraints, self, other);
+        try addCommonGuards(&new_constraints, other, self);
+        if (self.needs_unseen_change != other.needs_unseen_change) {
+            try addGuardsOf(&new_constraints, if (self.needs_unseen_change) other else self);
+        }
 
         var new_store = try self.store.widen(&other.store, allocator);
         errdefer new_store.deinit();
@@ -634,11 +679,30 @@ pub const ProgramState = struct {
             .constraints = new_constraints,
             .store = new_store,
             .error_state = new_error_state,
+            .needs_unseen_change = self.needs_unseen_change and other.needs_unseen_change,
             .cached_hash = null, // Clear cached hash after widening
             .inline_depth = self.inline_depth, // Preserve from self (same context)
             .call_stack = new_call_stack,
             .build_metadata = self.build_metadata,
         };
+    }
+
+    /// Adds that a variable is not null when both states know it, one as a value and the other as a
+    /// null check. The join of the values and the join of the constraints lose it.
+    fn addCommonGuards(common: *ConstraintManager, by_value: *const ProgramState, by_check: *const ProgramState) !void {
+        for (by_check.constraints.constraints.items) |constraint| {
+            if (constraint != .null_check or constraint.null_check.is_null) continue;
+            const value = by_value.env.get(constraint.null_check.var_id) orelse continue;
+            if (isNonNullValue(value)) try common.addConstraint(constraint);
+        }
+    }
+
+    /// Adds what the conditions of the state say not to be null, for a join with a path that exists only
+    /// when code changed an optional unseen. That path is no evidence against a guard.
+    fn addGuardsOf(common: *ConstraintManager, state: *const ProgramState) !void {
+        for (state.constraints.constraints.items) |constraint| {
+            if (constraint == .null_check and !constraint.null_check.is_null) try common.addConstraint(weakGuard(constraint.null_check.var_id));
+        }
     }
 
     /// Returns true if `self` is at least as general as `other`.
@@ -653,6 +717,7 @@ pub const ProgramState = struct {
         }
 
         if (self.error_state != other.error_state) return false;
+        if (self.needs_unseen_change and !other.needs_unseen_change) return false;
         if (!self.env.subsumes(&other.env)) return false;
         if (!self.constraints.subsumes(&other.constraints)) return false;
         if (!self.store.subsumes(&other.store)) return false;
@@ -1382,4 +1447,63 @@ test "ProgramState.assumeProven keeps what it agrees with and voids what it cont
     try state.assumeProven(&.{ Constraint.intCompare(known, .gt, 6), Constraint.intCompare(known, .lt, 9) });
     try testing.expect(state.isSatisfiable());
     try testing.expect(state.getVar(known).?.eql(.{ .int_range = .{ .min = 7, .max = 8 } }));
+}
+
+test "ProgramState.widen keeps that a variable is not null when one state knows it as a value" {
+    const testing = std.testing;
+    const var_id = ids.varId(1);
+    for ([_]AbstractValue{ .non_null, .{ .concrete_int = 5 } }) |value| {
+        var assigned = ProgramState.init(testing.allocator);
+        defer assigned.deinit();
+        try assigned.setVar(var_id, value);
+        var changed = ProgramState.init(testing.allocator);
+        defer changed.deinit();
+        try changed.setVar(var_id, .unknown);
+        try changed.addConstraint(ProgramState.weakGuard(var_id));
+
+        for ([_][2]*const ProgramState{ .{ &assigned, &changed }, .{ &changed, &assigned } }) |pair| {
+            var common = try pair[0].widen(pair[1]);
+            defer common.deinit();
+            try testing.expect(common.hasNonNullConstraint(var_id));
+            // A second join changes nothing, so a loop converges.
+            var again = try common.widen(pair[1]);
+            defer again.deinit();
+            try testing.expect(again.eql(&common));
+        }
+    }
+}
+
+test "ProgramState.widen with a path that needs an unseen change keeps the guards of the other path" {
+    const testing = std.testing;
+    const checked = ids.varId(1);
+    const other = ids.varId(2);
+    var changed: ChangedVars = .empty;
+    defer changed.deinit(testing.allocator);
+    try changed.put(testing.allocator, checked, .possible);
+
+    var before = ProgramState.init(testing.allocator);
+    defer before.deinit();
+    try before.addConstraint(Constraint.nullCheck(checked, false));
+    try before.forgetUnseen(&changed);
+
+    var doubtful = try before.clone(testing.allocator);
+    defer doubtful.deinit();
+    try doubtful.addConstraint(Constraint.nullCheck(checked, true));
+    try testing.expect(doubtful.needs_unseen_change);
+    try testing.expect(!doubtful.eql(&before));
+
+    var certain = try before.clone(testing.allocator);
+    defer certain.deinit();
+    try certain.addConstraint(Constraint.nullCheck(other, false));
+    try testing.expect(!certain.needs_unseen_change);
+
+    for ([_][2]*const ProgramState{ .{ &certain, &doubtful }, .{ &doubtful, &certain } }) |pair| {
+        var joined = try pair[0].widen(pair[1]);
+        defer joined.deinit();
+        try testing.expect(!joined.needs_unseen_change);
+        for ([_]VarId{ checked, other }) |variable| try testing.expect(joined.hasNonNullConstraint(variable));
+        var again = try joined.widen(pair[1]);
+        defer again.deinit();
+        try testing.expect(again.eql(&joined));
+    }
 }

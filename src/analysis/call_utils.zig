@@ -1,7 +1,5 @@
 const std = @import("std");
 const call_resolver = @import("call_resolver.zig");
-const TypeContext = @import("../type_context.zig").TypeContext;
-const TypeInfo = @import("../types.zig").TypeInfo;
 
 pub const CallInfo = call_resolver.CallInfo;
 
@@ -19,13 +17,4 @@ pub fn resolveCall(
 
 pub fn callParam(tree: *const std.zig.Ast, call_node: u32, index: usize) ?u32 {
     return call_resolver.callParam(tree, call_node, index);
-}
-
-pub fn resolveResultLocationType(
-    tree: *const std.zig.Ast,
-    type_ctx: *TypeContext,
-    parent_map: []const u32,
-    expr_node: u32,
-) ?TypeInfo {
-    return call_resolver.resolveResultLocationType(tree, type_ctx, parent_map, expr_node);
 }
