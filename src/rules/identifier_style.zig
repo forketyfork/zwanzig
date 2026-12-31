@@ -43,14 +43,13 @@ pub const IdentifierStyleRule = struct {
     /// syntax does not tell them apart. `own` is the category of a value under this name. A
     /// name that the file calls is callable, whatever else is known about it.
     fn categoriesOf(kind: Kind, own: Category, is_called: bool) Categories {
-        const any: Categories = .initMany(&.{ .types, .functions, .constants, .variables });
+        const any: Categories = .initMany(&.{ .types, .functions, own });
         return switch (kind) {
             .type => .initMany(&.{.types}),
             .namespace => .initMany(&.{ .types, own }),
             .type_or_value => if (is_called) any else .initMany(&.{ .types, own }),
             .function, .value_or_function => .initMany(&.{ .functions, own }),
-            // A function that returns a namespace may follow the lowercase style of namespaces.
-            .type_function => .initMany(&.{ .types, .functions }),
+            .type_function => .initMany(&.{.types}),
             .value => if (is_called) .initMany(&.{ .functions, own }) else .initMany(&.{own}),
             .unknown => any,
         };
@@ -77,6 +76,18 @@ pub const IdentifierStyleRule = struct {
             if (follows) return true;
         }
         return false;
+    }
+
+    /// True when the name that holds `kind` follows a style that is accepted for it.
+    fn acceptsHeld(options: NamingOptions, kind: Kind, categories: Categories, name: []const u8) bool {
+        const convention = switch (kind) {
+            // Snake_case and PascalCase are right for a namespace whatever the project chooses.
+            .namespace => isLowerSnakeCase(name) or isPascalCase(name),
+            // A function that returns a namespace may follow the lowercase style of namespaces.
+            .type_function => isCamelCase(name),
+            .type, .function, .value, .value_or_function, .type_or_value, .unknown => false,
+        };
+        return convention or accepts(options, categories, name);
     }
 
     /// True when the name follows a style of one of its categories. A category with no styles
@@ -257,7 +268,8 @@ pub const IdentifierStyleRule = struct {
                     // lowercase convention instead, as `std.log.scoped` does.
                     if (isTypeKeywordExpr(tree, proto.ast.return_type.unwrap())) {
                         const allowed = accepts(names.options, .initMany(&.{.types}), name) or
-                            (isCamelCase(name) and returnsNamespace(tree, body_node));
+                            ((isCamelCase(name) or accepts(names.options, .initMany(&.{.functions}), name)) and
+                                returnsNamespace(tree, body_node));
                         if (!allowed) {
                             try emitDiagnostic(src, allocator, diagnostics, name_token, name, "type-returning function", stylesOf(names.options, .types));
                         }
@@ -306,7 +318,7 @@ pub const IdentifierStyleRule = struct {
         const held = names.holder(name_token);
         const own: Category = if (is_const) .constants else .variables;
         const categories = categoriesOf(held.kind, own, held.is_called);
-        if (accepts(names.options, categories, name)) return;
+        if (acceptsHeld(names.options, held.kind, categories, name)) return;
         if (categories.contains(.types) and isCTypeAliasName(name)) return;
         if (categories.contains(.constants) and isScreamingSnakeCase(name)) {
             if (init_node) |node| {
@@ -322,7 +334,9 @@ pub const IdentifierStyleRule = struct {
             .namespace => .{ "namespace", own },
             .value, .value_or_function, .type_or_value, .unknown => .{ what, own },
         };
-        try emitDiagnostic(src, allocator, diagnostics, name_token, name, kind_name, stylesOf(names.options, expected));
+        // The advice for a namespace is the one that holds in every project.
+        const styles: NamingStyles = if (held.kind == .namespace) .initMany(&.{.snake_case}) else stylesOf(names.options, expected);
+        try emitDiagnostic(src, allocator, diagnostics, name_token, name, kind_name, styles);
     }
 
     fn typeKindName(tree: *const std.zig.Ast, full: std.zig.Ast.full.VarDecl) []const u8 {
@@ -602,7 +616,7 @@ pub const IdentifierStyleRule = struct {
         const name = names.file.tree.tokenSlice(token);
         if (shouldSkipName(name)) return;
         const held = names.holder(token);
-        if (accepts(names.options, categoriesOf(held.kind, .variables, held.is_called), name)) return;
+        if (acceptsHeld(names.options, held.kind, categoriesOf(held.kind, .variables, held.is_called), name)) return;
         const kind_name: []const u8, const expected: Category = switch (held.kind) {
             .type => .{ what, .types },
             .type_function => .{ "type-returning function", .types },

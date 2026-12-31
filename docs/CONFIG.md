@@ -123,6 +123,8 @@ By default `identifier-style` follows the Zig style guide. Each of these options
 
 Where the rule cannot tell which kind a name is, it accepts the styles of each kind that the name may be. A parameter, payload or constant that holds a function may follow the `functions` styles or those of its own kind.
 
+Some conventions hold whatever the options say: a namespace may be snake_case or PascalCase, an alias of a type-returning function may be camelCase, and a function that returns a namespace may be camelCase or follow the `functions` styles.
+
 For C or OS bindings, which keep the names of the C headers:
 
 ```json
