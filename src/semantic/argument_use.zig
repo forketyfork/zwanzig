@@ -37,10 +37,10 @@ const std_enders = [_][]const u8{
 /// or copy them, by the start of their name. The result of any other one may point into an
 /// argument: `std.Io.Writer.fixed(buf)`, `std.mem.tokenizeScalar(u8, buf, ' ')`.
 const std_readers = [_][]const u8{
-    "absCast",    "alignForward", "alloc", "bufPrintInt", "containsAtLeast", "count",         "create", "debug",     "deinit",  "dupe",
-    "endsWith",   "eql",          "err",   "expect",      "hash",            "indexOf",       "info",   "isAligned", "join",    "lastIndexOf",
-    "len",        "less",         "order", "parseFloat",  "parseInt",        "parseUnsigned", "print",  "read",      "replace", "sort",
-    "startsWith", "warn",         "write",
+    "absCast",     "alignForward", "alloc", "bufPrintInt", "containsAtLeast", "count",        "create",     "debug",    "deinit",        "dupe",
+    "endsWith",    "eql",          "err",   "expect",      "find",            "hash",         "indexOf",    "info",     "isAligned",     "join",
+    "lastIndexOf", "len",          "less",  "max",         "min",             "order",        "parseFloat", "parseInt", "parseUnsigned", "print",
+    "read",        "replace",      "sort",  "startsWith",  "utf8Count",       "utf8Validate", "warn",       "write",
 };
 
 /// Functions of the C library and the system that use a pointer during the call only, by the
@@ -89,7 +89,7 @@ fn mayKeepAt(call: Expr, passed: Passed, depth: u32) bool {
     };
     if (startsWithAny(name, givers)) return true;
     // An operation that gets the address as a number gives it back later: `ring.nop(@intFromPtr(op))`.
-    return passed == .argument and isAddressNumber(call.at(full.ast.params[passed.argument]));
+    return passed == .argument and !startsWithAny(name, &std_readers) and isAddressNumber(call.at(full.ast.params[passed.argument]));
 }
 
 /// True for the functions of `std.c`, `std.posix` and `std.os`.
@@ -111,8 +111,17 @@ fn isSystemFunction(fn_expr: Expr) bool {
 }
 
 fn isAddressNumber(argument: Expr) bool {
-    const name = type_exprs.builtinCallName(argument.file.tree, argument.node) orelse return false;
-    return std.mem.eql(u8, name, "@intFromPtr");
+    var current = argument;
+    for (0..types.max_depth) |_| {
+        if (type_exprs.builtinCallName(current.file.tree, current.node)) |name| {
+            if (std.mem.eql(u8, name, "@intFromPtr")) return true;
+        }
+        current = carried_values.castOperand(current) orelse switch (current.tag()) {
+            .identifier => current.aliasInit() orelse return false,
+            else => return false,
+        };
+    }
+    return false;
 }
 
 /// `list.appendSlice(gpa, buf)` copies the elements of `buf`.
@@ -158,7 +167,7 @@ pub fn returnsView(call: Expr) bool {
     const fn_expr = call.at(full.ast.fn_expr);
     if (fn_expr.tag() != .field_access or !isStdValue(fn_expr)) return false;
     const name = calledName(fn_expr) orelse return false;
-    return startsWithAny(name, &.{ "allocator", "io", "iterat", "keyIterator", "reader", "threadSafeAllocator", "valueIterator", "walk", "writer" });
+    return startsWithAny(name, &.{ "adapt", "allocator", "deprecated", "io", "iterat", "keyIterator", "reader", "threadSafeAllocator", "valueIterator", "walk", "writer" });
 }
 
 /// True when the call gives a plain number or truth value that a function of the analyzed files
@@ -179,7 +188,16 @@ pub fn returnsNoArgument(call: Expr) bool {
     const fn_expr = call.at(full.ast.fn_expr);
     const name = calledName(fn_expr) orelse return false;
     if (!isStdValue(fn_expr)) return false;
-    return startsWithAny(name, &std_readers);
+    // `readlink` gives a part of its buffer; the other calls of the system give numbers.
+    if (isSystemFunction(fn_expr)) return !startsWithAny(name, &.{ "getcwd", "gethostname", "mmap", "mremap", "readlink", "realpath" });
+    return startsWithAny(name, &std_readers) and !startsWithAny(name, &.{ "readFile", "readLink", "readSlice" });
+}
+
+/// True for a call of a function of `std.c`, `std.posix` or `std.os`.
+pub fn isSystemCall(call: Expr) bool {
+    var buffer: [1]Ast.Node.Index = undefined;
+    const full = call.file.tree.fullCall(&buffer, @enumFromInt(call.node)) orelse return false;
+    return isSystemFunction(call.at(full.ast.fn_expr));
 }
 
 /// True when the expression names something of the standard library, has a type of it, or is the
@@ -283,7 +301,7 @@ const Body = struct {
             },
             .@"return" => {
                 const value = expr.data().opt_node.unwrap() orelse return;
-                self.visit(@intFromEnum(value), !isPlainRead(expr.at(value)));
+                self.visit(@intFromEnum(value), !expr.at(value).isPointerFreeRead());
             },
             .equal_equal,
             .bang_equal,
@@ -409,22 +427,33 @@ const Body = struct {
     }
 };
 
-/// True for a builtin that stores an operand in memory, or passes it to a function.
-pub fn isStoringBuiltin(tree: *const Ast, node: u32) bool {
-    const name = type_exprs.builtinCallName(tree, node) orelse return false;
-    for ([_][]const u8{ "@atomicRmw", "@atomicStore", "@call", "@cmpxchgStrong", "@cmpxchgWeak" }) |storing| {
-        if (std.mem.eql(u8, name, storing)) return true;
+/// The operand that a builtin stores in memory or passes to a function: `value` for
+/// `@atomicStore(T, ptr, value, order)`.
+pub fn storedOperand(tree: *const Ast, node: u32) ?u32 {
+    const name = type_exprs.builtinCallName(tree, node) orelse return null;
+    const storing = [_]struct { name: []const u8, operand: usize }{
+        .{ .name = "@atomicRmw", .operand = 3 },
+        .{ .name = "@atomicStore", .operand = 2 },
+        .{ .name = "@call", .operand = 2 },
+        .{ .name = "@cmpxchgStrong", .operand = 3 },
+        .{ .name = "@cmpxchgWeak", .operand = 3 },
+    };
+    for (storing) |builtin| {
+        if (!std.mem.eql(u8, name, builtin.name)) continue;
+        var buffer: [2]Ast.Node.Index = undefined;
+        const params = tree.builtinCallParams(&buffer, @enumFromInt(node)) orelse return null;
+        return if (builtin.operand < params.len) @intFromEnum(params[builtin.operand]) else null;
     }
-    return false;
+    return null;
 }
 
-/// True for a read of a number or a truth value that is no descriptor and no address.
+/// True for a read of a number or a truth value that is no descriptor.
 fn isPlainRead(expr: Expr) bool {
     if (!expr.isPointerFreeRead()) return false;
     const declared = expr.declaredType() orelse return true;
     if (declared.tag() != .identifier) return true;
     const type_name = declared.file.tree.getNodeSource(@enumFromInt(declared.node));
-    for ([_][]const u8{ "i32", "c_int", "usize" }) |number| {
+    for ([_][]const u8{ "i32", "c_int" }) |number| {
         if (std.mem.eql(u8, type_name, number)) return false;
     }
     return true;

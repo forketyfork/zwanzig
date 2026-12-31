@@ -27,6 +27,7 @@ const ProgramPoint = @import("../state.zig").ProgramPoint;
 const ProgramState = @import("../state.zig").ProgramState;
 const WideningKey = @import("../state.zig").WideningKey;
 const ResourceState = @import("../store.zig").ResourceState;
+const PartTokens = @import("../store.zig").PartTokens;
 const ExplodedGraph = @import("../graph.zig").ExplodedGraph;
 const AstNodeId = ids.AstNodeId;
 const CfgNodeId = ids.CfgNodeId;
@@ -93,6 +94,8 @@ pub const AnalysisEngine = struct {
     type_context: ?*TypeContext,
     /// Config for resource models (optional, not owned).
     config: ?*const Config,
+    /// Where the resources that fields hold are stored
+    part_tokens: PartTokens,
     /// What each call of the function does to a resource, by its AST node
     resource_calls_by_node: std.AutoHashMap(u32, ?resource_calls_mod.ResourceCall),
     /// Whether widening is enabled.
@@ -149,6 +152,7 @@ pub const AnalysisEngine = struct {
             .checker_name = null,
             .type_context = null,
             .config = null,
+            .part_tokens = PartTokens.init(allocator),
             .resource_calls_by_node = std.AutoHashMap(u32, ?resource_calls_mod.ResourceCall).init(allocator),
             .use_widening = limits.use_widening,
             .cached_artifacts = null,
@@ -183,6 +187,7 @@ pub const AnalysisEngine = struct {
         }
         self.field_vars.deinit();
         self.resource_calls_by_node.deinit();
+        self.part_tokens.deinit();
         if (self.parent_map) |map| {
             self.allocator.free(map);
         }
@@ -966,6 +971,7 @@ pub const AnalysisEngine = struct {
                                             const datas = tree.nodes.items(.data);
                                             if (lhs_node < tags.len and tags[lhs_node] == .field_access) {
                                                 if (var_resolution.resolveResourceVar(self, lhs_node, current_cfg)) |field_var| {
+                                                    try self.part_tokens.put(field_var, tree.firstToken(@enumFromInt(lhs_node)));
                                                     switch (call_info.kind) {
                                                         .alloc => try new_state.trackAllocation(field_var),
                                                         .open => try new_state.trackOpen(field_var),
@@ -1102,7 +1108,7 @@ pub const AnalysisEngine = struct {
             .fn_exit => {
                 // Only record leaks at the exit of the top-level function, not inlined functions
                 if (new_state.getInlineDepth() == 0 and !new_state.isErrorPath()) {
-                    try new_state.trackLeaks();
+                    try new_state.trackLeaks(&self.part_tokens);
                 }
             },
             else => {},
@@ -1134,7 +1140,7 @@ pub const AnalysisEngine = struct {
         if (ast_node >= tree.nodes.len or tree.nodes.items(.tag)[ast_node] != .assign_destructure) return;
 
         const destructure = tree.assignDestructure(@enumFromInt(ast_node));
-        try ownership.markEscapedInExpr(self, state, @intFromEnum(destructure.ast.value_expr), current_cfg);
+        try ownership.destructure(self, state, destructure, current_cfg);
         for (destructure.ast.variables) |target| {
             const target_node = @intFromEnum(target);
             const target_var = if (tree.fullVarDecl(target) != null)

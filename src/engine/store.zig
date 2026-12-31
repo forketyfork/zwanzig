@@ -4,6 +4,9 @@ const ids = @import("../ids.zig");
 
 const VarId = ids.VarId;
 
+/// The token that stands for a resource in a field, by the id of the field.
+pub const PartTokens = std.AutoHashMap(VarId, u32);
+
 pub const ResourceState = enum {
     unknown,
     allocated,
@@ -343,6 +346,20 @@ pub const Store = struct {
                 self.owners.removeByPtr(entry.key_ptr);
             }
         }
+    }
+
+    /// Like `escapeOwned`, but a resource with a pending `defer` stays with the function.
+    pub fn escapeOwnedWithoutDefer(self: *Store, container: VarId) std.mem.Allocator.Error!void {
+        const container_root = self.canonical(container);
+        var to_escape: std.ArrayList(VarId) = .empty;
+        defer to_escape.deinit(self.allocator);
+        var iter = self.owners.iterator();
+        while (iter.next()) |entry| {
+            if (entry.value_ptr.* == container_root and !self.hasPendingRelease(entry.key_ptr.*)) {
+                try to_escape.append(self.allocator, entry.key_ptr.*);
+            }
+        }
+        for (to_escape.items) |resource| self.escapeRegion(resource);
     }
 
     pub fn escapeOwned(self: *Store, container: VarId) std.mem.Allocator.Error!void {
@@ -692,7 +709,8 @@ pub const Store = struct {
         }
     }
 
-    pub fn recordLeaks(self: *Store, error_path: bool) !void {
+    /// `part_tokens` has the tokens of the resources that are fields; the id of a variable is its token.
+    pub fn recordLeaks(self: *Store, error_path: bool, part_tokens: *const PartTokens) !void {
         var iter = self.resources.iterator();
         while (iter.next()) |entry| {
             switch (entry.value_ptr.*) {
@@ -708,7 +726,8 @@ pub const Store = struct {
                             if (action.action == .free) continue;
                         }
                     }
-                    try self.recordViolation(entry.key_ptr.*, .resource_leak, ids.varIndex(entry.key_ptr.*));
+                    const token = part_tokens.get(entry.key_ptr.*) orelse ids.varIndex(entry.key_ptr.*);
+                    try self.recordViolation(entry.key_ptr.*, .resource_leak, token);
                 },
                 .open => {
                     if (self.deferred.get(entry.key_ptr.*)) |deferred_entry| {
@@ -724,7 +743,8 @@ pub const Store = struct {
                             if (action.action == .close) continue;
                         }
                     }
-                    try self.recordViolation(entry.key_ptr.*, .resource_leak, ids.varIndex(entry.key_ptr.*));
+                    const token = part_tokens.get(entry.key_ptr.*) orelse ids.varIndex(entry.key_ptr.*);
+                    try self.recordViolation(entry.key_ptr.*, .resource_leak, token);
                 },
                 else => {},
             }

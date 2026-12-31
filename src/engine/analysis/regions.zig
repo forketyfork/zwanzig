@@ -114,12 +114,8 @@ pub fn mixin(comptime _Engine: type) type {
                 switch (tag) {
                     .call, .call_comma, .call_one, .call_one_comma => {},
                     .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
-                        if (!argument_use.isStoringBuiltin(tree, node)) return;
-                        var builtin_buffer: [2]std.zig.Ast.Node.Index = undefined;
-                        const params = tree.builtinCallParams(&builtin_buffer, @enumFromInt(node)) orelse return;
-                        for (params) |param| {
-                            try _Engine.ownership.markEscapedInExpr(visitor.engine, visitor.state, @intFromEnum(param), visitor.cfg);
-                        }
+                        const stored = argument_use.storedOperand(tree, node) orelse return;
+                        try _Engine.ownership.releaseToUnknown(visitor.engine, visitor.state, stored, visitor.cfg);
                         return;
                     },
                     .address_of => return forgetAddressTaken(

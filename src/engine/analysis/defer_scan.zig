@@ -172,6 +172,7 @@ pub fn mixin(comptime _Engine: type) type {
                     if (!error_only) try _Engine.regions.applyCalls(self, state, call_node, current_cfg);
                     continue;
                 };
+                if (!error_only) try _Engine.ownership.releaseHeld(self, state, release.target, current_cfg);
                 const var_id = release.var_id;
                 const call_token = release.call_token;
                 switch (release.action) {
