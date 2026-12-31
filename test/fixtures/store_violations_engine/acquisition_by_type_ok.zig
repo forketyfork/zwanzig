@@ -283,3 +283,19 @@ fn arenaForThread(gpa: Allocator) !void {
 
 // CONFIG: {"use_widening": false}
 // EXPECT: none
+
+pub fn grown(gpa: std.mem.Allocator) !void {
+    var buf = try gpa.alloc(u8, 4);
+    defer gpa.free(buf);
+    buf = try gpa.realloc(buf, 8);
+    buf[0] = 1;
+}
+
+pub fn fromChosenAllocator(gpa: std.mem.Allocator, large: bool) !usize {
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    var chosen = gpa;
+    if (large) chosen = state.allocator();
+    const buf = try chosen.alloc(u8, 4);
+    return buf.len;
+}

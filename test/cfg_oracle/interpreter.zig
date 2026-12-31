@@ -5,6 +5,7 @@
 //! come from the builder. `compiled_check.zig` compares the interpreter with the compiler.
 
 const std = @import("std");
+const compat = @import("zwanzig").compat;
 const events_mod = @import("events.zig");
 
 const Ast = std.zig.Ast;
@@ -322,8 +323,37 @@ const Interpreter = struct {
     fn block(self: *Interpreter, node: Node) Error!Value {
         const brace = self.tree.nodeMainToken(node);
         const label_token = if (self.tree.tokenTag(brace - 1) == .colon and self.tree.tokenTag(brace - 2) == .identifier) brace - 2 else null;
+        var deferred: std.ArrayList(Node) = .empty;
+        const result = self.blockStatements(node, label_token, &deferred);
+        const returns_error = if (result) |_| false else |err| switch (err) {
+            error.Jump => self.pending == .@"return" and self.pending.@"return" == .failure,
+            else => return err,
+        };
+
+        // The bodies can have jumps of their own.
+        const pending = self.pending;
+        while (deferred.pop()) |statement| {
+            const data = self.tree.nodeData(statement);
+            const body = if (self.tree.nodeTag(statement) == .@"defer") data.node else body: {
+                if (!returns_error) continue;
+                break :body compat.errdeferData(data).body_node;
+            };
+            _ = self.eval(body) catch |err| return if (err == error.Jump) self.unsupported(statement) else err;
+        }
+        self.pending = pending;
+        return result;
+    }
+
+    fn blockStatements(self: *Interpreter, node: Node, label_token: ?Ast.TokenIndex, deferred: *std.ArrayList(Node)) Error!Value {
         var buffer: [2]Node = undefined;
         for (self.tree.blockStatements(&buffer, node) orelse unreachable) |statement| {
+            switch (self.tree.nodeTag(statement)) {
+                .@"defer", .@"errdefer" => {
+                    try deferred.append(self.arena, statement);
+                    continue;
+                },
+                else => {},
+            }
             switch (try self.inside(statement, label_token, false)) {
                 .end => {},
                 .left => |value| return value,

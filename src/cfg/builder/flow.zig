@@ -9,6 +9,7 @@ const std = @import("std");
 const graph = @import("../graph.zig");
 const ids = @import("../../ids.zig");
 const ast_walk = @import("../../ast_walk.zig");
+const compat = @import("../../compat.zig");
 const normalizeName = @import("../../bindings.zig").normalizeName;
 const type_exprs = @import("../../analysis/type_exprs.zig");
 const semantic_types = @import("../../semantic/types.zig");
@@ -48,6 +49,41 @@ pub const JumpTarget = struct {
     },
     /// The node behind the construct, where a `break` goes.
     exit: CfgNodeId,
+    /// How many deferred statements were pending where the construct starts. A jump to the target
+    /// runs the later ones.
+    pending: usize = 0,
+};
+
+/// Where a jump goes, behind the deferred statements that run on the way.
+pub const Exit = struct {
+    to: CfgNodeId,
+    kind: EdgeKind,
+    /// The function returns an error, so the `errdefer` statements run too.
+    with_error: bool = false,
+};
+
+/// A `defer` or an `errdefer` whose block control has not left yet.
+const Deferred = struct {
+    body: u32,
+    only_with_error: bool,
+    /// The first node of each copy of the body, by the exit that it leads to. The jumps to one exit
+    /// share a copy, so a function does not get one for each pair of a `defer` and a `try`.
+    copies: std.ArrayList(struct { exit: Exit, first: CfgNodeId }) = .empty,
+    /// The only copy, for all exits, when the statement is deep in other deferred code.
+    shared: ?Copy = null,
+
+    const Copy = struct { first: CfgNodeId, end: ?Cursor };
+};
+
+/// Deferred code in deferred code has a copy for each way out of each level. Below this many levels
+/// there is one copy for all ways out, so that the graph does not double with each level.
+const max_levels_with_copies = 2;
+
+/// A block that the compiler runs, while its statements are added.
+const ComptimeBlock = struct {
+    first_node: usize,
+    /// The jumps out of the block, with the number of deferred statements that stay pending.
+    exits: std.ArrayList(struct { exit: Exit, pending: usize }) = .empty,
 };
 
 pub const FlowBuilder = struct {
@@ -61,11 +97,18 @@ pub const FlowBuilder = struct {
     targets: std.ArrayList(JumpTarget) = .empty,
     /// How many of them are outside the innermost `catch` handler around the current code.
     targets_outside_handler: usize = 0,
+    /// The deferred statements of the blocks around the current code, in the order of the code.
+    pending: std.ArrayList(Deferred) = .empty,
+    comptime_block: ?*ComptimeBlock = null,
+    /// How many deferred bodies are around the current code.
+    deferred_level: u32 = 0,
     /// For each node of the graph, whether an edge goes to it.
     reached: std.ArrayList(bool) = .empty,
 
     pub fn deinit(self: *FlowBuilder) void {
         self.targets.deinit(self.allocator);
+        self.dropPending(0);
+        self.pending.deinit(self.allocator);
         self.reached.deinit(self.allocator);
     }
 
@@ -73,7 +116,9 @@ pub const FlowBuilder = struct {
 
     pub fn add(self: *FlowBuilder, ir_node: IrNode) Error!CfgNodeId {
         try self.reached.append(self.allocator, false);
-        return self.cfg.addNode(ir_node);
+        const node = try self.cfg.addNode(ir_node);
+        self.cfg.nodes.items[ids.cfgIndex(node)].is_deferred = self.deferred_level > 0;
+        return node;
     }
 
     /// Adds a node without code, where paths meet.
@@ -146,12 +191,27 @@ pub const FlowBuilder = struct {
                 const call_end = try self.append(operands_end, .call, node);
                 return if (self.semantics.expr(node).isNoReturnCall()) null else call_end;
             },
-            .@"defer" => return try self.append(at, .defer_stmt, node),
-            .@"errdefer" => return try self.append(at, .errdefer_stmt, node),
+            .@"defer" => {
+                const body = @intFromEnum(tree.nodeData(@enumFromInt(node)).node);
+                const end = try self.append(at, .defer_stmt, node);
+                try self.pending.append(self.allocator, .{ .body = body, .only_with_error = false });
+                return end;
+            },
+            .@"errdefer" => {
+                const body = @intFromEnum(compat.errdeferData(tree.nodeData(@enumFromInt(node))).body_node);
+                const end = try self.append(at, .errdefer_stmt, node);
+                try self.pending.append(self.allocator, .{ .body = body, .only_with_error = true });
+                return end;
+            },
             .@"return" => {
                 const operands_end = (try self.operands(node, at)) orelse return null;
                 const ret = try self.append(operands_end, .ret, node);
-                try self.connectAs(ret, self.cfg.exit, .jump);
+                try self.leave(ret, 0, .{ .to = self.cfg.exit, .kind = .jump });
+                // The graph does not know whether the value is an error.
+                const has_errdefer = for (self.pending.items) |deferred| {
+                    if (deferred.only_with_error) break true;
+                } else false;
+                if (has_errdefer) try self.leave(ret, 0, .{ .to = self.cfg.exit, .kind = .errdefer_edge, .with_error = true });
                 return null;
             },
             .@"break" => return self.jump(node, at),
@@ -198,11 +258,103 @@ pub const FlowBuilder = struct {
         return self.behind(exit);
     }
 
-    /// The statements behind one that control does not get past are left out of the graph.
+    /// The statements of a block. The ones behind a statement that control does not get past are
+    /// left out of the graph. At the end, the `defer` statements of the block run.
     fn sequence(self: *FlowBuilder, statements: []const Ast.Node.Index, start: Cursor) Error!?Cursor {
+        const outer = self.pending.items.len;
+        defer self.dropPending(outer);
         var at = start;
         for (statements) |node| at = (try self.statement(@intFromEnum(node), at)) orelse return null;
+
+        var index = self.pending.items.len;
+        while (index > outer) {
+            index -= 1;
+            const deferred = &self.pending.items[index];
+            if (deferred.only_with_error) continue;
+            if (self.deferred_level < max_levels_with_copies) {
+                at = (try self.deferredBody(deferred.body, at)) orelse return null;
+                continue;
+            }
+            const copy = try self.sharedCopy(deferred);
+            try self.connect(at, copy.first);
+            at = copy.end orelse return null;
+        }
         return at;
+    }
+
+    // Deferred statements.
+
+    fn dropPending(self: *FlowBuilder, count: usize) void {
+        for (self.pending.items[count..]) |*deferred| deferred.copies.deinit(self.allocator);
+        self.pending.shrinkRetainingCapacity(count);
+    }
+
+    /// Connects a jump with its exit. On the way it runs the deferred statements of the blocks that
+    /// it leaves, all but the first `pending` ones.
+    pub fn leave(self: *FlowBuilder, from: Cursor, pending: usize, exit: Exit) Error!void {
+        if (self.comptime_block) |block_state| {
+            if (ids.cfgIndex(exit.to) < block_state.first_node) {
+                return block_state.exits.append(self.allocator, .{ .exit = exit, .pending = pending });
+            }
+        }
+        const copy = (try self.deferredCopy(self.pending.items.len, pending, exit)) orelse return self.connectAs(from, exit.to, exit.kind);
+        // Only the last edge goes back to the loop.
+        try self.connectAs(from, copy, if (exit.kind == .loop_back) .jump else exit.kind);
+    }
+
+    /// The first node of the code that runs the deferred statements from `count` down to `outer`
+    /// and then goes to the exit. Null when there is none to run.
+    fn deferredCopy(self: *FlowBuilder, count: usize, outer: usize, exit: Exit) Error!?CfgNodeId {
+        var index = count;
+        while (index > outer) {
+            index -= 1;
+            const deferred = &self.pending.items[index];
+            if (deferred.only_with_error and !exit.with_error) continue;
+            for (deferred.copies.items) |copy| {
+                if (std.meta.eql(copy.exit, exit)) return copy.first;
+            }
+            const copy = if (self.deferred_level < max_levels_with_copies) try self.newCopy(deferred) else try self.sharedCopy(deferred);
+            try deferred.copies.append(self.allocator, .{ .exit = exit, .first = copy.first });
+            if (copy.end) |end| {
+                if (try self.deferredCopy(index, outer, exit)) |next| {
+                    try self.connect(end, next);
+                } else try self.connectAs(end, exit.to, exit.kind);
+            }
+            return copy.first;
+        }
+        return null;
+    }
+
+    fn newCopy(self: *FlowBuilder, deferred: *const Deferred) Error!Deferred.Copy {
+        const first = try self.addMerge();
+        return .{ .first = first, .end = try self.deferredBody(deferred.body, .{ .node = first }) };
+    }
+
+    fn sharedCopy(self: *FlowBuilder, deferred: *Deferred) Error!Deferred.Copy {
+        if (deferred.shared == null) deferred.shared = try self.newCopy(deferred);
+        return deferred.shared.?;
+    }
+
+    /// The compiler rejects a jump out of the body, so the body does not see the code around it.
+    fn deferredBody(self: *FlowBuilder, body: u32, at: Cursor) Error!?Cursor {
+        const targets = self.targets;
+        const pending = self.pending;
+        const targets_outside_handler = self.targets_outside_handler;
+        const deferred_level = self.deferred_level;
+        self.targets = .empty;
+        self.targets_outside_handler = 0;
+        self.pending = .empty;
+        self.deferred_level += 1;
+        defer {
+            self.targets.deinit(self.allocator);
+            self.dropPending(0);
+            self.pending.deinit(self.allocator);
+            self.targets = targets;
+            self.targets_outside_handler = targets_outside_handler;
+            self.pending = pending;
+            self.deferred_level = deferred_level;
+        }
+        return self.statement(body, at);
     }
 
     /// A block that the compiler runs has no run-time states, so the graph has no nodes for its
@@ -210,28 +362,22 @@ pub const FlowBuilder = struct {
     /// `own_node`, or for a block that is a part of an expression a node without code. The latter
     /// is left out when control always goes on behind the block.
     fn comptimeBlock(self: *FlowBuilder, node: u32, at: Cursor, own_node: ?IrNode) Error!?Cursor {
-        const first_node = self.cfg.nodes.items.len;
         const first_edge = self.cfg.edges.items.len;
-        const end = try self.block(node, at);
+        const outer_block = self.comptime_block;
+        var this_block: ComptimeBlock = .{ .first_node = self.cfg.nodes.items.len };
+        defer this_block.exits.deinit(self.allocator);
+        self.comptime_block = &this_block;
+        const result = self.block(node, at);
+        self.comptime_block = outer_block;
+        const end = try result;
 
-        var jumps: std.ArrayList(graph.CfgEdge) = .empty;
-        defer jumps.deinit(self.allocator);
-        for (self.cfg.edges.items[first_edge..]) |edge| {
-            if (ids.cfgIndex(edge.to) < first_node) try jumps.append(self.allocator, edge);
-        }
         self.cfg.edges.shrinkRetainingCapacity(first_edge);
-        self.cfg.truncateNodes(first_node);
-        self.reached.shrinkRetainingCapacity(first_node);
-        for (self.targets.items) |target| switch (target.kind) {
-            .@"switch" => |dispatch| if (dispatch.redispatch) |redispatch| {
-                if (ids.cfgIndex(redispatch) >= first_node) dispatch.redispatch = null;
-            },
-            .block, .loop => {},
-        };
+        self.cfg.truncateNodes(this_block.first_node);
+        self.reached.shrinkRetainingCapacity(this_block.first_node);
 
-        if (own_node == null and end != null and jumps.items.len == 0) return at;
+        if (own_node == null and end != null and this_block.exits.items.len == 0) return at;
         const from = try self.appendNode(at, own_node orelse IrNode.init(.nop));
-        for (jumps.items) |jump_edge| try self.connect(.{ .node = from.node, .kind = jump_edge.kind }, jump_edge.to);
+        for (this_block.exits.items) |jump_out| try self.leave(from, jump_out.pending, jump_out.exit);
         return if (end == null) null else from;
     }
 
@@ -247,6 +393,7 @@ pub const FlowBuilder = struct {
 
     pub fn pushTarget(self: *FlowBuilder, target: JumpTarget) Error!void {
         try self.targets.append(self.allocator, target);
+        self.targets.items[self.targets.items.len - 1].pending = self.pending.items.len;
     }
 
     pub fn popTarget(self: *FlowBuilder) void {
@@ -269,13 +416,13 @@ pub const FlowBuilder = struct {
         else
             jump_end;
         if (tree.nodeTag(@enumFromInt(node)) == .@"break") {
-            try self.connectAs(from, target.exit, .jump);
+            try self.leave(from, target.pending, .{ .to = target.exit, .kind = .jump });
             return null;
         }
         switch (target.kind) {
             .block => {},
-            .loop => |loop| try self.connectAs(from, loop.next, loop.kind),
-            .@"switch" => |dispatch| try dispatch.addContinue(self, from, if (opt_value.unwrap()) |value| @intFromEnum(value) else null),
+            .loop => |loop| try self.leave(from, target.pending, .{ .to = loop.next, .kind = loop.kind }),
+            .@"switch" => |dispatch| try dispatch.addContinue(self, from, target.pending, if (opt_value.unwrap()) |value| @intFromEnum(value) else null),
         }
         return null;
     }
@@ -513,6 +660,44 @@ const TestFlow = struct {
         }.lessThan);
         for (expected) |kind| try std.testing.expect(std.mem.indexOfScalar(EdgeKind, actual.items, kind) != null);
         try std.testing.expectEqual(expected.len, actual.items.len);
+    }
+
+    /// Follows the edge of `kind` behind `code`, and checks what runs from there on. No code on this
+    /// way may have a choice.
+    fn expectWayOut(self: *TestFlow, code: []const u8, kind: EdgeKind, expected: []const []const u8) !void {
+        const start = (try self.find(code)) orelse return error.NoSuchNode;
+        var actual: std.ArrayList([]const u8) = .empty;
+        defer actual.deinit(allocator);
+        var node = start;
+        var steps: usize = 0;
+        while (node != self.cfg.exit and actual.items.len <= expected.len) : (steps += 1) {
+            if (steps > self.cfg.nodeCount()) return error.EndlessWay;
+            var next: ?CfgNodeId = null;
+            for (self.cfg.edges.items) |edge| {
+                if (edge.from != node or (node == start and edge.kind != kind)) continue;
+                if (next != null) return error.WayWithAChoice;
+                next = edge.to;
+            }
+            node = next orelse break;
+            if (try self.name(self.cfg.nodes.items[ids.cfgIndex(node)])) |name_of_node| try actual.append(allocator, name_of_node);
+            if (actual.items.len == expected.len) break;
+        }
+        const matches = actual.items.len == expected.len and for (actual.items, expected) |got, wanted| {
+            if (!std.mem.eql(u8, got, wanted)) break false;
+        } else true;
+        if (matches) return;
+        std.debug.print("after {s} ({t}):", .{ code, kind });
+        for (actual.items) |got| std.debug.print(" [{s}]", .{got});
+        std.debug.print("\n", .{});
+        return error.TestExpectedEqual;
+    }
+
+    fn countNodes(self: *TestFlow, code: []const u8) !usize {
+        var count: usize = 0;
+        for (self.cfg.nodes.items) |node| {
+            if (std.mem.eql(u8, (try self.name(node)) orelse continue, code)) count += 1;
+        }
+        return count;
     }
 
     fn expectAbsent(self: *TestFlow, code: []const u8) !void {
@@ -933,7 +1118,7 @@ test "nodeOf finds the code that evaluates an expression" {
         .{ "k + 1", "one(k + 1)" },
         .{ "k + 2", "break :blk k + 2" },
         .{ "k + 3", "const x = (n orelse blk: { one(k + 1); break :blk k + 2; }) + (k + 3)" },
-        .{ "k + 4", "defer { two(k + 4); }" },
+        .{ "k + 4", "two(k + 4)" },
         .{ "k + 5", null },
         // The first branch of the switch, not the one for the values of `continue`.
         .{ "k + 6", "k + 6" },
@@ -1069,4 +1254,201 @@ test "the builder reports each failed allocation and leaks nothing" {
         }
     }.run;
     try std.testing.checkAllAllocationFailures(std.testing.allocator, build, .{});
+}
+
+test "the end of a block runs its defers in reverse order" {
+    var flow = try TestFlow.init(
+        \\fn f() !void {
+        \\    {
+        \\        defer a();
+        \\        errdefer never();
+        \\        defer { b(); c(); }
+        \\        one();
+        \\    }
+        \\    two();
+        \\}
+    );
+    defer flow.deinit();
+    try flow.expectWayOut("one()", .normal, &.{ "b()", "c()", "a()", "two()", "exit" });
+    try flow.expectAbsent("never()");
+}
+
+test "each way out of a block runs the defers that are pending there" {
+    var flow = try TestFlow.init(
+        \\fn f(items: []u8) !u8 {
+        \\    defer a();
+        \\    errdefer b();
+        \\    for (items) |item| {
+        \\        if (item == 0) continue;
+        \\        defer c();
+        \\        errdefer d();
+        \\        if (item == 1) break;
+        \\        if (item == 2) return 2;
+        \\        try e();
+        \\        defer g();
+        \\        if (item == 3) { defer h(); continue; }
+        \\        one();
+        \\    }
+        \\    return 0;
+        \\}
+    );
+    defer flow.deinit();
+    try flow.expectWayOut("break", .jump, &.{ "c()", "return 0" });
+    try flow.expectWayOut("return 2", .jump, &.{ "c()", "a()", "exit" });
+    try flow.expectWayOut("return 2", .errdefer_edge, &.{ "d()", "c()", "b()", "a()", "exit" });
+    try flow.expectWayOut("return 0", .jump, &.{ "a()", "exit" });
+    try flow.expectWayOut("return 0", .errdefer_edge, &.{ "b()", "a()", "exit" });
+    try flow.expectWayOut("try e()", .try_error, &.{ "d()", "c()", "b()", "a()", "exit" });
+    try flow.expectWayOut("one()", .normal, &.{ "g()", "c()", "for" });
+}
+
+test "a continue runs no errdefer, and the defers before the continue expression" {
+    var flow = try TestFlow.init(
+        \\fn f(more: bool) !void {
+        \\    while (more) : (step()) {
+        \\        defer a();
+        \\        errdefer never();
+        \\        if (skip()) continue;
+        \\        one();
+        \\    }
+        \\}
+    );
+    defer flow.deinit();
+    try flow.expectWayOut("continue", .jump, &.{ "a()", "step()", "more" });
+    try flow.expectWayOut("one()", .normal, &.{ "a()", "step()", "more" });
+    try flow.expectAbsent("never()");
+}
+
+test "a labeled jump runs the defers of all the blocks that it leaves" {
+    var flow = try TestFlow.init(
+        \\fn f(x: State) void {
+        \\    defer a();
+        \\    outer: {
+        \\        defer b();
+        \\        while (more()) {
+        \\            defer c();
+        \\            if (stop()) break :outer;
+        \\        }
+        \\    }
+        \\    sw: switch (x) {
+        \\        .one => { defer d(); continue :sw .two; },
+        \\        .two => two(),
+        \\        else => {},
+        \\    }
+        \\}
+    );
+    defer flow.deinit();
+    try flow.expectWayOut("break :outer", .jump, &.{ "c()", "b()", "x" });
+    try flow.expectWayOut("continue :sw .two", .jump, &.{ "d()", "two()", "a()", "exit" });
+}
+
+test "the jumps to one exit share the nodes of a deferred body" {
+    var flow = try TestFlow.init(
+        \\fn f() !void {
+        \\    defer a();
+        \\    try b();
+        \\    try c();
+        \\    try d();
+        \\    if (stop()) return;
+        \\    if (late()) return;
+        \\}
+    );
+    defer flow.deinit();
+    // One for the errors, one for the returns, and one for the end of the function.
+    try std.testing.expectEqual(3, try flow.countNodes("a()"));
+}
+
+test "a deferred body can have control flow of its own" {
+    var flow = try TestFlow.init(
+        \\fn f(file: ?File) void {
+        \\    defer {
+        \\        defer last();
+        \\        while (more()) { if (stop()) break; }
+        \\        if (file) |open| open.close();
+        \\    }
+        \\    one();
+        \\}
+    );
+    defer flow.deinit();
+    try flow.expectNext("one()", &.{"defer last()"});
+    try flow.expectNext("defer last()", &.{"more()"});
+    try flow.expectNext("break", &.{"file"});
+    try flow.expectNext("file", &.{ "open.close()", "last()" });
+    try flow.expectNext("last()", &.{"exit"});
+}
+
+test "a call that never returns runs no defer, and a deferred one ends the way" {
+    var flow = try TestFlow.init(
+        \\fn f(a: bool) void {
+        \\    defer one();
+        \\    if (a) @panic("no");
+        \\    defer std.process.exit(1);
+        \\}
+        \\const std = @import("std");
+        \\fn g(a: bool) void {
+        \\    defer one();
+        \\    if (a) @panic("no");
+        \\    defer std.process.exit(1);
+        \\    two();
+        \\}
+    );
+    defer flow.deinit();
+    try flow.expectNext("@panic(\"no\")", &.{});
+    try flow.expectNext("two()", &.{"std.process.exit(1)"});
+    try flow.expectNext("std.process.exit(1)", &.{});
+    try flow.expectAbsent("one()");
+}
+
+test "a jump out of a comptime block runs the pending defers" {
+    var flow = try TestFlow.init(
+        \\fn f(comptime skip: bool) void {
+        \\    while (more()) {
+        \\        defer a();
+        \\        comptime { if (skip) break; }
+        \\        one();
+        \\    }
+        \\    two();
+        \\}
+    );
+    defer flow.deinit();
+    try flow.expectWayOut("comptime { if (skip) break; }", .jump, &.{ "a()", "two()" });
+}
+
+test "nodeOf gives a node of a deferred body, and hasSameCode finds the others" {
+    var flow = try TestFlow.init(
+        \\fn f(k: u8) !void {
+        \\    defer { a(k + 1); }
+        \\    try b();
+        \\}
+    );
+    defer flow.deinit();
+    const tree = try flow.source.ast();
+    const parent_map = try ast_walk.buildParentMap(TestFlow.allocator, tree);
+    defer TestFlow.allocator.free(parent_map);
+    const site: u32 = for (0..tree.nodes.len) |node| {
+        if (std.mem.eql(u8, tree.getNodeSource(@enumFromInt(node)), "k + 1")) break @intCast(node);
+    } else return error.NoSuchNode;
+    const first = flow.cfg.nodeOf(tree, parent_map, site) orelse return error.NoSuchNode;
+    var count: usize = 0;
+    for (flow.cfg.nodes.items) |node| {
+        if (flow.cfg.hasSameCode(node.index, first)) count += 1;
+    }
+    try std.testing.expectEqual(2, count);
+}
+
+test "deferred code in deferred code does not double the graph with each level" {
+    const levels = 12;
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(TestFlow.allocator);
+    try code.appendSlice(TestFlow.allocator, "fn f() void { ");
+    for (0..levels) |level| try code.print(TestFlow.allocator, "defer l{d}: {{ ", .{level});
+    try code.appendSlice(TestFlow.allocator, "a(); ");
+    for (0..levels) |level| try code.print(TestFlow.allocator, "if (cond()) break :l{d}; }} ", .{levels - 1 - level});
+    try code.appendSlice(TestFlow.allocator, "}");
+    const text = try code.toOwnedSliceSentinel(TestFlow.allocator, 0);
+    defer TestFlow.allocator.free(text);
+
+    var flow = try TestFlow.init(text);
+    defer flow.deinit();
+    try std.testing.expect(flow.cfg.nodeCount() < 100 * levels);
 }

@@ -249,6 +249,9 @@ fn releaseOf(allocator: Expr, depth: u32) Release {
             const is_local = (allocator.file.declOf(allocator.node) orelse return .each).kind == .local_var;
             // `var a: Allocator = undefined;` gets its value later.
             if (is_local and value.tag() == .identifier and std.mem.eql(u8, lastName(value) orelse "", "undefined")) return .unknown;
+            // `if (large) chosen = gpa;`: the value at the call is not the first one, or may not be.
+            const changes = allocator.file.changesOf(allocator.node) orelse return .unknown;
+            if (changes.replaced) return .unknown;
             return releaseOf(value, depth - 1);
         },
         .field_access => {
@@ -640,13 +643,16 @@ test "a parameter that a caller in the file fills with an arena" {
         \\    try print(temp);
         \\    try s.method(temp);
         \\    try other(gpa);
+        \\    var chosen = gpa;
+        \\    if (s.large()) chosen = temp;
+        \\    use(chosen.create(u8));
         \\}
         \\
     ;
     var source = Source.init(std.testing.allocator, "test.zig", code);
     defer source.deinit();
     const file = try source.semantics();
-    var answers: [3]?Acquired = undefined;
+    var answers: [4]?Acquired = undefined;
     var count: usize = 0;
     for (0..file.tree.nodes.len) |i| {
         var buffer: [1]Ast.Node.Index = undefined;
@@ -655,5 +661,5 @@ test "a parameter that a caller in the file fills with an arena" {
         answers[count] = acquiredBy(file.expr(@intFromEnum(call.ast.params[0])), try source.arenaParams());
         count += 1;
     }
-    try std.testing.expectEqualSlices(?Acquired, &.{ null, null, .memory }, answers[0..count]);
+    try std.testing.expectEqualSlices(?Acquired, &.{ null, null, .memory, null }, answers[0..count]);
 }

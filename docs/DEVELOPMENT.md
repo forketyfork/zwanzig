@@ -126,7 +126,7 @@ zig build cfg-oracle -- --file reduced.zig
 
 - The functions run in an interpreter of the syntax tree (`interpreter.zig`), which uses nothing from the graph builder. After a change of the interpreter or the generator, compare it with the compiler, with each supported Zig version: `zig build cfg-oracle-compiled` compiles 60 of the functions and expects the same events.
 - The test does not find an edge that is too much. `--extra` prints the pairs that only the graph has, but most of them are right: a rare path did not run, or two conditions exclude each other, which the graph does not know.
-- `defer`, `errdefer`, `unreachable`, `asm`, and the ranges and captures of a `switch` are not generated, and the kinds of the edges are not checked. A return with an error is the same event as a return without one. The comment at the top of `generator.zig` lists the code that is left out because a compiler crashes on it.
+- `unreachable`, `asm`, and the ranges and captures of a `switch` are not generated, and the kinds of the edges are not checked. A return with an error is the same event as a return without one. The comment at the top of `generator.zig` lists the code that is left out because a compiler crashes on it.
 
 ## macOS SDK workaround
 

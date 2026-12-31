@@ -153,7 +153,7 @@ fn assessWithCfg(
     for (graph.nodes.items) |exploded_node| {
         if (exploded_node.point.cfg != cfg) continue;
         if (exploded_node.point.kind != .pre) continue;
-        if (exploded_node.point.node_index != cfg_node_idx) continue;
+        if (!cfg.hasSameCode(exploded_node.point.node_index, cfg_node_idx)) continue;
 
         reached_paths += 1;
         const risk = evaluator.riskWithState(tree, denominator_node, &exploded_node.state, engine, cfg);

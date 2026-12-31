@@ -8,12 +8,12 @@ const Cursor = flow.Cursor;
 const Error = flow.Error;
 const FlowBuilder = flow.FlowBuilder;
 
-/// An error leaves the function.
+/// An error leaves the function, and runs the deferred statements on the way.
 pub fn addTry(self: *FlowBuilder, node: u32, at: Cursor) Error!?Cursor {
     const operand = self.tree.nodeData(@enumFromInt(node)).node;
     const operand_end = (try self.expression(@intFromEnum(operand), at)) orelse return null;
     const try_end = try appendErrorUnion(self, .try_expr, node, operand_end);
-    try self.connect(.{ .node = try_end.node, .kind = .try_error }, self.cfg.exit);
+    try self.leave(try_end, 0, .{ .to = self.cfg.exit, .kind = .try_error, .with_error = true });
     return .{ .node = try_end.node, .kind = .try_success };
 }
 

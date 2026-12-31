@@ -35,7 +35,6 @@ zwanzig --dump-cfg ./cfg_output src/myfile.zig
 | Red | `branch_false`, `try_error`, `catch_error`, `errdefer_edge` |
 | Blue dashed | `loop_back` |
 | Orange | `loop_exit` |
-| Purple dashed | `defer_edge` |
 
 ### Programmatic access
 The `Cfg` struct provides `dumpDot(allocator)` for quick stderr output.

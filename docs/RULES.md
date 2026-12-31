@@ -839,6 +839,8 @@ wakeup.notify() catch {
 };
 ```
 
+A `catch` in the body of a `defer` or an `errdefer` is not checked: such a body cannot return an error.
+
 ### swallowed-error
 
 Detects catch blocks that ignore errors without rethrowing or logging. An error is "swallowed" when the handler:
@@ -861,6 +863,8 @@ A handler that is one value or one jump states the outcome where the call is, an
 ```json
 { "rules": { "swallowed-error": { "report_defaults": true } } }
 ```
+
+A `catch` in the body of a `defer` or an `errdefer` is not checked: such a body cannot return an error.
 
 **Bad:**
 ```zig
@@ -903,11 +907,13 @@ Detects allocator/resource misuse: double-free, free-without-alloc, close-withou
 - Memory that a `std.mem.Allocator` gives, whatever the name of the allocator is, also through functions such as `std.mem.join` and `std.fmt.allocPrint`. An allocator whose type is not known counts when its name ends with "allocator".
 - A handle that a function of the standard library opens (`dir.openFile`, `std.posix.open`, `std.posix.socket`), or that a function of the analyzed files opens and returns. A function that returns a handle of a field, such as `socket.handle()`, gives a handle that something else owns. `openFile`, `createFile`, `openDir` and `openIterableDir` also count on a value of an unknown type.
 - Memory of an arena, a fixed buffer or a `std.Build` needs no `free`, so it cannot leak. An allocator counts as an arena when it comes from a `std.heap.ArenaAllocator`, when its name contains "arena", or when a call in the same file gives an arena to the function for this parameter. A caller in another file is not seen, and neither is an arena that a field of a parameter holds.
-- An allocator of unknown origin, as in `context.scratch.allocator()` with an unknown type, can be an arena, so a leak of its memory is not reported. A parameter `gpa: std.mem.Allocator` and a field are expected to need a `free`.
+- An allocator of unknown origin, as in `context.scratch.allocator()` with an unknown type, or a variable that gets another allocator later, can be an arena, so a leak of its memory is not reported. A parameter `gpa: std.mem.Allocator` and a field are expected to need a `free`.
 
 Closing a handle that is built from literals only (for example, `std.fs.File{ .handle = 0 }`) is reported as "close without tracked open". A handle that wraps another value, as in `std.fs.File{ .handle = fd }`, or that comes from other code is not known to be open or closed, and closing it once is not reported.
 
 **What counts as a close:** `file.close()` and `file.close(io)` on a tracked resource or on a value whose declared type is a handle of the standard library (`std.Io.File`, `std.Io.Dir`, `std.fs.File`, `std.posix.fd_t` and similar); the functions of the standard library that close their first argument, such as `std.posix.close(fd)` and `std.Io.File.close(file, io)`, also through an alias; and a method named `close` that gets a tracked resource as an argument, as in `loop.close(file)`. Closing the raw handle (`posix.close(file.handle)`) closes the resource that holds it. A close counts wherever it is always evaluated, also inside another expression, as in `if (linux.close(fd) != 0)` or `posix.errno(linux.close(fd))`. The condition of an `if` that is used as a value is not followed yet. When a close fails and its `catch` handler runs, the state of the handle is unknown. A method named `close` of any other type says nothing about resources.
+
+**Deferred releases:** A release in a `defer` counts where the block of the `defer` is left, also by a `break` or a `continue`. One in an `errdefer` counts only where the block is left with an error. So a resource that is freed by hand, on all paths or on one, and again by a `defer` without a condition is a double-free, and a `defer` in the body of a loop releases the resource of each iteration.
 
 **Parts of a resource:** An element (`list[0]`), a pointee (`p.*`) and a field (`node.name`) are resources of their own, so freeing the elements and then the slice is correct. A slice of a slice (`list[0..n]`) and `list.ptr` name the same memory as `list`. An element is told apart by a literal index, a parameter or a local `const`; with any other index it is not known which element it is. A part has no known state after its holder gets another value, and after a call that gets the holder. A pointer into an allocation (`const first = &buf[0];`) is not followed, so a leak of that allocation is not reported.
 

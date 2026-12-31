@@ -60,7 +60,8 @@ pub const SwallowedErrorChecker = struct {
 
         // Examine CFG nodes for catch_expr with swallowed errors
         for (cfg.nodes.items) |cfg_node| {
-            if (cfg_node.ir_node.tag == .catch_expr) {
+            // A `defer` cannot pass an error on.
+            if (cfg_node.ir_node.tag == .catch_expr and !cfg_node.is_deferred) {
                 const catch_ast = cfg_node.ir_node.ast_node orelse continue;
                 const handler_node: u32 = @intFromEnum(data[catch_ast].node_and_node[1]);
                 if (isProngLessSwitch(tree, handler_node)) continue;

@@ -108,7 +108,8 @@ pub fn scanForUnsafeUnwraps(
             // A panic makes the test fail, which is what an unwrap in a test is for
             try isNullOnSomePath(engine, node_idx, unwrapped_node, cfg, cases)
         else
-            !try isProvenNonNull(engine, node_idx, unwrapped_node, cfg, cases);
+            !(try isProvenNonNull(engine, node_idx, unwrapped_node, cfg, cases) or
+                (isInErrdefer(tree, ast_node, parent_map) and !isReached(engine, node_idx, cfg)));
         if (is_unsafe) {
             try diagnostics.reportUnsafeUnwrap(src, allocator, diagnostics_list, ast_node);
             try reported.put(ast_node, {});
@@ -162,7 +163,7 @@ fn isProvenNonNull(
     var found_doubtful_states = false;
     var holds_in_doubtful_states = true;
     for (engine.getGraph().nodes.items) |exploded_node| {
-        if (exploded_node.point.cfg != cfg or exploded_node.point.node_index != cfg_node_idx) continue;
+        if (exploded_node.point.cfg != cfg or !cfg.hasSameCode(exploded_node.point.node_index, cfg_node_idx)) continue;
         if (exploded_node.point.kind != .pre) continue;
         const holds = try holdsNonNullInCases(engine, &exploded_node.state, var_id, cases);
         if (exploded_node.state.needs_unseen_change) {
@@ -176,6 +177,23 @@ fn isProvenNonNull(
 
     // If we found no states at this point, be conservative
     return found_states or (found_doubtful_states and holds_in_doubtful_states);
+}
+
+/// The engine does not reach an `errdefer` when the function returns no error behind it. Such a body
+/// never runs.
+fn isReached(engine: *AnalysisEngine, cfg_node_idx: ids.CfgNodeId, cfg: *const Cfg) bool {
+    for (engine.getGraph().nodes.items) |exploded_node| {
+        if (exploded_node.point.cfg == cfg and cfg.hasSameCode(exploded_node.point.node_index, cfg_node_idx)) return true;
+    }
+    return false;
+}
+
+fn isInErrdefer(tree: *const std.zig.Ast, node: u32, parent_map: []const u32) bool {
+    var current = node;
+    while (current != 0) : (current = parent_map[current]) {
+        if (tree.nodeTag(@enumFromInt(current)) == .@"errdefer") return true;
+    }
+    return false;
 }
 
 fn holdsNonNullInCases(engine: *AnalysisEngine, before: *const ProgramState, var_id: ids.VarId, cases: AnalysisEngine.Cases) std.mem.Allocator.Error!bool {
@@ -205,7 +223,7 @@ fn isNullOnSomePath(
 ) CheckerError!bool {
     const var_id = engine.resolveVarIdFromExpr(unwrapped_node, cfg) orelse return false;
     for (engine.getGraph().nodes.items) |exploded_node| {
-        if (exploded_node.point.cfg != cfg or exploded_node.point.node_index != cfg_node_idx) continue;
+        if (exploded_node.point.cfg != cfg or !cfg.hasSameCode(exploded_node.point.node_index, cfg_node_idx)) continue;
         if (exploded_node.point.kind != .pre) continue;
         for (cases) |facts| {
             var state = try exploded_node.state.clone(engine.allocator);

@@ -135,7 +135,7 @@ fn elementFromBlock(allocator: Allocator) !u8 {
 // EXPECT: line=68 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=74 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=79 rule=store-violations-engine severity=error message=resource leak
-// EXPECT: line=99 rule=store-violations-engine severity=error message=double-free
+// EXPECT: line=97 rule=store-violations-engine severity=error message=double-free
 // EXPECT: line=107 rule=store-violations-engine severity=error message=resource is freed by defer but already escaped into an outer container — use-after-free
 // EXPECT: line=112 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=118 rule=store-violations-engine severity=error message=resource leak

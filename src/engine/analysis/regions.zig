@@ -88,7 +88,7 @@ pub fn mixin(comptime _Engine: type) type {
         fn forgetAddressTaken(self: *_Engine, state: *ProgramState, target_node: u32, current_cfg: *const Cfg) EngineError!void {
             const var_id = _Engine.var_resolution.resolveResourceVar(self, target_node, current_cfg) orelse return;
             switch (state.getRegionState(var_id) orelse return) {
-                .freed, .closed => state.resetRegion(var_id),
+                .freed, .closed, .released_on_some_path => state.resetRegion(var_id),
                 .unknown, .allocated, .open, .non_allocated => {},
             }
         }
@@ -146,7 +146,7 @@ pub fn mixin(comptime _Engine: type) type {
                 const parts = (try _Engine.var_resolution.fieldVarsOf(self, visitor.cfg)) orelse return;
                 for (parts.of(var_id)) |part| {
                     switch (visitor.state.getRegionState(part) orelse continue) {
-                        .freed, .closed => visitor.state.resetRegion(part),
+                        .freed, .closed, .released_on_some_path => visitor.state.resetRegion(part),
                         .unknown, .allocated, .open, .non_allocated => {},
                     }
                 }
