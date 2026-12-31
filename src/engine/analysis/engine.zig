@@ -11,6 +11,7 @@ const ast_walk = @import("../../ast_walk.zig");
 const call_utils = @import("../../analysis/call_utils.zig");
 const control_flow = @import("../../analysis/control_flow.zig");
 const branch_constraints_mod = @import("branch_constraints.zig");
+const Numbers = @import("../../semantic/numbers.zig").Numbers;
 const semantic_types = @import("../../semantic/types.zig");
 const unseen_writes = @import("../../semantic/unseen_writes.zig");
 const var_resolution_mod = @import("var_resolution.zig");
@@ -75,6 +76,8 @@ pub const AnalysisEngine = struct {
     function_cfgs: std.AutoHashMap(AstNodeId, FunctionCfgEntry),
     /// Map from function name to AST node index
     function_names: std.StringHashMap(AstNodeId),
+    /// The kinds and values of the numbers in the source
+    numbers: Numbers,
     /// Cache of what the conditions of the file say; the slices are in `condition_arena`
     condition_cases: std.AutoHashMap(branch_constraints_mod.CaseKey, branch_constraints_mod.Cases),
     condition_arena: std.heap.ArenaAllocator,
@@ -151,6 +154,7 @@ pub const AnalysisEngine = struct {
             .source = null,
             .function_cfgs = std.AutoHashMap(AstNodeId, FunctionCfgEntry).init(allocator),
             .function_names = std.StringHashMap(AstNodeId).init(allocator),
+            .numbers = .init(allocator),
             .condition_cases = std.AutoHashMap(branch_constraints_mod.CaseKey, branch_constraints_mod.Cases).init(allocator),
             .condition_arena = std.heap.ArenaAllocator.init(allocator),
             .changeable_vars = .empty,
@@ -197,6 +201,7 @@ pub const AnalysisEngine = struct {
         self.changeable_by_field.deinit(self.allocator);
         self.scanned_functions.deinit(self.allocator);
         self.effects.deinit(self.allocator);
+        self.numbers.deinit();
         self.condition_cases.deinit();
         self.condition_arena.deinit();
         var field_vars_iter = self.field_vars.valueIterator();

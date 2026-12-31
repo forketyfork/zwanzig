@@ -153,7 +153,7 @@ pub fn mixin(comptime _Engine: type) type {
             if (_Engine.literals.evaluateLiteral(self, node)) |literal| {
                 if (literal.toBool()) |value| return .{ .bool = value };
             }
-            if (numbers.constantOf(file.expr(node))) |value| return .{ .int = value };
+            if (try self.numbers.constantOf(file.expr(node))) |value| return .{ .int = value };
             switch (tree.nodes.items(.tag)[node]) {
                 .enum_literal => return .{ .tag = tree.tokenSlice(tree.nodes.items(.main_token)[node]) },
                 .add, .sub => |tag| {
@@ -167,7 +167,7 @@ pub fn mixin(comptime _Engine: type) type {
                 .var_id = variable.var_id,
                 .node = node,
                 .sharing = variable.sharing,
-                .number = numbers.kindOf(file.expr(node)),
+                .number = try self.numbers.kindOf(file.expr(node)),
             } };
         }
 
