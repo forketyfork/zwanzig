@@ -8,6 +8,7 @@ const ids = @import("../../ids.zig");
 const Cfg = @import("../../cfg.zig").Cfg;
 const ProgramState = @import("../state.zig").ProgramState;
 const EngineError = @import("../base.zig").EngineError;
+const argument_use = @import("../../semantic/argument_use.zig");
 const var_resolution_mod = @import("var_resolution.zig");
 
 pub fn mixin(comptime _Engine: type) type {
@@ -112,6 +113,15 @@ pub fn mixin(comptime _Engine: type) type {
             pub fn visit(visitor: *PassedValues, tree: *const std.zig.Ast, node: u32, tag: std.zig.Ast.Node.Tag) EngineError!void {
                 switch (tag) {
                     .call, .call_comma, .call_one, .call_one_comma => {},
+                    .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                        if (!argument_use.isStoringBuiltin(tree, node)) return;
+                        var builtin_buffer: [2]std.zig.Ast.Node.Index = undefined;
+                        const params = tree.builtinCallParams(&builtin_buffer, @enumFromInt(node)) orelse return;
+                        for (params) |param| {
+                            try _Engine.ownership.markEscapedInExpr(visitor.engine, visitor.state, @intFromEnum(param), visitor.cfg);
+                        }
+                        return;
+                    },
                     .address_of => return forgetAddressTaken(
                         visitor.engine,
                         visitor.state,

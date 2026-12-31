@@ -755,6 +755,10 @@ pub const Store = struct {
 
     /// Return the AST node of the lexical scope owning the pending defer-free
     /// for `region`, if any is queued and the scope was recorded.
+    pub fn hasPendingRelease(self: *const Store, region: VarId) bool {
+        return self.deferred.contains(self.canonical(region));
+    }
+
     pub fn pendingDeferredFreeScope(self: *const Store, region: VarId) ?u32 {
         const root = self.canonical(region);
         const entry = self.deferred.get(root) orelse return null;

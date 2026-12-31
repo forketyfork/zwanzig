@@ -1133,7 +1133,9 @@ pub const AnalysisEngine = struct {
         const tree = src.ast() catch return;
         if (ast_node >= tree.nodes.len or tree.nodes.items(.tag)[ast_node] != .assign_destructure) return;
 
-        for (tree.assignDestructure(@enumFromInt(ast_node)).ast.variables) |target| {
+        const destructure = tree.assignDestructure(@enumFromInt(ast_node));
+        try ownership.markEscapedInExpr(self, state, @intFromEnum(destructure.ast.value_expr), current_cfg);
+        for (destructure.ast.variables) |target| {
             const target_node = @intFromEnum(target);
             const target_var = if (tree.fullVarDecl(target) != null)
                 var_resolution.resolveVarIdFromVarDecl(self, target_node)

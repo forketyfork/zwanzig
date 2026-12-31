@@ -843,8 +843,8 @@ Detects allocator/resource misuse: double-free, free-without-alloc, close-withou
 **Who owns a resource:** A leak is reported only when the function still owns the resource at a normal return. The resource leaves the function when it is returned, stored through a pointer or in a container-level variable (also one of a `struct` inside a function), or passed to a function that may keep or free it. This also holds for a resource inside a cast, a branch, a nested literal or the result of a call, as in `return @ptrCast(p);` and `return wrap(buf);`.
 
 - For a function of the analyzed files, its body decides: `fill(buf)` that only writes to `buf` leaves the resource with the caller. Calls are followed up to three levels.
-- A function of the standard library keeps an argument only when it inserts it into a container, starts a task with it, or reallocates it. `std.mem.eql(u8, buf, x)`, `reader.readSliceAll(buf)` and `list.appendSlice(gpa, buf)` keep nothing.
-- Any other function may keep its arguments, so the resource is no longer tracked.
+- A function of the standard library keeps an argument only when it inserts it into a container, starts a task with it, frees or reallocates it. `std.mem.eql(u8, buf, x)`, `reader.readSliceAll(buf)` and `list.appendSlice(gpa, buf)` keep nothing. A result that can point into an argument, such as `std.Io.Writer.fixed(buf)`, holds the argument. A function of `std.c`, `std.posix` and `std.os` may keep a pointer, except for the usual reads and writes.
+- Any other function may keep its arguments, so the resource is no longer tracked, unless a pending `defer` releases it.
 - Reading from a resource does not give it away: `return buf.len;` and `return node.count;` leak it.
 - A local struct that holds a resource owns it. The resource is no longer tracked after a call that gets the struct, such as `node.deinit(gpa)`, unless the function only reads it.
 

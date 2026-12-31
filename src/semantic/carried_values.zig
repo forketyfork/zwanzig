@@ -22,6 +22,9 @@ pub const Carried = struct {
     addressed: bool = false,
     /// Only one of several values is carried, which depends on a condition.
     conditional: bool = false,
+    /// The value is the receiver of a method of the standard library that is not known to give a
+    /// pointer to it. For a handle this means that the result does not hold it: `file.stat(io)`.
+    receiver_of_std: bool = false,
     /// The value is a part of a larger one: a field of a literal, or an argument of a call.
     wrapped: bool = false,
 };
@@ -88,6 +91,8 @@ const Collector = struct {
             },
             .block, .block_semicolon, .block_two, .block_two_semicolon => try self.addBreaks(carried),
             .@"while", .while_simple, .while_cont, .@"for", .for_simple => try self.addBreaks(carried),
+            // An arm that leaves the function with a value: `0 => return p`.
+            .@"return" => try self.addArms(carried, &.{expr.data().opt_node.unwrap() orelse return}),
             .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
                 next.value = castOperand(expr) orelse fieldOfParent(expr) orelse return;
                 try self.add(next);
@@ -120,27 +125,57 @@ const Collector = struct {
             .value = carried.value.at(part),
             .conditional = carried.conditional,
             .wrapped = true,
+            .receiver_of_std = carried.receiver_of_std,
         });
     }
 
-    /// The values of the `break` statements in a block or a loop. The label is not compared: a
-    /// value for an inner block that is carried too often is only taken for moved.
+    /// The values of the `break` statements that leave the block or the loop.
     fn addBreaks(self: *Collector, carried: Carried) Error!void {
-        var visitor: Breaks = .{ .collector = self, .carried = carried };
-        try ast_walk.walk(Breaks, carried.value.file.tree, carried.value.node, &visitor);
+        const tree = carried.value.file.tree;
+        var visitor: Breaks = .{ .collector = self, .carried = carried, .label = labelOf(tree, carried.value.node) };
+        try ast_walk.walkChildren(Breaks, tree, carried.value.node, &visitor, Breaks.visit);
     }
 
     const Breaks = struct {
         collector: *Collector,
         carried: Carried,
-        stop: bool = false,
+        label: ?[]const u8,
+        /// Inside a loop in the visited code, where a `break` without a label belongs to that loop.
+        in_loop: bool = false,
 
-        pub fn visit(self: *Breaks, tree: *const Ast, node: u32, tag: Ast.Node.Tag) Error!void {
-            if (tag != .@"break") return;
-            const value = tree.nodeData(@enumFromInt(node)).opt_token_and_opt_node[1].unwrap() orelse return;
-            try self.collector.addArms(self.carried, &.{value});
+        fn visit(tree: *const Ast, node: u32, self: *Breaks) Error!void {
+            const node_tag = tree.nodeTag(@enumFromInt(node));
+            switch (node_tag) {
+                .@"break" => {
+                    const label_token, const value = tree.nodeData(@enumFromInt(node)).opt_token_and_opt_node;
+                    const leaves = if (label_token.unwrap()) |token|
+                        self.label != null and std.mem.eql(u8, tree.tokenSlice(token), self.label.?)
+                    else
+                        !self.in_loop;
+                    if (leaves) try self.collector.addArms(self.carried, &.{value.unwrap() orelse return});
+                    return;
+                },
+                .fn_decl, .test_decl => return,
+                else => {},
+            }
+            const outer = self.in_loop;
+            defer self.in_loop = outer;
+            switch (node_tag) {
+                .@"while", .while_simple, .while_cont, .@"for", .for_simple => self.in_loop = true,
+                else => {},
+            }
+            try ast_walk.walkChildren(Breaks, tree, node, self, visit);
         }
     };
+
+    /// `blk` of `blk: { ... }` and `blk: while (...)`.
+    fn labelOf(tree: *const Ast, node: u32) ?[]const u8 {
+        const first = tree.firstToken(@enumFromInt(node));
+        const main = tree.nodeMainToken(@enumFromInt(node));
+        if (tree.tokenTag(first) == .identifier and tree.tokenTag(first + 1) == .colon) return tree.tokenSlice(first);
+        if (main >= 2 and tree.tokenTag(main - 1) == .colon and tree.tokenTag(main - 2) == .identifier) return tree.tokenSlice(main - 2);
+        return null;
+    }
 
     fn addCall(self: *Collector, carried: Carried) Error!void {
         const call = carried.value;
@@ -156,13 +191,13 @@ const Collector = struct {
             }
             return;
         }
-        const is_view = argument_use.returnsView(call);
-        if (!is_view and argument_use.returnsNoArgument(call)) return;
-        if (call.at(full.ast.fn_expr).tag() == .field_access) {
-            const receiver = call.at(full.ast.fn_expr).data().node_and_token[0];
-            try self.addParts(carried, &.{receiver});
+        if (!argument_use.returnsView(call) and argument_use.returnsNoArgument(call)) return;
+        const fn_expr = call.at(full.ast.fn_expr);
+        if (fn_expr.tag() == .field_access) {
+            var receiver = carried;
+            receiver.receiver_of_std = argument_use.isStdValue(fn_expr) and !argument_use.returnsView(call);
+            try self.addParts(receiver, &.{fn_expr.data().node_and_token[0]});
         }
-        if (is_view) return;
         try self.addParts(carried, full.ast.params);
     }
 };
