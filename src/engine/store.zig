@@ -52,14 +52,20 @@ pub const StoreViolation = struct {
     }
 };
 
+/// What a `defer` does with a resource, and the block whose end runs it.
+pub const PendingRelease = packed struct(u64) {
+    scope_node: u32,
+    action: enum(u32) { free, close },
+};
+
 pub const Store = struct {
     resources: std.AutoHashMap(VarId, ResourceState),
     violations: std.ArrayList(StoreViolation),
     aliases: std.AutoHashMap(VarId, VarId),
-    /// The memory that a `defer` frees later, with the block whose end runs the `defer`. It tells
-    /// whether a container outlives the memory at the moment of the escape. The free itself happens
-    /// where the graph runs the `defer`.
-    pending_frees: std.AutoHashMap(VarId, u32),
+    /// The resources that a `defer` releases later. Such a resource still belongs to the function,
+    /// and a container that outlives the block must not get it. The release itself happens where
+    /// the graph runs the `defer`.
+    pending_releases: std.AutoHashMap(VarId, PendingRelease),
     owners: std.AutoHashMap(VarId, VarId),
     allocator: std.mem.Allocator,
 
@@ -68,7 +74,7 @@ pub const Store = struct {
             .resources = std.AutoHashMap(VarId, ResourceState).init(allocator),
             .violations = .empty,
             .aliases = std.AutoHashMap(VarId, VarId).init(allocator),
-            .pending_frees = std.AutoHashMap(VarId, u32).init(allocator),
+            .pending_releases = std.AutoHashMap(VarId, PendingRelease).init(allocator),
             .owners = std.AutoHashMap(VarId, VarId).init(allocator),
             .allocator = allocator,
         };
@@ -78,7 +84,7 @@ pub const Store = struct {
         self.resources.deinit();
         self.violations.deinit(self.allocator);
         self.aliases.deinit();
-        self.pending_frees.deinit();
+        self.pending_releases.deinit();
         self.owners.deinit();
     }
 
@@ -89,8 +95,8 @@ pub const Store = struct {
         errdefer violations.deinit(allocator);
         var aliases = try cloneMap(&self.aliases, allocator);
         errdefer aliases.deinit();
-        var pending_frees = try cloneMap(&self.pending_frees, allocator);
-        errdefer pending_frees.deinit();
+        var pending_releases = try cloneMap(&self.pending_releases, allocator);
+        errdefer pending_releases.deinit();
         var owners = try cloneMap(&self.owners, allocator);
         errdefer owners.deinit();
 
@@ -98,7 +104,7 @@ pub const Store = struct {
             .resources = resources,
             .violations = violations,
             .aliases = aliases,
-            .pending_frees = pending_frees,
+            .pending_releases = pending_releases,
             .owners = owners,
             .allocator = allocator,
         };
@@ -147,10 +153,10 @@ pub const Store = struct {
             }
         }
 
-        if (self.pending_frees.count() != other.pending_frees.count()) return false;
-        var pending_iter = self.pending_frees.iterator();
+        if (self.pending_releases.count() != other.pending_releases.count()) return false;
+        var pending_iter = self.pending_releases.iterator();
         while (pending_iter.next()) |entry| {
-            if (other.pending_frees.get(entry.key_ptr.*)) |other_entry| {
+            if (other.pending_releases.get(entry.key_ptr.*)) |other_entry| {
                 if (entry.value_ptr.* != other_entry) return false;
             } else {
                 return false;
@@ -199,7 +205,7 @@ pub const Store = struct {
         }
 
         var pending_hash: u64 = 0;
-        var pending_iter = self.pending_frees.iterator();
+        var pending_iter = self.pending_releases.iterator();
         while (pending_iter.next()) |entry| {
             var hasher = std.hash.Wyhash.init(0);
             const key = ids.varIndex(entry.key_ptr.*);
@@ -230,7 +236,7 @@ pub const Store = struct {
         hasher.update(std.mem.asBytes(&resources_count));
         hasher.update(std.mem.asBytes(&violations_len));
         const aliases_count = self.aliases.count();
-        const pending_count = self.pending_frees.count();
+        const pending_count = self.pending_releases.count();
         const owners_count = self.owners.count();
         hasher.update(std.mem.asBytes(&aliases_count));
         hasher.update(std.mem.asBytes(&pending_count));
@@ -251,6 +257,15 @@ pub const Store = struct {
         try self.owners.put(resource_root, container_root);
     }
 
+    pub fn isOwner(self: *const Store, container: VarId) bool {
+        const root = self.canonical(container);
+        var owners = self.owners.valueIterator();
+        while (owners.next()) |owner| {
+            if (owner.* == root) return true;
+        }
+        return false;
+    }
+
     fn removeOwnershipFor(self: *Store, region: VarId) void {
         const root = self.canonical(region);
         _ = self.owners.remove(root);
@@ -261,6 +276,20 @@ pub const Store = struct {
                 self.owners.removeByPtr(entry.key_ptr);
             }
         }
+    }
+
+    /// Like `escapeOwned`, but a resource with a pending `defer` stays with the function.
+    pub fn escapeOwnedWithoutDefer(self: *Store, container: VarId) std.mem.Allocator.Error!void {
+        const container_root = self.canonical(container);
+        var to_escape: std.ArrayList(VarId) = .empty;
+        defer to_escape.deinit(self.allocator);
+        var iter = self.owners.iterator();
+        while (iter.next()) |entry| {
+            if (entry.value_ptr.* == container_root and !self.hasPendingRelease(entry.key_ptr.*)) {
+                try to_escape.append(self.allocator, entry.key_ptr.*);
+            }
+        }
+        for (to_escape.items) |resource| self.escapeRegion(resource);
     }
 
     pub fn escapeOwned(self: *Store, container: VarId) std.mem.Allocator.Error!void {
@@ -282,14 +311,14 @@ pub const Store = struct {
 
     pub fn markAllocated(self: *Store, region: VarId) !void {
         _ = self.aliases.remove(region);
-        _ = self.pending_frees.remove(region);
+        _ = self.pending_releases.remove(region);
         self.removeOwnershipFor(region);
         try self.resources.put(region, .allocated);
     }
 
     pub fn markOpened(self: *Store, region: VarId) !void {
         _ = self.aliases.remove(region);
-        _ = self.pending_frees.remove(region);
+        _ = self.pending_releases.remove(region);
         self.removeOwnershipFor(region);
         try self.resources.put(region, .open);
     }
@@ -301,7 +330,7 @@ pub const Store = struct {
 
     pub fn markNonAllocated(self: *Store, region: VarId) !void {
         _ = self.aliases.remove(region);
-        _ = self.pending_frees.remove(region);
+        _ = self.pending_releases.remove(region);
         self.removeOwnershipFor(region);
         try self.resources.put(region, .non_allocated);
     }
@@ -329,7 +358,7 @@ pub const Store = struct {
 
         if (!has_alias) {
             _ = self.resources.remove(root);
-            _ = self.pending_frees.remove(root);
+            _ = self.pending_releases.remove(root);
             return;
         }
 
@@ -343,14 +372,14 @@ pub const Store = struct {
             _ = self.resources.remove(new_root);
         }
 
-        if (self.pending_frees.get(root)) |action| {
-            _ = self.pending_frees.remove(root);
-            _ = self.pending_frees.remove(new_root);
-            self.pending_frees.put(new_root, action) catch {
-                _ = self.pending_frees.remove(new_root);
+        if (self.pending_releases.get(root)) |action| {
+            _ = self.pending_releases.remove(root);
+            _ = self.pending_releases.remove(new_root);
+            self.pending_releases.put(new_root, action) catch {
+                _ = self.pending_releases.remove(new_root);
             };
         } else {
-            _ = self.pending_frees.remove(new_root);
+            _ = self.pending_releases.remove(new_root);
         }
 
         var update_iter = self.aliases.iterator();
@@ -366,7 +395,7 @@ pub const Store = struct {
         const root = self.canonical(region);
         self.removeOwnershipFor(root);
         _ = self.resources.remove(root);
-        _ = self.pending_frees.remove(root);
+        _ = self.pending_releases.remove(root);
         _ = self.aliases.remove(region);
     }
 
@@ -386,7 +415,7 @@ pub const Store = struct {
 
         for (to_remove.items) |key| {
             _ = self.resources.remove(key);
-            _ = self.pending_frees.remove(key);
+            _ = self.pending_releases.remove(key);
             _ = self.aliases.remove(key);
             self.removeOwnershipFor(key);
         }
@@ -406,7 +435,7 @@ pub const Store = struct {
         } else {
             try self.resources.put(root, .freed);
         }
-        _ = self.pending_frees.remove(root);
+        _ = self.pending_releases.remove(root);
         self.removeOwnershipFor(root);
     }
 
@@ -423,7 +452,7 @@ pub const Store = struct {
         } else {
             try self.resources.put(root, .closed);
         }
-        _ = self.pending_frees.remove(root);
+        _ = self.pending_releases.remove(root);
         self.closeWrapped(root);
         self.removeOwnershipFor(root);
     }
@@ -438,11 +467,11 @@ pub const Store = struct {
         }
     }
 
-    /// Adds the pending frees of `other`, which scanned another branch of the same deferred code.
-    pub fn adoptPendingFrees(self: *Store, other: *const Store) !void {
-        var iter = other.pending_frees.iterator();
+    /// Adds the pending releases of `other`, which scanned another branch of the same deferred code.
+    pub fn adoptPendingReleases(self: *Store, other: *const Store) !void {
+        var iter = other.pending_releases.iterator();
         while (iter.next()) |entry| {
-            const slot = try self.pending_frees.getOrPut(entry.key_ptr.*);
+            const slot = try self.pending_releases.getOrPut(entry.key_ptr.*);
             if (!slot.found_existing) slot.value_ptr.* = entry.value_ptr.*;
         }
     }
@@ -475,9 +504,8 @@ pub const Store = struct {
         }
     }
 
-    /// A `defer` in the block `scope_node` frees the region later.
-    pub fn markPendingFree(self: *Store, region: VarId, scope_node: u32) !void {
-        try self.pending_frees.put(self.canonical(region), scope_node);
+    pub fn markPendingRelease(self: *Store, region: VarId, pending: PendingRelease) !void {
+        try self.pending_releases.put(self.canonical(region), pending);
     }
 
     /// Reports each resource that is still allocated or open at the exit of the function.
@@ -501,9 +529,14 @@ pub const Store = struct {
         return self.violations.items;
     }
 
+    pub fn hasPendingRelease(self: *const Store, region: VarId) bool {
+        return self.pending_releases.contains(self.canonical(region));
+    }
+
     /// The block whose end frees `region` through a `defer`, if there is one.
     pub fn pendingFreeScope(self: *const Store, region: VarId) ?u32 {
-        return self.pending_frees.get(self.canonical(region));
+        const pending = self.pending_releases.get(self.canonical(region)) orelse return null;
+        return if (pending.action == .free) pending.scope_node else null;
     }
 
     /// Record that `resource` was just appended into a container declared in a
@@ -540,14 +573,14 @@ pub const Store = struct {
         const root = self.canonical(target);
         try self.aliases.put(alias, root);
         _ = self.resources.remove(alias);
-        _ = self.pending_frees.remove(alias);
+        _ = self.pending_releases.remove(alias);
         _ = self.owners.remove(alias);
     }
 
     /// Widening operator for stores.
     /// Used at widening points to ensure convergence.
     /// - Resources: keep only if both agree, else set to `unknown`.
-    /// - Aliases/owners/pending frees: keep only if both agree, else drop.
+    /// - Aliases/owners/pending releases: keep only if both agree, else drop.
     /// - Violations: union with dedup (never lose observed violations).
     pub fn widen(self: *const Store, other: *const Store, allocator: std.mem.Allocator) !Store {
         var result = Store.init(allocator);
@@ -593,15 +626,15 @@ pub const Store = struct {
             }
         }
 
-        // Pending frees: keep only if both agree
-        var self_def_iter = self.pending_frees.iterator();
+        // Pending releases: keep only if both agree
+        var self_def_iter = self.pending_releases.iterator();
         while (self_def_iter.next()) |entry| {
             const region = entry.key_ptr.*;
             const self_entry = entry.value_ptr.*;
 
-            if (other.pending_frees.get(region)) |other_entry| {
+            if (other.pending_releases.get(region)) |other_entry| {
                 if (self_entry == other_entry) {
-                    try result.pending_frees.put(region, self_entry);
+                    try result.pending_releases.put(region, self_entry);
                 }
             }
         }
@@ -668,11 +701,11 @@ pub const Store = struct {
             if (self_target != other_target) return false;
         }
 
-        var pending_iter = self.pending_frees.iterator();
+        var pending_iter = self.pending_releases.iterator();
         while (pending_iter.next()) |entry| {
             const region = entry.key_ptr.*;
             const self_entry = entry.value_ptr.*;
-            const other_entry = other.pending_frees.get(region) orelse return false;
+            const other_entry = other.pending_releases.get(region) orelse return false;
             if (self_entry != other_entry) return false;
         }
 
@@ -1016,7 +1049,7 @@ test "Store clone copies every component and is independent of the source" {
     try store.markFreed(b, 1);
     try store.markFreed(b, 2); // double free: one violation
     try store.markAllocated(c);
-    try store.markPendingFree(c, 7);
+    try store.markPendingRelease(c, .{ .scope_node = 7, .action = .free });
     try store.recordOwnership(a, container);
     try store.aliasRegion(alias, a);
 

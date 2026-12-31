@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `store-violations-engine` no longer reports a double-free or a double-close when a function of the same file that releases its parameter is called for two different resources. (#329)
 - `stack-escape-engine` no longer reports threads that are kept in a local array or list and joined by a later loop, such as `for (threads) |t| t.join();`, also in a `defer`. It now reports a thread whose handle another `spawn` overwrites before the join, and the threads of earlier rounds when a `spawn` in a loop fails and the function returns without a join. (#308)
 - `stack-escape-engine` no longer reports `const final = buf; return &final;` in a private function that is called at compile time only. (#309)
+- `store-violations-engine` now follows who owns a resource. It no longer reports a leak for a resource that is stored in a variable of a container, also of a `struct` inside a function (#301), that is returned or passed on through a cast, a branch, a nested literal or a call (#303), or that a function may keep or free. It now reports a leak when a function only reads the resource (`return buf.len;`), passes it to functions that only read or fill it, or returns it on some paths only.
+- `store-violations-engine` no longer reports the free of an empty slice, and of memory whose origin is not known, as "free without tracked allocation". The free of a slice of a local array is reported also when the array is declared with a type. (#305)
 
 ## [0.22.0] - 2026-12-31
 

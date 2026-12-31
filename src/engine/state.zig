@@ -293,8 +293,8 @@ pub const ProgramState = struct {
         self.invalidateCache();
     }
 
-    pub fn adoptPendingFrees(self: *ProgramState, other: *const ProgramState) !void {
-        try self.store.adoptPendingFrees(&other.store);
+    pub fn adoptPendingReleases(self: *ProgramState, other: *const ProgramState) !void {
+        try self.store.adoptPendingReleases(&other.store);
         self.invalidateCache();
     }
 
@@ -324,9 +324,9 @@ pub const ProgramState = struct {
         self.invalidateCache();
     }
 
-    /// A `defer` in the block `scope_node` frees the region later.
-    pub fn trackPendingFree(self: *ProgramState, region: VarId, scope_node: u32) !void {
-        try self.store.markPendingFree(region, scope_node);
+    /// A `defer` releases the region later.
+    pub fn trackPendingRelease(self: *ProgramState, region: VarId, pending: store_mod.PendingRelease) !void {
+        try self.store.markPendingRelease(region, pending);
         self.invalidateCache();
     }
 
@@ -370,6 +370,14 @@ pub const ProgramState = struct {
             .var_compare => |vc| vc.var1_id,
             .literal_bool => null, // No variable to refine for literal bool constraints
         };
+
+        // `dir.openDir(...) catch null` opened nothing where the value is null.
+        if (constraint == .null_check and constraint.null_check.is_null) {
+            if (self.store.getState(constraint.null_check.var_id)) |resource_state| switch (resource_state) {
+                .allocated, .open => try self.store.markUnknown(constraint.null_check.var_id),
+                .unknown, .freed, .closed, .non_allocated => {},
+            };
+        }
 
         if (var_id) |vid| {
             if (self.env.get(vid)) |current_val| {

@@ -903,7 +903,15 @@ Detects allocator/resource misuse: double-free, free-without-alloc, close-withou
 
 **Diagnostics per path:** When multiple control-flow paths violate the rule, multiple diagnostics can be emitted for the same source line.
 
-Resources stored in aggregates are treated as escaping with the aggregate.
+**Who owns a resource:** A leak is reported only when the function still owns the resource at a normal return. The resource leaves the function when it is returned, stored through a pointer or in a container-level variable (also one of a `struct` inside a function), or passed to a function that may keep or free it. This also holds for a resource inside a cast, a branch, a nested literal or the result of a call, as in `return @ptrCast(p);` and `return wrap(buf);`.
+
+- For a function of the analyzed files, its body decides: `fill(buf)` that only writes to `buf` leaves the resource with the caller. Calls are followed up to three levels.
+- A function of the standard library keeps an argument only when it inserts it into a container, starts a task with it, frees or reallocates it. `std.mem.eql(u8, buf, x)`, `reader.readSliceAll(buf)` and `list.appendSlice(gpa, buf)` keep nothing. A result that can point into an argument, such as `std.Io.Writer.fixed(buf)`, holds the argument. A function of `std.c`, `std.posix` and `std.os` may keep a pointer, except for the usual reads and writes.
+- Any other function may keep its arguments, so the resource is no longer tracked, unless a pending `defer` releases it.
+- Reading from a resource does not give it away: `return buf.len;` and `return node.count;` leak it.
+- A local struct that holds a resource owns it. The resource is no longer tracked after a call that gets the struct, such as `node.deinit(gpa)`, unless the function only reads it.
+
+**Free of other memory:** "free without tracked allocation" is reported for memory of the stack frame. The free of an empty slice (`&.{}`) does nothing and is not reported, and neither is the free of memory of unknown origin, such as `(self.data - 8)[0..n]`.
 
 **Resource modeling:** Built-in allocator detection includes `alloc`/`free`, `dupe`, and `create`/`destroy`. Configurable `resource_models` can add project-specific APIs. Model matching uses shared call resolution for identifier calls, receiver methods, receiver types, and FQNs. `kind: "free_owned"` models APIs like `deinit` that free resources owned by a value without freeing the value itself.
 
