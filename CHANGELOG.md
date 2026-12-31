@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `identifier-style` now knows what a call gives when the called function is reached through a constant, such as `pub const TaggedUnion = @import("union.zig").TaggedUnion;`. (#307)
+- `stack-escape-engine` no longer reports the address of a field or an element of a local whose type is not known, such as `const run = b.addSystemCommand(...); return &run.step;`: the local may be a pointer. `&run` itself is still reported, and so is `&x.field` when the type of `x` is known to be a value. (#307)
+
 ## [0.22.0] - 2026-12-31
 
 ### Added
@@ -29,8 +34,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `identifier-style` now knows what a call gives when the called function is reached through a constant, such as `pub const TaggedUnion = @import("union.zig").TaggedUnion;`. (#307)
-- `stack-escape-engine` no longer reports the address of a field or an element of a local whose type is not known, such as `const run = b.addSystemCommand(...); return &run.step;`: the local may be a pointer. `&run` itself is still reported, and so is `&x.field` when the type of `x` is known to be a value. (#307)
 - The engine rules (`optional-unwrap`, `divide-by-zero-engine`, `slice-bounds-engine`, `store-violations-engine` and others) now follow `break`, `continue` and labels. Before, they took the code after a `break` or a `continue` to run next, so `while (x != null) { if (c) { x = next(); continue; } use(x.?); }` was reported, and a release before a `break` counted as a double free in the next iteration. They also follow a jump inside an expression, such as `const y = x orelse break;`, labeled blocks and switches, `while (true)`, and calls that never return, such as `std.process.exit(1)`. (#262)
 - `optional-unwrap` no longer reports an unwrap in a `comptime` block or in code that control does not reach. (#262)
 - `stack-escape-engine` no longer reports a joined thread when the handler of a failed `spawn` leaves, as in `const t = std.Thread.spawn(...) catch return; t.join();`. (#262, #308)
