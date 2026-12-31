@@ -318,6 +318,11 @@ pub const ProgramState = struct {
         self.invalidateCache();
     }
 
+    pub fn trackEscapeOwnedWithoutDefer(self: *ProgramState, region: VarId) std.mem.Allocator.Error!void {
+        try self.store.escapeOwnedWithoutDefer(region);
+        self.invalidateCache();
+    }
+
     pub fn trackEscapeByName(self: *ProgramState, tree: *const std.zig.Ast, name: []const u8) !void {
         try self.store.escapeByName(tree, name);
         self.invalidateCache();

@@ -84,6 +84,40 @@ fn conditionalViewBeforePendingFree(allocator: Allocator, r: anytype) !void {
     allocator.free(p);
 }
 
+fn errdeferInPlaceOfDefer(allocator: Allocator) !bool {
+    const b = try allocator.alloc(u8, 4);
+    errdefer allocator.free(b);
+    return std.mem.eql(u8, b, "a");
+}
+
+fn errdeferAndNumber(allocator: Allocator, c: bool) !u8 {
+    const b = try allocator.alloc(u8, 4);
+    errdefer allocator.free(b);
+    return if (c) 1 else 2;
+}
+
+fn holderPassedBeforePendingFree(allocator: Allocator, x: anytype) !void {
+    const p = try allocator.alloc(u8, 4);
+    defer allocator.free(p);
+    var w: std.Io.Writer = .fixed(p);
+    try x.render(&w);
+    allocator.free(p);
+}
+
+fn closedTwiceThroughCast() !void {
+    const fd = try posix.open("a", .{}, 0);
+    posix.close(@intCast(fd));
+    posix.close(@intCast(fd));
+}
+
+fn errorInLocalConstant(allocator: Allocator, c: bool) !void {
+    const b = try allocator.alloc(u8, 4);
+    errdefer allocator.free(b);
+    allocator.free(b);
+    const e = error.Bad;
+    if (c) return e;
+}
+
 // CONFIG: {"use_widening": false}
 // EXPECT: line=28 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=33 rule=store-violations-engine severity=error message=resource leak
@@ -95,3 +129,8 @@ fn conditionalViewBeforePendingFree(allocator: Allocator, r: anytype) !void {
 // EXPECT: line=70 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=75 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=84 rule=store-violations-engine severity=error message=double-free
+// EXPECT: line=88 rule=store-violations-engine severity=error message=resource leak
+// EXPECT: line=94 rule=store-violations-engine severity=error message=resource leak
+// EXPECT: line=104 rule=store-violations-engine severity=error message=double-free
+// EXPECT: line=110 rule=store-violations-engine severity=error message=double-close
+// EXPECT: line=115 rule=store-violations-engine severity=error message=double-free

@@ -57,9 +57,12 @@ pub fn mixin(comptime _Engine: type) type {
             const tree = src.ast() catch return null;
             const call_info = (try resolveResourceCallFromCall(self, tree, call_node)) orelse return null;
             var target = call_info.target_expr orelse return null;
-            // `close(@intCast(fd))` closes `fd`.
+            // `close(@intCast(fd))` closes `fd`, when `fd` is known to be a resource. Any other number
+            // is no name of what it leads to.
             while (try exprOf(self, target)) |expr| {
-                target = (carried_values.castOperand(expr) orelse break).node;
+                const operand = carried_values.castOperand(expr) orelse break;
+                if (carried_values.pointerCastOperand(expr) == null and !isKnownResource(self, state, operand.node, current_cfg)) break;
+                target = operand.node;
             }
             const var_id = switch (call_info.kind) {
                 .alloc, .open => return null,
@@ -102,6 +105,15 @@ pub fn mixin(comptime _Engine: type) type {
                 if (trackedHandle(self, state, tree, arg, current_cfg)) |var_id| return var_id;
             }
             return try declaredHandle(self, tree, target, current_cfg);
+        }
+
+        fn isKnownResource(self: *_Engine, state: *const ProgramState, expr_node: u32, current_cfg: *const Cfg) bool {
+            const var_id = _Engine.var_resolution.resolveResourceVar(self, expr_node, current_cfg) orelse return false;
+            if (state.store.isOwner(var_id)) return true;
+            return switch (state.getRegionState(var_id) orelse return false) {
+                .allocated, .open, .freed, .closed => true,
+                .unknown, .non_allocated => false,
+            };
         }
 
         fn isOpenOrClosed(state: *const ProgramState, var_id: ids.VarId) bool {

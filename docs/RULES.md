@@ -887,7 +887,7 @@ fn baz() i32 {
 
 Detects allocator/resource misuse: double-free, free-without-alloc, close-without-open, use-after-free/close, leaks, and **defer-frees-escapee** (a resource freed by `defer` that has already escaped into an outer container).
 
-**Error-path leak policy:** Leak checks run only on normal return paths. When a function returns an error (detected by literal error values or type-based analysis), leak reports are suppressed. When it is not known whether the returned value is an error, as in `return parser.fail();` with a function that is not analyzed, a resource with an `errdefer` is not reported. This avoids false positives in code that cleans up via `errdefer`.
+**Error-path leak policy:** Leak checks run only on normal return paths. When a function returns an error (detected by literal error values or type-based analysis), leak reports are suppressed. When the returned value can be an error and its type is not known, as in `return parser.fail();` with a function that is not analyzed, a resource with an `errdefer` is not reported. This avoids false positives in code that cleans up via `errdefer`.
 
 **Tracking scope:** The rule only tracks resources created by known alloc/open APIs (including built-in models for common std allocator and file/posix patterns). Closing a handle that is built from literals only (for example, `std.fs.File{ .handle = 0 }`) is reported as "close without tracked open". A handle that wraps another value, as in `std.fs.File{ .handle = fd }`, or that comes from other code is not known to be open or closed, and closing it once is not reported.
 

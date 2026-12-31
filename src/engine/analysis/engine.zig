@@ -10,6 +10,7 @@ const cached_artifacts_mod = @import("../../cached_artifacts.zig");
 const ast_walk = @import("../../ast_walk.zig");
 const call_utils = @import("../../analysis/call_utils.zig");
 const control_flow = @import("../../analysis/control_flow.zig");
+const argument_use = @import("../../semantic/argument_use.zig");
 const std_models = @import("../../semantic/std_models.zig");
 const type_exprs = @import("../../analysis/type_exprs.zig");
 const branch_constraints_mod = @import("branch_constraints.zig");
@@ -1036,7 +1037,7 @@ pub const AnalysisEngine = struct {
                                     new_state.setErrorState(.error_active);
                                     // The conditions in the bodies of `errdefer` are not followed, so the
                                     // releases are applied for an error that is spelled in the `return` only.
-                                    runs_errdefers = isDefinitelyErrorExpr(tree, ret_expr_idx);
+                                    runs_errdefers = try self.spellsError(tree, ret_expr_idx);
                                 } else if (ret_expr_idx < tags.len and tags[ret_expr_idx] == .identifier) {
                                     if (var_resolution.resolveDeclInfoFromIdentifier(self, ret_expr_idx, current_cfg)) |decl_info| {
                                         if (decl_info.is_top_level) {
@@ -1078,7 +1079,7 @@ pub const AnalysisEngine = struct {
 
                                 try ownership.markEscapedInExpr(self, &new_state, ret_expr_idx, current_cfg);
                                 // An `errdefer` releases its resource only when the value is an error.
-                                if (!new_state.isErrorPath() and try self.mayBeError(ret_expr_idx)) {
+                                if (!new_state.isErrorPath() and try self.mayBeError(ret_expr_idx, max_error_links)) {
                                     try new_state.forgetErrdeferred();
                                 }
                             }
@@ -1208,15 +1209,16 @@ pub const AnalysisEngine = struct {
             .grouped_expression => return self.isErrorValue(@intFromEnum(tree.nodeData(node).node_and_token[0]), links - 1),
             .identifier => {
                 if (try self.isErrorCapture(expr_node)) return true;
+                if ((try src.semantics()).expr(expr_node).declaredType()) |declared| return std_models.isErrorSet(declared);
                 const declaration = (try src.semantics()).varDeclOf(expr_node) orelse return false;
                 if (declaration.ast.type_node != .none) return false;
                 return self.isErrorValue(@intFromEnum(declaration.ast.init_node.unwrap() orelse return false), links - 1);
             },
             .builtin_call_two, .builtin_call_two_comma => {
                 const name = type_exprs.builtinCallName(tree, expr_node) orelse return false;
-                if (!std.mem.eql(u8, name, "@errorCast")) return false;
-                const operand = tree.nodeData(node).opt_node_and_opt_node[0].unwrap() orelse return false;
-                return self.isErrorValue(@intFromEnum(operand), links - 1);
+                const first, const second = tree.nodeData(node).opt_node_and_opt_node;
+                const operand = if (std.mem.eql(u8, name, "@errorCast")) first else if (std.mem.eql(u8, name, "@as")) second else return false;
+                return self.isErrorValue(@intFromEnum(operand.unwrap() orelse return false), links - 1);
             },
             .@"switch", .switch_comma => {
                 const full = tree.switchFull(node);
@@ -1237,18 +1239,66 @@ pub const AnalysisEngine = struct {
         }
     }
 
-    /// True for a value that can be an error: the result of a function whose return type is not
-    /// known, and a capture or a variable of unknown origin.
-    fn mayBeError(self: *AnalysisEngine, expr_node: u32) EngineError!bool {
+    /// True for a value of an unknown type that can be an error: the result of a function that is
+    /// not analyzed, a capture, a field with the name of an error, and what is made of these.
+    fn mayBeError(self: *AnalysisEngine, expr_node: u32, links: u32) EngineError!bool {
+        if (links == 0) return true;
         const src = self.source orelse return true;
         const tree = try src.ast();
+        const node: std.zig.Ast.Node.Index = @enumFromInt(expr_node);
         const expr = (try src.semantics()).expr(expr_node);
-        return switch (tree.nodeTag(@enumFromInt(expr_node))) {
-            .call, .call_comma, .call_one, .call_one_comma => expr.callReturnType() == null,
-            .identifier => expr.declaredType() == null and try self.isCapture(expr_node),
-            .@"switch", .switch_comma, .@"if", .if_simple => true,
-            else => false,
-        };
+        switch (tree.nodeTag(node)) {
+            .call, .call_comma, .call_one, .call_one_comma => {
+                return expr.callReturnType() == null and !argument_use.returnsNoArgument(expr);
+            },
+            .identifier => {
+                if (expr.declaredType() != null) return false;
+                if (try self.isCapture(expr_node)) return true;
+                const declaration = (try src.semantics()).varDeclOf(expr_node) orelse return false;
+                return self.mayBeError(@intFromEnum(declaration.ast.init_node.unwrap() orelse return false), links - 1);
+            },
+            .field_access => {
+                if (expr.declaredType() != null) return false;
+                const name = tree.tokenSlice(tree.nodeData(node).node_and_token[1]);
+                return std.ascii.startsWithIgnoreCase(name, "err");
+            },
+            .grouped_expression, .unwrap_optional => return self.mayBeError(@intFromEnum(tree.nodeData(node).node_and_token[0]), links - 1),
+            .@"catch", .@"orelse" => {
+                const value, const other = tree.nodeData(node).node_and_node;
+                return try self.mayBeError(@intFromEnum(value), links - 1) or try self.mayBeError(@intFromEnum(other), links - 1);
+            },
+            .@"if", .if_simple => {
+                const full = tree.fullIf(node) orelse return false;
+                if (try self.isOrMayBeError(@intFromEnum(full.ast.then_expr), links)) return true;
+                return self.isOrMayBeError(@intFromEnum(full.ast.else_expr.unwrap() orelse return false), links);
+            },
+            .@"switch", .switch_comma => {
+                for (tree.switchFull(node).ast.cases) |case_node| {
+                    const case = tree.fullSwitchCase(case_node) orelse continue;
+                    if (try self.isOrMayBeError(@intFromEnum(case.ast.target_expr), links)) return true;
+                }
+                return false;
+            },
+            // The values of the `break` statements are not looked for.
+            .block, .block_semicolon, .block_two, .block_two_semicolon => return true,
+            else => return false,
+        }
+    }
+
+    fn isOrMayBeError(self: *AnalysisEngine, expr_node: u32, links: u32) EngineError!bool {
+        return try self.isErrorValue(expr_node, links) or try self.mayBeError(expr_node, links - 1);
+    }
+
+    /// True for an error that the `return` spells, also through a local constant.
+    fn spellsError(self: *AnalysisEngine, tree: *const std.zig.Ast, expr_node: u32) EngineError!bool {
+        if (isDefinitelyErrorExpr(tree, expr_node)) return true;
+        const src = self.source orelse return false;
+        const file = try src.semantics();
+        if (tree.nodeTag(@enumFromInt(expr_node)) != .identifier) return false;
+        const decl = file.declOf(expr_node) orelse return false;
+        if (decl.kind != .local_var) return false;
+        const declaration = file.varDeclOf(expr_node) orelse return false;
+        return isDefinitelyErrorExpr(tree, @intFromEnum(declaration.ast.init_node.unwrap() orelse return false));
     }
 
     fn isCapture(self: *AnalysisEngine, identifier_node: u32) EngineError!bool {

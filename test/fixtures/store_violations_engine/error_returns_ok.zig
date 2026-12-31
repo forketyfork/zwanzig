@@ -74,5 +74,39 @@ fn descriptor(rc: usize) !posix.fd_t {
     }
 }
 
+fn errorOfField(allocator: Allocator, x: anytype, c: bool) ![]u8 {
+    const b = try allocator.alloc(u8, 4);
+    errdefer allocator.free(b);
+    if (c) return x.err.?;
+    return b;
+}
+
+fn errorOfUnknownFunction(allocator: Allocator, x: anytype, c: bool) ![]u8 {
+    const b = try allocator.alloc(u8, 4);
+    errdefer allocator.free(b);
+    if (c) {
+        const e = x.toError();
+        return e;
+    }
+    return b;
+}
+
+fn errorParameter(allocator: Allocator, e: anyerror, c: bool) ![]u8 {
+    const b = try allocator.alloc(u8, 4);
+    errdefer allocator.free(b);
+    if (c) return e;
+    return b;
+}
+
+fn errorFromBlock(allocator: Allocator, r: *std.Io.Reader, x: anytype) ![]u8 {
+    const b = try allocator.alloc(u8, 4);
+    errdefer allocator.free(b);
+    r.readSliceAll(b) catch |err| return blk: {
+        x.log(err);
+        break :blk err;
+    };
+    return b;
+}
+
 // CONFIG: {"use_widening": false}
 // EXPECT: none

@@ -149,7 +149,10 @@ pub fn mixin(comptime _Engine: type) type {
                     const region_state = state.getRegionState(var_id);
                     const stays = (is_part and !addressed and region_state == .allocated) or
                         (carried.receiver_of_std and region_state == .open);
-                    try state.trackEscapeOwned(var_id);
+                    switch (when) {
+                        .always => try state.trackEscapeOwned(var_id),
+                        .unless_pending => try state.trackEscapeOwnedWithoutDefer(var_id),
+                    }
                     if (!stays) state.trackEscape(var_id);
                 }
                 if (tree.nodeTag(@enumFromInt(node)) == .field_access) {
@@ -509,7 +512,7 @@ pub fn mixin(comptime _Engine: type) type {
         /// gives back, as in `if (wrap(buf)) |holder|`.
         pub fn releaseParts(self: *_Engine, state: *ProgramState, value_node: u32, current_cfg: *const Cfg) EngineError!void {
             if (_Engine.var_resolution.resolveResourceVar(self, value_node, current_cfg)) |var_id| {
-                return state.trackEscapeOwned(var_id);
+                return state.trackEscapeOwnedWithoutDefer(var_id);
             }
             const expr = (try _Engine.resource_calls.exprOf(self, value_node)) orelse return;
             var carried: std.ArrayList(carried_values.Carried) = .empty;
@@ -528,8 +531,7 @@ pub fn mixin(comptime _Engine: type) type {
             var current = target_node;
             while (var_resolution_mod.innerExpr(tree, current)) |inner| : (current = inner) {
                 const holder = _Engine.var_resolution.resolveResourceVar(self, inner, current_cfg) orelse continue;
-                try state.store.escapeOwnedWithoutDefer(holder);
-                state.invalidateCache();
+                try state.trackEscapeOwnedWithoutDefer(holder);
             }
         }
 

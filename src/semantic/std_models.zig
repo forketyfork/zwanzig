@@ -406,7 +406,7 @@ pub fn returnsOnlyErrors(call: Expr) bool {
 
 /// An error set, also through constants that name it. A set that another file declares is known by
 /// the convention that its name ends with "Error".
-fn isErrorSet(type_expr: Expr) bool {
+pub fn isErrorSet(type_expr: Expr) bool {
     var current = type_expr;
     for (0..max_depth) |_| {
         switch (current.tag()) {

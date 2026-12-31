@@ -36,5 +36,17 @@ fn closedThroughNumber() !void {
     posix.close(number);
 }
 
+fn closedNumberOfCaller(table: anytype, number: usize) void {
+    posix.close(@intCast(number));
+    table.remove(number);
+}
+
+fn addressesInTurn(allocator: Allocator, base: usize) void {
+    var address = base;
+    allocator.destroy(@as(*u64, @ptrFromInt(address)));
+    address += 8;
+    allocator.destroy(@as(*u64, @ptrFromInt(address)));
+}
+
 // CONFIG: {"use_widening": false}
 // EXPECT: none
