@@ -18,6 +18,7 @@ const IdentifierStyleRule = src.rules.identifier_style.IdentifierStyleRule;
 const SentinelAllocRule = src.rules.sentinel_alloc.SentinelAllocRule;
 const UnusedParameterRule = src.rules.unused_parameter.UnusedParameterRule;
 const DeinitLifecycleRule = src.rules.deinit_lifecycle.DeinitLifecycleRule;
+const SuspiciousExpressionRule = src.rules.suspicious_expression.SuspiciousExpressionRule;
 const UnknownSuppressionRule = src.rules.unknown_suppression.UnknownSuppressionRule;
 const OptionalUnwrapEngineChecker = src.checkers.optional_unwrap_engine.OptionalUnwrapEngineChecker;
 const UnreachableCodeChecker = src.checkers.unreachable_code_checker.UnreachableCodeChecker;
@@ -527,6 +528,10 @@ test "unused_parameter fixtures" {
 
 test "deinit_lifecycle fixtures" {
     try runFixturesInDir(std.testing.allocator, &DeinitLifecycleRule.rule, "test/fixtures/deinit_lifecycle");
+}
+
+test "suspicious_expression fixtures" {
+    try runFixturesInDir(std.testing.allocator, &SuspiciousExpressionRule.rule, "test/fixtures/suspicious_expression");
 }
 
 test "unknown_suppression fixtures" {
