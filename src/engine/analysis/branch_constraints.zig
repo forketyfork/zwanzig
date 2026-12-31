@@ -6,6 +6,7 @@ const Cfg = @import("../../cfg.zig").Cfg;
 const CfgNode = @import("../../cfg.zig").CfgNode;
 const Source = @import("../../source.zig").Source;
 const Constraint = @import("../constraints.zig").Constraint;
+const Change = @import("../../semantic/unseen_writes.zig").Change;
 
 const Error = std.mem.Allocator.Error;
 
@@ -181,10 +182,13 @@ pub fn mixin(comptime _Engine: type) type {
                     for (effects.assigned) |target| {
                         if (try isPartOfTarget(self, fact, target, current_cfg)) continue :next_fact;
                     }
-                    const can_change = for (fact.variables()) |variable| {
-                        if (self.canChangeVar(effects, variable orelse continue)) break true;
-                    } else false;
-                    if (!can_change) {
+                    var change: Change = .never;
+                    for (fact.variables()) |variable| {
+                        const of_variable = self.changeOf(effects, variable orelse continue);
+                        if (@intFromEnum(of_variable) > @intFromEnum(change)) change = of_variable;
+                    }
+                    const stays = change == .never or (change == .unknown and fact == .null_check);
+                    if (stays) {
                         try kept.append(arena, fact);
                     } else if (fact == .null_check and !fact.null_check.is_null) {
                         var guard = fact;

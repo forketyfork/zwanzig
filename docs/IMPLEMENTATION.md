@@ -1440,16 +1440,16 @@ A constraint describes the value that a variable had when the condition ran. Whe
 
 A variable can change without an assignment that names it: through a pointer, in a call, or in assembly. `src/semantic/unseen_writes.zig` answers two questions about this from the syntax tree and the declared types:
 
-- Which variables can change this way? A global `var`, a local `var` whose address the source takes, and everything that is reached through a pointer. `&x`, a slice of an array, a method call and a capture by pointer (`|*v|`) take the address. An argument for a `*const` parameter does not. The answer holds for the whole function: a pointer that is made late in a loop exists when the loop runs again. When the source does not show that a variable is safe, it can change.
+- Which variables can change this way? A global `var`, a local `var` whose address the source takes, and everything that is reached through a pointer. `&x`, a slice of an array, a method call and a capture by pointer (`|*v|`) take the address. An argument for a `*const` parameter does not. The answer holds for the whole function: a pointer that is made late in a loop exists when the loop runs again. When the source does not show the type of a value on the way to a field, such as the capture of an iterator from another package, it is not known whether the field can change. Its value then goes, but a null check of it stays as it is.
 - What does the evaluation of a statement do besides its own assignment? It can hold a call, a write through a pointer, or assignments that have no node in the graph, as in a labeled block, a `comptime` block or a condition. A part that ends the function, such as `orelse { x = null; return; }`, does not count, because the code after the statement runs only when that part did not. One that ends in `break` or `continue` counts: the code after the loop can see it.
 
 Before the transfer function runs a node, the engine forgets the assigned variables and what the statement can write (`AnalysisEngine.applyEffects`):
 
 - A call, a write to a pointee and assembly can change every variable that can change this way.
-- An assignment to a field through a pointer, such as `self.count = 0`, changes only fields with that name, also those of another pointer.
-- An assignment to a global changes only that global.
+- An assignment of a number, an enum, a pointer or a slice to a field through a pointer, such as `self.count = 0`, changes only fields with that name, also those of another pointer. An assignment of a whole struct can change every field.
+- An assignment to a global changes only that global, unless it holds a struct.
 
-That a variable was not null stays as a weak null check: most code between a check and an unwrap leaves the optional as it is. A later check that finds the variable null removes it.
+That a variable was not null stays as a weak null check: most code between a check and an unwrap leaves the optional as it is. A later check that finds the variable null removes it. It also stays where two paths join, when one path has the weak check and the other knows a value.
 
 #### Compound assignments
 

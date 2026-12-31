@@ -5,6 +5,7 @@ const Cfg = @import("../cfg.zig").Cfg;
 const AbstractValue = @import("value.zig").AbstractValue;
 const Constraint = @import("constraints.zig").Constraint;
 const ConstraintManager = @import("constraints.zig").ConstraintManager;
+const ChangedVars = @import("constraints.zig").ChangedVars;
 const Environment = @import("env.zig").Environment;
 const store_mod = @import("store.zig");
 const VarId = ids.VarId;
@@ -461,21 +462,27 @@ pub const ProgramState = struct {
 
     /// Forgets the values of the variables of `changed`: code that the engine does not follow can
     /// have changed them. A variable that was not null keeps that as a weak null check.
-    pub fn forgetUnseen(self: *ProgramState, changed: *const std.AutoHashMapUnmanaged(VarId, void)) !void {
+    pub fn forgetUnseen(self: *ProgramState, changed: *const ChangedVars) !void {
         self.constraints.weakenConstraintsOn(changed);
         var values = self.env.bindings.iterator();
         while (values.next()) |entry| {
             if (!changed.contains(entry.key_ptr.*)) continue;
-            const was_non_null = switch (entry.value_ptr.*) {
-                .unknown, .null_val => false,
-                .non_null, .int_range, .concrete_int, .concrete_bool => true,
-            };
+            const was_non_null = isNonNullValue(entry.value_ptr.*);
             entry.value_ptr.* = .unknown;
-            if (was_non_null) {
-                try self.constraints.addConstraint(.{ .null_check = .{ .var_id = entry.key_ptr.*, .is_null = false, .weak = true } });
-            }
+            if (was_non_null) try self.constraints.addConstraint(weakGuard(entry.key_ptr.*));
         }
         self.invalidateCache();
+    }
+
+    fn isNonNullValue(value: AbstractValue) bool {
+        return switch (value) {
+            .non_null, .int_range, .concrete_int, .concrete_bool => true,
+            .unknown, .null_val => false,
+        };
+    }
+
+    fn weakGuard(var_id: VarId) Constraint {
+        return .{ .null_check = .{ .var_id = var_id, .is_null = false, .weak = true } };
     }
 
     /// Check if this state's constraints are satisfiable.
@@ -605,6 +612,8 @@ pub const ProgramState = struct {
 
         var new_constraints = try self.constraints.widen(&other.constraints);
         errdefer new_constraints.deinit();
+        try addCommonGuards(&new_constraints, self, other);
+        try addCommonGuards(&new_constraints, other, self);
 
         var new_store = try self.store.widen(&other.store, allocator);
         errdefer new_store.deinit();
@@ -635,6 +644,16 @@ pub const ProgramState = struct {
             .call_stack = new_call_stack,
             .build_metadata = self.build_metadata,
         };
+    }
+
+    /// Adds that a variable is not null when both states know it, one as a value and the other as a
+    /// null check. The join of the values and the join of the constraints lose it.
+    fn addCommonGuards(common: *ConstraintManager, by_value: *const ProgramState, by_check: *const ProgramState) !void {
+        for (by_check.constraints.constraints.items) |constraint| {
+            if (constraint != .null_check or constraint.null_check.is_null) continue;
+            const value = by_value.env.get(constraint.null_check.var_id) orelse continue;
+            if (isNonNullValue(value)) try common.addConstraint(constraint);
+        }
     }
 
     /// Returns true if `self` is at least as general as `other`.
@@ -1378,4 +1397,28 @@ test "ProgramState.assumeProven keeps what it agrees with and voids what it cont
     try state.assumeProven(&.{ Constraint.intCompare(known, .gt, 6), Constraint.intCompare(known, .lt, 9) });
     try testing.expect(state.isSatisfiable());
     try testing.expect(state.getVar(known).?.eql(.{ .int_range = .{ .min = 7, .max = 8 } }));
+}
+
+test "ProgramState.widen keeps that a variable is not null when one state knows it as a value" {
+    const testing = std.testing;
+    const var_id = ids.varId(1);
+    for ([_]AbstractValue{ .non_null, .{ .concrete_int = 5 } }) |value| {
+        var assigned = ProgramState.init(testing.allocator);
+        defer assigned.deinit();
+        try assigned.setVar(var_id, value);
+        var changed = ProgramState.init(testing.allocator);
+        defer changed.deinit();
+        try changed.setVar(var_id, .unknown);
+        try changed.addConstraint(ProgramState.weakGuard(var_id));
+
+        for ([_][2]*const ProgramState{ .{ &assigned, &changed }, .{ &changed, &assigned } }) |pair| {
+            var common = try pair[0].widen(pair[1]);
+            defer common.deinit();
+            try testing.expect(common.hasNonNullConstraint(var_id));
+            // A second join changes nothing, so a loop converges.
+            var again = try common.widen(pair[1]);
+            defer again.deinit();
+            try testing.expect(again.eql(&common));
+        }
+    }
 }

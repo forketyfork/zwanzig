@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The engine checkers no longer keep the known value of a variable that code can change without an assignment to it: a local whose address is given to a function or stored in a pointer, a global after a call, a capture by pointer, the output of `asm`, and an assignment in a labeled block or a `comptime` block. `var x: u8 = 0; init(&x); return 10 / x;` is no longer reported as a division by zero. A branch on such a variable, such as `if (ok)` after `var ok = false; set(&ok);`, is now analyzed. (#266)
+
 ## [0.22.0] - 2026-12-31
 
 ### Added
@@ -24,7 +28,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `empty-catch-engine` and `swallowed-error` now also check a `catch` inside a larger expression, such as `use(read() catch {})`, and in the block of an `orelse` or of a labeled block that gives a value. (#262)
 - `swallowed-error` no longer reports a handler that is one value or one jump, such as `catch null`, `catch 0` or `catch continue`, also as the prong of a `switch`. The rule option `report_defaults` brings these reports back. (#363)
-- `empty-catch-engine` and `swallowed-error` now also report a `catch` inside a larger expression, such as `use(read() catch 0)` or `while (it.next() catch null) |x|`, and in the block of an `orelse` or of a labeled block that gives a value. (#262)
 - A path that does not exist or cannot be read no longer stops the run. Zwanzig analyzes the other files, names the path and the cause on stderr, and exits with 1. The `json` output has the new array `read_failures`, and `sarif` reports a notification with the id `read-error`. (#274)
 - Every finding now has the range of the code that it is about, with the end after its last character. Before, many findings had an empty range at their first character, so the text output drew one caret and SARIF marked nothing. A finding that pointed at the `(` or `=` in the middle of a call or statement now starts where that call or statement starts on the same line, so its column can differ; its line does not. A finding about a whole file is an empty range at its start. (#293)
 
@@ -52,7 +55,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The engine checkers no longer treat the code after `if (a != null and b != null) return;` as unreachable when `a` is known to be not null, nor the code in and after an `if` on a `bool` that `orelse return` assigned. The same holds for the body of `if (a == null or b == null)`. A problem in such code was not reported before. (#261)
 - `optional-unwrap` now reports an unwrap of `a` after `if (a == null and b == null) return;`, because `a` can still be `null`. (#261)
 - `optional-unwrap` now follows each way in which a condition with `and` and `or` gets its value. It no longer reports `a orelse b.?` after `if (a == null and b == null) return;`, an unwrap after the combinations of two checks are handled one by one, an unwrap after a check of more than two optionals or after `assert(a != null and b != null)`, or an unwrap guarded by an earlier check when a condition on the same optional follows. (#261)
-- The engine checkers no longer keep the known value of a variable that code can change without an assignment to it: a local whose address is given to a function or stored in a pointer, a global after a call, a capture by pointer, the output of `asm`, and an assignment in a labeled block or a `comptime` block. `var x: u8 = 0; init(&x); return 10 / x;` is no longer reported as a division by zero. A branch on such a variable, such as `if (ok)` after `var ok = false; set(&ok);`, is now analyzed. (#266)
 - `stack-escape-engine` no longer reports a value whose declared type holds no pointer when that type is an enum, a union, a vector or `Self`, or has an optional or error union in it, such as `struct { mode: Mode, limit: ?u32 }`. It also no longer takes a field that a function reads through an `anytype` parameter for the pointer itself: `fn statsOf(p: anytype) Stats { return p.stats; }`. (#250)
 - `stack-escape-engine` now reports `return rawOf(&buf);` where `rawOf` returns the `ptr` of its parameter or of a slice in it. (#250)
 - Zwanzig no longer crashes on declarations that depend on themselves, in one file or through several. This affected `unused-decl` (`const a: b.T = undefined; const b: a.T = undefined;`) and `slice-bounds-engine` (`const i = i + 1;` used as an index). The type or value of such a declaration is unknown. (#273)

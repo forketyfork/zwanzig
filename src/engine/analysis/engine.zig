@@ -24,6 +24,7 @@ const EngineError = base.EngineError;
 const default_max_inline_depth = base.default_max_inline_depth;
 const AnalysisLimits = base.AnalysisLimits;
 const Constraint = @import("../constraints.zig").Constraint;
+const ChangedVars = @import("../constraints.zig").ChangedVars;
 const SummaryCache = @import("../summary.zig").SummaryCache;
 const ProgramPoint = @import("../state.zig").ProgramPoint;
 const ProgramState = @import("../state.zig").ProgramState;
@@ -34,8 +35,6 @@ const ExplodedGraph = @import("../graph.zig").ExplodedGraph;
 const AstNodeId = ids.AstNodeId;
 const CfgNodeId = ids.CfgNodeId;
 const CachedArtifacts = cached_artifacts_mod.CachedArtifacts;
-
-const VarSet = std.AutoHashMapUnmanaged(ids.VarId, void);
 
 const EffectsKey = struct {
     node: u32,
@@ -91,10 +90,10 @@ pub const AnalysisEngine = struct {
     condition_arena: std.heap.ArenaAllocator,
     /// The variables that can change without an assignment that names them, from the functions of
     /// `scanned_functions`
-    changeable_vars: VarSet,
+    changeable_vars: ChangedVars,
     /// The same variables by the fields on the way to them: `self.inner.count` is under `inner`
     /// and under `count`
-    changeable_by_field: std.StringHashMapUnmanaged(VarSet),
+    changeable_by_field: std.StringHashMapUnmanaged(ChangedVars),
     scanned_functions: std.AutoHashMapUnmanaged(AstNodeId, void),
     /// Cache of what the evaluation of each statement and operand does to variables; the slices are
     /// in `condition_arena`
@@ -1236,15 +1235,15 @@ pub const AnalysisEngine = struct {
         return effects;
     }
 
-    /// True when the evaluation with these effects can change the variable, besides its named
+    /// Whether the evaluation with these effects can change the variable, besides its named
     /// assignments. `scanChangeableVars` must have run for the function.
-    pub fn canChangeVar(self: *const AnalysisEngine, effects: unseen_writes.Effects, var_id: ids.VarId) bool {
-        if (effects.writes_unseen and self.changeable_vars.contains(var_id)) return true;
+    pub fn changeOf(self: *const AnalysisEngine, effects: unseen_writes.Effects, var_id: ids.VarId) unseen_writes.Change {
+        if (effects.writes_unseen) return self.changeable_vars.get(var_id) orelse .never;
         for (effects.written_fields) |name| {
             const changed = self.changeable_by_field.getPtr(name) orelse continue;
-            if (changed.contains(var_id)) return true;
+            if (changed.get(var_id)) |change| return change;
         }
-        return false;
+        return .never;
     }
 
     /// Adds the variables of the function that can change without an assignment that names them to
@@ -1265,17 +1264,18 @@ pub const AnalysisEngine = struct {
             /// them. What the state knows about them is weak already.
             pub fn visit(collector: *@This(), walked_tree: *const std.zig.Ast, node: u32, tag: std.zig.Ast.Node.Tag) std.mem.Allocator.Error!void {
                 if (tag != .identifier and tag != .field_access) return;
-                if (!unseen_writes.canChangeUnseen(collector.file.expr(node), collector.address_taken)) return;
+                const change = unseen_writes.changeOf(collector.file.expr(node), collector.address_taken);
+                if (change == .never) return;
                 const engine = collector.engine;
                 const var_id = var_resolution.resolveVarIdFromExpr(engine, node, collector.cfg) orelse return;
-                try engine.changeable_vars.put(engine.allocator, var_id, {});
+                try engine.changeable_vars.put(engine.allocator, var_id, change);
 
                 var place: ?u32 = node;
                 while (place) |current| : (place = var_resolution_mod.innerExpr(walked_tree, current)) {
                     if (walked_tree.nodes.items(.tag)[current] != .field_access) continue;
                     const name = walked_tree.tokenSlice(walked_tree.nodes.items(.data)[current].node_and_token[1]);
                     const entry = try engine.changeable_by_field.getOrPutValue(engine.allocator, name, .empty);
-                    try entry.value_ptr.put(engine.allocator, var_id, {});
+                    try entry.value_ptr.put(engine.allocator, var_id, change);
                 }
             }
         };
@@ -2725,4 +2725,40 @@ test "AnalysisEngine frees each state once when an allocation fails" {
         if (!failing.has_induced_failure) break;
     }
     try testing.expect(fail_index > 0);
+}
+
+test "AnalysisEngine inlines a function with parameters that nothing is known about" {
+    const testing = std.testing;
+    const code =
+        \\fn sink(p: ?u8, flag: bool) void {
+        \\    if (p == null) return;
+        \\    if (flag) return;
+        \\}
+        \\pub fn caller(a: ?u8, b: ?u8) void {
+        \\    sink(a, true);
+        \\    sink(b, false);
+        \\}
+    ;
+    var source = Source.init(testing.allocator, "test.zig", code);
+    defer source.deinit();
+    const tree = try source.ast();
+    var builder = CfgBuilder.init(testing.allocator);
+    var cfg = (try builder.buildFromFn(&source, ids.astId(@intFromEnum(tree.rootDecls()[1])))) orelse return error.TestUnexpectedResult;
+    defer cfg.deinit();
+    var engine = AnalysisEngine.initWithSource(testing.allocator, &cfg, &source);
+    defer engine.deinit();
+    engine.setUseSummaries(false);
+    try engine.run();
+
+    var entries: usize = 0;
+    var checked: usize = 0;
+    for (engine.getGraph().nodes.items) |*node| {
+        if (node.point.cfg == &cfg) continue;
+        if (node.state.constraintCount() > 0) checked += 1;
+        if (node.point.node_index != node.point.cfg.entry or node.point.kind != .pre) continue;
+        entries += 1;
+        try testing.expectEqual(@as(usize, 0), node.state.constraintCount());
+    }
+    try testing.expect(entries >= 2);
+    try testing.expect(checked > 0);
 }

@@ -180,39 +180,49 @@ fn fieldBuiltinBase(tree: *const Ast, node: u32) ?u32 {
     return if (params.len == 2) @intFromEnum(params[0]) else null;
 }
 
-/// True unless the source shows that only an assignment that names it changes the value of
-/// `place`: a parameter, a `const`, a local whose address is not taken, or a field that such a
-/// variable holds itself.
-pub fn canChangeUnseen(place: Expr, address_taken: *const AddressTaken) bool {
+/// Whether a place can change without an assignment that names it.
+pub const Change = enum {
+    /// The source shows that it cannot: a parameter, a `const`, a local whose address is not
+    /// taken, or a field that such a variable holds itself.
+    never,
+    /// The source does not show the type of a value on the way to the place, so it does not show
+    /// whether that value is a pointer.
+    unknown,
+    possible,
+};
+
+pub fn changeOf(place: Expr, address_taken: *const AddressTaken) Change {
     const file = place.file;
     const tree = file.tree;
     switch (place.tag()) {
         .identifier => {
-            const id = file.bindings.resolve(place.node) orelse return false;
+            const id = file.bindings.resolve(place.node) orelse return .never;
             const decl = file.bindings.decl(id);
             switch (decl.kind) {
-                .param, .capture, .container_fn => return false,
+                .param, .capture, .container_fn => return .never,
                 .container_var, .local_var => {
-                    const var_decl = tree.fullVarDecl(@enumFromInt(decl.node)) orelse return true;
-                    if (file.isConst(var_decl)) return false;
-                    return decl.kind == .container_var or address_taken.contains(id);
+                    const var_decl = tree.fullVarDecl(@enumFromInt(decl.node)) orelse return .possible;
+                    if (file.isConst(var_decl)) return .never;
+                    return if (decl.kind == .container_var or address_taken.contains(id)) .possible else .never;
                 },
             }
         },
-        .grouped_expression, .unwrap_optional => return canChangeUnseen(place.at(place.data().node_and_token[0]), address_taken),
+        .grouped_expression, .unwrap_optional => return changeOf(place.at(place.data().node_and_token[0]), address_taken),
         .field_access => {
             const base_node, const name_token = place.data().node_and_token;
             const base = place.at(base_node);
-            const base_type = base.declaredType() orelse return true;
+            const of_base = changeOf(base, address_taken);
+            if (of_base == .possible) return .possible;
+            const base_type = base.declaredType() orelse return .unknown;
             if (std.mem.eql(u8, tree.tokenSlice(name_token), "len")) {
-                if (base_type.pointeeOrSelf().isArrayType()) return false;
-                if (base_type.shape() == .slice) return canChangeUnseen(base, address_taken);
+                if (base_type.pointeeOrSelf().isArrayType()) return .never;
+                if (base_type.shape() == .slice) return of_base;
             }
+            if (base_type.shape() == .pointer) return .possible;
             // The fields of a container that is held by value are a part of the variable.
-            if (base_type.shape() == .pointer or base_type.container() == null) return true;
-            return canChangeUnseen(base, address_taken);
+            return if (base_type.container() == null) .unknown else of_base;
         },
-        else => return true,
+        else => return .possible,
     }
 }
 
@@ -290,7 +300,7 @@ const EffectCollector = struct {
             std.mem.eql(u8, tree.tokenSlice(tree.nodes.items(.main_token)[target]), "_");
         if (is_discard) return;
         if (assignment != self.root) try self.assigned.append(self.arena, target);
-        const can_change_unseen = canChangeUnseen(self.file.expr(target), self.address_taken);
+        const can_change_unseen = changeOf(self.file.expr(target), self.address_taken) != .never;
         switch (tree.nodes.items(.tag)[target]) {
             // Only this variable changes, unless a pointer to a part of it exists.
             .identifier => if (can_change_unseen and self.mayHoldFields(assignment, target)) {
@@ -593,4 +603,44 @@ test "all parts of an operand count when the graph is not given" {
     } else return error.TestUnexpectedResult;
     const effects = try effectsOf(arena.allocator(), try src.semantics(), try src.addressTaken(), node, null);
     try std.testing.expectEqual(1, effects.assigned.len);
+}
+
+test "whether a place can change without an assignment that names it" {
+    const code =
+        \\const Box = struct { n: u8, inner: *Box, items: []u8 };
+        \\var global: Box = undefined;
+        \\fn f(by_value: Box, by_pointer: *Box, unknown: anytype) void {
+        \\    var local: Box = by_value;
+        \\    var shared: Box = by_value;
+        \\    const p = &shared;
+        \\    while (unknown.next()) |capture| {
+        \\        _ = .{ by_value.n, by_value.inner.n, by_value.items.len };
+        \\        _ = .{ by_pointer.n, by_pointer.items.len, unknown.n, capture.n };
+        \\        _ = .{ local.n, local.inner.n, shared.n, global.n, p.*, p.n };
+        \\    }
+        \\}
+    ;
+    const expected = [_]struct { []const u8, Change }{
+        .{ "by_value.n", .never },              .{ "by_value.inner.n", .possible },
+        .{ "by_value.items.len", .never },      .{ "by_pointer.n", .possible },
+        .{ "by_pointer.items.len", .possible }, .{ "unknown.n", .unknown },
+        .{ "capture.n", .unknown },             .{ "local.n", .never },
+        .{ "local.inner.n", .possible },        .{ "shared.n", .possible },
+        .{ "global.n", .possible },             .{ "p.*", .possible },
+        .{ "by_value", .never },                .{ "capture", .never },
+    };
+    var src = Source.init(std.testing.allocator, "test.zig", code);
+    defer src.deinit();
+    const tree = try src.ast();
+    try std.testing.expectEqual(0, tree.errors.len);
+    const file = try src.semantics();
+    for (expected) |case| {
+        const node = for (0..tree.nodes.len) |node| {
+            if (std.mem.eql(u8, tree.getNodeSource(@enumFromInt(node)), case[0])) break @as(u32, @intCast(node));
+        } else return error.TestUnexpectedResult;
+        std.testing.expectEqual(case[1], changeOf(file.expr(node), try src.addressTaken())) catch |err| {
+            std.debug.print("place: {s}\n", .{case[0]});
+            return err;
+        };
+    }
 }
