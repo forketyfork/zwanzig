@@ -589,6 +589,29 @@ pub const Expr = struct {
 
     // Questions about type expressions.
 
+    /// The name of the primitive type that a type expression denotes, such as `u32`, also
+    /// through aliases (`const Id = u32;`). Null for any other type and for one that is not known.
+    pub fn primitiveTypeName(self: Expr) ?[]const u8 {
+        var current = self;
+        for (0..max_depth) |_| {
+            if (current.tag() == .identifier) {
+                const name = current.file.tree.tokenSlice(current.file.tree.nodeMainToken(@enumFromInt(current.node)));
+                if (isScalarTypeName(name)) return name;
+            }
+            current = current.aliasTargetAt(max_depth) orelse return null;
+        }
+        return null;
+    }
+
+    /// True for `s.len` where the declared type of `s` is an array, a slice, or a pointer to one.
+    pub fn isLengthOfSequence(self: Expr) bool {
+        if (self.tag() != .field_access) return false;
+        const base_node, const name_token = self.data().node_and_token;
+        if (!std.mem.eql(u8, self.file.tree.tokenSlice(name_token), "len")) return false;
+        const base_type = (self.at(base_node).declaredType() orelse return false).pointeeOrSelf();
+        return base_type.isArrayType() or base_type.shape() == .slice;
+    }
+
     pub fn shape(self: Expr) Shape {
         return self.shapeAt(max_depth);
     }
