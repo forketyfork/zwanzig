@@ -73,8 +73,26 @@ pub fn mixin(comptime _Engine: type) type {
             return cases;
         }
 
+        /// The cases of the condition of a `while` on the edge into the body, when `truth` is true,
+        /// and on the edge that leaves the loop.
+        pub fn loopCases(self: *_Engine, header: *const CfgNode, condition: u32, truth: bool, current_cfg: *const Cfg) Error!Cases {
+            const src = self.source orelse return no_facts;
+            const tree = try src.ast();
+            const statement = header.ir_node.ast_node orelse return no_facts;
+            const key: CaseKey = .{ .node = statement, .truth = truth, .question = .branch };
+            if (self.condition_cases.get(key)) |known| return known;
+            const cases = switch (operandTest(tree, statement)) {
+                .boolean => try conditionCases(self, condition, truth, current_cfg),
+                .payload => try payloadCases(self, condition, truth, current_cfg),
+                .other => no_facts,
+            };
+            try self.condition_cases.put(key, cases);
+            return cases;
+        }
+
         /// What holds in the body of a `for`: it runs only when each range, such as `0..count`, is
-        /// not empty.
+        /// not empty. The ranges are evaluated once, before the loop, so a variable that the body
+        /// changes gives no fact.
         pub fn forBodyCases(self: *_Engine, header: *const CfgNode, current_cfg: *const Cfg) Error!Cases {
             const for_node = header.ir_node.ast_node orelse return no_facts;
             const src = self.source orelse return no_facts;
@@ -90,7 +108,8 @@ pub fn mixin(comptime _Engine: type) type {
                 const start, const end = tree.nodeData(input).node_and_opt_node;
                 try addComparison(self, arena, &facts, @intFromEnum(start), .lt, @intFromEnum(end.unwrap() orelse continue), current_cfg);
             }
-            const cases = if (facts.items.len == 0) no_facts else try arena.dupe(Facts, &.{facts.items});
+            const at_start = if (facts.items.len == 0) no_facts else try arena.dupe(Facts, &.{facts.items});
+            const cases = try afterEvaluating(self, at_start, @intFromEnum(full_for.ast.then_expr), current_cfg);
             try self.condition_cases.put(key, cases);
             return cases;
         }
@@ -204,6 +223,10 @@ pub fn mixin(comptime _Engine: type) type {
                 .@"if", .if_simple => blk: {
                     const full_if = tree.fullIf(@enumFromInt(statement)) orelse unreachable;
                     break :blk if (full_if.payload_token != null) .payload else .boolean;
+                },
+                .@"while", .while_simple, .while_cont => blk: {
+                    const full_while = tree.fullWhile(@enumFromInt(statement)) orelse unreachable;
+                    break :blk if (full_while.payload_token != null) .payload else .boolean;
                 },
                 .@"orelse" => .payload,
                 .bool_and, .bool_or => .boolean,

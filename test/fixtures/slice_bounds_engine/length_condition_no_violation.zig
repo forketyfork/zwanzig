@@ -62,3 +62,15 @@ pub fn notEmpty(s: []const u8) u8 {
     if (s.len == 0) return 0;
     return s[0] + s[s.len - 1];
 }
+
+/// The low bits of a large value are a small one.
+pub fn truncated(hash: u32, slots: *const [16]u8) u8 {
+    if (hash == 0 or hash > 4096) return 0;
+    if (hash == 100) return slots[@as(u4, @truncate(hash))];
+    return slots[@as(u4, @truncate(hash))];
+}
+
+pub fn sameBits(x: i8, table: *const [256]u8) u8 {
+    if (x < 0) return table[@as(u8, @bitCast(x))];
+    return 0;
+}

@@ -120,6 +120,8 @@ pub fn mixin(comptime _Engine: type) type {
                 return orderOf(op, std.math.sub(i64, rhs.offset, lhs.offset) catch return null);
             }
             if (lhs.offset != 0 or rhs.offset != 0) return null;
+            // `x != x` is true for a float that is not a number.
+            if (lhs.number == .float or rhs.number == .float or lhs.var_id == rhs.var_id) return null;
             return switch (op) {
                 .eq, .ne => op,
                 .lt, .gt, .le, .ge => null,

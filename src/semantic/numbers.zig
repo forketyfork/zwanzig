@@ -75,11 +75,7 @@ pub const Numbers = struct {
             .negation, .negation_wrap, .bit_not => return self.kindOf(expr.at(expr.data().node)),
             .add, .add_wrap, .add_sat, .sub, .sub_wrap, .sub_sat, .mul, .mul_wrap, .mul_sat, .div, .mod, .bit_and, .bit_or, .bit_xor => {
                 const lhs, const rhs = expr.data().node_and_node;
-                const lhs_kind = try self.kindOf(expr.at(lhs));
-                // An operand that is only an integer literal takes the type of the other one.
-                if (lhs_kind != .int) return lhs_kind;
-                const rhs_kind = try self.kindOf(expr.at(rhs));
-                return if (rhs_kind == .unknown) .int else rhs_kind;
+                return self.kindOfPeers(expr.at(lhs), expr.at(rhs));
             },
             .shl, .shl_sat, .shr => return self.kindOf(expr.at(expr.data().node_and_node[0])),
             .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => return self.kindOfBuiltin(expr),
@@ -120,9 +116,26 @@ pub const Numbers = struct {
             if (std.mem.eql(u8, name, to_unsigned)) return .unsigned_int;
         }
         for ([_][]const u8{ "@min", "@max", "@mod", "@rem", "@divTrunc", "@divFloor", "@divExact", "@addWithOverflow" }) |same_type| {
-            if (std.mem.eql(u8, name, same_type) and params.len > 0) return self.kindOf(expr.at(params[0]));
+            if (!std.mem.eql(u8, name, same_type) or params.len == 0) continue;
+            if (params.len == 2) return self.kindOfPeers(expr.at(params[0]), expr.at(params[1]));
+            const kind = try self.kindOf(expr.at(params[0]));
+            for (params[1..]) |param| if (try self.kindOf(expr.at(param)) != kind) return .unknown;
+            return kind;
         }
         return .unknown;
+    }
+
+    /// The kind of `lhs + rhs`. An integer constant without a type takes the type of the other
+    /// operand, which can be a float.
+    fn kindOfPeers(self: *Numbers, lhs: Expr, rhs: Expr) Error!Kind {
+        const lhs_kind = try self.kindOf(lhs);
+        const rhs_kind = try self.kindOf(rhs);
+        if (lhs_kind == rhs_kind) return lhs_kind;
+        if (lhs_kind == .float or rhs_kind == .float) return .float;
+        if (lhs_kind == .int and try self.constantOf(lhs) != null) return rhs_kind;
+        if (rhs_kind == .int and try self.constantOf(rhs) != null) return lhs_kind;
+        // `u8` and `i32` give `i32`.
+        return if (lhs_kind.isInt() and rhs_kind.isInt()) .int else lhs_kind;
     }
 
     /// The value of an integer expression that is made of literals and of constants of containers.

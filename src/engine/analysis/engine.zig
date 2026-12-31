@@ -753,12 +753,12 @@ pub const AnalysisEngine = struct {
             },
             .loop_header => switch (edge.kind) {
                 .branch_true => if (node.ir_node.operand_node) |cond_node| {
-                    return branch_constraints.conditionCases(self, cond_node, true, current_cfg);
+                    return branch_constraints.loopCases(self, node, cond_node, true, current_cfg);
                 } else {
                     return branch_constraints.forBodyCases(self, node, current_cfg);
                 },
                 .loop_exit => if (node.ir_node.operand2_node) |cond_node| {
-                    return branch_constraints.conditionCases(self, cond_node, false, current_cfg);
+                    return branch_constraints.loopCases(self, node, cond_node, false, current_cfg);
                 },
                 else => {},
             },

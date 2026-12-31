@@ -6,8 +6,9 @@ const Change = @import("../semantic/unseen_writes.zig").Change;
 const VarId = ids.VarId;
 
 /// Each state has its own copy of its constraints, so without a limit the work for a function would
-/// grow with the square of the number of its checks. The oldest constraint makes room for a new one.
-const max_constraints: usize = 100;
+/// grow with the square of the number of its checks. A full set takes no new constraint. It must not
+/// drop an old one for it: a join would bring that back, and a loop would not converge.
+const max_constraints: usize = 50;
 
 /// The variables that can have new values, and how sure that is.
 pub const ChangedVars = std.AutoHashMapUnmanaged(VarId, Change);
@@ -350,7 +351,7 @@ pub const Range = struct {
     }
 
     /// The smallest range that holds both.
-    fn hull(self: Range, other: Range) Range {
+    pub fn hull(self: Range, other: Range) Range {
         return .{
             .min = if (self.min != null and other.min != null) @min(self.min.?, other.min.?) else null,
             .max = if (self.max != null and other.max != null) @max(self.max.?, other.max.?) else null,
@@ -457,17 +458,21 @@ pub const ConstraintManager = struct {
     }
 
     fn append(self: *ConstraintManager, constraint: Constraint) !void {
-        if (self.constraints.items.len >= max_constraints) _ = self.constraints.orderedRemove(0);
+        if (self.constraints.items.len >= max_constraints) return;
         try self.constraints.append(self.allocator, constraint);
+    }
+
+    /// Adds that a variable was not null, because it had a value. Most such variables are not
+    /// optional at all, so these guards leave half of the set to the checks in the source.
+    pub fn addGuardForValue(self: *ConstraintManager, var_id: VarId) !void {
+        if (self.constraints.items.len >= max_constraints / 2) return;
+        try self.addConstraint(Constraint.guard(var_id));
     }
 
     /// Whether the only thing that is known about the variable is that it was not null before code
     /// ran that can change it.
     pub fn hasWeakGuard(self: *const ConstraintManager, var_id: VarId) bool {
-        for (self.constraints.items) |existing| {
-            if (existing.eql(Constraint.guard(var_id))) return true;
-        }
-        return false;
+        return self.has(Constraint.guard(var_id));
     }
 
     /// Appends a constraint on the value of a variable. When only a value that is not null
@@ -783,10 +788,7 @@ pub const ConstraintManager = struct {
     }
 
     pub fn isKnownNull(self: *const ConstraintManager, var_id: VarId) bool {
-        for (self.constraints.items) |known| {
-            if (known.eql(Constraint.nullCheck(var_id, true))) return true;
-        }
-        return false;
+        return self.has(Constraint.nullCheck(var_id, true));
     }
 
     /// Check if the current constraint set is satisfiable.
@@ -833,10 +835,8 @@ pub const ConstraintManager = struct {
     pub fn eql(self: *const ConstraintManager, other: *const ConstraintManager) bool {
         if (self.has_contradiction != other.has_contradiction) return false;
         if (self.constraints.items.len != other.constraints.items.len) return false;
-        for (self.constraints.items) |c1| {
-            for (other.constraints.items) |c2| {
-                if (c1.eql(c2)) break;
-            } else return false;
+        for (self.constraints.items, other.constraints.items) |constraint, at_same_place| {
+            if (!constraint.eql(at_same_place) and !other.has(constraint)) return false;
         }
         return true;
     }
@@ -852,10 +852,18 @@ pub const ConstraintManager = struct {
     /// True when every constraint of `self` holds wherever the constraints of `other` hold, so
     /// `self` is at least as general.
     pub fn subsumes(self: *const ConstraintManager, other: *const ConstraintManager) bool {
-        for (self.constraints.items) |constraint| {
-            if (!other.implies(constraint)) return false;
+        for (self.constraints.items, 0..) |constraint, i| {
+            const is_at_same_place = i < other.constraints.items.len and constraint.eql(other.constraints.items[i]);
+            if (!is_at_same_place and !other.implies(constraint)) return false;
         }
         return true;
+    }
+
+    fn has(self: *const ConstraintManager, constraint: Constraint) bool {
+        for (self.constraints.items) |existing| {
+            if (existing.eql(constraint)) return true;
+        }
+        return false;
     }
 
     fn implies(self: *const ConstraintManager, constraint: Constraint) bool {
@@ -894,12 +902,7 @@ pub const ConstraintManager = struct {
                 const known = self.relation(vc.var1_id, vc.var2_id) orelse return false;
                 return Order.of(known).both(.of(vc.op)) == Order.of(known);
             },
-            .bool_check, .literal_bool => {
-                for (self.constraints.items) |known| {
-                    if (known.eql(constraint)) return true;
-                }
-                return false;
-            },
+            .bool_check, .literal_bool => return self.has(constraint),
         }
     }
 
@@ -1140,22 +1143,36 @@ test "weakenConstraintsOn keeps one guard for a variable, and a later null check
     try testing.expect(!cm.isSatisfiable(&env));
 }
 
-test "the oldest constraint goes when there are too many" {
+test "a full set takes no new constraint" {
     const testing = std.testing;
     var env = Environment.init(testing.allocator);
     defer env.deinit();
     var cm = ConstraintManager.init(testing.allocator);
     defer cm.deinit();
 
-    const oldest = ids.varId(0);
-    try cm.addConstraint(Constraint.nullCheck(oldest, false));
-    for (1..max_constraints + 1) |i| try cm.addConstraint(Constraint.nullCheck(ids.varId(@intCast(i)), false));
+    for (0..max_constraints + 1) |i| try cm.addConstraint(Constraint.nullCheck(ids.varId(@intCast(i)), false));
     try testing.expectEqual(max_constraints, cm.size());
-
-    // Nothing is known about the oldest variable any more, and the newest check is there.
-    try cm.addConstraint(Constraint.nullCheck(oldest, true));
-    try testing.expect(cm.isSatisfiable(&env));
     try cm.addConstraint(Constraint.nullCheck(ids.varId(max_constraints), true));
+    try testing.expect(cm.isSatisfiable(&env));
+
+    // An assignment makes room.
+    cm.removeConstraintsOn(ids.varId(0));
+    try cm.addConstraint(Constraint.nullCheck(ids.varId(max_constraints), true));
+    try testing.expectEqual(max_constraints, cm.size());
+    try testing.expect(cm.isSatisfiable(&env));
+}
+
+test "guards for values leave room for checks" {
+    const testing = std.testing;
+    var env = Environment.init(testing.allocator);
+    defer env.deinit();
+    var cm = ConstraintManager.init(testing.allocator);
+    defer cm.deinit();
+
+    for (0..max_constraints) |i| try cm.addGuardForValue(ids.varId(@intCast(i)));
+    const checked = ids.varId(max_constraints);
+    try cm.addConstraint(Constraint.nullCheck(checked, false));
+    try cm.addConstraint(Constraint.nullCheck(checked, true));
     try testing.expect(!cm.isSatisfiable(&env));
 }
 

@@ -97,3 +97,32 @@ pub fn float(x: f32) f32 {
     if (x == 0) return 1 / x;
     return 0;
 }
+
+/// The limits of two variables do not tell how the variables relate.
+pub fn difference(low: i32, high: i32, x: i32) i32 {
+    if (low >= 0 and high <= 100 and low < high) return @divTrunc(x, high - low);
+    return 0;
+}
+
+pub fn assertedDifference(low: i32, high: i32, x: i32) i32 {
+    std.debug.assert(low >= 0);
+    std.debug.assert(high <= 255);
+    std.debug.assert(low < high);
+    return @divTrunc(x, high - low);
+}
+
+/// Another check leaves out the one value for which the divisor is zero.
+pub fn offset(a: i32, x: i32) i32 {
+    if (a < -10 or a > 10 or a == -1) return 0;
+    return @divTrunc(x, a + 1);
+}
+
+pub fn odd(delta: i32, x: i32) i32 {
+    if (delta >= -4 and delta <= 4 and @rem(delta, 2) != 0) return @divTrunc(x, delta);
+    return 0;
+}
+
+pub fn oddOffset(a: i32, x: i32) i32 {
+    if (a > -5 and a < 5) return @divTrunc(x, 2 * a + 1);
+    return 0;
+}

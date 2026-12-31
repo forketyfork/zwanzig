@@ -16,7 +16,7 @@ const magic: [4]u8 = .{ 'Z', 'W', 'C', 'A' };
 
 /// Current format version for cached artifacts.
 /// Increment when the serialization format changes.
-const format_version: u32 = 2;
+const format_version: u32 = 3;
 
 /// Cached intermediate artifacts for a source file.
 /// Contains CFGs for all functions and any other precomputed analysis data.
@@ -549,6 +549,28 @@ test "CachedArtifacts: serialize and deserialize with CFG" {
     try std.testing.expect(restored_cfg != null);
     try std.testing.expectEqual(@as(usize, 2), restored_cfg.?.nodeCount());
     try std.testing.expectEqual(@as(usize, 1), restored_cfg.?.edgeCount());
+}
+
+test "CachedArtifacts: an edge keeps its kind and its prong" {
+    const allocator = std.testing.allocator;
+
+    var artifacts = CachedArtifacts.init(allocator);
+    defer artifacts.deinit();
+    const cfg = try allocator.create(Cfg);
+    cfg.* = Cfg.init(allocator);
+    const branch = try cfg.addNode(IrNode.init(.branch));
+    const prong = try cfg.addNode(IrNode.init(.expr));
+    try cfg.edges.append(allocator, .{ .from = branch, .to = prong, .kind = .branch_true, .prong = 7 });
+    try cfg.addEdge(branch, prong);
+    try artifacts.addCfg(1, cfg);
+
+    const serialized = try artifacts.serialize(allocator);
+    defer allocator.free(serialized);
+    var deserialized = try CachedArtifacts.deserialize(allocator, serialized);
+    defer deserialized.deinit();
+
+    const restored = deserialized.getCfg(1) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualSlices(@TypeOf(cfg.edges.items[0]), cfg.edges.items, restored.edges.items);
 }
 
 test "CachedArtifacts: invalid format handling" {

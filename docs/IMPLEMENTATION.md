@@ -1100,13 +1100,6 @@ if (ctx.isExpressionErrorUnion(ast_node)) {
     // Expression may return an error
 }
 
-// Get the return type of the containing function
-if (ctx.getContainingFunctionReturnType(ast_node)) |ti| {
-    if (ti.kind == .error_union) {
-        // Function returns error union
-    }
-}
-
 // Get expression type for a call node
 if (ctx.getExpressionType(call_node)) |ti| {
     // ti.kind indicates the type category (e.g., .error_union)
@@ -1412,7 +1405,7 @@ On an edge of a branch, a fact that contradicts the state prunes the path.
 
 An element, a pointee and a payload share the variable id of their container. A null check of such a value is weak: `a[0] != null` counts as a guard, but it does not contradict `a[1] == null`, which gives no fact. Where a path with a weak check and one with a strong check meet, the weak one stays.
 
-The edge into a prong of a `switch` holds the prong (`CfgEdge.prong`), and gives the facts of its values: `0 =>` says that the operand is 0, `1...9 =>` that it is between 1 and 9, and `else =>` that it is none of the values of the other prongs. The body of `for (0..count)` runs only when `0 < count`.
+The edge into a prong of a `switch` holds the prong (`CfgEdge.prong`), and gives the facts of its values: `0 =>` says that the operand is 0, `1...9 =>` that it is between 1 and 9, and `else =>` that it is none of the values of the other prongs. The body of `for (0..count)` runs only when `0 < count`, which counts when the body does not change `count`: the range is evaluated once. A `while` or an `if` with a capture asks whether there is a payload, and gives a null check.
 
 A checker needs the state where a statement evaluates one of its operands, which can differ from the state before the statement: `b.?` in `a orelse b.?` runs only when `a` is null, and in `set(&d) and n / d > 1` the call runs first. `AnalysisEngine.operandPath` gives the way from the statement to the operand, and `AnalysisEngine.statesAtOperand` the states there.
 
@@ -1423,8 +1416,9 @@ A checker needs the state where a statement evaluates one of its operands, which
 What a comparison says depends on the kind of the number (`src/semantic/numbers.zig`), which comes from the declared types:
 
 - An unsigned number is never below 0. `x >= 0` says nothing, and `x < 1` says that `x` is 0.
-- For a float, `x > 0 and x < 1` is possible, so a comparison of a float gives no fact.
-- When the source does not show the kind, the number can be a float. Only what holds for both counts: `x > 0` says that `x` is not 0.
+- A comparison of a float gives no fact. `x > 0 and x < 1` is possible, and `x != x` is true for a value that is not a number.
+- When the source does not show the kind, the number can be a float. Only what holds for both counts: `x > 0` says that `x` is not 0. The constant 1 in `1 - x` takes the type of `x`, so the kind of the result is not known either.
+- `x.len` counts as the length of an array or a slice, also when the source does not show the type of `x`.
 
 #### ConstraintManager
 
@@ -1435,7 +1429,7 @@ What a comparison says depends on the kind of the number (`src/semantic/numbers.
 - One relation for each pair of variables. `a <= b` and `a != b` together are `a < b`.
 - One enum field, or the excluded ones. Two names can stand for one value, as in `pub const default: Mode = .fast;`. Two different names exclude each other only when both are fields of the declared type.
 
-A state holds at most 100 constraints, because each state has its own copy of them. The oldest one makes room for a new one.
+A state holds at most 50 constraints, because each state has its own copy of them. A full set takes no new one. It does not drop an old one instead: a join of paths would bring that back, and a loop would not converge.
 
 Where two paths join and widening is on, a limit stays when both paths have it or a stricter one. A relation stays only when it is the same on both paths. The relation between two different variables that each path knows in another way is lost.
 
@@ -1537,7 +1531,7 @@ When a constraint is added, the engine refines the variable's abstract value (e.
 - `src/checkers/path_values.zig` evaluates an integer expression, or the length of an array, in one state. The result is an `Estimate`: a range, and where it comes from. A range is *attained* when the variable had these values on some path, and otherwise it comes from checks.
 - `src/checkers/path_verdict.zig` asks the checker about each state that gets to the code. A finding is **definite** when it goes wrong in every state, and **possible** when it goes wrong in some state or a state allows it. A state that does not know the value counts as one where it does not go wrong, so the finding is not definite.
 
-"Possible" needs evidence, because most values are not known, and a report for each of them would be noise. The evidence is a value from some path, or a check that allows exactly the bad value: `if (x < 0) return;` allows 0 for a divisor, and `i <= s.len` allows the index that is one too large. `if (n < 10) return 100 / n;` is no evidence, because the check is not about 0. Neither is a limit that follows from the value of another variable (`Estimate.is_derived`): every `while (i < n)` has a path where it ends at once with `i` equal to 0, and that is no reason to think that `n` is 0.
+"Possible" needs evidence, because most values are not known, and a report for each of them would be noise. The evidence is a value from some path, or a check that allows exactly the bad value: `if (x < 0) return;` allows 0 for a divisor, and `i <= s.len` allows the index that is one too large. `if (n < 10) return 100 / n;` is no evidence, because the check is not about 0. Limits on both sides of 0 are no evidence either, because another condition can rule out the value between them. The limits of two variables say little about `high - low` (`Estimate.is_combined`), as the two can depend on each other. Neither is a limit that follows from the value of another variable (`Estimate.is_derived`): every `while (i < n)` has a path where it ends at once with `i` equal to 0, and that is no reason to think that `n` is 0.
 
 ### Usage example
 

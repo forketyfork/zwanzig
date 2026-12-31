@@ -39,12 +39,11 @@ const DivisorCheck = struct {
         const divisor = try evaluator.valueOf(self.divisor);
         if (divisor.value() == 0) return .wrong;
         if (divisor.is_not_zero or !divisor.range.contains(0)) return .right;
-        if (divisor.is_attained) return .can_go_wrong;
-        if (divisor.is_derived) return .unknown;
-        // A check that stops at zero allows it, and so does one that allows the numbers around it.
-        // An upper limit alone, as in `n < 10`, says nothing about zero.
-        const range = divisor.range;
-        const allows_zero = range.min == 0 or range.max == 0 or (range.min != null and range.max != null);
+        if (divisor.is_attained or divisor.fallback == 0) return .can_go_wrong;
+        if (divisor.is_derived or divisor.is_combined) return .unknown;
+        // A check that stops at zero allows it. `n < 10` says nothing about zero, and neither do
+        // `n > -5` and `n < 5` together: another condition can rule out the value between them.
+        const allows_zero = divisor.range.min == 0 or divisor.range.max == 0;
         return if (allows_zero) .can_go_wrong else .unknown;
     }
 };

@@ -2,6 +2,7 @@
 //! program is.
 
 const std = @import("std");
+const control_flow = @import("../analysis/control_flow.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
 const Cfg = @import("../cfg.zig").Cfg;
 const AnalysisEngine = @import("../engine.zig").AnalysisEngine;
@@ -29,6 +30,11 @@ pub const Estimate = struct {
     /// on the path where the loop ends at once and `i` is still 0. Such a limit rules values out,
     /// and is no reason to think that one occurs: every loop has this path.
     is_derived: bool = false,
+    /// Two variables give the value. The limits of each say little about both together: with
+    /// `lo >= 0`, `hi <= 100` and `lo < hi`, `hi - lo` is never 0.
+    is_combined: bool = false,
+    /// A value that it has when an optional is null: 0 for `x orelse 0`.
+    fallback: ?i64 = null,
 
     pub fn constant(known: i64) Estimate {
         return .{ .range = .{ .min = known, .max = known }, .is_attained = true, .is_not_zero = known != 0 };
@@ -83,11 +89,18 @@ pub const Evaluator = struct {
             .grouped_expression, .unwrap_optional => return self.valueOf(@intFromEnum(datas[node].node_and_token[0])),
             .@"try" => return self.valueOf(@intFromEnum(datas[node].node)),
             .negation => return negated(try self.valueOf(@intFromEnum(datas[node].node))),
-            // An optional or an error union that is not known can hold a value as well as none.
+            // An error union that is not known can hold a value as well as none.
             .@"catch" => return self.valueOf(@intFromEnum(datas[node].node_and_node[0])),
             .@"orelse" => {
                 const optional, const other = datas[node].node_and_node;
-                return self.valueOf(@intFromEnum(if (isNull(tree, optional)) other else optional));
+                switch (try self.nullnessOf(@intFromEnum(optional))) {
+                    .null => return self.valueOf(@intFromEnum(other)),
+                    .non_null => return self.valueOf(@intFromEnum(optional)),
+                    .unknown => {},
+                }
+                const payload = try self.valueOf(@intFromEnum(optional));
+                if (control_flow.neverYieldsValue(tree, @intFromEnum(other))) return payload;
+                return eitherOf(payload, try self.valueOf(@intFromEnum(other)));
             },
             .add, .sub, .mul, .div, .mod => |tag| {
                 const lhs, const rhs = datas[node].node_and_node;
@@ -105,13 +118,40 @@ pub const Evaluator = struct {
                 if (std.mem.eql(u8, name, "@as")) {
                     return if (params.len == 2) self.valueOf(@intFromEnum(params[1])) else .{};
                 }
-                for ([_][]const u8{ "@intCast", "@truncate", "@bitCast", "@enumFromInt" }) |cast| {
-                    if (std.mem.eql(u8, name, cast) and params.len == 1) return self.valueOf(@intFromEnum(params[0]));
+                if (params.len != 1) return .{};
+                const operand = @intFromEnum(params[0]);
+                if (std.mem.eql(u8, name, "@intCast") or std.mem.eql(u8, name, "@enumFromInt")) return self.valueOf(operand);
+                // Zero stays zero. Another value can become a different one, unless it is a signed
+                // value that is not negative.
+                if (std.mem.eql(u8, name, "@truncate")) {
+                    const value = try self.valueOf(operand);
+                    return if (value.value() == 0) value else .{};
+                }
+                if (std.mem.eql(u8, name, "@bitCast")) {
+                    const value = try self.valueOf(operand);
+                    const is_positive = value.range.min != null and value.range.min.? >= 0;
+                    if (value.value() == 0) return value;
+                    if (is_positive and try self.engine.numbers.kindOf(self.file.expr(operand)) == .signed_int) return value;
+                    return .{ .is_not_zero = value.is_not_zero };
                 }
                 return .{};
             },
             else => return .{},
         }
+    }
+
+    fn nullnessOf(self: *Evaluator, optional: u32) Error!enum { null, non_null, unknown } {
+        if (isNull(self.file.tree, @enumFromInt(optional))) return .null;
+        const state = self.state orelse return .unknown;
+        const variable = try AnalysisEngine.var_resolution.resolveConditionVar(self.engine, optional, self.cfg) orelse return .unknown;
+        if (variable.sharing != .none) return .unknown;
+        if (state.getVar(variable.var_id)) |value| switch (value) {
+            .null_val => return .null,
+            .non_null, .concrete_int, .int_range, .concrete_bool => return .non_null,
+            .unknown => {},
+        };
+        if (state.hasNullConstraint(variable.var_id)) return .null;
+        return if (state.hasNonNullConstraint(variable.var_id)) .non_null else .unknown;
     }
 
     /// What the state knows about the variable that the expression names.
@@ -282,6 +322,19 @@ fn isNull(tree: *const Ast, node: Ast.Node.Index) bool {
     return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "null");
 }
 
+/// The value of `payload orelse other`, when it is not known which of the two it is.
+fn eitherOf(payload: Estimate, other: Estimate) Estimate {
+    return .{
+        .range = payload.range.hull(other.range),
+        .is_attained = payload.is_attained and other.is_attained,
+        .is_not_zero = payload.is_not_zero and other.is_not_zero,
+        .is_computed = payload.is_computed or other.is_computed,
+        .is_derived = payload.is_derived or other.is_derived,
+        .is_combined = payload.is_combined or other.is_combined,
+        .fallback = other.value(),
+    };
+}
+
 fn negated(operand: Estimate) Estimate {
     return .{
         .range = .{
@@ -290,7 +343,9 @@ fn negated(operand: Estimate) Estimate {
         },
         .is_attained = operand.is_attained,
         .is_not_zero = operand.is_not_zero,
+        .is_computed = operand.is_computed,
         .is_derived = operand.is_derived,
+        .is_combined = operand.is_combined,
     };
 }
 
@@ -322,6 +377,7 @@ fn arithmetic(tag: Ast.Node.Tag, lhs: Estimate, rhs: Estimate) Estimate {
         .is_not_zero = !range.contains(0) or (tag == .mul and lhs.is_not_zero and rhs.is_not_zero),
         .is_computed = true,
         .is_derived = lhs.is_derived or rhs.is_derived,
+        .is_combined = lhs.is_combined or rhs.is_combined or (lhs.value() == null and rhs.value() == null),
     };
 }
 
