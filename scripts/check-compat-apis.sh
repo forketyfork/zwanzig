@@ -11,13 +11,14 @@ checks=(
     'Ast\.parse\(|compat.parseAst'
     '\.array_mult\b|compat.isArrayMultTag'
     'std\.meta\.fields\b|std.meta.fieldNames'
+    '^[^\\]*\.dupe(Sentinel|Z)\(|allocSentinel and @memcpy'
 )
 
 status=0
 for check in "${checks[@]}"; do
     pattern="${check%%|*}"
     replacement="${check#*|}"
-    if matches=$(grep -rnE --include='*.zig' "$pattern" src --exclude=compat.zig --exclude-dir=compat); then
+    if matches=$(grep -rnE --include='*.zig' "$pattern" src test --exclude=compat.zig --exclude-dir=compat --exclude-dir=fixtures); then
         echo "Use $replacement instead of a version-specific std API:" >&2
         echo "$matches" >&2
         status=1
