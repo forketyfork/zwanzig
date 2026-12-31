@@ -208,6 +208,26 @@ fn secondReferenceToArena() !*Node {
     return arena.allocator().create(Node);
 }
 
+const FontConfig = struct {
+    arena: std.heap.ArenaAllocator,
+    name: []const u8,
+
+    fn init(gpa: Allocator, name: []const u8) !FontConfig {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        return .{ .name = try arena.allocator().dupe(u8, name), .arena = arena };
+    }
+};
+
+const SurfaceConfig = struct { arena: std.heap.ArenaAllocator, font: FontConfig };
+
+fn nestedArenaKeepsChildAllocator(gpa: Allocator) !SurfaceConfig {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const allocator = arena.allocator();
+    return .{ .font = try FontConfig.init(allocator, "mono"), .arena = arena };
+}
+
 // EXPECT: line=10 rule=stack-escape-engine severity=error
 // EXPECT: line=15 rule=stack-escape-engine severity=error
 // EXPECT: line=22 rule=stack-escape-engine severity=error
@@ -235,3 +255,4 @@ fn secondReferenceToArena() !*Node {
 // EXPECT: line=190 rule=stack-escape-engine severity=error
 // EXPECT: line=200 rule=stack-escape-engine severity=error
 // EXPECT: line=208 rule=stack-escape-engine severity=error
+// EXPECT: line=228 rule=stack-escape-engine severity=error

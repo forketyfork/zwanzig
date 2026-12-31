@@ -374,6 +374,9 @@ Enforces the naming conventions of the [Zig style guide](https://ziglang.org/doc
 - Variables/constants/parameters/payloads: snake_case (lowercase); SCREAMING_SNAKE_CASE only when mirroring established external conventions (e.g., `std.posix.ENOENT`)
 - Namespaces/modules declared as `const` structs may use lowercase (e.g., `std.mem`)
 - Quoted identifiers (e.g., `@"weird-name"`) are exempt from these checks
+- Names that the author cannot choose are exempt:
+  - the name of an `extern` or `export` variable, constant or function, which is a linker symbol (`extern var kCFAllocatorDefault`). A Zig alias of such a symbol is checked, and so are the parameters of an `export fn`;
+  - the `pub` root declarations that `std` looks up by a name outside the style: `DllMain`, `EfiMain`, `WinMain`, `WinMainCRTStartup`, `std_options_FilePermissions`, `std_options_cwd`, `std_options_elf_debug_info_search_paths`, and `PATH_MAX` and `NAME_MAX` of `pub const os`
 - When type info is available, type aliases and function type aliases are treated as types and should use PascalCase; heuristics also treat C-style `*_t` aliases as types (lowercase `*_t` names are allowed when mirroring external conventions like `fd_t`)
 
 The rule works on syntax, so it recognizes a type-valued initializer only by its form: a container or type literal, a TitleCase name, field or callee, a TitleCase builtin (`@TypeOf`, `@FieldType`, `@Int`, ...), a type-valued field of `@typeInfo(...)` (`child`, `type`, `return_type`, `payload`, `error_set`, `tag_type`, `backing_integer`), or a `switch`/`if` whose branches are all types. Likewise, a lowercase name, field or callee is taken to be a value, because the style guide reserves TitleCase for types.
