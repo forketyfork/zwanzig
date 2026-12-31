@@ -62,6 +62,9 @@
         "identifier-style": {
           "$ref": "#/definitions/identifierStyleSettings"
         },
+        "invalidated-pointer": {
+          "$ref": "#/definitions/levelledRuleSettings"
+        },
         "optional-unwrap": {
           "$ref": "#/definitions/ruleSettings"
         },
@@ -166,6 +169,7 @@
         "errdefer-without-error",
         "file-as-struct",
         "identifier-style",
+        "invalidated-pointer",
         "optional-unwrap",
         "return-local-ptr",
         "sentinel-alloc",
