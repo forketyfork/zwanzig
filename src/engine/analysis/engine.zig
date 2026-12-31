@@ -29,6 +29,7 @@ const ProgramPoint = @import("../state.zig").ProgramPoint;
 const ProgramState = @import("../state.zig").ProgramState;
 const WideningKey = @import("../state.zig").WideningKey;
 const ResourceState = @import("../store.zig").ResourceState;
+const PartTokens = @import("../store.zig").PartTokens;
 const ExplodedGraph = @import("../graph.zig").ExplodedGraph;
 const AstNodeId = ids.AstNodeId;
 const CfgNodeId = ids.CfgNodeId;
@@ -118,6 +119,7 @@ pub const AnalysisEngine = struct {
     type_context: ?*TypeContext,
     /// Config for resource models (optional, not owned).
     config: ?*const Config,
+    part_tokens: PartTokens,
     /// What each call of the function does to a resource, by its AST node
     resource_calls_by_node: std.AutoHashMap(u32, ?resource_calls_mod.ResourceCall),
     /// Whether widening is enabled.
@@ -178,6 +180,7 @@ pub const AnalysisEngine = struct {
             .checker_name = null,
             .type_context = null,
             .config = null,
+            .part_tokens = PartTokens.init(allocator),
             .resource_calls_by_node = std.AutoHashMap(u32, ?resource_calls_mod.ResourceCall).init(allocator),
             .use_widening = limits.use_widening,
             .cached_artifacts = null,
@@ -218,6 +221,7 @@ pub const AnalysisEngine = struct {
         }
         self.field_vars.deinit();
         self.resource_calls_by_node.deinit();
+        self.part_tokens.deinit();
         if (self.parent_map) |map| {
             self.allocator.free(map);
         }
@@ -916,7 +920,7 @@ pub const AnalysisEngine = struct {
         switch (ir_node.tag) {
             .var_decl => {
                 if (ir_node.ast_node) |ast_node| {
-                    const var_id = var_resolution.resolveVarIdFromVarDecl(self, ast_node) orelse ids.varId(ast_node);
+                    const var_id = var_resolution.resolveVarIdFromVarDecl(self, ast_node) orelse ids.nodeVarId(ast_node);
                     const init_expr = var_resolution.resolveVarDeclInitNode(self, ast_node);
                     if (init_expr) |init_node| try resource_calls.releaseOrUseValue(self, &new_state, init_node, current_cfg);
                     try regions.rebind(self, &new_state, var_id, current_cfg);
@@ -959,7 +963,7 @@ pub const AnalysisEngine = struct {
                     }
 
                     if (lhs_is_identifier) {
-                        const var_id = var_resolution.resolveVarIdFromIdentifier(self, lhs_node, current_cfg) orelse ids.varId(lhs_node);
+                        const var_id = var_resolution.resolveVarIdFromIdentifier(self, lhs_node, current_cfg) orelse ids.nodeVarId(lhs_node);
                         const rhs_var = if (ir_node.operand2_node) |rhs| var_resolution.resolveResourceVar(self, rhs, current_cfg) else null;
                         if (ir_node.operand2_node) |rhs| try resource_calls.releaseOrUseValue(self, &new_state, rhs, current_cfg);
                         if (rhs_var == var_id) {
@@ -1017,6 +1021,7 @@ pub const AnalysisEngine = struct {
                                         const datas = tree.nodes.items(.data);
                                         if (lhs_node < tags.len and tags[lhs_node] == .field_access) {
                                             if (var_resolution.resolveResourceVar(self, lhs_node, current_cfg)) |field_var| {
+                                                try self.part_tokens.put(field_var, tree.firstToken(@enumFromInt(lhs_node)));
                                                 switch (call_info.kind) {
                                                     .alloc => try new_state.trackAllocation(field_var),
                                                     .open => try new_state.trackOpen(field_var),
@@ -1162,7 +1167,7 @@ pub const AnalysisEngine = struct {
                 }
                 // Only record leaks at the exit of the top-level function, not inlined functions
                 if (new_state.getInlineDepth() == 0 and !new_state.isErrorPath()) {
-                    try new_state.trackLeaks();
+                    try new_state.trackLeaks(&self.part_tokens);
                 }
             },
             else => {},
@@ -1584,7 +1589,7 @@ test "AnalysisEngine with var_decl propagates state" {
     var found_var_decl_post = false;
     for (graph.nodes.items) |node| {
         if (node.point.node_index == var_decl and node.point.kind == .post) {
-            const val = node.state.getVar(ids.varId(100));
+            const val = node.state.getVar(ids.nodeVarId(100));
             try testing.expect(val != null);
             try testing.expect(val.?.isUnknown());
             found_var_decl_post = true;
@@ -1638,7 +1643,7 @@ test "AnalysisEngine branch constraint pruning" {
     // This simulates the effect of an assignment before the branch
     const entry_point = ProgramPoint.initPre(entry, &cfg);
     var initial_state = ProgramState.init(allocator);
-    try initial_state.setVar(ids.varId(100), .{ .concrete_int = 5 });
+    try initial_state.setVar(ids.nodeVarId(100), .{ .concrete_int = 5 });
     const result = try engine.graph.getOrCreateNode(entry_point, &initial_state);
     try engine.worklist.append(allocator, .{ .node_index = result.index, .edge_kind = .normal, .pending_constraint = null, .cfg = &cfg });
     if (result.caller_should_deinit) {

@@ -158,6 +158,7 @@ pub const Source = struct {
     /// by itself, so it stands for the call; every other token stands for itself.
     pub fn rangeAtToken(self: *Source, token: std.zig.Ast.TokenIndex) !SourceRange {
         const tree = try self.ast();
+        if (token >= tree.tokens.len) return error.TokenOutsideOfFile;
         if (tree.tokens.items(.tag)[token] == .l_paren) {
             for (tree.nodes.items(.main_token), 0..) |main_token, index| {
                 if (main_token != token) continue;
@@ -172,6 +173,7 @@ pub const Source = struct {
     /// The range from the first byte of token `first` to the last byte of token `last`.
     pub fn tokensRange(self: *Source, first: std.zig.Ast.TokenIndex, last: std.zig.Ast.TokenIndex) !SourceRange {
         const tree = try self.ast();
+        if (first >= tree.tokens.len or last >= tree.tokens.len) return error.TokenOutsideOfFile;
         return self.byteRangeToSourceRange(tree.tokens.items(.start)[first], tokenEnd(tree, last));
     }
 
@@ -645,4 +647,13 @@ test "Source type info with parse errors returns null" {
     // Should not crash, just return null
     try testing.expect(!source.hasTypeInfo());
     try testing.expect(source.findDeclType("x") == null);
+}
+
+test "a token outside of the file has no range" {
+    var source = Source.init(std.testing.allocator, "test.zig", "const a = 1;\n");
+    defer source.deinit();
+    const outside: u32 = @intCast((try source.ast()).tokens.len);
+    try std.testing.expectError(error.TokenOutsideOfFile, source.tokenRange(outside));
+    try std.testing.expectError(error.TokenOutsideOfFile, source.rangeAtToken(outside));
+    try std.testing.expectError(error.TokenOutsideOfFile, source.tokensRange(0, std.math.maxInt(u32)));
 }

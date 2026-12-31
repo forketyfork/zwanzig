@@ -420,7 +420,7 @@ pub fn mixin(comptime _Engine: type) type {
             hash ^= @truncate((field_name_hash >> 24) & 0xFF);
             hash *%= fnv_prime;
 
-            return ids.varId(hash);
+            return ids.partVarId(hash);
         }
 
         pub fn resolveVarDeclInitNode(self: *_Engine, var_decl_node: u32) ?u32 {

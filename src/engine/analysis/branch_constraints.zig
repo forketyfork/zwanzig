@@ -38,7 +38,7 @@ pub fn mixin(comptime _Engine: type) type {
             const operand = ir_node.operand_node orelse return no_facts;
 
             if (ir_node.operand2_node) |compared_value| {
-                return singleFact(self, Constraint.intCompare(ids.varId(operand), .eq, compared_value), truth);
+                return singleFact(self, Constraint.intCompare(ids.nodeVarId(operand), .eq, compared_value), truth);
             }
 
             const src = self.source orelse return no_facts;

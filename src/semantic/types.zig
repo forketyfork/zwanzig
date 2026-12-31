@@ -8,6 +8,7 @@
 const std = @import("std");
 const ast_walk = @import("../ast_walk.zig");
 const bindings_mod = @import("../bindings.zig");
+const call_utils = @import("../analysis/call_utils.zig");
 const control_flow = @import("../analysis/control_flow.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
 const views = @import("views.zig");
@@ -31,6 +32,50 @@ pub const File = struct {
     changes: []const Changes,
     /// Null when the file is analyzed on its own: then its imports have no known declarations.
     location: ?project_mod.Location,
+    members: MemberIndex,
+    /// The container declarations by their first token, for `enclosingContainer`.
+    container_spans: []const ContainerSpan,
+
+    /// The members of all containers of the file by name, so that a lookup does not read the
+    /// other members: a file can have tens of thousands of them.
+    const MemberIndex = std.HashMapUnmanaged(MemberKey, Member, MemberKey.Context, std.hash_map.default_max_load_percentage);
+
+    const MemberKey = struct {
+        /// 0 for the file.
+        container: u32,
+        name: []const u8,
+
+        const Context = struct {
+            pub fn hash(_: Context, key: MemberKey) u64 {
+                return std.hash.Wyhash.hash(key.container, key.name);
+            }
+
+            pub fn eql(_: Context, a: MemberKey, b: MemberKey) bool {
+                return a.container == b.container and std.mem.eql(u8, a.name, b.name);
+            }
+        };
+    };
+
+    /// A field and a declaration of an enum or a union can have the same name. 0 is none.
+    const Member = struct { field: u32 = 0, declaration: u32 = 0 };
+
+    /// Stands for the members of a container whose names have escape sequences.
+    const escaped_name = "\\";
+
+    const ContainerSpan = struct {
+        first: Ast.TokenIndex,
+        last: Ast.TokenIndex,
+        node: u32,
+        /// The index of the span around this one, or `none`.
+        outer: u32,
+
+        const none = std.math.maxInt(u32);
+
+        fn lessThan(_: void, a: ContainerSpan, b: ContainerSpan) bool {
+            // Of two containers with the same first token, the longer one is outside.
+            return if (a.first == b.first) a.last > b.last else a.first < b.first;
+        }
+    };
 
     pub const Changes = packed struct {
         /// An assignment gives the variable another value.
@@ -56,6 +101,10 @@ pub const File = struct {
             const node: Ast.Node.Index = @enumFromInt(i);
             try ranges.append(allocator, .{ .first = tree.firstToken(node), .last = tree.lastToken(node) });
         }
+        var members = try indexMembers(allocator, tree);
+        errdefer members.deinit(allocator);
+        const container_spans = try collectContainerSpans(allocator, tree);
+        errdefer allocator.free(container_spans);
         const changes = try allocator.alloc(Changes, bindings.declCount());
         errdefer allocator.free(changes);
         @memset(changes, .{});
@@ -66,11 +115,61 @@ pub const File = struct {
             .comptime_ranges = try ranges.toOwnedSlice(allocator),
             .changes = changes,
             .location = location,
+            .members = members,
+            .container_spans = container_spans,
         };
+    }
+
+    fn indexMembers(allocator: std.mem.Allocator, tree: *const Ast) std.mem.Allocator.Error!MemberIndex {
+        var index: MemberIndex = .empty;
+        errdefer index.deinit(allocator);
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            if (i != 0 and !isContainerTag(tag)) continue;
+            var buffer: [2]Ast.Node.Index = undefined;
+            const members = if (i == 0) tree.rootDecls() else (tree.fullContainerDecl(&buffer, @enumFromInt(i)) orelse continue).ast.members;
+            for (members) |member| {
+                const is_field = tree.fullContainerField(member) != null;
+                const name_token = memberNameToken(tree, member) orelse continue;
+                const name = identifierName(tree, name_token) orelse escaped_name;
+                const entry = try index.getOrPut(allocator, .{ .container = @intCast(i), .name = name });
+                if (!entry.found_existing) entry.value_ptr.* = .{};
+                const slot = if (is_field) &entry.value_ptr.field else &entry.value_ptr.declaration;
+                // A prototype can come before the function that it declares.
+                if (slot.* == 0 or (!is_field and tree.nodeTag(member) == .fn_decl and tree.nodeTag(@enumFromInt(slot.*)) != .fn_decl)) {
+                    slot.* = @intFromEnum(member);
+                }
+            }
+        }
+        return index;
+    }
+
+    fn collectContainerSpans(allocator: std.mem.Allocator, tree: *const Ast) std.mem.Allocator.Error![]const ContainerSpan {
+        var spans: std.ArrayList(ContainerSpan) = .empty;
+        errdefer spans.deinit(allocator);
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            if (i == 0 or !isContainerTag(tag)) continue;
+            const node: Ast.Node.Index = @enumFromInt(i);
+            try spans.append(allocator, .{
+                .first = tree.firstToken(node),
+                .last = tree.lastToken(node),
+                .node = @intCast(i),
+                .outer = ContainerSpan.none,
+            });
+        }
+        std.mem.sort(ContainerSpan, spans.items, {}, ContainerSpan.lessThan);
+        var open: u32 = ContainerSpan.none;
+        for (spans.items, 0..) |*span, i| {
+            while (open != ContainerSpan.none and spans.items[open].last < span.first) open = spans.items[open].outer;
+            span.outer = open;
+            open = @intCast(i);
+        }
+        return spans.toOwnedSlice(allocator);
     }
 
     pub fn deinit(self: *File, allocator: std.mem.Allocator) void {
         allocator.free(self.comptime_ranges);
+        allocator.free(self.container_spans);
+        self.members.deinit(allocator);
         allocator.free(self.changes);
     }
 
@@ -173,21 +272,20 @@ pub const File = struct {
 
     /// The innermost container declaration that holds `node`.
     fn enclosingContainer(self: *const File, node: u32) Container {
-        const tree = self.tree;
-        const first = tree.firstToken(@enumFromInt(node));
-        var best: u32 = 0;
-        var best_span: u32 = std.math.maxInt(u32);
-        for (tree.nodes.items(.tag), 0..) |tag, i| {
-            if (i == 0 or !isContainerTag(tag)) continue;
-            const start = tree.firstToken(@enumFromInt(i));
-            const end = tree.lastToken(@enumFromInt(i));
-            if (first < start or first > end) continue;
-            if (end - start < best_span) {
-                best = @intCast(i);
-                best_span = end - start;
-            }
+        const token = self.tree.firstToken(@enumFromInt(node));
+        const spans = self.container_spans;
+        var low: usize = 0;
+        var high: usize = spans.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (spans[middle].first <= token) low = middle + 1 else high = middle;
         }
-        return .{ .file = self, .node = best };
+        // The span that starts last can end before the node, but then one around it holds it.
+        var index: u32 = if (low == 0) ContainerSpan.none else @intCast(low - 1);
+        while (index != ContainerSpan.none) : (index = spans[index].outer) {
+            if (spans[index].last >= token) return .{ .file = self, .node = spans[index].node };
+        }
+        return .{ .file = self, .node = 0 };
     }
 };
 
@@ -219,28 +317,23 @@ pub const Container = struct {
         return container.ast.members;
     }
 
+    fn member(self: Container, name: []const u8) File.Member {
+        return self.file.members.get(.{ .container = self.node, .name = name }) orelse .{};
+    }
+
     pub fn fieldType(self: Container, name: []const u8) ?Expr {
-        const tree = self.file.tree;
-        var buffer: [2]Ast.Node.Index = undefined;
-        for (self.members(&buffer)) |member| {
-            const field = tree.fullContainerField(member) orelse continue;
-            const field_name = identifierName(tree, field.ast.main_token) orelse continue;
-            if (!std.mem.eql(u8, field_name, name)) continue;
-            return self.file.expr(@intFromEnum(field.ast.type_expr.unwrap() orelse return null));
-        }
-        return null;
+        const field_node = self.member(name).field;
+        if (field_node == 0) return null;
+        const field = self.file.tree.fullContainerField(@enumFromInt(field_node)) orelse return null;
+        // A field of an enum has no type, and the parser takes its name for the type.
+        if (field.ast.tuple_like) return null;
+        return self.file.expr(@intFromEnum(field.ast.type_expr.unwrap() orelse return null));
     }
 
     /// The `const` or `var` named `name` that the container declares.
     pub fn varDecl(self: Container, name: []const u8) ?Ast.full.VarDecl {
-        const tree = self.file.tree;
-        var buffer: [2]Ast.Node.Index = undefined;
-        for (self.members(&buffer)) |member| {
-            const full = tree.fullVarDecl(member) orelse continue;
-            const decl_name = identifierName(tree, full.ast.mut_token + 1) orelse continue;
-            if (std.mem.eql(u8, decl_name, name)) return full;
-        }
-        return null;
+        const node = self.member(name).declaration;
+        return if (node == 0) null else self.file.tree.fullVarDecl(@enumFromInt(node));
     }
 
     /// The type of the constant or variable `name` of the container.
@@ -256,18 +349,20 @@ pub const Container = struct {
         return aliasInitOf(self.file, decl);
     }
 
+    /// True when the container has a field or a declaration named `name`.
+    pub fn hasMember(self: Container, name: []const u8) bool {
+        const found = self.member(name);
+        if (found.field != 0 or found.declaration != 0) return true;
+        // A name with escape sequences can be any name.
+        const escaped = self.member(File.escaped_name);
+        return escaped.field != 0 or escaped.declaration != 0;
+    }
+
     /// The function named `name` that the container declares.
     pub fn function(self: Container, name: []const u8) ?Expr {
-        const tree = self.file.tree;
-        var buffer: [2]Ast.Node.Index = undefined;
-        for (self.members(&buffer)) |member| {
-            if (tree.nodeTag(member) != .fn_decl) continue;
-            var proto_buffer: [1]Ast.Node.Index = undefined;
-            const proto = tree.fullFnProto(&proto_buffer, member) orelse continue;
-            const fn_name = identifierName(tree, proto.name_token orelse continue) orelse continue;
-            if (std.mem.eql(u8, fn_name, name)) return self.file.expr(@intFromEnum(member));
-        }
-        return null;
+        const node = self.member(name).declaration;
+        if (node == 0 or self.file.tree.nodeTag(@enumFromInt(node)) != .fn_decl) return null;
+        return self.file.expr(node);
     }
 
     /// The name that the source gives the container: `Name` for `const Name = struct { ... };`,
@@ -300,7 +395,7 @@ pub const Container = struct {
     }
 
     /// The declared return type of the function `name` of the container.
-    fn fnReturnType(self: Container, name: []const u8) ?Expr {
+    pub fn fnReturnType(self: Container, name: []const u8) ?Expr {
         return returnTypeOf(self.function(name) orelse return null);
     }
 };
@@ -494,6 +589,10 @@ pub const Expr = struct {
     /// The type whose members `expr.name` finds: the declared type of the expression, without a
     /// single-item pointer. Unlike `declaredType`, this also knows a pointer whose type is not
     /// spelled anywhere, such as `&local`. Null for an expression that is itself a type.
+    pub fn accessedType(self: Expr) ?Expr {
+        return self.accessedTypeAt(max_depth);
+    }
+
     fn accessedTypeAt(self: Expr, depth: u32) ?Expr {
         if (depth == 0) return null;
         const declared = self.declaredTypeAt(depth) orelse return self.pointeeTypeAt(depth);
@@ -986,11 +1085,40 @@ pub const Expr = struct {
         return std.mem.eql(u8, name, "@This");
     }
 
+    /// The container that `@This()` denotes.
+    pub fn thisContainer(self: Expr) ?Container {
+        return if (self.isThis()) self.file.enclosingContainer(self.node) else null;
+    }
+
     fn isThisOrAlias(self: Expr) bool {
         var current = self;
         for (0..max_depth) |_| {
             if (current.isThis()) return true;
             current = current.aliasTargetAt(max_depth) orelse return false;
+        }
+        return false;
+    }
+
+    /// True for the type of a number, a slice or an array: `x.name` on such a value never names
+    /// a declaration.
+    pub fn isWithoutDeclarations(self: Expr) bool {
+        const tree = self.file.tree;
+        var current = self;
+        for (0..max_depth) |_| {
+            switch (current.tag()) {
+                .array_type, .array_type_sentinel => return true,
+                .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
+                    const ptr = current.file.tree.fullPtrType(@enumFromInt(current.node)) orelse return false;
+                    return ptr.size == .slice;
+                },
+                .identifier => {
+                    if (current.isTypeKeyword()) return false;
+                    if (isScalarTypeName(tree.tokenSlice(tree.nodeMainToken(@enumFromInt(current.node))))) return true;
+                    // The other files are the concern of the caller, which finds their containers.
+                    current = current.aliasInit() orelse return false;
+                },
+                else => return false,
+            }
         }
         return false;
     }
@@ -1247,6 +1375,73 @@ pub const Expr = struct {
         }
     }
 
+    /// True when the expression names a part of `std`, `builtin` or a `@cImport`, such as
+    /// `std.mem`, or is a value of a type that one of them declares: `list` for
+    /// `list: std.ArrayList(u8)`. A field of such a value, or the result of a call, can still
+    /// have a type of the project.
+    pub fn isFromOutside(self: Expr) bool {
+        if (self.isOutsideName(max_depth)) return true;
+        if (self.declaredType()) |declared| {
+            return declared.payloadType().pointeeOrSelf().isOutsideName(max_depth);
+        }
+        // `var list = std.ArrayList(u8).init(gpa);`
+        const tree = self.file.tree;
+        const decl = self.file.varDeclOf(self.node) orelse return false;
+        var value = self.at(decl.ast.init_node.unwrap() orelse return false);
+        if (value.tag() == .@"try") value = value.at(value.data().node);
+        var buffer: [1]Ast.Node.Index = undefined;
+        const call = tree.fullCall(&buffer, @enumFromInt(value.node)) orelse return false;
+        if (tree.nodeTag(call.ast.fn_expr) != .field_access) return false;
+        const base, const name_token = tree.nodeData(call.ast.fn_expr).node_and_token;
+        return std.mem.startsWith(u8, tree.tokenSlice(name_token), "init") and self.at(base).isOutsideName(max_depth);
+    }
+
+    fn isOutsideName(self: Expr, depth: u32) bool {
+        if (depth == 0) return false;
+        const tree = self.file.tree;
+        switch (self.tag()) {
+            .identifier => return (self.aliasInit() orelse return false).isOutsideName(depth - 1),
+            .field_access => {
+                const base = self.at(self.data().node_and_token[0]);
+                // `std.EnumArray(E, V).Value` is a type of the caller.
+                return base.isOutsideName(depth - 1) and !base.isCallOrAliasOfCall();
+            },
+            .call, .call_comma, .call_one, .call_one_comma => {
+                // Only a function that returns a type has a TitleCase name.
+                var buffer: [1]Ast.Node.Index = undefined;
+                const call = tree.fullCall(&buffer, @enumFromInt(self.node)) orelse return false;
+                const name_token = tree.lastToken(call.ast.fn_expr);
+                // `std.meta.Child(P)` gives a type of the caller back.
+                if (self.at(call.ast.fn_expr).isInStdMeta()) return false;
+                return std.ascii.isUpper(tree.tokenSlice(name_token)[0]) and self.at(call.ast.fn_expr).isOutsideName(depth - 1);
+            },
+            else => {
+                if (std.mem.eql(u8, type_exprs.builtinCallName(tree, self.node) orelse "", "@cImport")) return true;
+                const import_path = self.importPath() orelse return false;
+                return std.mem.eql(u8, import_path, "std") or std.mem.eql(u8, import_path, "builtin");
+            },
+        }
+    }
+
+    fn isCallOrAliasOfCall(self: Expr) bool {
+        var current = self;
+        for (0..max_depth) |_| {
+            if (call_utils.isCallNode(current.tag())) return true;
+            current = current.aliasInit() orelse return false;
+        }
+        return true;
+    }
+
+    /// True for a function of `std.meta`, also through an alias of the function.
+    fn isInStdMeta(self: Expr) bool {
+        var current = self;
+        for (0..max_depth) |_| {
+            if (current.tag() == .field_access) return current.at(current.data().node_and_token[0]).isStdPath(&.{"meta"});
+            current = current.aliasInit() orelse return false;
+        }
+        return true;
+    }
+
     /// The string of `@import("...")`.
     pub fn importPath(self: Expr) ?[]const u8 {
         const tree = self.file.tree;
@@ -1267,6 +1462,18 @@ pub const Expr = struct {
         return target.pointeeOrSelf().isStdPath(&.{ "mem", "Allocator" });
     }
 };
+
+/// The token with the name of a field, a variable or a function. Null for any other member.
+fn memberNameToken(tree: *const Ast, member: Ast.Node.Index) ?Ast.TokenIndex {
+    if (tree.fullContainerField(member)) |field| {
+        // A field of an enum has no type, so the parser takes its name for the type of a tuple field.
+        return if (tree.tokenTag(field.ast.main_token) == .identifier) field.ast.main_token else null;
+    }
+    if (tree.fullVarDecl(member)) |full| return full.ast.mut_token + 1;
+    var buffer: [1]Ast.Node.Index = undefined;
+    const proto = tree.fullFnProto(&buffer, member) orelse return null;
+    return proto.name_token;
+}
 
 /// The declared return type of a function declaration or prototype.
 fn returnTypeOf(function: Expr) ?Expr {
@@ -1718,4 +1925,49 @@ test "a call that never returns is known by the declared type or the standard li
     defer file.deinit();
     for ([_][]const u8{ "a", "b", "c", "d", "e" }) |name| try std.testing.expect((try file.value(name)).isNoReturnCall());
     for ([_][]const u8{ "g", "h", "i", "j", "k" }) |name| try std.testing.expect(!(try file.value(name)).isNoReturnCall());
+}
+
+test "the innermost container and the members of a file come from its index" {
+    const code =
+        \\const A = struct {
+        \\    a: u8,
+        \\    const B = enum { red, fn inB() void { _ = @This(); } const red = 1; };
+        \\    fn proto() void;
+        \\    fn proto() void {}
+        \\    fn inA() void { _ = @This(); }
+        \\};
+        \\fn inFile() void { _ = @This(); }
+    ;
+    var source = @import("../source.zig").Source.init(std.testing.allocator, "test.zig", code);
+    defer source.deinit();
+    const file = try source.semantics();
+
+    var found: [3][]const u8 = undefined;
+    var count: usize = 0;
+    for (file.tree.nodes.items(.tag), 0..) |_, node| {
+        if (!file.expr(@intCast(node)).isThis()) continue;
+        const container = file.expr(@intCast(node)).container() orelse return error.TestUnexpectedResult;
+        for ([_][]const u8{ "inA", "inB", "inFile" }) |name| {
+            if (container.function(name) != null) {
+                found[count] = name;
+                count += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), count);
+    std.mem.sort([]const u8, &found, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+    for ([_][]const u8{ "inA", "inB", "inFile" }, found) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
+
+    const root: Container = .{ .file = file, .node = 0 };
+    const a = (root.aliasInit("A") orelse return error.TestUnexpectedResult).container() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(a.fieldType("a") != null and a.varDecl("a") == null);
+    try std.testing.expect(a.function("proto") != null);
+    const b = (a.aliasInit("B") orelse return error.TestUnexpectedResult).container() orelse return error.TestUnexpectedResult;
+    // A field and a declaration of an enum can have the same name.
+    try std.testing.expect(b.hasMember("red") and b.varDecl("red") != null and b.fieldType("red") == null);
+    try std.testing.expect(!b.hasMember("a"));
 }
