@@ -23,8 +23,6 @@ pub fn scanForUnsafeUnwraps(
     fn_node: ids.AstNodeId,
 ) CheckerError!void {
     const tags = tree.nodes.items(.tag);
-    const main_tokens = tree.nodes.items(.main_token);
-    const token_starts = tree.tokens.items(.start);
     const datas = tree.nodes.items(.data);
 
     // Scan only the AST nodes that are part of this function's body
@@ -92,14 +90,14 @@ pub fn scanForUnsafeUnwraps(
         const cfg_node_idx = findCfgNodeForAst(cfg, ast_node, tree, parent_map);
         const node_idx = cfg_node_idx orelse {
             // AST node not in CFG (possibly unreachable code) - report conservatively
-            try diagnostics.reportUnsafeUnwrap(src, allocator, diagnostics_list, main_tokens[ast_node], token_starts);
+            try diagnostics.reportUnsafeUnwrap(src, allocator, diagnostics_list, ast_node);
             try reported.put(ast_node, {});
             continue;
         };
 
         // Check if the variable is proven non-null at this point
         if (!isProvenNonNull(engine, node_idx, unwrapped_node, cfg, cfgNodeHolds(cfg, node_idx, ast_node, tree))) {
-            try diagnostics.reportUnsafeUnwrap(src, allocator, diagnostics_list, main_tokens[ast_node], token_starts);
+            try diagnostics.reportUnsafeUnwrap(src, allocator, diagnostics_list, ast_node);
             try reported.put(ast_node, {});
         }
     }

@@ -76,36 +76,35 @@ pub const IdentifierStyleRule = struct {
         const datas = tree.nodes.items(.data);
         const main_tokens = tree.nodes.items(.main_token);
         const token_tags = tree.tokens.items(.tag);
-        const token_starts = tree.tokens.items(.start);
 
         for (tags, 0..) |tag, i| {
             switch (tag) {
                 .fn_decl => {
                     const proto_node, const body_node = datas[i].node_and_node;
-                    try checkFnProto(src, allocator, diagnostics, tree, @intCast(i), @intFromEnum(proto_node), body_node, token_tags, token_starts);
+                    try checkFnProto(src, allocator, diagnostics, tree, @intCast(i), @intFromEnum(proto_node), body_node, token_tags);
                 },
                 // Note: standalone fn_proto nodes are function types (e.g., const Fn = fn() void)
                 // not function declarations, so we don't check their naming here
                 .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
-                    try checkVarDecl(src, allocator, diagnostics, tree, @intCast(i), tags, datas, main_tokens, token_tags, token_starts);
+                    try checkVarDecl(src, allocator, diagnostics, tree, @intCast(i), tags, datas, main_tokens, token_tags);
                 },
                 .@"if", .if_simple => {
-                    try checkIfPayloads(src, allocator, diagnostics, tree, @intCast(i), token_tags, token_starts);
+                    try checkIfPayloads(src, allocator, diagnostics, tree, @intCast(i), token_tags);
                 },
                 .@"while", .while_simple, .while_cont => {
-                    try checkWhilePayloads(src, allocator, diagnostics, tree, @intCast(i), token_tags, token_starts);
+                    try checkWhilePayloads(src, allocator, diagnostics, tree, @intCast(i), token_tags);
                 },
                 .@"for", .for_simple => {
-                    try checkForPayloads(src, allocator, diagnostics, tree, @intCast(i), token_tags, token_starts);
+                    try checkForPayloads(src, allocator, diagnostics, tree, @intCast(i), token_tags);
                 },
                 .@"switch", .switch_comma => {
-                    try checkSwitchPayloads(src, allocator, diagnostics, tree, @intCast(i), token_tags, token_starts);
+                    try checkSwitchPayloads(src, allocator, diagnostics, tree, @intCast(i), token_tags);
                 },
                 .@"catch" => {
-                    try checkCatchPayload(src, allocator, diagnostics, tree, @intCast(i), token_tags, token_starts);
+                    try checkCatchPayload(src, allocator, diagnostics, tree, @intCast(i), token_tags);
                 },
                 .@"errdefer" => {
-                    try checkErrdeferPayload(src, allocator, diagnostics, tree, @intCast(i), token_tags, token_starts);
+                    try checkErrdeferPayload(src, allocator, diagnostics, tree, @intCast(i), token_tags);
                 },
                 else => {},
             }
@@ -121,7 +120,6 @@ pub const IdentifierStyleRule = struct {
         node_idx: u32,
         body_node: std.zig.Ast.Node.Index,
         token_tags: []const std.zig.Token.Tag,
-        token_starts: []const u32,
     ) RuleError!void {
         var buffer: [1]std.zig.Ast.Node.Index = undefined;
         const tags = tree.nodes.items(.tag);
@@ -149,10 +147,10 @@ pub const IdentifierStyleRule = struct {
                         const allowed = isPascalCase(name) or
                             (isCamelCase(name) and returnsNamespace(tree, body_node));
                         if (!allowed) {
-                            try emitDiagnostic(src, allocator, diagnostics, token_starts[name_token], name, "type-returning function", .pascal_case);
+                            try emitDiagnostic(src, allocator, diagnostics, name_token, name, "type-returning function", .pascal_case);
                         }
                     } else if (!isCamelCase(name)) {
-                        try emitDiagnostic(src, allocator, diagnostics, token_starts[name_token], name, "function", .camel_case);
+                        try emitDiagnostic(src, allocator, diagnostics, name_token, name, "function", .camel_case);
                     }
                 }
             }
@@ -161,7 +159,7 @@ pub const IdentifierStyleRule = struct {
         var it = proto.iterate(tree);
         while (it.next()) |param| {
             if (param.name_token) |tok| {
-                try checkParamName(src, allocator, diagnostics, tree, token_tags, token_starts, tok, param);
+                try checkParamName(src, allocator, diagnostics, tree, token_tags, tok, param);
             }
         }
     }
@@ -176,7 +174,6 @@ pub const IdentifierStyleRule = struct {
         datas: []const std.zig.Ast.Node.Data,
         main_tokens: []const std.zig.Ast.TokenIndex,
         token_tags: []const std.zig.Token.Tag,
-        token_starts: []const u32,
     ) RuleError!void {
         const full = tree.fullVarDecl(@enumFromInt(node_idx)) orelse return;
         const name_token = full.ast.mut_token + 1;
@@ -201,21 +198,21 @@ pub const IdentifierStyleRule = struct {
             .type_decl => {
                 // The index says this is a type - must be PascalCase
                 if (!isPascalCase(name) and !isCTypeAliasName(name)) {
-                    try emitDiagnostic(src, allocator, diagnostics, token_starts[name_token], name, "type", .pascal_case);
+                    try emitDiagnostic(src, allocator, diagnostics, name_token, name, "type", .pascal_case);
                 }
                 return;
             },
             .function_type => {
                 // The index says this is a function type alias - must be PascalCase
                 if (!isPascalCase(name) and !isCTypeAliasName(name)) {
-                    try emitDiagnostic(src, allocator, diagnostics, token_starts[name_token], name, "function type", .pascal_case);
+                    try emitDiagnostic(src, allocator, diagnostics, name_token, name, "function type", .pascal_case);
                 }
                 return;
             },
             .function => {
                 // This shouldn't happen for var decls, but handle gracefully
                 if (!isCamelCase(name)) {
-                    try emitDiagnostic(src, allocator, diagnostics, token_starts[name_token], name, "function", .camel_case);
+                    try emitDiagnostic(src, allocator, diagnostics, name_token, name, "function", .camel_case);
                 }
                 return;
             },
@@ -234,14 +231,14 @@ pub const IdentifierStyleRule = struct {
                             return;
                         }
                     }
-                    try emitDiagnostic(src, allocator, diagnostics, token_starts[name_token], name, "constant", .snake_case);
+                    try emitDiagnostic(src, allocator, diagnostics, name_token, name, "constant", .snake_case);
                 }
                 return;
             },
             .variable => {
                 // The index says this is a variable
                 if (!isLowerSnakeCase(name)) {
-                    try emitDiagnostic(src, allocator, diagnostics, token_starts[name_token], name, "variable", .snake_case);
+                    try emitDiagnostic(src, allocator, diagnostics, name_token, name, "variable", .snake_case);
                 }
                 return;
             },
@@ -254,7 +251,7 @@ pub const IdentifierStyleRule = struct {
         // Local declarations land here: the index only lists root declarations.
         if (isTypeKeywordExpr(tree, full.ast.type_node.unwrap())) {
             if (!isPascalCase(name) and !isCTypeAliasName(name)) {
-                try emitDiagnostic(src, allocator, diagnostics, token_starts[name_token], name, "type", .pascal_case);
+                try emitDiagnostic(src, allocator, diagnostics, name_token, name, "type", .pascal_case);
             }
             return;
         }
@@ -277,7 +274,7 @@ pub const IdentifierStyleRule = struct {
                         const is_struct = isStructContainer(init_idx, main_tokens, token_tags);
                         if (!is_struct or init_tag == .error_set_decl) {
                             if (!isPascalCase(name) and !isCTypeAliasName(name)) {
-                                try emitDiagnostic(src, allocator, diagnostics, token_starts[name_token], name, "type", .pascal_case);
+                                try emitDiagnostic(src, allocator, diagnostics, name_token, name, "type", .pascal_case);
                             }
                             return;
                         }
@@ -285,13 +282,13 @@ pub const IdentifierStyleRule = struct {
                         const has_fields = containerHasFields(tree, tags, init_idx);
                         if (has_fields) {
                             if (!isPascalCase(name) and !isCTypeAliasName(name)) {
-                                try emitDiagnostic(src, allocator, diagnostics, token_starts[name_token], name, "type", .pascal_case);
+                                try emitDiagnostic(src, allocator, diagnostics, name_token, name, "type", .pascal_case);
                             }
                             return;
                         }
 
                         if (!isLowerSnakeCase(name) and !isPascalCase(name)) {
-                            try emitDiagnostic(src, allocator, diagnostics, token_starts[name_token], name, "namespace", .snake_case);
+                            try emitDiagnostic(src, allocator, diagnostics, name_token, name, "namespace", .snake_case);
                         }
                         return;
                     }
@@ -300,7 +297,7 @@ pub const IdentifierStyleRule = struct {
                     if (type_exprs.isFunctionTypeTag(init_tag)) {
                         // Function type alias - check for PascalCase
                         if (!isPascalCase(name) and !isCTypeAliasName(name)) {
-                            try emitDiagnostic(src, allocator, diagnostics, token_starts[name_token], name, "function type", .pascal_case);
+                            try emitDiagnostic(src, allocator, diagnostics, name_token, name, "function type", .pascal_case);
                         }
                         return;
                     }
@@ -310,14 +307,14 @@ pub const IdentifierStyleRule = struct {
                     if (isLikelyTypeAlias(tree, tags, datas, main_tokens, token_tags, init_idx)) {
                         // This is likely a type alias - check for PascalCase
                         if (!isPascalCase(name) and !isCTypeAliasName(name)) {
-                            try emitDiagnostic(src, allocator, diagnostics, token_starts[name_token], name, "type alias", .pascal_case);
+                            try emitDiagnostic(src, allocator, diagnostics, name_token, name, "type alias", .pascal_case);
                         }
                         return;
                     }
 
                     if (isFunctionAlias(tree, tags, datas, token_tags, init_idx)) {
                         if (!isCamelCase(name) and !isLowerSnakeCase(name)) {
-                            try emitDiagnostic(src, allocator, diagnostics, token_starts[name_token], name, "constant", .snake_case);
+                            try emitDiagnostic(src, allocator, diagnostics, name_token, name, "constant", .snake_case);
                         }
                         return;
                     }
@@ -333,14 +330,14 @@ pub const IdentifierStyleRule = struct {
                 else
                     false);
             if (!isLowerSnakeCase(name) and !is_external_alias) {
-                try emitDiagnostic(src, allocator, diagnostics, token_starts[name_token], name, "constant", .snake_case);
+                try emitDiagnostic(src, allocator, diagnostics, name_token, name, "constant", .snake_case);
             }
             return;
         }
 
         // For var declarations: require snake_case
         if (!isLowerSnakeCase(name)) {
-            try emitDiagnostic(src, allocator, diagnostics, token_starts[name_token], name, "variable", .snake_case);
+            try emitDiagnostic(src, allocator, diagnostics, name_token, name, "variable", .snake_case);
         }
     }
 
@@ -771,12 +768,11 @@ pub const IdentifierStyleRule = struct {
         src: *Source,
         allocator: std.mem.Allocator,
         diagnostics: *std.ArrayList(Diagnostic),
-        byte_offset: u32,
+        name_token: std.zig.Ast.TokenIndex,
         name: []const u8,
         kind: []const u8,
         expected_style: Style,
     ) RuleError!void {
-        const loc = try src.byteToLocation(byte_offset);
         const style_name = switch (expected_style) {
             .pascal_case => "PascalCase",
             .camel_case => "camelCase",
@@ -789,15 +785,8 @@ pub const IdentifierStyleRule = struct {
         );
         defer allocator.free(message);
 
-        const diag = try Diagnostic.initAtLocation(
-            allocator,
-            src.getFilePath(),
-            "identifier-style",
-            .warning,
-            message,
-            loc.line,
-            loc.column,
-        );
+        const range = try src.tokenRange(name_token);
+        const diag = try Diagnostic.init(allocator, src.getFilePath(), "identifier-style", .warning, message, range);
         try diagnostics.append(allocator, diag);
     }
 
@@ -1021,7 +1010,6 @@ pub const IdentifierStyleRule = struct {
         diagnostics: *std.ArrayList(Diagnostic),
         tree: *const std.zig.Ast,
         token_tags: []const std.zig.Token.Tag,
-        token_starts: []const u32,
         token: u32,
         kind: []const u8,
     ) RuleError!void {
@@ -1029,7 +1017,7 @@ pub const IdentifierStyleRule = struct {
         const name = tree.tokenSlice(token);
         if (shouldSkipName(name)) return;
         if (!isLowerSnakeCase(name)) {
-            try emitDiagnostic(src, allocator, diagnostics, token_starts[token], name, kind, .snake_case);
+            try emitDiagnostic(src, allocator, diagnostics, token, name, kind, .snake_case);
         }
     }
 
@@ -1039,7 +1027,6 @@ pub const IdentifierStyleRule = struct {
         diagnostics: *std.ArrayList(Diagnostic),
         tree: *const std.zig.Ast,
         token_tags: []const std.zig.Token.Tag,
-        token_starts: []const u32,
         token: u32,
         param: std.zig.Ast.full.FnProto.Param,
     ) RuleError!void {
@@ -1050,13 +1037,13 @@ pub const IdentifierStyleRule = struct {
         // not it is marked `comptime` (it is comptime-known either way).
         if (isTypeKeywordExpr(tree, param.type_expr)) {
             if (!isPascalCase(name)) {
-                try emitDiagnostic(src, allocator, diagnostics, token_starts[token], name, "type parameter", .pascal_case);
+                try emitDiagnostic(src, allocator, diagnostics, token, name, "type parameter", .pascal_case);
             }
             return;
         }
         if (isLowerSnakeCase(name)) return;
         if (param.anytype_ellipsis3 != null and isPascalCase(name)) return;
-        try emitDiagnostic(src, allocator, diagnostics, token_starts[token], name, "parameter", .snake_case);
+        try emitDiagnostic(src, allocator, diagnostics, token, name, "parameter", .snake_case);
     }
 
     /// True when every `return` of the function gives a struct with no fields.
@@ -1112,14 +1099,13 @@ pub const IdentifierStyleRule = struct {
         tree: *const std.zig.Ast,
         node_idx: u32,
         token_tags: []const std.zig.Token.Tag,
-        token_starts: []const u32,
     ) RuleError!void {
         const full_if = tree.fullIf(@enumFromInt(node_idx)) orelse return;
         if (full_if.payload_token) |tok| {
-            try checkPayloadToken(src, allocator, diagnostics, tree, token_tags, token_starts, tok, "payload");
+            try checkPayloadToken(src, allocator, diagnostics, tree, token_tags, tok, "payload");
         }
         if (full_if.error_token) |tok| {
-            try checkPayloadToken(src, allocator, diagnostics, tree, token_tags, token_starts, tok, "payload");
+            try checkPayloadToken(src, allocator, diagnostics, tree, token_tags, tok, "payload");
         }
     }
 
@@ -1130,7 +1116,6 @@ pub const IdentifierStyleRule = struct {
         tree: *const std.zig.Ast,
         node_idx: u32,
         token_tags: []const std.zig.Token.Tag,
-        token_starts: []const u32,
     ) RuleError!void {
         const tags = tree.nodes.items(.tag);
         const full_while = switch (tags[node_idx]) {
@@ -1141,10 +1126,10 @@ pub const IdentifierStyleRule = struct {
         };
 
         if (full_while.payload_token) |tok| {
-            try checkPayloadToken(src, allocator, diagnostics, tree, token_tags, token_starts, tok, "payload");
+            try checkPayloadToken(src, allocator, diagnostics, tree, token_tags, tok, "payload");
         }
         if (full_while.error_token) |tok| {
-            try checkPayloadToken(src, allocator, diagnostics, tree, token_tags, token_starts, tok, "payload");
+            try checkPayloadToken(src, allocator, diagnostics, tree, token_tags, tok, "payload");
         }
     }
 
@@ -1155,7 +1140,6 @@ pub const IdentifierStyleRule = struct {
         tree: *const std.zig.Ast,
         node_idx: u32,
         token_tags: []const std.zig.Token.Tag,
-        token_starts: []const u32,
     ) RuleError!void {
         const tags = tree.nodes.items(.tag);
         const full_for = switch (tags[node_idx]) {
@@ -1164,7 +1148,7 @@ pub const IdentifierStyleRule = struct {
             else => return,
         };
 
-        try checkForPayloadTokens(src, allocator, diagnostics, tree, token_tags, token_starts, full_for.payload_token);
+        try checkForPayloadTokens(src, allocator, diagnostics, tree, token_tags, full_for.payload_token);
     }
 
     fn checkSwitchPayloads(
@@ -1174,13 +1158,12 @@ pub const IdentifierStyleRule = struct {
         tree: *const std.zig.Ast,
         node_idx: u32,
         token_tags: []const std.zig.Token.Tag,
-        token_starts: []const u32,
     ) RuleError!void {
         const full_switch = tree.switchFull(@enumFromInt(node_idx));
         for (full_switch.ast.cases) |case_node| {
             const full_case = tree.fullSwitchCase(case_node) orelse continue;
             if (full_case.payload_token) |tok| {
-                try checkPayloadToken(src, allocator, diagnostics, tree, token_tags, token_starts, tok, "payload");
+                try checkPayloadToken(src, allocator, diagnostics, tree, token_tags, tok, "payload");
             }
         }
     }
@@ -1192,13 +1175,12 @@ pub const IdentifierStyleRule = struct {
         tree: *const std.zig.Ast,
         node_idx: u32,
         token_tags: []const std.zig.Token.Tag,
-        token_starts: []const u32,
     ) RuleError!void {
         const main_tokens = tree.nodes.items(.main_token);
         const catch_token = main_tokens[node_idx];
         if (catch_token + 2 >= token_tags.len) return;
         if (token_tags[catch_token + 1] != .pipe) return;
-        try checkPayloadToken(src, allocator, diagnostics, tree, token_tags, token_starts, catch_token + 2, "payload");
+        try checkPayloadToken(src, allocator, diagnostics, tree, token_tags, catch_token + 2, "payload");
     }
 
     fn checkErrdeferPayload(
@@ -1208,10 +1190,9 @@ pub const IdentifierStyleRule = struct {
         tree: *const std.zig.Ast,
         node_idx: u32,
         token_tags: []const std.zig.Token.Tag,
-        token_starts: []const u32,
     ) RuleError!void {
         const payload_token = compat.errdeferData(tree.nodes.items(.data)[node_idx]).payload_token orelse return;
-        try checkPayloadToken(src, allocator, diagnostics, tree, token_tags, token_starts, payload_token, "payload");
+        try checkPayloadToken(src, allocator, diagnostics, tree, token_tags, payload_token, "payload");
     }
 
     fn checkPayloadToken(
@@ -1220,7 +1201,6 @@ pub const IdentifierStyleRule = struct {
         diagnostics: *std.ArrayList(Diagnostic),
         tree: *const std.zig.Ast,
         token_tags: []const std.zig.Token.Tag,
-        token_starts: []const u32,
         token: u32,
         kind: []const u8,
     ) RuleError!void {
@@ -1229,7 +1209,7 @@ pub const IdentifierStyleRule = struct {
         if (token_tags[idx] == .pipe) idx += 1;
         if (idx < token_tags.len and token_tags[idx] == .asterisk) idx += 1;
         if (idx < token_tags.len and token_tags[idx] == .identifier) {
-            try checkSnakeCaseToken(src, allocator, diagnostics, tree, token_tags, token_starts, idx, kind);
+            try checkSnakeCaseToken(src, allocator, diagnostics, tree, token_tags, idx, kind);
         }
     }
 
@@ -1239,7 +1219,6 @@ pub const IdentifierStyleRule = struct {
         diagnostics: *std.ArrayList(Diagnostic),
         tree: *const std.zig.Ast,
         token_tags: []const std.zig.Token.Tag,
-        token_starts: []const u32,
         token: u32,
     ) RuleError!void {
         var idx = token;
@@ -1252,12 +1231,12 @@ pub const IdentifierStyleRule = struct {
             if (tag == .asterisk) {
                 idx += 1;
                 if (idx < token_tags.len and token_tags[idx] == .identifier) {
-                    try checkSnakeCaseToken(src, allocator, diagnostics, tree, token_tags, token_starts, idx, "payload");
+                    try checkSnakeCaseToken(src, allocator, diagnostics, tree, token_tags, idx, "payload");
                 }
                 continue;
             }
             if (tag == .identifier) {
-                try checkSnakeCaseToken(src, allocator, diagnostics, tree, token_tags, token_starts, idx, "payload");
+                try checkSnakeCaseToken(src, allocator, diagnostics, tree, token_tags, idx, "payload");
             }
         }
     }
