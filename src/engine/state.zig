@@ -427,6 +427,21 @@ pub const ProgramState = struct {
         self.dropConstraintsOn(var_id);
     }
 
+    /// Adds constraints that are proven here, also when the state contradicts them. The state can
+    /// be out of date, because a call can change a variable through a pointer, so a contradiction
+    /// does not show an infeasible path: it voids what the state knew about the variable.
+    pub fn assumeProven(self: *ProgramState, constraints: []const Constraint) !void {
+        for (constraints) |constraint| {
+            if (!self.constraints.contradicts(constraint, &self.env)) continue;
+            for (constraint.variables()) |variable| {
+                if (variable) |var_id| try self.forgetVar(var_id);
+            }
+        }
+        for (constraints) |constraint| {
+            try self.addConstraint(constraint);
+        }
+    }
+
     /// Check if this state's constraints are satisfiable.
     pub fn isSatisfiable(self: *const ProgramState) bool {
         return self.constraints.isSatisfiable(&self.env);
@@ -1298,4 +1313,30 @@ test "ProgramState widen store violations union" {
 
     // Both violations should be present (union)
     try testing.expectEqual(@as(usize, 2), widened.getStoreViolations().len);
+}
+
+test "ProgramState.assumeProven keeps what it agrees with and voids what it contradicts" {
+    const testing = std.testing;
+    var state = ProgramState.init(testing.allocator);
+    defer state.deinit();
+    const known = ids.varId(1);
+    const checked = ids.varId(2);
+    const other = ids.varId(3);
+
+    try state.setVar(known, .{ .concrete_int = 0 });
+    try state.assumeProven(&.{Constraint.nullCheck(known, false)});
+    try testing.expect(state.getVar(known).?.eql(.{ .concrete_int = 0 }));
+    try testing.expect(state.isSatisfiable());
+
+    try state.addConstraint(Constraint.nullCheck(checked, true));
+    try state.addConstraint(Constraint.nullCheck(other, true));
+    try state.assumeProven(&.{Constraint.nullCheck(checked, false)});
+    try testing.expect(state.isSatisfiable());
+    try testing.expect(state.hasNonNullConstraint(checked));
+    try testing.expect(!state.hasNonNullConstraint(other));
+
+    try state.setVar(known, .{ .concrete_int = 5 });
+    try state.assumeProven(&.{ Constraint.intCompare(known, .gt, 6), Constraint.intCompare(known, .lt, 9) });
+    try testing.expect(state.isSatisfiable());
+    try testing.expect(state.getVar(known).?.eql(.{ .int_range = .{ .min = 7, .max = 8 } }));
 }

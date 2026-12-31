@@ -8,11 +8,35 @@ const ast_walk = @import("../ast_walk.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
 const types = @import("types.zig");
 const Decl = @import("../bindings.zig").Decl;
+const ResolutionStack = @import("../resolution_stack.zig").ResolutionStack;
 
 const Ast = std.zig.Ast;
 const Expr = types.Expr;
 const File = types.File;
 const max_depth = types.max_depth;
+
+/// What is known about the locals of a file. A constant can name others many times, and each of
+/// these others again, so each declaration is asked once.
+pub const LocalAnswers = struct {
+    /// By the index of the declaration in `Bindings`.
+    answers: []Answer,
+    open: ResolutionStack(u32, max_nested_locals) = .{},
+
+    /// Bounds the native stack that a chain of constants takes. A longer one counts as run-time.
+    const max_nested_locals = 256;
+
+    const Answer = enum { not_asked, comptime_known, runtime };
+
+    pub fn init(allocator: std.mem.Allocator, file: *const File) std.mem.Allocator.Error!LocalAnswers {
+        const answers = try allocator.alloc(Answer, file.bindings.declCount());
+        @memset(answers, .not_asked);
+        return .{ .answers = answers };
+    }
+
+    pub fn deinit(self: *LocalAnswers, allocator: std.mem.Allocator) void {
+        allocator.free(self.answers);
+    }
+};
 
 /// The compile-time questions about the body of one function. The function matters because a
 /// local of its own may hold a run-time value, while one that it captures from the function
@@ -20,6 +44,8 @@ const max_depth = types.max_depth;
 pub const ComptimeKnown = struct {
     file: *const File,
     fn_node: u32,
+    /// Shared by the functions of the file. A local has one answer, which is about its own function.
+    locals: *LocalAnswers,
 
     /// A literal value name, a `const` of a container, a function, or a `comptime` parameter.
     pub fn isNamedConstant(self: ComptimeKnown, node: u32) bool {
@@ -68,15 +94,28 @@ pub const ComptimeKnown = struct {
     /// The language reference stores such a `const` in the global constant data section, so its
     /// address stays valid after the function returns.
     pub fn isConstLocal(self: ComptimeKnown, node: u32) bool {
-        return self.isConstLocalAt(node, max_depth);
-    }
-
-    fn isConstLocalAt(self: ComptimeKnown, node: u32, depth: u32) bool {
-        if (depth == 0 or !self.file.isLocalOf(node, self.fn_node)) return false;
+        if (!self.file.isLocalOf(node, self.fn_node)) return false;
         const decl = self.file.varDeclOf(node) orelse return false;
         if (!self.file.isConst(decl)) return false;
         const init_node = decl.ast.init_node.unwrap() orelse return false;
-        return !self.mentionsRuntimeValueAt(@intFromEnum(init_node), depth - 1);
+        return !self.isRuntimeOf(node, @intFromEnum(init_node));
+    }
+
+    /// Whether `value`, which the local or capture `ident_node` gets its value from, names a
+    /// run-time value.
+    fn isRuntimeOf(self: ComptimeKnown, ident_node: u32, value: u32) bool {
+        const id = @intFromEnum(self.file.bindings.resolve(ident_node) orelse return true);
+        switch (self.locals.answers[id]) {
+            .not_asked => {},
+            .comptime_known => return false,
+            .runtime => return true,
+        }
+        var frame: @FieldType(LocalAnswers, "open").Frame = undefined;
+        if (!self.locals.open.enter(&frame, id)) return true;
+        defer self.locals.open.leave(&frame);
+        const is_runtime = self.mentionsRuntimeValue(value);
+        self.locals.answers[id] = if (is_runtime) .runtime else .comptime_known;
+        return is_runtime;
     }
 
     /// True when `node` is a `const` local whose value is known at compile time, or a field or
@@ -128,11 +167,7 @@ pub const ComptimeKnown = struct {
     /// `@call(.compile_time, ...)`), inline assembly, or a builtin that reads machine state.
     /// Operands of `@TypeOf` are not evaluated and do not count.
     pub fn mentionsRuntimeValue(self: ComptimeKnown, node: u32) bool {
-        return self.mentionsRuntimeValueAt(node, max_depth);
-    }
-
-    fn mentionsRuntimeValueAt(self: ComptimeKnown, node: u32, depth: u32) bool {
-        var finder: RuntimeValueFinder = .{ .known = self, .depth = depth };
+        var finder: RuntimeValueFinder = .{ .known = self };
         finder.scan(node);
         return finder.found;
     }
@@ -213,8 +248,6 @@ pub const ComptimeKnown = struct {
 
 const RuntimeValueFinder = struct {
     known: ComptimeKnown,
-    /// Bounds the walk through the initializers of the consts the expression names.
-    depth: u32,
     /// Operand of the `&` being walked: the address of a global names static memory, whereas
     /// reading a mutable global yields a run-time value.
     address_operand: u32 = 0,
@@ -277,7 +310,7 @@ const RuntimeValueFinder = struct {
         const known = self.known;
         const file = known.file;
         const decl = file.declOf(ident_node) orelse return false;
-        if (known.isNamedConstant(ident_node) or known.isConstLocalAt(ident_node, self.depth)) return false;
+        if (known.isNamedConstant(ident_node) or known.isConstLocal(ident_node)) return false;
         if (file.expr(ident_node).isTypeValued()) return false;
 
         switch (decl.kind) {
@@ -285,7 +318,9 @@ const RuntimeValueFinder = struct {
             .param => return true,
             .capture => {
                 const capture = known.inlineForCapture(ident_node) orelse return true;
-                if (known.mentionsRuntimeValueAt(capture.input, self.depth)) return true;
+                // A function can capture only comptime-known values from the one around it.
+                const is_own = file.bindings.enclosingFunction(decl.scope) == known.fn_node;
+                if (is_own and known.isRuntimeOf(ident_node, capture.input)) return true;
                 // A value read from a mutable global array is a run-time value; a pointer to it is not.
                 return !capture.by_pointer and known.pointsToMutableGlobal(capture.input, max_depth);
             },
@@ -363,14 +398,17 @@ const TestKnown = struct {
     source: *Source,
     file: *const File,
     fn_node: u32,
+    locals: *LocalAnswers,
 
     const Source = @import("../source.zig").Source;
 
     fn known(self: TestKnown) ComptimeKnown {
-        return .{ .file = self.file, .fn_node = self.fn_node };
+        return .{ .file = self.file, .fn_node = self.fn_node, .locals = self.locals };
     }
 
     fn deinit(self: TestKnown) void {
+        self.locals.deinit(std.testing.allocator);
+        std.testing.allocator.destroy(self.locals);
         self.source.deinit();
         std.testing.allocator.destroy(self.source);
     }
@@ -388,7 +426,10 @@ fn testLocal(allocator: std.mem.Allocator, code: [:0]const u8, name: []const u8)
         const decl = file.bindings.decl(@enumFromInt(index));
         if (decl.kind != .local_var or !std.mem.eql(u8, file.tree.tokenSlice(decl.name_token), name)) continue;
         const fn_node = file.bindings.enclosingFunction(decl.scope) orelse continue;
-        return .{ .{ .source = source, .file = file, .fn_node = fn_node }, decl };
+        const locals = try allocator.create(LocalAnswers);
+        errdefer allocator.destroy(locals);
+        locals.* = try LocalAnswers.init(allocator, file);
+        return .{ .{ .source = source, .file = file, .fn_node = fn_node, .locals = locals }, decl };
     }
     return error.TestUnexpectedResult;
 }
@@ -411,6 +452,16 @@ test "an expression is run-time when it names a run-time value" {
     ;
     for ([_][]const u8{ "a", "b", "g", "i" }) |name| try std.testing.expect(!try testMentionsRuntimeValue(code, name));
     for ([_][]const u8{ "c", "d", "e", "h" }) |name| try std.testing.expect(try testMentionsRuntimeValue(code, name));
+}
+
+test "constants that name each other are asked once and may be a long chain" {
+    comptime var code: [:0]const u8 = "fn f(m: u32) void {\n const a0 = 1;\n const r0 = m;\n";
+    inline for (0..40) |i| {
+        code = code ++ std.fmt.comptimePrint(" const a{d} = .{{ a{d}, a{d}, a{d}, a{d} }};\n const r{d} = .{{ a{d}, a{d}, a{d}, r{d} }};\n", .{ i + 1, i, i, i, i, i + 1, i, i, i, i });
+    }
+    code = code ++ "}";
+    try std.testing.expect(!try testMentionsRuntimeValue(code, "a40"));
+    try std.testing.expect(try testMentionsRuntimeValue(code, "r40"));
 }
 
 test "a local under comptime of its own function is not in the stack frame" {

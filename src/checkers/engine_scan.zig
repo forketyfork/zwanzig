@@ -198,15 +198,7 @@ fn analyzeFunction(
             engine.setConfig(config);
         }
     }
-    if (context.analysis_limits.max_worklist_steps) |steps| {
-        engine.setMaxWorklistSteps(steps);
-    }
-    if (context.analysis_limits.max_states_per_point) |max| {
-        engine.setMaxStatesPerPoint(max);
-    }
-    if (context.analysis_limits.use_widening) |use_w| {
-        engine.setUseWidening(use_w);
-    }
+    engine.setAnalysisLimits(context.analysis_limits);
 
     var completed = true;
     engine.run() catch |err| switch (err) {
