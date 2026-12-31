@@ -316,9 +316,15 @@ Detected functions:
 - `allocWithOptions` with non-null sentinel parameter
 - `readToEndAllocOptions` with non-null sentinel parameter
 
-The rule uses shared result-location resolution for casts, variable declarations, assignments, and returns, so preserving `[:sentinel]T` through common factory and wrapper patterns suppresses the diagnostic.
+The rule reports at the allocation, and only when it sees where the sentinel is lost. The allocation goes into:
 
-The rule reports at the allocation site. A declaration without a type annotation keeps the allocation's sentinel type, so the rule follows the local through the block that declares it and reports only when a use hides the sentinel:
+- a variable, struct field, union field, array element, `@as` target or return type that is a slice without a sentinel, also through an alias or an optional;
+- a container of such slices, such as a `std.ArrayList([]u8)`, with a method that keeps it (`append`, `put`, `push`, ...);
+- a `[]T` parameter of a function in the same file that frees or stores what it gets (a function that only fills its parameter does not count);
+- peer type resolution with a slice without a sentinel, as in `a.dupeZ(u8, x) catch fallback`;
+- `free` of a sub-slice, such as `free(s[0..n])`.
+
+A local without a type annotation keeps the sentinel type of its value, so the rule follows the uses of the local:
 
 ```zig
 const path_z = try allocator.dupeZ(u8, path);   // not reported: freed and passed as [:0]u8
@@ -329,11 +335,7 @@ const content = try allocator.dupeZ(u8, "hi");  // reported: returned from a fun
 return content;
 ```
 
-Uses that count as losing the sentinel: returning the local from a function whose return type has no sentinel, assigning or initialising it into a variable, field or `@as` target without a sentinel (also through an un-annotated alias), passing it to a container method that stores it (`append`, `put`, `push`, ...) or to a same-file function whose parameter is a plain `[]T`, and `@ptrCast`-style casts. A use the rule cannot classify counts as a loss, so it keeps reporting what it cannot prove safe. Reads, indexing, `for` loops, `free` and other calls (for example a `[:0]const u8` parameter in another file) do not. An explicit annotation also silences the report:
-
-```zig
-const path_z: [:0]u8 = try allocator.dupeZ(u8, path);  // not reported
-```
+When the rule does not know the type of the destination, it reports nothing. For example, it does not report an argument of a function of another file or of an unknown type, or a value whose type depends on a `comptime` parameter.
 
 Without a config file and without `--do`/`--skip`, the rule is skipped.
 
