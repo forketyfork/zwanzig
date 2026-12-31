@@ -14,6 +14,7 @@ test {
     _ = @import("cache.zig");
     _ = @import("cached_artifacts.zig");
     _ = @import("cfg/builder.zig");
+    _ = @import("cfg/builder/flow.zig");
     _ = @import("cfg/dot.zig");
     _ = @import("cfg/graph.zig");
     _ = @import("checker.zig");

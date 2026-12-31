@@ -754,7 +754,7 @@ Detects catch blocks that ignore errors without rethrowing or logging. An error 
 - Has a non-empty body (not just `catch {}`)
 - Doesn't rethrow the error
 - Doesn't call any functions (potential logging)
-- Simply continues execution
+- Simply continues execution, also with a `break` or a `continue`
 
 **Bad:**
 ```zig

@@ -2,25 +2,22 @@ const std = @import("std");
 const compat = @import("../compat.zig");
 const graph = @import("graph.zig");
 const dot = @import("dot.zig");
-const builder_control_flow = @import("builder/control_flow.zig");
-const builder_error_flow = @import("builder/error_flow.zig");
-const builder_statements = @import("builder/statements.zig");
-const builder_switch_flow = @import("builder/switch_flow.zig");
-const builder_type_annotation = @import("builder/type_annotation.zig");
+const flow_mod = @import("builder/flow.zig");
 const Source = @import("../source.zig").Source;
 const ids = @import("../ids.zig");
 const type_context_mod = @import("../type_context.zig");
 
 const Cfg = graph.Cfg;
-const EdgeKind = graph.EdgeKind;
 const IrNode = graph.IrNode;
 const IrTag = graph.IrTag;
 const CfgNodeId = ids.CfgNodeId;
 const AstNodeId = ids.AstNodeId;
 const TypeContext = type_context_mod.TypeContext;
 const TypeInfo = type_context_mod.TypeInfo;
+const Cursor = flow_mod.Cursor;
+const FlowBuilder = flow_mod.FlowBuilder;
 
-pub const CfgError = std.mem.Allocator.Error || error{InvalidAst};
+pub const CfgError = flow_mod.Error;
 
 /// Builds CFG from a Zig AST for a single function.
 /// When a TypeContext is provided, IR nodes are annotated with type information
@@ -32,19 +29,6 @@ pub const CfgBuilder = struct {
     /// Optional directory to dump CFG DOT files for visualization.
     dump_cfg_dir: ?[]const u8 = null,
     io_context: *compat.Context = compat.defaultContext(),
-    pub const type_annotation = builder_type_annotation.mixin(@This());
-    pub const statements = builder_statements.mixin(@This());
-    pub const control_flow = builder_control_flow.mixin(@This());
-    pub const error_flow = builder_error_flow.mixin(@This());
-    pub const switch_flow = builder_switch_flow.mixin(@This());
-
-    pub const ProcessResult = struct {
-        last: ?CfgNodeId,
-        terminates: bool,
-        /// If set, the edge from this node to the next should use this kind.
-        /// Used to properly label try_success edges for standalone try expressions.
-        next_edge_kind: ?EdgeKind = null,
-    };
 
     pub fn init(allocator: std.mem.Allocator) CfgBuilder {
         return .{ .allocator = allocator, .type_context = null };
@@ -145,24 +129,21 @@ pub const CfgBuilder = struct {
             return null;
         }
 
-        const entry_idx = try cfg.addNode(IrNode.init(.fn_entry));
-        cfg.entry = entry_idx;
+        var flow: FlowBuilder = .{
+            .allocator = self.allocator,
+            .type_context = self.type_context,
+            .cfg = &cfg,
+            .source = source,
+            .tree = tree,
+            .semantics = try source.semantics(),
+        };
+        defer flow.deinit();
+        cfg.entry = try flow.add(IrNode.init(.fn_entry));
+        cfg.exit = try flow.add(IrNode.init(.fn_exit));
 
-        const exit_idx = try cfg.addNode(IrNode.init(.fn_exit));
-        cfg.exit = exit_idx;
-
-        if (body_node == 0) {
-            try cfg.addEdge(entry_idx, exit_idx);
-        } else {
-            const result = try self.processNode(&cfg, source, body_node, entry_idx);
-            if (result.last) |ln| {
-                if (!result.terminates) {
-                    try cfg.addEdge(ln, exit_idx);
-                }
-            } else {
-                try cfg.addEdge(entry_idx, exit_idx);
-            }
-        }
+        const entry: Cursor = .{ .node = cfg.entry };
+        const end = if (body_node == 0) entry else try flow.statement(body_node, entry);
+        if (end) |cursor| try flow.connect(cursor, cfg.exit);
 
         // Auto-dump CFG if configured
         if (self.dump_cfg_dir) |dir| {
@@ -170,51 +151,6 @@ pub const CfgBuilder = struct {
         }
 
         return cfg;
-    }
-
-    pub fn processNode(
-        self: *CfgBuilder,
-        cfg: *Cfg,
-        source: *Source,
-        ast_node: u32,
-        prev_node: CfgNodeId,
-    ) CfgError!ProcessResult {
-        const tree = try source.ast();
-        const tags = tree.nodes.items(.tag);
-
-        if (ast_node == 0 or ast_node >= tags.len) {
-            return .{ .last = null, .terminates = false };
-        }
-
-        const tag = tags[ast_node];
-
-        return switch (tag) {
-            .block, .block_semicolon, .block_two, .block_two_semicolon => try statements.processBlock(self, cfg, source, ast_node, prev_node),
-            .@"return" => try statements.processReturn(self, cfg, source, ast_node, prev_node),
-            .simple_var_decl, .local_var_decl, .global_var_decl, .aligned_var_decl => try statements.processVarDecl(self, cfg, source, ast_node, prev_node),
-            .assign => try statements.processAssign(self, cfg, source, ast_node, prev_node),
-            .call, .call_comma, .call_one, .call_one_comma, .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => try statements.processCall(self, cfg, source, ast_node, prev_node),
-            .@"if", .if_simple => try control_flow.processIf(self, cfg, source, ast_node, prev_node),
-            .while_simple, .while_cont, .@"while" => try control_flow.processWhile(self, cfg, source, ast_node, prev_node),
-            .for_simple, .@"for" => try control_flow.processFor(self, cfg, source, ast_node, prev_node),
-            .@"defer" => try error_flow.processDefer(self, cfg, source, ast_node, prev_node),
-            .@"errdefer" => try error_flow.processErrdefer(self, cfg, source, ast_node, prev_node),
-            .@"try" => try error_flow.processTry(self, cfg, source, ast_node, prev_node),
-            .@"catch" => try error_flow.processCatch(self, cfg, source, ast_node, prev_node),
-            .@"switch", .switch_comma => try switch_flow.processSwitch(self, cfg, source, ast_node, prev_node),
-            .unreachable_literal => try statements.processUnreachable(self, cfg, source, ast_node, prev_node),
-            else => try statements.processGenericExpr(self, cfg, source, ast_node, prev_node),
-        };
-    }
-
-    pub fn markEdgeFromNode(self: *CfgBuilder, cfg: *Cfg, edge_start_idx: usize, from_node: CfgNodeId, kind: EdgeKind) void {
-        _ = self;
-        for (cfg.edges.items[edge_start_idx..]) |*edge| {
-            if (edge.from == from_node and edge.kind == .normal) {
-                edge.kind = kind;
-                break;
-            }
-        }
     }
 };
 
@@ -1449,7 +1385,8 @@ test "CfgBuilder simple catch expression" {
         if (edge.kind == .catch_error) catch_error_count += 1;
     }
 
-    try testing.expectEqual(@as(usize, 1), catch_success_count);
+    // The value of the call and the value of the handler.
+    try testing.expectEqual(@as(usize, 2), catch_success_count);
     try testing.expectEqual(@as(usize, 1), catch_error_count);
 }
 

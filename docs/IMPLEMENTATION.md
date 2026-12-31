@@ -712,21 +712,13 @@ A CFG has:
 
 ### CFG builder
 
-The `CfgBuilder` constructs CFGs from Zig AST function declarations. Supported constructs:
+The `CfgBuilder` constructs CFGs from Zig AST function declarations. The code that adds the nodes is in `src/cfg/builder/`: `flow.zig` for statements, blocks and expressions, and one file each for conditionals, loops, `switch` and errors.
 
-- Function entry/exit
-- Block statements
-- Return statements
-- Variable declarations
-- Assignment expressions
-- Function calls
-- If/else branching (with merge points)
-- While loops (with back-edges)
-- For loops (with back-edges)
-- Defer statements
-- Errdefer statements
-- Try expressions
-- Catch expressions
+The builder walks the code with a cursor: the node that control has reached and the kind of the edge that the next node gets. Each function returns the new cursor, or null when control does not get past the code. The statements behind such code have no nodes.
+
+A node stands for a statement. An expression gets nodes of its own only where control can leave it, or where a part that does not always run has statements: `try`, `catch`, `x orelse return`, `a and try b()`, an `if` or a `switch` with such a branch, a labeled block, a loop. These nodes come before the node of the statement, because the statement takes effect last. `x orelse 0` stays a part of its statement.
+
+`break` and `continue` find their target in a stack of the constructs around the code: loops, labeled blocks and labeled switches. A `comptime` block is one node with the edges of the jumps out of it, because its statements have no run-time state. Code that never returns has no edge out: `unreachable`, `@panic`, and a call of a function that is declared `noreturn` or known to be in the standard library (`Expr.isNoReturnCall` in `src/semantic/types.zig`).
 
 **Usage:**
 ```zig
@@ -802,11 +794,12 @@ The CFG builder supports `while` and `for` loops with back-edges:
 
 1. **Loop header**: A `loop_header` node represents the condition evaluation
 2. **Loop body**: A `loop_body` node marks entry into the body
-3. **Back-edges**: After the body completes (without terminating), a `loop_back` edge connects back to the header
-4. **Exit edge**: A `loop_exit` edge from the header leads to code after the loop
+3. **Back-edges**: After the body and the continue expression, a `loop_back` edge connects back to the header. When the condition has nodes of its own, as in `while (try it.next())`, the edge goes to the first of them
+4. **Exit edge**: A `loop_exit` edge from the header leads to the `else`, or to the code after the loop. `while (true)` has none
 5. **Termination handling**: If the body terminates (e.g., with return), no back-edge is created
-6. **Condition**: The header of a `while` holds the condition as its first operand. It holds it as the second operand too when the loop has no `break`, so that the loop ends only when the condition is false
-7. **`break` and `continue`**: The graph has no edge for them. The code after a `break` or `continue` is taken to run on, to the end of the body and back to the header
+6. **Condition**: The header of a `while` holds the condition as its first operand, which is true on the edge to the body, and as its second operand, which is false on the `loop_exit` edge
+7. **`break`**: A `jump` edge leads to the code after the loop, past the `else`
+8. **`continue`**: A `jump` edge leads to the continue expression, or a `loop_back` edge to the header when there is none
 
 **Example CFG for while loop:**
 ```

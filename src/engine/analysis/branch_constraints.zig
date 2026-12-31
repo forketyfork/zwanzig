@@ -53,15 +53,17 @@ pub fn mixin(comptime _Engine: type) type {
                     return null_constraint;
                 }
 
+                // The id of a variable is a token or a node of its declaration. The node of the
+                // condition can have the same number as another variable, so it is no substitute.
                 const var_key = if (self.source != null)
-                    (_Engine.var_resolution.resolveVarIdFromExpr(self, cond_node, current_cfg) orelse ids.varId(cond_node))
+                    _Engine.var_resolution.resolveVarIdFromExpr(self, cond_node, current_cfg) orelse return null
                 else
                     ids.varId(cond_node);
                 if (ir_node.operand2_node) |cmp_info| {
                     return Constraint.intCompare(var_key, .eq, @as(i64, cmp_info));
                 }
                 if (ir_node.ast_node) |ast_node| {
-                    if (hasPayloadCapture(self, ast_node)) {
+                    if (hasPayloadCapture(self, ast_node) or isOrelse(self, ast_node)) {
                         return Constraint.nullCheck(var_key, false);
                     }
                 }
@@ -74,6 +76,13 @@ pub fn mixin(comptime _Engine: type) type {
                 return Constraint.boolCheck(var_key, true);
             }
             return null;
+        }
+
+        /// `x orelse y` takes the true edge when `x` is not null.
+        fn isOrelse(self: *_Engine, ast_node: u32) bool {
+            const src = self.source orelse return false;
+            const tree = src.ast() catch return false;
+            return ast_node < tree.nodes.len and tree.nodes.items(.tag)[ast_node] == .@"orelse";
         }
 
         /// Extract multiple constraints from a branch condition.

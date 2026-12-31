@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `empty-catch-engine` and `swallowed-error` now also report a `catch` inside a larger expression, such as `use(read() catch 0)` or `while (it.next() catch null) |x|`, and in the block of an `orelse` or of a labeled block that gives a value. (#262)
+
+### Fixed
+
+- The engine rules (`optional-unwrap`, `divide-by-zero-engine`, `slice-bounds-engine`, `store-violations-engine` and others) now follow `break`, `continue` and labels. Before, they took the code after a `break` or a `continue` to run next, so `while (x != null) { if (c) { x = next(); continue; } use(x.?); }` was reported, and a release before a `break` counted as a double free in the next iteration. They also follow a jump inside an expression, such as `const y = x orelse break;`, labeled blocks and switches, `while (true)`, and calls that never return, such as `std.process.exit(1)`. (#262)
+
 ## [0.21.0] - 2026-12-30
 
 ### Changed
