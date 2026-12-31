@@ -1175,7 +1175,12 @@ Not reported:
 
 - A pointer after a method that keeps the memory: `orderedRemove`, `swapRemove`, `pop`, `insertAssumeCapacity` and the like. It stays valid, but it can show another element. `HashMap.remove` moves nothing.
 - A pointer after `deinit`, `clearAndFree` or `toOwnedSlice`. This is a use after free and not a matter of growth.
-- Growth in a function that also reserves capacity for the container (`ensureUnusedCapacity`, `initCapacity`, ...). The rule does not know how much was reserved. The reserving call itself counts as growth.
+- Growth in a function that also reserves capacity for the container (`ensureUnusedCapacity`, `initCapacity`, ...), reads its `capacity`, or empties it with `clearRetainingCapacity`. The rule does not know how much memory there is. A reserving call itself counts as growth.
+- A pointer after the name of the container got another value (`const old = self.list.items; self.list = .empty;`), or after `move()`. The old memory no longer depends on that name.
 - A container whose address goes to another function after the growth, or that is a part of something whose address does.
+- A variable whose own address is taken, or that is assigned in a `defer`.
 
-Known limit: growth inside a called function is not seen, such as `self.add(x)` where `add` appends to `self.list`.
+Known limits:
+
+- Growth inside a called function is not seen, such as `self.add(x)` where `add` appends to `self.list`.
+- A container is recognized by a type that is written down: `var list: std.ArrayList(u32) = .empty;`, but not `var list = std.ArrayList(u32).empty;`.

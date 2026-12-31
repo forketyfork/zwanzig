@@ -111,14 +111,27 @@ const Level = struct {
 };
 
 /// That a variable points into a container.
-const Entry = struct { variable: Variable, container: ContainerId, level: Level };
+const Entry = struct {
+    variable: Variable,
+    container: ContainerId,
+    kind: events_mod.PointerKind,
+    /// The path of the container means another container now. What happens to that one does not
+    /// matter, but a pointer that was stale before still is.
+    detached: bool = false,
+    level: Level,
 
-/// At most one entry for a variable and a container.
+    fn sameKey(self: Entry, other: Entry) bool {
+        return self.variable == other.variable and self.container == other.container and
+            self.kind == other.kind and self.detached == other.detached;
+    }
+};
+
+/// At most one entry for each key.
 const PointerState = std.ArrayList(Entry);
 
-fn find(state: PointerState, variable: Variable, container: ContainerId) ?*Entry {
+fn find(state: PointerState, key: Entry) ?*Entry {
     for (state.items) |*entry| {
-        if (entry.variable == variable and entry.container == container) return entry;
+        if (entry.sameKey(key)) return entry;
     }
     return null;
 }
@@ -149,6 +162,7 @@ const Flow = struct {
             for (self.cfg.edges.items) |edge| {
                 const from = self.before[ids.cfgIndex(edge.from)] orelse continue;
                 try self.along(edge, from);
+                if (self.too_large) return;
                 if (try self.joinInto(&self.before[ids.cfgIndex(edge.to)])) changed = true;
             }
         }
@@ -159,24 +173,22 @@ const Flow = struct {
         self.scratch.clearRetainingCapacity();
         try self.scratch.appendSlice(self.arena, before.items);
         const node = self.events.at(edge.from);
-        const is_error_edge = edge.kind == .try_error or edge.kind == .catch_error;
         if (self.scratch.items.len > 0) {
             for (node.unknown) |place| self.forget(place);
             for (node.growths) |growth| {
                 // Growth that fails leaves the elements where they are.
-                if (is_error_edge and growth.fails_on_error_edge) continue;
+                if (growth.failsAlong(edge.kind)) continue;
                 for (self.scratch.items) |*entry| {
-                    if (entry.container != growth.container or !entry.level.valid) continue;
+                    if (entry.container != growth.container or entry.detached or !entry.level.valid) continue;
                     entry.level = .{ .valid = false, .stale = true, .growth = @min(growth.call, entry.level.growth) };
                 }
             }
         }
+        for (node.replacements) |replacement| {
+            if (runsAlong(replacement.when, edge)) self.detach(replacement);
+        }
         for (node.bindings) |binding| {
-            const applies = switch (binding.when) {
-                .always => !is_error_edge,
-                .on_true => edge.kind == .branch_true,
-            };
-            if (applies) try self.bind(binding);
+            if (runsAlong(binding.when, edge)) try self.bind(binding);
         }
         // The slice of a `for` is read once, when control comes to the loop from outside.
         if (edge.kind != .loop_back) {
@@ -190,15 +202,24 @@ const Flow = struct {
         // The new values first: they can come from the variable itself.
         const old_len = self.scratch.items.len;
         for (binding.sources) |source| switch (source) {
-            .container => |container| try self.addValue(old_len, binding.variable, container, .{ .valid = true, .stale = false }),
-            .variable, .read_through => |variable| for (0..old_len) |index| {
-                const entry = self.scratch.items[index];
-                if (entry.variable != variable) continue;
-                if (source == .variable) {
-                    try self.addValue(old_len, binding.variable, entry.container, entry.level);
-                } else if (entry.level.valid) {
-                    try self.addValue(old_len, binding.variable, entry.container, .{ .valid = true, .stale = false });
+            .container => |container| try self.addValue(old_len, .{
+                .variable = binding.variable,
+                .container = container.id,
+                .kind = container.kind,
+                .level = .{ .valid = true, .stale = false },
+            }),
+            .variable => |from| for (0..old_len) |index| {
+                var entry = self.scratch.items[index];
+                if (entry.variable != from.variable) continue;
+                entry.kind = from.access.of(entry.kind) orelse continue;
+                if (from.access == .payload and entry.level.valid) {
+                    entry.level = .{ .valid = true, .stale = false };
+                } else if (from.access.onlyWhenValid()) {
+                    if (!entry.level.valid) continue;
+                    entry.level = .{ .valid = true, .stale = false };
                 }
+                entry.variable = binding.variable;
+                try self.addValue(old_len, entry);
             },
         };
         var index: usize = 0;
@@ -211,14 +232,43 @@ const Flow = struct {
         self.scratch.shrinkRetainingCapacity(kept);
     }
 
-    /// Adds to the entries from `first` on, which are the new values of `variable`.
-    fn addValue(self: *Flow, first: usize, variable: Variable, container: ContainerId, level: Level) Allocator.Error!void {
+    /// Adds to the entries from `first` on, which are the new values of a variable.
+    fn addValue(self: *Flow, first: usize, value: Entry) Allocator.Error!void {
         for (self.scratch.items[first..]) |*entry| {
-            if (entry.container != container) continue;
-            entry.level = joined(entry.level, level);
+            if (!entry.sameKey(value)) continue;
+            entry.level = joined(entry.level, value.level);
             return;
         }
-        try self.scratch.append(self.arena, .{ .variable = variable, .container = container, .level = level });
+        try self.scratch.append(self.arena, value);
+    }
+
+    fn runsAlong(when: @FieldType(events_mod.Binding, "when"), edge: CfgEdge) bool {
+        return switch (when) {
+            .always => edge.kind != .try_error and edge.kind != .catch_error,
+            .on_true => edge.kind == .branch_true,
+        };
+    }
+
+    /// The place holds another value from now on, so that the containers in it are other ones.
+    fn detach(self: *Flow, replacement: events_mod.Replacement) void {
+        var index: usize = 0;
+        while (index < self.scratch.items.len) {
+            const entry = &self.scratch.items[index];
+            const container = self.events.containerOf(entry.container);
+            const is_in_place = std.mem.indexOfScalar(ContainerId, container.places, replacement.place) != null;
+            const holds_place = std.mem.indexOfScalar(ContainerId, replacement.places, container.id) != null;
+            if (!is_in_place and !holds_place) {
+                index += 1;
+                continue;
+            }
+            var detached = entry.*;
+            detached.detached = true;
+            const is_first = entry.detached or find(self.scratch, detached) == null;
+            if (entry.level.stale and is_first) {
+                entry.detached = true;
+                index += 1;
+            } else _ = self.scratch.swapRemove(index);
+        }
     }
 
     /// Something may do anything to the containers that lie in `place`.
@@ -240,7 +290,7 @@ const Flow = struct {
         };
         var changed = false;
         for (self.scratch.items) |incoming| {
-            if (find(current.*, incoming.variable, incoming.container)) |entry| {
+            if (find(current.*, incoming)) |entry| {
                 const level = joined(entry.level, incoming.level);
                 if (std.meta.eql(level, entry.level)) continue;
                 entry.level = level;
@@ -253,7 +303,7 @@ const Flow = struct {
             changed = true;
         }
         for (current.items) |*entry| {
-            if (entry.level.valid or find(self.scratch, entry.variable, entry.container) != null) continue;
+            if (entry.level.valid or find(self.scratch, entry.*) != null) continue;
             entry.level.valid = true;
             changed = true;
         }
@@ -284,18 +334,21 @@ const Flow = struct {
         }
         for (self.events.deferred) |deferred| {
             if (deferred.group != self.group) continue;
+            // The body runs on each way out of the block, so all of them count together.
+            var at_exits: ?PointerState = null;
             for (deferred.block_exits) |exit| {
                 if (!deferred.runsOn(exit)) continue;
                 const edge = self.cfg.edges.items[exit.edge];
                 try self.along(edge, self.before[ids.cfgIndex(edge.from)] orelse continue);
-                try self.reportUse(reporter, &reported, self.scratch, deferred.use);
+                _ = try self.joinInto(&at_exits);
             }
+            if (at_exits) |state| try self.reportUse(reporter, &reported, state, deferred.use);
         }
     }
 
     fn reportUse(self: *Flow, reporter: *Reporter, reported: *Reported, state: PointerState, use: events_mod.Use) CheckerError!void {
         for (state.items) |entry| {
-            if (entry.variable != use.variable or !entry.level.stale) continue;
+            if (entry.variable != use.variable or !entry.level.stale or use.harmless_for == entry.kind) continue;
             const slot = try reported.getOrPut(self.arena, .{ .variable = use.variable, .growth = entry.level.growth });
             if (slot.found_existing) continue;
             const confidence: Confidence = if (entry.level.valid) .possible else .definite;

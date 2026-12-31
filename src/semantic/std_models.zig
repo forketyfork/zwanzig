@@ -583,6 +583,26 @@ pub fn movementOf(container: *const Container, method: []const u8) ?Movement {
     return if (contains(methods, method)) .moves else null;
 }
 
+/// The elements are in a field `items`. The queues have it too, but do not keep what a method
+/// stores in the way that `Container.has_items` describes.
+pub fn hasItemsField(container: *const Container) bool {
+    return container.has_items or layoutOf(container) == .queue;
+}
+
+/// Methods that empty a container and keep its memory for the next elements.
+pub fn keepsCapacity(method: []const u8) bool {
+    return contains(&.{ "clearRetainingCapacity", "shrinkRetainingCapacity" }, method);
+}
+
+/// Methods after which the container has other memory, or none, while the old memory lives on or
+/// is released: older pointers no longer depend on what happens to the container.
+pub fn givesAway(method: []const u8) bool {
+    return contains(&.{ "move", "moveToUnmanaged", "toOwnedSlice", "toOwnedSliceSentinel", "toArrayList", "toArrayListUnmanaged", "deinit", "clearAndFree" }, method);
+}
+
+/// What the result of a method holds that points to elements.
+pub const ElementResult = enum { element, slice, entry, iterator, slices };
+
 const list_accessors = [_][]const u8{
     "addOne",                "addOneAssumeCapacity", "addOneBounded",         "addManyAsArray", "addManyAsArrayAssumeCapacity",
     "addManyAsArrayBounded", "addManyAsSlice",       "addManyAsSliceBounded", "addManyAt",      "addManyAsSliceAssumeCapacity",
@@ -593,16 +613,24 @@ const map_accessors = [_][]const u8{
     "getOrPutValue", "iterator",  "keyIterator", "valueIterator", "getPtrAdapted",
 };
 
-/// Whether the result of the method points to elements of the container, or holds such pointers.
-pub fn pointsToElements(container: *const Container, method: []const u8) bool {
-    return switch (layoutOf(container) orelse return false) {
-        .list => contains(&list_accessors, method),
-        .multi_list => contains(&.{ "items", "slice" }, method),
-        .deque => contains(&.{ "iterator", "frontPtr", "backPtr" }, method),
-        .queue => contains(&.{"iterator"}, method),
-        .hash_map => contains(&map_accessors, method),
-        .array_hash_map => contains(&map_accessors, method) or contains(&.{ "keys", "values" }, method),
-    };
+/// What the result of the method holds that points to elements of the container.
+pub fn resultHolds(container: *const Container, method: []const u8) ?ElementResult {
+    const layout = layoutOf(container) orelse return null;
+    if (contains(&.{ "iterator", "keyIterator", "valueIterator" }, method)) return if (layout == .list) null else .iterator;
+    switch (layout) {
+        .list => {
+            if (!contains(&list_accessors, method)) return null;
+            return if (std.mem.startsWith(u8, method, "addOne") or std.mem.startsWith(u8, method, "addManyAsArray")) .element else .slice;
+        },
+        .multi_list => return if (std.mem.eql(u8, method, "items")) .slice else if (std.mem.eql(u8, method, "slice")) .slices else null,
+        .deque => return if (contains(&.{ "frontPtr", "backPtr" }, method)) .element else null,
+        .queue => return null,
+        .hash_map, .array_hash_map => {
+            if (layout == .array_hash_map and contains(&.{ "keys", "values" }, method)) return .slice;
+            if (!contains(&map_accessors, method)) return null;
+            return if (std.mem.indexOf(u8, method, "Ptr") != null) .element else .entry;
+        },
+    }
 }
 
 /// Methods that copy the elements of a slice into the container. When the slice is a part of the

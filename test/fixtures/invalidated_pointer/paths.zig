@@ -42,4 +42,4 @@ fn deferredInBlock(gpa: Allocator, list: *Ints) !void {
 }
 
 // EXPECT: line=8 rule=invalidated-pointer severity=warning confidence=possible message=can have moved
-// EXPECT: line=31 rule=invalidated-pointer severity=warning confidence=definite message=can have moved
+// EXPECT: line=31 rule=invalidated-pointer severity=warning confidence=possible message=can have moved
