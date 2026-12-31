@@ -53,6 +53,9 @@
         "empty-errdefer": {
           "$ref": "#/definitions/ruleSettings"
         },
+        "errdefer-without-error": {
+          "$ref": "#/definitions/ruleSettings"
+        },
         "file-as-struct": {
           "$ref": "#/definitions/ruleSettings"
         },
@@ -160,6 +163,7 @@
         "empty-catch-engine",
         "empty-defer",
         "empty-errdefer",
+        "errdefer-without-error",
         "file-as-struct",
         "identifier-style",
         "optional-unwrap",
