@@ -22,6 +22,19 @@ Or to disable specific rules:
 }
 ```
 
+## Editor support
+
+[`zwanzig.schema.json`](../zwanzig.schema.json) is the [JSON Schema](https://json-schema.org) of the config file. An editor that knows JSON Schema completes the keys and rule names and marks an unknown key or rule name and a value of the wrong type or out of range. Two things only zwanzig checks: the form of the `exclude` patterns, and that a number is written as a whole number (`5`, not `5.0`). Name the schema in the config file:
+
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/forketyfork/zwanzig/main/zwanzig.schema.json",
+  "enabled_rules": ["unused-decl"]
+}
+```
+
+The URL above describes the development version. To match a release, use its tag in place of `main`. The schema and the `$schema` key need a release after 0.21.0: an older zwanzig rejects the key as unknown. Zwanzig does not read the schema.
+
 ## Configuration precedence
 
 1. CLI flags (`--do` and `--skip`) always override config file settings
@@ -57,6 +70,7 @@ Widening is on by default. Use `--use-widening` to force it on from the CLI (ove
 
 ## Config file format
 
+- `$schema`: The JSON Schema of the file, for editors (string, see [Editor support](#editor-support))
 - `enabled_rules`: Array of rule names to run (allowlist mode)
 - `disabled_rules`: Array of rule names to skip (blocklist mode)
 - `max_worklist_steps`: Maximum worklist steps per engine run (positive integer)
@@ -87,6 +101,8 @@ Sample config: [docs/zwanzig.sample.json](zwanzig.sample.json)
 
 - `severity`: `"error"`, `"warning"` or `"hint"`. It replaces the severity of the findings of the rule, in every output format. `rules` does not turn a rule on or off; `enabled_rules`, `disabled_rules`, `--do` and `--skip` do.
 - `possible`: `"error"`, `"warning"`, `"hint"` or `"off"`, for `divide-by-zero-engine` and `slice-bounds-engine`. These rules tell a *definite* finding, which holds on every path where zwanzig knows the value, from a *possible* one, which holds on some of them or on a value that may be in range. `possible` sets the severity of the possible findings or turns them off.
+
+- `report_defaults`: `true` or `false` (the default), for `swallowed-error`. With `true` the rule also reports a handler that is one value or one jump, such as `catch null` or `catch continue` (see [RULES.md](RULES.md#swallowed-error)).
 
 `severity` can lower a possible finding, but it does not raise it: with `"severity": "error"` a possible finding keeps its own severity unless `possible` says otherwise.
 

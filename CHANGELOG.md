@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A JSON Schema of the config file, `zwanzig.schema.json`, so that an editor can complete and check `.zwanzig.json`. The file can name it with the key `$schema`. (#286)
 - `rules` in the config file sets the severity of a rule, for example `"rules": { "todo": { "severity": "error" } }`. For `divide-by-zero-engine` and `slice-bounds-engine`, `possible` sets the severity of the findings that hold on some paths only, or turns them off. (#285)
 - `--fail-on <severity>` sets the lowest severity of a finding that fails the run. With `--fail-on error`, warnings and hints are reported and zwanzig exits with status 0. (#285)
 
@@ -20,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `empty-catch-engine` and `swallowed-error` now also report a `catch` inside a larger expression, such as `use(read() catch 0)` or `while (it.next() catch null) |x|`, and in the block of an `orelse` or of a labeled block that gives a value. (#262)
+- `swallowed-error` no longer reports a handler that is one value or one jump, such as `catch null`, `catch 0` or `catch continue`, also as the prong of a `switch`. The rule option `report_defaults` brings these reports back. (#363)
 - A path that does not exist or cannot be read no longer stops the run. Zwanzig analyzes the other files, names the path and the cause on stderr, and exits with 1. The `json` output has the new array `read_failures`, and `sarif` reports a notification with the id `read-error`. (#274)
 - Every finding now has the range of the code that it is about, with the end after its last character. Before, many findings had an empty range at their first character, so the text output drew one caret and SARIF marked nothing. A finding that pointed at the `(` or `=` in the middle of a call or statement now starts where that call or statement starts on the same line, so its column can differ; its line does not. A finding about a whole file is an empty range at its start. (#293)
 
