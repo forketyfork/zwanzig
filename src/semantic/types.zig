@@ -610,30 +610,54 @@ pub const Expr = struct {
             .identifier => {
                 if (isScalarTypeName(tree.tokenSlice(tree.nodeMainToken(@enumFromInt(self.node))))) return .pointer_free;
                 const target = self.aliasInit() orelse return .other;
+                // The scope of `const Self = @This();` tells the container without a search.
+                if (target.isThis()) return self.containerShapeAt(depth);
                 return target.shapeAt(depth - 1);
             },
             .field_access => {
                 const target = self.aliasTargetAt(depth) orelse return .other;
                 return target.shapeAt(depth - 1);
             },
-            else => {
-                // A struct or union declared in the source whose fields all hold scalars. An enum
-                // has no typed field at all.
-                if (!isContainerTag(self.tag())) return .other;
-                const declaration: Container = .{ .file = self.file, .node = self.node };
-                const is_enum = tree.tokenTag(tree.nodeMainToken(@enumFromInt(self.node))) == .keyword_enum;
+            .grouped_expression => return self.at(self.data().node_and_token[0]).shapeAt(depth - 1),
+            // A wrapper adds a tag, which is a scalar. An optional pointer is not a pointer to
+            // read through, so only the absence of pointers passes through.
+            .optional_type => return self.at(self.data().node).wrappedShapeAt(depth - 1),
+            .error_union => return self.at(self.data().node_and_node[1]).wrappedShapeAt(depth - 1),
+            .error_set_decl, .merge_error_sets => return .pointer_free,
+            .builtin_call_two, .builtin_call_two_comma => {
+                const name = type_exprs.builtinCallName(tree, self.node) orelse return .other;
+                if (!std.mem.eql(u8, name, "@Vector")) return self.containerShapeAt(depth);
                 var buffer: [2]Ast.Node.Index = undefined;
-                for (declaration.members(&buffer)) |member| {
-                    const field = tree.fullContainerField(member) orelse continue;
-                    const field_type = field.ast.type_expr.unwrap() orelse {
-                        if (is_enum) continue;
-                        return .other;
-                    };
-                    if (self.at(field_type).shapeAt(depth - 1) != .pointer_free) return .other;
-                }
-                return .pointer_free;
+                const params = tree.builtinCallParams(&buffer, @enumFromInt(self.node)) orelse return .other;
+                return if (params.len == 2) self.at(params[1]).wrappedShapeAt(depth - 1) else .other;
             },
+            .call, .call_comma, .call_one, .call_one_comma => return self.containerShapeAt(depth),
+            else => return if (isContainerTag(self.tag())) self.containerShapeAt(depth) else .other,
         }
+    }
+
+    fn wrappedShapeAt(self: Expr, depth: u32) Shape {
+        return if (self.shapeAt(depth) == .pointer_free) .pointer_free else .other;
+    }
+
+    /// The shape of a type that is a container: free of pointers when all its fields are. In an
+    /// instance of a generic type, a field typed with a parameter has an unknown type.
+    fn containerShapeAt(self: Expr, depth: u32) Shape {
+        const declaration = self.containerWithin(depth) orelse return .other;
+        const tree = declaration.file.tree;
+        const keyword = if (declaration.node == 0) .keyword_struct else tree.tokenTag(tree.nodeMainToken(@enumFromInt(declaration.node)));
+        // The tags of an enum parse as fields whose type is the name of the tag.
+        if (keyword == .keyword_enum) return .pointer_free;
+        if (keyword == .keyword_opaque) return .other;
+        var buffer: [2]Ast.Node.Index = undefined;
+        for (declaration.members(&buffer)) |member| {
+            const field = tree.fullContainerField(member) orelse continue;
+            // So does a field of a tagged union without a payload.
+            if (keyword == .keyword_union and field.ast.tuple_like) continue;
+            const field_type = field.ast.type_expr.unwrap() orelse return .other;
+            if (declaration.file.expr(@intFromEnum(field_type)).shapeAt(depth - 1) != .pointer_free) return .other;
+        }
+        return .pointer_free;
     }
 
     /// The container declaration that a type expression denotes: an inline `struct { ... }`, a
@@ -1023,7 +1047,7 @@ pub fn isContainerTag(tag: Ast.Node.Tag) bool {
 }
 
 fn isScalarTypeName(name: []const u8) bool {
-    const fixed = [_][]const u8{ "bool", "usize", "isize", "f16", "f32", "f64", "f80", "f128", "comptime_int", "comptime_float", "c_char", "c_short", "c_ushort", "c_int", "c_uint", "c_long", "c_ulong", "c_longlong", "c_ulonglong", "c_longdouble" };
+    const fixed = [_][]const u8{ "bool", "usize", "isize", "f16", "f32", "f64", "f80", "f128", "comptime_int", "comptime_float", "c_char", "c_short", "c_ushort", "c_int", "c_uint", "c_long", "c_ulong", "c_longlong", "c_ulonglong", "c_longdouble", "void", "noreturn", "anyerror", "type" };
     for (fixed) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
     }
@@ -1301,6 +1325,37 @@ test "a shape is pointer-free only when every field is" {
     try std.testing.expectEqual(Shape.pointer_free, (try file.value("flat")).shape());
     try std.testing.expectEqual(Shape.other, (try file.value("holder")).shape());
     try std.testing.expectEqual(Shape.other, (try file.value("cycle_a")).shape());
+}
+
+test "wrappers, enums and unions are pointer-free when what they hold is" {
+    var file = TestFile.init(
+        \\const Mode = enum { fast, slow };
+        \\const Kind = union(enum) { count: u32, none };
+        \\const PointerKind = union(enum) { bytes: []u8, none };
+        \\const Wrapped = struct { a: ?u32, b: error{Bad}!u8, c: Mode, d: Kind, e: @Vector(4, u8), f: void };
+        \\const OptionalPointer = struct { a: ?*u32 };
+        \\const FalliblePointer = struct { a: anyerror![]u8 };
+        \\const Vectors = struct { a: @Vector(4, *u8) };
+        \\const Tuple = struct { u32, []u8 };
+        \\const Scalars = struct { u32, Mode };
+        \\const Handle = opaque {};
+        \\fn Generic(comptime T: type) type { return struct { a: u32, b: T }; }
+        \\fn Counted(comptime T: type) type { return struct { a: u32, const Item = T; }; }
+        \\const Instance = Generic(u8);
+        \\const CountedInstance = Counted([]u8);
+        \\const Outer = struct { n: u32, const Self = @This(); const Alias = Self; };
+        \\const self = Outer.Self;
+        \\const alias = Outer.Alias;
+    );
+    defer file.deinit();
+    for ([_][]const u8{ "Mode", "Kind", "Wrapped", "Scalars", "CountedInstance", "self", "alias" }) |name| {
+        errdefer std.debug.print("type: {s}\n", .{name});
+        try std.testing.expectEqual(Shape.pointer_free, (try file.value(name)).shape());
+    }
+    for ([_][]const u8{ "PointerKind", "OptionalPointer", "FalliblePointer", "Vectors", "Tuple", "Handle", "Instance" }) |name| {
+        errdefer std.debug.print("type: {s}\n", .{name});
+        try std.testing.expectEqual(Shape.other, (try file.value(name)).shape());
+    }
 }
 
 test "a container is found through @This and nested declarations" {

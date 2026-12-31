@@ -25,3 +25,10 @@ pub fn head(buf: []u8) []u8 {
     buf[0] = 0;
     return buf[0..1];
 }
+
+pub const Mode = enum { fast, slow };
+pub const Settings = struct { mode: Mode, limit: ?u32 };
+
+pub fn settingsOf(owner: anytype) Settings {
+    return owner.settings;
+}
