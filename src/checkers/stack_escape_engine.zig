@@ -71,6 +71,7 @@ pub const StackEscapeEngineChecker = struct {
         /// Locals whose storage may be reached through a pointer; see `collectAddressTaken`.
         address_taken: *const std.AutoHashMap(ids.VarId, void),
         call_results: *CallResults,
+        deferred_joins: *std.ArrayList(DeferredJoin),
     };
 
     /// What the called functions return of their parameters. The answer for a call does not
@@ -143,6 +144,9 @@ pub const StackEscapeEngineChecker = struct {
         else
             default_helper_depth;
 
+        var deferred_joins: std.ArrayList(DeferredJoin) = .empty;
+        defer deferred_joins.deinit(allocator);
+
         var analysis_ctx = AnalysisContext{
             .src = src,
             .tree = tree,
@@ -157,6 +161,7 @@ pub const StackEscapeEngineChecker = struct {
             .field_names = &field_names,
             .address_taken = address_taken,
             .call_results = call_results,
+            .deferred_joins = &deferred_joins,
         };
 
         var call_cfg_map = std.AutoHashMap(u32, ids.CfgNodeId).init(allocator);
@@ -205,6 +210,14 @@ pub const StackEscapeEngineChecker = struct {
             &direct_detach_spawns,
             &spawn_join_guaranteed,
         );
+        for (spawn_sites.items) |site| {
+            const container = site.thread_var orelse continue;
+            if (detach_nodes.contains(container)) continue;
+            for (deferred_joins.items) |join| {
+                if (join.container != container or !deferCoversNode(tree, join.defer_node, site.call_node)) continue;
+                try spawn_join_guaranteed.put(site.call_node, true);
+            }
+        }
 
         try runDataflow(
             allocator,
@@ -219,7 +232,7 @@ pub const StackEscapeEngineChecker = struct {
         call_node: u32,
         cfg_node: ids.CfgNodeId,
         thread_var: ?ids.VarId,
-        has_try_error_edge: bool,
+        has_error_edge: bool,
     };
 
     fn buildCallCfgMap(
@@ -273,6 +286,7 @@ pub const StackEscapeEngineChecker = struct {
                         direct_detach_spawns,
                     );
                 },
+                .loop_header => try handleLoopThreadCall(ctx, ast_node, node.index, join_nodes, detach_nodes),
                 .defer_stmt => try handleDeferredThreadCalls(
                     ctx,
                     ast_node,
@@ -285,8 +299,8 @@ pub const StackEscapeEngineChecker = struct {
                 .try_expr, .catch_expr => {
                     const call_node = unwrapCallNode(ctx.tree, ast_node) orelse continue;
                     if (isThreadSpawnCall(ctx, call_node)) {
-                        const has_try_error_edge = node.ir_node.tag == .try_expr;
-                        try appendSpawnSite(spawn_sites, spawn_seen, call_node, node.index, null, has_try_error_edge, ctx.allocator);
+                        const has_error_edge = failsWithSpawn(ctx.tree, ast_node, call_node);
+                        try appendSpawnSite(spawn_sites, spawn_seen, call_node, node.index, null, has_error_edge, ctx.allocator);
                     }
                     try handleThreadMethodCall(
                         ctx,
@@ -328,9 +342,8 @@ pub const StackEscapeEngineChecker = struct {
         if (!isThreadSpawnCall(ctx, call_node)) return;
         const spawn_cfg = call_cfg_map.get(call_node) orelse cfg_node;
 
-        const init_tag = tags[init_idx];
-        const has_try_error_edge = init_tag == .@"try";
-        try appendSpawnSite(spawn_sites, spawn_seen, call_node, spawn_cfg, var_id, has_try_error_edge, ctx.allocator);
+        const has_error_edge = failsWithSpawn(tree, init_idx, call_node);
+        try appendSpawnSite(spawn_sites, spawn_seen, call_node, spawn_cfg, var_id, has_error_edge, ctx.allocator);
     }
 
     fn handleAssignSpawn(
@@ -356,12 +369,105 @@ pub const StackEscapeEngineChecker = struct {
         const call_node = unwrapCallNode(tree, rhs_node) orelse return;
         if (!isThreadSpawnCall(ctx, call_node)) return;
 
-        const var_id = varOf(ctx, lhs_node) orelse return;
+        const var_id = handleVar(ctx, lhs_node) orelse return;
         const spawn_cfg = call_cfg_map.get(call_node) orelse cfg_node;
 
-        const rhs_tag = tags[rhs_node];
-        const has_try_error_edge = rhs_tag == .@"try";
-        try appendSpawnSite(spawn_sites, spawn_seen, call_node, spawn_cfg, var_id, has_try_error_edge, ctx.allocator);
+        const has_error_edge = failsWithSpawn(tree, rhs_node, call_node);
+        try appendSpawnSite(spawn_sites, spawn_seen, call_node, spawn_cfg, var_id, has_error_edge, ctx.allocator);
+    }
+
+    /// True when `expr_node` handles the error of `spawn_call` with `try` or `catch`. A `catch`
+    /// whose handler has the spawn in it handles the error of something else.
+    fn failsWithSpawn(tree: *const std.zig.Ast, expr_node: u32, spawn_call: u32) bool {
+        const node: std.zig.Ast.Node.Index = @enumFromInt(expr_node);
+        return switch (tree.nodeTag(node)) {
+            .@"try" => true,
+            .@"catch" => unwrapCallNode(tree, @intFromEnum(tree.nodeData(node).node_and_node[0])) == spawn_call,
+            .grouped_expression => failsWithSpawn(tree, @intFromEnum(tree.nodeData(node).node_and_token[0]), spawn_call),
+            else => false,
+        };
+    }
+
+    /// The local that keeps a thread handle: the variable that `handle_node` names, or the array
+    /// or list that it is an element of, as `threads[i]`, or `t.*` in `for (&threads) |*t|`.
+    fn handleVar(ctx: *AnalysisContext, handle_node: u32) ?ids.VarId {
+        const tree = ctx.tree;
+        const node: std.zig.Ast.Node.Index = @enumFromInt(handle_node);
+        switch (tree.nodeTag(node)) {
+            .identifier => {
+                const container = iteratedContainer(ctx, handle_node) orelse return varOf(ctx, handle_node);
+                return localContainerVar(ctx, container);
+            },
+            .deref => return handleVar(ctx, @intFromEnum(tree.nodeData(node).node)),
+            .array_access => return localContainerVar(ctx, @intFromEnum(tree.nodeData(node).node_and_node[0])),
+            else => return null,
+        }
+    }
+
+    fn localContainerVar(ctx: *AnalysisContext, container_node: u32) ?ids.VarId {
+        const root = storageRoot(ctx.tree, container_node) orelse return null;
+        return if (ctx.file.isLocalOf(root, ctx.fn_node)) varOf(ctx, root) else null;
+    }
+
+    /// What the `for` loop iterates that gives the capture `ident_node`.
+    fn iteratedContainer(ctx: *AnalysisContext, ident_node: u32) ?u32 {
+        const tree = ctx.tree;
+        const decl = ctx.file.declOf(ident_node) orelse return null;
+        if (decl.kind != .capture) return null;
+        const loop = tree.fullFor(@enumFromInt(decl.node)) orelse return null;
+        var index: usize = 0;
+        for (loop.payload_token..decl.name_token) |token| {
+            if (tree.tokenTag(@intCast(token)) == .comma) index += 1;
+        }
+        if (index >= loop.ast.inputs.len) return null;
+        const input = loop.ast.inputs[index];
+        return @intFromEnum(if (tree.nodeTag(input) == .address_of) tree.nodeData(input).node else input);
+    }
+
+    const LoopThreadCall = struct { container: ids.VarId, kind: @FieldType(ThreadMethod, "kind") };
+
+    /// The `join()` or `detach()` that each round of the loop `loop_node` runs on an element of
+    /// a local array or list. The loop is taken to visit all elements that hold a thread, so the
+    /// call counts for the whole container. A loop that can end or skip a round early gives no
+    /// such guarantee.
+    fn loopThreadCall(ctx: *AnalysisContext, loop_node: u32) ?LoopThreadCall {
+        const tree = ctx.tree;
+        const node: std.zig.Ast.Node.Index = @enumFromInt(loop_node);
+        const body = if (tree.fullFor(node)) |loop| loop.ast.then_expr else if (tree.fullWhile(node)) |loop| loop.ast.then_expr else return null;
+        var buffer: [2]std.zig.Ast.Node.Index = undefined;
+        const statements = if (isLabeledBlock(tree, @intFromEnum(body))) return null else tree.blockStatements(&buffer, body) orelse &.{body};
+        const found: LoopThreadCall = for (statements) |statement| {
+            const method = threadMethod(tree, @intFromEnum(statement)) orelse continue;
+            const is_element = tree.nodeTag(@enumFromInt(method.base_node)) == .array_access or iteratedContainer(ctx, method.base_node) != null;
+            if (!is_element) continue;
+            break .{ .container = handleVar(ctx, method.base_node) orelse continue, .kind = method.kind };
+        } else return null;
+        if (found.kind == .detach) return found;
+        for (tree.firstToken(body)..tree.lastToken(body)) |token| {
+            switch (tree.tokenTag(@intCast(token))) {
+                .keyword_break, .keyword_continue, .keyword_return, .keyword_try => return null,
+                else => {},
+            }
+        }
+        return found;
+    }
+
+    /// A `defer` that joins the threads of a local array or list. It can come before the spawns.
+    const DeferredJoin = struct { container: ids.VarId, defer_node: u32 };
+
+    fn handleLoopThreadCall(
+        ctx: *AnalysisContext,
+        loop_node: u32,
+        cfg_node: ids.CfgNodeId,
+        join_nodes: *std.AutoHashMap(ids.VarId, std.ArrayList(ids.CfgNodeId)),
+        detach_nodes: *std.AutoHashMap(ids.VarId, std.ArrayList(ids.CfgNodeId)),
+    ) !void {
+        const call = loopThreadCall(ctx, loop_node) orelse return;
+        const nodes = switch (call.kind) {
+            .join => join_nodes,
+            .detach => detach_nodes,
+        };
+        try appendVarNode(nodes, call.container, cfg_node, ctx.allocator);
     }
 
     fn appendSpawnSite(
@@ -370,7 +476,7 @@ pub const StackEscapeEngineChecker = struct {
         call_node: u32,
         cfg_node: ids.CfgNodeId,
         thread_var: ?ids.VarId,
-        has_try_error_edge: bool,
+        has_error_edge: bool,
         allocator: std.mem.Allocator,
     ) !void {
         if (spawn_seen.get(call_node)) |idx| {
@@ -378,8 +484,8 @@ pub const StackEscapeEngineChecker = struct {
             if (site.thread_var == null and thread_var != null) {
                 site.thread_var = thread_var;
             }
-            if (!site.has_try_error_edge and has_try_error_edge) {
-                site.has_try_error_edge = true;
+            if (!site.has_error_edge and has_error_edge) {
+                site.has_error_edge = true;
             }
             return;
         }
@@ -389,7 +495,7 @@ pub const StackEscapeEngineChecker = struct {
             .call_node = call_node,
             .cfg_node = cfg_node,
             .thread_var = thread_var,
-            .has_try_error_edge = has_try_error_edge,
+            .has_error_edge = has_error_edge,
         });
     }
 
@@ -457,6 +563,10 @@ pub const StackEscapeEngineChecker = struct {
         else
             &.{body};
         for (stmts) |stmt| {
+            try handleLoopThreadCall(ctx, stmt, cfg_node, join_nodes, detach_nodes);
+            if (loopThreadCall(ctx, stmt)) |call| {
+                if (call.kind == .join) try ctx.deferred_joins.append(ctx.allocator, .{ .container = call.container, .defer_node = defer_node });
+            }
             if (stmt >= tags.len or !call_utils.isCallNode(tags[stmt])) continue;
             const call_node = stmt;
             if (!hasConstHandle(ctx, call_node)) continue;
@@ -578,7 +688,7 @@ pub const StackEscapeEngineChecker = struct {
                             succs.items,
                             site.cfg_node,
                             list.items,
-                            site.has_try_error_edge,
+                            site.has_error_edge,
                         );
                     }
                 }
@@ -3143,14 +3253,14 @@ pub const StackEscapeEngineChecker = struct {
         succs: []std.ArrayList(EdgeRef),
         spawn_node: ids.CfgNodeId,
         join_nodes: []const ids.CfgNodeId,
-        has_try_error_edge: bool,
+        has_error_edge: bool,
     ) bool {
         if (join_nodes.len == 0) return false;
-        // For `try spawn`, ignore the try_error edge from the spawn site:
-        // no thread is created on that error path, so join isn't required there.
-        const skip_try_error_from = if (has_try_error_edge) spawn_node else null;
+        // For `try spawn` and `spawn catch ...`, ignore the error edge from the spawn site: no
+        // thread is created on that path, so join isn't required there.
+        const skip_error_from = if (has_error_edge) spawn_node else null;
         // Join is guaranteed only if no path reaches exit while avoiding all join nodes.
-        return !isExitReachableWithoutAnyNode(allocator, cfg, succs, spawn_node, join_nodes, skip_try_error_from);
+        return !isExitReachableWithoutAnyNode(allocator, cfg, succs, spawn_node, join_nodes, skip_error_from);
     }
 
     fn isExitReachableWithoutAnyNode(
@@ -3159,7 +3269,7 @@ pub const StackEscapeEngineChecker = struct {
         succs: []std.ArrayList(EdgeRef),
         start: ids.CfgNodeId,
         blocked_nodes: []const ids.CfgNodeId,
-        skip_try_error_from: ?ids.CfgNodeId,
+        skip_error_from: ?ids.CfgNodeId,
     ) bool {
         const node_count = cfg.nodeCount();
         var blocked = allocator.alloc(bool, node_count) catch return true;
@@ -3191,7 +3301,7 @@ pub const StackEscapeEngineChecker = struct {
             for (succs[idx].items) |succ| {
                 const succ_idx: usize = @intCast(ids.cfgIndex(succ.to));
                 if (blocked[succ_idx]) continue;
-                if (skip_try_error_from) |skip_node| {
+                if (skip_error_from) |skip_node| {
                     if (current == skip_node and (succ.kind == .try_error or succ.kind == .catch_error)) continue;
                 }
                 if (visited[succ_idx]) continue;
