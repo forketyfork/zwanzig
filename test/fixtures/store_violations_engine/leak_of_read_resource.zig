@@ -90,6 +90,39 @@ fn count(b: []const u8) usize {
     return n;
 }
 
+const Text = struct { text: []const u8 };
+
+fn unknownCallBetweenDeferAndFree(allocator: Allocator, x: anytype) !void {
+    const s = try allocator.alloc(u8, 4);
+    defer allocator.free(s);
+    x.run(s);
+    allocator.free(s);
+}
+
+fn unknownCallBeforeAppend(allocator: Allocator, x: anytype, out: *std.ArrayList(Text)) !void {
+    if (x.ok()) {
+        const s = try allocator.alloc(u8, 4);
+        defer allocator.free(s);
+        x.measure(s);
+        try out.append(allocator, .{ .text = s });
+    }
+}
+
+fn indexOfElement(allocator: Allocator) !usize {
+    const buf = try allocator.alloc(u8, 4);
+    const n = std.mem.indexOfScalar(u8, buf, 'a') orelse 0;
+    return n;
+}
+
+fn elementFromBlock(allocator: Allocator) !u8 {
+    const buf = try allocator.alloc(u8, 4);
+    const v = blk: {
+        const w = buf[0];
+        break :blk w;
+    };
+    return v;
+}
+
 // CONFIG: {"use_widening": false}
 // EXPECT: line=23 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=28 rule=store-violations-engine severity=error message=resource leak
@@ -102,3 +135,7 @@ fn count(b: []const u8) usize {
 // EXPECT: line=68 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=74 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=79 rule=store-violations-engine severity=error message=resource leak
+// EXPECT: line=99 rule=store-violations-engine severity=error message=double-free
+// EXPECT: line=107 rule=store-violations-engine severity=error message=resource is freed by defer but already escaped into an outer container — use-after-free
+// EXPECT: line=112 rule=store-violations-engine severity=error message=resource leak
+// EXPECT: line=118 rule=store-violations-engine severity=error message=resource leak

@@ -202,6 +202,7 @@ pub fn mixin(comptime _Engine: type) type {
             for (calls) |call_node| {
                 if (try resolveRelease(self, state, call_node, current_cfg)) |release| {
                     try checkHolder(self, state, release, current_cfg);
+                    try _Engine.ownership.releaseHeld(self, state, release.target, current_cfg);
                     switch (release.action) {
                         .free => try state.trackFree(release.var_id, release.call_token),
                         .free_owned => try state.trackFreeOwned(release.var_id, release.call_token),
@@ -249,6 +250,12 @@ pub fn mixin(comptime _Engine: type) type {
                 else => return,
             };
             try _Engine.regions.applyCalls(self, state, @intFromEnum(condition), current_cfg);
+            // The arms capture parts of the value, and the engine does not follow which.
+            if (tree.nodeTag(node) == .@"switch" or tree.nodeTag(node) == .switch_comma) {
+                if (_Engine.var_resolution.resolveResourceVar(self, @intFromEnum(condition), current_cfg)) |var_id| {
+                    try state.trackEscapeOwned(var_id);
+                }
+            }
             const calls = try releasesIn(self, @intFromEnum(condition));
             defer self.allocator.free(calls);
             for (calls) |call_node| try releaseOrUse(self, state, call_node, current_cfg);

@@ -169,6 +169,7 @@ pub fn mixin(comptime _Engine: type) type {
             for (calls) |call_node| {
                 const release = (try _Engine.resource_calls.resolveRelease(self, state, call_node, current_cfg)) orelse {
                     try _Engine.resource_calls.forgetUnresolved(self, state, call_node, current_cfg);
+                    if (!error_only) try _Engine.regions.applyCalls(self, state, call_node, current_cfg);
                     continue;
                 };
                 const var_id = release.var_id;

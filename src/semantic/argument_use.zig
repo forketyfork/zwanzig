@@ -23,9 +23,8 @@ pub const Passed = union(enum) {
 /// Functions of the standard library that take over an argument, by the start of their name: the
 /// insertions of the containers, the start of a concurrent task, and a reallocation.
 const std_keepers = [_][]const u8{
-    "add",     "append", "async", "concurrent", "enqueue",  "fetchPut", "fromOwned", "getOrPut", "insert",
-    "prepend", "push",   "put",   "realloc",    "register", "remap",    "set",       "spawn",    "store",
-    "swap",
+    "add",     "append", "async", "cmpxchg", "concurrent", "destroy",  "enqueue", "fetchPut", "free",  "fromOwned", "getOrPut", "insert",
+    "prepend", "push",   "put",   "rawFree", "realloc",    "register", "remap",   "set",      "spawn", "store",     "swap",
 };
 
 /// Methods of the standard library that end the life of the receiver or give away what it owns,
@@ -34,8 +33,21 @@ const std_enders = [_][]const u8{
     "await", "cancel", "close", "deinit", "destroy", "detach", "finish", "free", "join", "kill", "toOwned", "wait",
 };
 
-/// Functions of the C library that keep a pointer.
-const c_keepers = [_][]const u8{ "atexit", "epoll_ctl", "kevent", "pthread_create", "pthread_setspecific", "sigaction" };
+/// Functions of the standard library that compute a number or a truth value from their arguments,
+/// or copy them, by the start of their name. The result of any other one may point into an
+/// argument: `std.Io.Writer.fixed(buf)`, `std.mem.tokenizeScalar(u8, buf, ' ')`.
+const std_readers = [_][]const u8{
+    "absCast",    "alignForward", "alloc", "bufPrintInt", "containsAtLeast", "count",         "create", "debug",     "deinit",  "dupe",
+    "endsWith",   "eql",          "err",   "expect",      "hash",            "indexOf",       "info",   "isAligned", "join",    "lastIndexOf",
+    "len",        "less",         "order", "parseFloat",  "parseInt",        "parseUnsigned", "print",  "read",      "replace", "sort",
+    "startsWith", "warn",         "write",
+};
+
+/// Functions of the C library and the system that use a pointer during the call only, by the
+/// start of their name. The others may keep or free it.
+const system_readers = [_][]const u8{
+    "access", "fstat", "getcwd", "getenv", "lseek", "mem", "open", "pread", "pwrite", "read", "recv", "send", "stat", "str", "write",
+};
 
 /// Methods of readers and writers that use a buffer during the call only. The receiver is often
 /// an `anytype`, so its type does not tell.
@@ -70,12 +82,37 @@ fn mayKeepAt(call: Expr, passed: Passed, depth: u32) bool {
         if (std.mem.eql(u8, name, method)) return false;
     }
     if (!isStdValue(fn_expr)) return true;
+    if (passed == .argument and isSystemFunction(fn_expr)) return !startsWithAny(name, &system_readers);
     const givers: []const []const u8 = switch (passed) {
         .receiver => &std_enders,
         .argument => if (isCopyOfElements(name)) return false else &std_keepers,
     };
     if (startsWithAny(name, givers)) return true;
-    return passed == .argument and startsWithAny(name, &c_keepers);
+    // An operation that gets the address as a number gives it back later: `ring.nop(@intFromPtr(op))`.
+    return passed == .argument and isAddressNumber(call.at(full.ast.params[passed.argument]));
+}
+
+/// True for the functions of `std.c`, `std.posix` and `std.os`.
+fn isSystemFunction(fn_expr: Expr) bool {
+    var current = fn_expr;
+    for (0..types.max_depth) |_| {
+        switch (current.tag()) {
+            .identifier => current = current.aliasInit() orelse return false,
+            .field_access => {
+                for ([_][]const u8{ "c", "posix", "os" }) |namespace| {
+                    if (current.isStdPath(&.{namespace})) return true;
+                }
+                current = current.at(current.data().node_and_token[0]);
+            },
+            else => return false,
+        }
+    }
+    return false;
+}
+
+fn isAddressNumber(argument: Expr) bool {
+    const name = type_exprs.builtinCallName(argument.file.tree, argument.node) orelse return false;
+    return std.mem.eql(u8, name, "@intFromPtr");
 }
 
 /// `list.appendSlice(gpa, buf)` copies the elements of `buf`.
@@ -125,7 +162,7 @@ pub fn returnsView(call: Expr) bool {
 }
 
 /// True when the call gives a plain number or truth value that a function of the analyzed files
-/// computes, or the result of a standard library function that keeps none of its arguments.
+/// computes, or the result of a function of the standard library that points into no argument.
 pub fn returnsNoArgument(call: Expr) bool {
     var buffer: [1]Ast.Node.Index = undefined;
     const full = call.file.tree.fullCall(&buffer, @enumFromInt(call.node)) orelse return false;
@@ -142,7 +179,7 @@ pub fn returnsNoArgument(call: Expr) bool {
     const fn_expr = call.at(full.ast.fn_expr);
     const name = calledName(fn_expr) orelse return false;
     if (!isStdValue(fn_expr)) return false;
-    return !startsWithAny(name, &std_keepers);
+    return startsWithAny(name, &std_readers);
 }
 
 /// True when the expression names something of the standard library, has a type of it, or is the
@@ -236,9 +273,9 @@ const Body = struct {
             .field_access, .array_access => {
                 const base: Ast.Node.Index = if (tree.nodeTag(node) == .field_access) expr.data().node_and_token[0] else expr.data().node_and_node[0];
                 if (tree.nodeTag(node) == .array_access) self.visit(@intFromEnum(expr.data().node_and_node[1]), false);
-                self.visit(@intFromEnum(base), kept and !expr.isPointerFreeRead());
+                self.visit(@intFromEnum(base), kept and !isPlainRead(expr));
             },
-            .deref => self.visit(@intFromEnum(expr.data().node), kept and !expr.isPointerFreeRead()),
+            .deref => self.visit(@intFromEnum(expr.data().node), kept and !isPlainRead(expr)),
             .assign => {
                 const target, const value = expr.data().node_and_node;
                 self.visit(@intFromEnum(target), false);
@@ -246,7 +283,7 @@ const Body = struct {
             },
             .@"return" => {
                 const value = expr.data().opt_node.unwrap() orelse return;
-                self.visit(@intFromEnum(value), !expr.at(value).isPointerFreeRead());
+                self.visit(@intFromEnum(value), !isPlainRead(expr.at(value)));
             },
             .equal_equal,
             .bang_equal,
@@ -339,10 +376,13 @@ const Body = struct {
         const tree = self.file.tree;
         var buffer: [1]Ast.Node.Index = undefined;
         const full = tree.fullCall(&buffer, @enumFromInt(call.node)) orelse return;
-        const result_kept = kept and !returnsNoArgument(call);
+        const is_view = returnsView(call);
+        const result_kept = kept and (is_view or !returnsNoArgument(call));
         if (tree.nodeTag(full.ast.fn_expr) == .field_access) {
             const receiver = tree.nodeData(full.ast.fn_expr).node_and_token[0];
-            self.visit(@intFromEnum(receiver), result_kept or self.passes(call, .receiver, receiver));
+            // `const stat = try file.stat(io);` keeps no `file`.
+            const receiver_kept = result_kept and (is_view or !isStdValue(self.file.expr(@intFromEnum(full.ast.fn_expr))));
+            self.visit(@intFromEnum(receiver), receiver_kept or self.passes(call, .receiver, receiver));
         }
         for (full.ast.params, 0..) |param, i| {
             self.visit(@intFromEnum(param), result_kept or self.passes(call, .{ .argument = @intCast(i) }, param));
@@ -369,12 +409,33 @@ const Body = struct {
     }
 };
 
+/// True for a builtin that stores an operand in memory, or passes it to a function.
+pub fn isStoringBuiltin(tree: *const Ast, node: u32) bool {
+    const name = type_exprs.builtinCallName(tree, node) orelse return false;
+    for ([_][]const u8{ "@atomicRmw", "@atomicStore", "@call", "@cmpxchgStrong", "@cmpxchgWeak" }) |storing| {
+        if (std.mem.eql(u8, name, storing)) return true;
+    }
+    return false;
+}
+
+/// True for a read of a number or a truth value that is no descriptor and no address.
+fn isPlainRead(expr: Expr) bool {
+    if (!expr.isPointerFreeRead()) return false;
+    const declared = expr.declaredType() orelse return true;
+    if (declared.tag() != .identifier) return true;
+    const type_name = declared.file.tree.getNodeSource(@enumFromInt(declared.node));
+    for ([_][]const u8{ "i32", "c_int", "usize" }) |number| {
+        if (std.mem.eql(u8, type_name, number)) return false;
+    }
+    return true;
+}
+
 /// A call that ends the life of its argument, by the names that the standard library uses.
 fn isRelease(call: Expr) bool {
     var buffer: [1]Ast.Node.Index = undefined;
     const full = call.file.tree.fullCall(&buffer, @enumFromInt(call.node)) orelse return false;
     const name = calledName(call.at(full.ast.fn_expr)) orelse return false;
-    for ([_][]const u8{ "close", "deinit", "destroy", "free", "rawFree" }) |release| {
+    for ([_][]const u8{ "close", "deinit", "destroy", "free", "munmap", "rawFree" }) |release| {
         if (std.mem.eql(u8, name, release)) return true;
     }
     return false;

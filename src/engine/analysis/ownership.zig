@@ -134,7 +134,9 @@ pub fn mixin(comptime _Engine: type) type {
             var addressed = carried.addressed;
             while (true) {
                 if (_Engine.var_resolution.resolveResourceVar(self, node, current_cfg)) |var_id| {
-                    const stays = is_part and !addressed and state.getRegionState(var_id) == .allocated;
+                    const region_state = state.getRegionState(var_id);
+                    const stays = (is_part and !addressed and region_state == .allocated) or
+                        (carried.receiver_of_std and region_state == .open);
                     try state.trackEscapeOwned(var_id);
                     if (!stays) state.trackEscape(var_id);
                 }
@@ -413,10 +415,15 @@ pub fn mixin(comptime _Engine: type) type {
         pub fn passToCall(self: *_Engine, state: *ProgramState, call_node: u32, current_cfg: *const Cfg) EngineError!void {
             const src = self.source orelse return;
             const tree = src.ast() catch return;
-            // `allocator.dupe(u8, name)` and `dir.openFile(io, path, .{})` keep no argument, but
-            // `allocator.realloc(buf, n)` takes `buf`.
-            const is_resource_call = (try _Engine.resource_calls.resolveResourceCall(self, call_node)) != null;
-            if (is_resource_call and !argument_use.isReallocation(tree, call_node)) return;
+            if (try _Engine.resource_calls.resolveResourceCall(self, call_node)) |resource_call| switch (resource_call.kind) {
+                // `allocator.dupe(u8, name)` and `dir.openFile(io, path, .{})` keep no argument, but
+                // `allocator.realloc(buf, n)` takes `buf`.
+                .alloc, .open => if (!argument_use.isReallocation(tree, call_node)) return,
+                // `socket.close()` is a release only when `socket` is known to be a handle.
+                .free, .free_owned, .close => {
+                    if (try _Engine.resource_calls.resolveRelease(self, state, call_node, current_cfg) != null) return;
+                },
+            };
             try checkInsertion(self, state, call_node, current_cfg);
 
             var buffer: [1]std.zig.Ast.Node.Index = undefined;
@@ -447,7 +454,25 @@ pub fn mixin(comptime _Engine: type) type {
                 if (holdsResource(self, state, item.value.node, current_cfg)) break true;
             } else false;
             if (!has_resource or !argument_use.mayKeep(call, passed)) return;
-            for (carried.items) |item| try escapeValue(self, state, item, current_cfg);
+            for (carried.items) |item| {
+                // A pending `defer free(buf)` shows that the function still owns `buf`.
+                if (_Engine.var_resolution.resolveResourceVar(self, item.value.node, current_cfg)) |var_id| {
+                    if (state.store.hasPendingRelease(var_id)) continue;
+                }
+                try escapeValue(self, state, item, current_cfg);
+            }
+        }
+
+        /// `free(holder.items)` releases a resource that `holder` got as a part of a literal. The store
+        /// knows that `holder` owns it, but not in which field.
+        pub fn releaseHeld(self: *_Engine, state: *ProgramState, target_node: u32, current_cfg: *const Cfg) EngineError!void {
+            const src = self.source orelse return;
+            const tree = src.ast() catch return;
+            var current = target_node;
+            while (var_resolution_mod.innerExpr(tree, current)) |inner| : (current = inner) {
+                const holder = _Engine.var_resolution.resolveResourceVar(self, inner, current_cfg) orelse continue;
+                try state.trackEscapeOwned(holder);
+            }
         }
 
         /// True when the expression, or a value that it is read from, is a live resource or holds
@@ -485,6 +510,8 @@ pub fn mixin(comptime _Engine: type) type {
             for (carried.items) |item| {
                 if (item.wrapped) {
                     const var_id = heldVar(self, item.value.node, current_cfg) orelse continue;
+                    // `const stat = try file.stat(io);` holds no handle.
+                    if (item.receiver_of_std and state.getRegionState(var_id) == .open) continue;
                     try state.trackOwnership(var_id, container_var);
                 } else if (item.conditional or item.computed) {
                     try escapeValue(self, state, item, current_cfg);

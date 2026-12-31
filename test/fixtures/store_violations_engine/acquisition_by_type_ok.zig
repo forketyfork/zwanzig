@@ -1,0 +1,158 @@
+const std = @import("std");
+const posix = std.posix;
+const Allocator = std.mem.Allocator;
+// zwanzig-disable: unused-decl, swallowed-error, empty-catch-engine
+
+const Socket = struct {
+    fd: posix.fd_t,
+
+    fn handle(self: *const Socket) posix.fd_t {
+        return self.fd;
+    }
+
+    fn id(self: Socket) posix.fd_t {
+        return self.fd;
+    }
+};
+
+const User = struct {
+    number: u32,
+
+    fn id(self: User) u32 {
+        return self.number;
+    }
+};
+
+fn getter(socket: *const Socket) void {
+    const fd = socket.handle();
+    std.log.debug("{}", .{fd});
+}
+
+fn sameMethodName(user: User, socket: Socket) void {
+    const a = user.id();
+    std.log.debug("{} {}", .{ a, socket.fd });
+}
+
+fn standardStreams(io: std.Io) !void {
+    const out = std.Io.File.stdout();
+    try out.writeStreamingAll(io, "a");
+    const cwd = std.Io.Dir.cwd();
+    try cwd.access(io, "a", .{});
+}
+
+fn wrappedSystemCall(old: posix.fd_t) !posix.fd_t {
+    const rc = posix.system.dup(old);
+    return switch (posix.errno(rc)) {
+        .SUCCESS => return @intCast(rc),
+        else => error.Failed,
+    };
+}
+
+fn localArena(gpa: Allocator) !usize {
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const temp = state.allocator();
+    const a = try temp.alloc(u8, 4);
+    const b = try std.fmt.allocPrint(state.allocator(), "{s}", .{a});
+    return b.len;
+}
+
+fn arenaParameter(arena: Allocator) !usize {
+    const buf = try arena.alloc(u8, 4);
+    return buf.len;
+}
+
+fn buildAllocator(b: *std.Build) !usize {
+    const buf = try b.allocator.alloc(u8, 4);
+    return buf.len;
+}
+
+fn fallbackIntoArena(arena: Allocator) !usize {
+    var stack = std.heap.stackFallback(64, arena);
+    const buf = try stack.get().alloc(u8, 4);
+    return buf.len;
+}
+
+fn fixedBuffer() !usize {
+    var storage: [64]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    const buf = try fixed.allocator().alloc(u8, 4);
+    return buf.len;
+}
+
+fn getsArenaFromCaller(alloc: Allocator) !usize {
+    const buf = try alloc.alloc(u8, 4);
+    return buf.len;
+}
+
+fn callerWithArena(gpa: Allocator) !usize {
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    return getsArenaFromCaller(state.allocator());
+}
+
+fn writtenPart(writer: *std.Io.Writer.Allocating) usize {
+    const bytes = writer.written();
+    return bytes.len;
+}
+
+fn viewOfBytes(gpa: Allocator) !*u64 {
+    const bytes = try gpa.alignedAlloc(u8, .of(u64), 8);
+    const value = std.mem.bytesAsValue(u64, bytes);
+    return value;
+}
+
+fn pointerField(gpa: Allocator, self: *Table) !void {
+    const bytes = try gpa.alignedAlloc(u8, .of(u64), 8);
+    const other: Table = .{ .bytes = bytes.ptr };
+    self.* = other;
+}
+
+const Table = struct { bytes: [*]align(8) u8 };
+
+fn grownInLoop(gpa: Allocator, reader: *std.Io.Reader) ![]u8 {
+    var buf = try gpa.alloc(u8, 4);
+    errdefer gpa.free(buf);
+    while (reader.takeByte()) |byte| {
+        buf[buf.len - 1] = byte;
+        buf = try gpa.realloc(buf, buf.len + 1);
+    } else |_| {}
+    return buf;
+}
+
+fn valueOfTryIsNoError(gpa: Allocator, exists: bool) ![]u8 {
+    const path = try gpa.alloc(u8, 4);
+    errdefer gpa.free(path);
+    const legacy = try gpa.alloc(u8, 4);
+    if (exists) {
+        gpa.free(path);
+        return legacy;
+    }
+    gpa.free(legacy);
+    return path;
+}
+
+const OpenError = error{Empty};
+
+fn namedErrorSet(io: std.Io, dir: std.Io.Dir) !std.Io.File {
+    const file = try dir.openFile(io, "a", .{});
+    errdefer file.close(io);
+    if (try file.length(io) == 0) return OpenError.Empty;
+    return file;
+}
+
+fn freedInHandler(gpa: Allocator, source: *Socket) ![]u8 {
+    const memory = try gpa.alloc(u8, 4);
+    const filled = fill(source, memory) catch |err| {
+        gpa.free(memory);
+        return err;
+    };
+    return filled;
+}
+
+fn fill(_: *Socket, memory: []u8) ![]u8 {
+    return memory;
+}
+
+// CONFIG: {"use_widening": false}
+// EXPECT: none
