@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `identifier-style` asks what a name holds instead of guessing from its spelling: captures and parameters that hold a type are PascalCase (#318), a TitleCase field or function no longer makes a constant a "type alias" (#319), an annotated constant such as `const allocator: std.mem.Allocator = ...` is not reported as a type, also in the message of `unused-decl` (#320), and names of functions may be camelCase. An underscore between two digits is accepted in a PascalCase name (`Sha3_256`).
+- `stack-escape-engine` no longer reports a value whose declared type holds no pointer when that type is an enum, a union, a vector or `Self`, or has an optional or error union in it, such as `struct { mode: Mode, limit: ?u32 }`. It also no longer takes a field that a function reads through an `anytype` parameter for the pointer itself: `fn statsOf(p: anytype) Stats { return p.stats; }`. (#250)
+- `stack-escape-engine` now reports `return rawOf(&buf);` where `rawOf` returns the `ptr` of its parameter or of a slice in it. (#250)
+- Zwanzig no longer crashes on declarations that depend on themselves, in one file or through several. This affected `unused-decl` (`const a: b.T = undefined; const b: a.T = undefined;`) and `slice-bounds-engine` (`const i = i + 1;` used as an index). The type or value of such a declaration is unknown. (#273)
+- `slice-bounds-engine` no longer takes very long on an index that is computed through many constants, each of which names the one before it twice. (#273)
 - `identifier-style` no longer reports names that the author cannot choose: the name of an `extern` or `export` variable, constant or function, and the root declarations that `std` looks up by a name outside the style, such as `DllMain` and `std_options_FilePermissions`. A Zig alias of such a symbol is still checked. (#281)
 
 ## [0.21.0] - 2026-12-30
