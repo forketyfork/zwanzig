@@ -1,0 +1,41 @@
+// EXPECT: none
+pub fn Tag(comptime T: type) type {
+    const info = @typeInfo(T).@"union";
+    return info.tag_type.?;
+}
+
+pub fn count(comptime T: type) usize {
+    const info = @typeInfo(T).@"union";
+    const I = info.tag_type.?;
+    return @typeInfo(I).@"enum".fields.len;
+}
+
+pub fn each(comptime f: anytype) usize {
+    var n: usize = 0;
+    inline for (@typeInfo(@TypeOf(f)).@"fn".params) |param| {
+        const P = param.type.?;
+        n += @sizeOf(P);
+    }
+    return n;
+}
+
+const Options = struct { size: ?usize = null };
+const defaults: Options = .{ .size = 1 };
+
+pub fn sized(comptime options: Options) usize {
+    const n = options.size.?;
+    return n + defaults.size.?;
+}
+
+pub fn block() usize {
+    comptime {
+        const o: Options = .{ .size = 3 };
+        _ = o.size.?;
+    }
+    const v = comptime find(.{ .size = 4 }).?;
+    return v;
+}
+
+fn find(o: Options) ?usize {
+    return o.size;
+}

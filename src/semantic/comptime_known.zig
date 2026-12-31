@@ -47,10 +47,11 @@ pub const ComptimeKnown = struct {
     fn_node: u32,
     /// Shared by the functions of the file. A local has one answer, which is about its own function.
     locals: *LocalAnswers,
-    /// What a member of an import counts as when zwanzig does not see its declaration, such as
-    /// `value` in `@import("package").value`: a constant, which it nearly always is, or a `var`,
-    /// which it can be.
-    unseen_member: enum { constant, runtime } = .constant,
+    /// What counts when the source does not decide: a member of an import that is not analyzed
+    /// (`@import("package").value` is nearly always a constant and can be a `var`), a function
+    /// that only its TitleCase name makes a type function (`dep.List(u8)`, but also the C function
+    /// `GetModuleHandleW()`), and `@extern`, whose weak symbol can be missing at run time.
+    in_doubt: enum { constant, runtime } = .constant,
 
     /// A literal value name, a `const` of a container, a function, or a `comptime` parameter.
     pub fn isNamedConstant(self: ComptimeKnown, node: u32) bool {
@@ -251,7 +252,7 @@ pub const ComptimeKnown = struct {
             const decl = container.varDecl(name) orelse return false;
             return !container.file.isConst(decl);
         }
-        return self.unseen_member == .runtime and holder.isUnseenImport();
+        return self.in_doubt == .runtime and holder.isUnseenImport();
     }
 
     const InlineForCapture = struct {
@@ -309,7 +310,16 @@ const RuntimeValueFinder = struct {
             .@"comptime" => return,
             .call, .call_comma, .call_one, .call_one_comma => {
                 // The arguments of a type function are comptime-known.
-                if (!isTypeFunctionCall(self.known.file.expr(node))) self.found = true;
+                const call = self.known.file.expr(node);
+                const gives_type = switch (self.known.in_doubt) {
+                    .constant => isTypeFunctionCall(call),
+                    .runtime => blk: {
+                        var buffer: [1]Ast.Node.Index = undefined;
+                        const full = tree.fullCall(&buffer, @enumFromInt(node)) orelse break :blk false;
+                        break :blk call.at(full.ast.fn_expr).calleeReturnsType() orelse false;
+                    },
+                };
+                if (!gives_type) self.found = true;
                 return;
             },
             .asm_simple, .@"asm" => {
@@ -335,6 +345,10 @@ const RuntimeValueFinder = struct {
                 // `@TypeOf` does not evaluate its operands.
                 const name = type_exprs.builtinCallName(tree, node) orelse "";
                 if (std.mem.eql(u8, name, "@TypeOf")) return;
+                if (self.known.in_doubt == .runtime and std.mem.eql(u8, name, "@extern")) {
+                    self.found = true;
+                    return;
+                }
                 if (isRuntimeBuiltin(name) or isRuntimeBuiltinCall(tree, node, name)) {
                     self.found = true;
                     return;

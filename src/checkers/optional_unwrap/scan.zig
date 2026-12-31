@@ -39,8 +39,6 @@ pub fn scanForUnsafeUnwraps(
     @memset(parent_map, 0);
     ast_walk.fillParentMap(tree, fn_index, parent_map);
 
-    const in_test = tags[fn_index] == .test_decl;
-
     // Collect all unwrap_optional nodes within this function's body
     var unwraps: std.ArrayList(u32) = .empty;
     defer unwraps.deinit(allocator);
@@ -49,13 +47,17 @@ pub fn scanForUnsafeUnwraps(
 
     if (unwraps.items.len == 0) return;
 
+    // A function that is declared in a test, such as a callback, is a part of the test
+    const in_test = tags[fn_index] == .test_decl or isDeclaredInTest(tree, fn_index);
+
     const file = try src.semantics();
     if (locals.* == null) locals.* = try .init(reported.allocator, file);
+    const answers = if (locals.*) |*ready| ready else unreachable;
     const known: ComptimeKnown = .{
         .file = file,
         .fn_node = fn_index,
-        .locals = &locals.*.?,
-        .unseen_member = .runtime,
+        .locals = answers,
+        .in_doubt = .runtime,
     };
     if (known.runsAtComptime()) return;
 
@@ -75,7 +77,9 @@ pub fn scanForUnsafeUnwraps(
         const unwrapped_node = @intFromEnum(datas[ast_node].node_and_token[0]);
 
         // The compiler evaluates such an unwrap, and rejects it when the value is null
-        if (known.isUnderComptime(ast_node) or !known.mentionsRuntimeValue(unwrapped_node)) continue;
+        if (known.isUnderComptime(ast_node)) continue;
+        // The locals of a test belong to no function, so nothing is known about them here
+        if (!in_test and !known.mentionsRuntimeValue(unwrapped_node)) continue;
 
         // Check if the unwrap is guarded by short-circuit evaluation (and/or operators)
         // or by a ternary if expression. These are AST-level guards that the CFG
@@ -131,6 +135,16 @@ pub fn scanForUnsafeUnwraps(
             try reported.put(ast_node, {});
         }
     }
+}
+
+fn isDeclaredInTest(tree: *const std.zig.Ast, fn_node: u32) bool {
+    const fn_token = tree.nodes.items(.main_token)[fn_node];
+    for (tree.nodes.items(.tag), 0..) |tag, i| {
+        if (tag != .test_decl) continue;
+        const node: std.zig.Ast.Node.Index = @enumFromInt(i);
+        if (tree.firstToken(node) < fn_token and fn_token < tree.lastToken(node)) return true;
+    }
+    return false;
 }
 
 const UnwrapCollector = struct {

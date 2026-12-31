@@ -534,7 +534,10 @@ fn readConfig(opt: ?[]const u8) []const u8 {
 }
 ```
 
-The rule reports every `.?` in a function body, wherever the expression sits: a `return` or `break` value, an operand of a binary operator, a call argument or an initializer.
+The rule reports every `.?` in a function body, wherever the expression sits: a `return` or `break` value, an operand of a binary operator, a call argument or an initializer. There are two exceptions:
+
+- **The compiler evaluates the unwrap.** It rejects a `null` there, so the unwrap cannot panic at runtime. This holds when the operand is known at compile time (`@typeInfo(T).@"union".tag_type.?`, a field of a `comptime` parameter, a constant, a capture of an `inline for` over such a value), in a `comptime` block or expression, and in a function that returns `type`. When the source does not show it, the rule reports: for a member of another package, a call, and an `@extern` symbol.
+- **The unwrap is in a `test`,** also in a function that is declared in the test, such as a callback. There, the panic is the assertion. Such an unwrap is reported only when the analysis shows that the value is `null` on some path, as in `if (p == null) return p.?;`. A helper function outside of the test is checked like any other function, also when only tests call it.
 
 #### Recognized safe patterns
 
