@@ -28,8 +28,19 @@ pub const File = struct {
     bindings: *const Bindings,
     /// The `comptime` expressions and blocks of the file.
     comptime_ranges: []const TokenRange,
+    /// How the statements of the file change each declaration, by its index in `bindings`.
+    changes: []const Changes,
     /// Null when the file is analyzed on its own: then its imports have no known declarations.
     location: ?project_mod.Location,
+
+    pub const Changes = packed struct {
+        /// An assignment gives the variable another value.
+        replaced: bool = false,
+        /// An assignment writes a field or an element of it.
+        partly_written: bool = false,
+        /// Its address is taken with `&`, so a pointer may write it.
+        address_taken: bool = false,
+    };
 
     const TokenRange = struct { first: Ast.TokenIndex, last: Ast.TokenIndex };
 
@@ -46,16 +57,55 @@ pub const File = struct {
             const node: Ast.Node.Index = @enumFromInt(i);
             try ranges.append(allocator, .{ .first = tree.firstToken(node), .last = tree.lastToken(node) });
         }
+        const changes = try allocator.alloc(Changes, bindings.declCount());
+        errdefer allocator.free(changes);
+        @memset(changes, .{});
+        recordChanges(tree, bindings, changes);
         return .{
             .tree = tree,
             .bindings = bindings,
             .comptime_ranges = try ranges.toOwnedSlice(allocator),
+            .changes = changes,
             .location = location,
         };
     }
 
     pub fn deinit(self: *File, allocator: std.mem.Allocator) void {
         allocator.free(self.comptime_ranges);
+        allocator.free(self.changes);
+    }
+
+    fn recordChanges(tree: *const Ast, bindings: *const Bindings, changes: []Changes) void {
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            const node: Ast.Node.Index = @enumFromInt(i);
+            switch (tag) {
+                .assign => recordWrite(tree, bindings, changes, tree.nodeData(node).node_and_node[0]),
+                .assign_destructure => for (tree.assignDestructure(node).ast.variables) |target| {
+                    recordWrite(tree, bindings, changes, target);
+                },
+                .address_of => {
+                    const root = storageRoot(tree, @intFromEnum(tree.nodeData(node).node)) orelse continue;
+                    const id = bindings.resolve(root) orelse continue;
+                    changes[@intFromEnum(id)].address_taken = true;
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn recordWrite(tree: *const Ast, bindings: *const Bindings, changes: []Changes, target: Ast.Node.Index) void {
+        const root = storageRoot(tree, @intFromEnum(target)) orelse return;
+        const id = bindings.resolve(root) orelse return;
+        if (root == @intFromEnum(target)) {
+            changes[@intFromEnum(id)].replaced = true;
+        } else {
+            changes[@intFromEnum(id)].partly_written = true;
+        }
+    }
+
+    /// How the file changes the declaration that an identifier refers to.
+    pub fn changesOf(self: *const File, ident_node: u32) ?Changes {
+        return self.changes[@intFromEnum(self.bindings.resolve(ident_node) orelse return null)];
     }
 
     /// True when both are the same source file. A file that is reached again through the imports
