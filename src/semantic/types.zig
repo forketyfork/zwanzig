@@ -10,6 +10,7 @@ const bindings_mod = @import("../bindings.zig");
 const control_flow = @import("../analysis/control_flow.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
 const views = @import("views.zig");
+const std_models = @import("std_models.zig");
 const project_mod = @import("project.zig");
 
 const Ast = std.zig.Ast;
@@ -349,7 +350,7 @@ pub const Expr = struct {
                 const ptr = pointer_type.file.tree.fullPtrType(@enumFromInt(pointer_type.node)) orelse return null;
                 return if (ptr.size == .one) pointer_type.at(ptr.ast.child_type) else null;
             },
-            .call, .call_comma, .call_one, .call_one_comma => return self.callReturnTypeAt(depth),
+            .call, .call_comma, .call_one, .call_one_comma => return self.callReturnTypeAt(depth) orelse std_models.constructedType(self),
             .@"orelse" => {
                 const optional = self.at(self.data().node_and_node[0]).declaredTypeAt(depth - 1) orelse return null;
                 return optional.optionalChild();
@@ -904,15 +905,19 @@ pub const Expr = struct {
     /// The function that a type instantiates, such as `std.ArrayList` for `std.ArrayList(u8)`,
     /// also through an alias of the type.
     pub fn genericFunction(self: Expr) ?Expr {
+        const instance = self.genericCall() orelse return null;
+        var buffer: [1]Ast.Node.Index = undefined;
+        const call = instance.file.tree.fullCall(&buffer, @enumFromInt(instance.node)) orelse return null;
+        return instance.at(call.ast.fn_expr);
+    }
+
+    /// The call that gives a type, such as `std.ArrayList(u8)`, also through an alias of the type.
+    pub fn genericCall(self: Expr) ?Expr {
         var current = self;
         for (0..max_depth) |_| {
             switch (current.tag()) {
                 .identifier, .field_access => current = current.aliasTargetAt(max_depth) orelse return null,
-                .call, .call_comma, .call_one, .call_one_comma => {
-                    var buffer: [1]Ast.Node.Index = undefined;
-                    const call = current.file.tree.fullCall(&buffer, @enumFromInt(current.node)) orelse return null;
-                    return current.at(call.ast.fn_expr);
-                },
+                .call, .call_comma, .call_one, .call_one_comma => return current,
                 else => return null,
             }
         }
