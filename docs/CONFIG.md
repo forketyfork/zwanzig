@@ -24,7 +24,7 @@ Or to disable specific rules:
 
 ## Editor support
 
-[`zwanzig.schema.json`](../zwanzig.schema.json) is the [JSON Schema](https://json-schema.org) of the config file. An editor that knows JSON Schema completes the keys and rule names and marks a value that zwanzig does not accept. Name the schema in the config file:
+[`zwanzig.schema.json`](../zwanzig.schema.json) is the [JSON Schema](https://json-schema.org) of the config file. An editor that knows JSON Schema completes the keys and rule names and marks an unknown key or rule name and a value of the wrong type or out of range. Two things only zwanzig checks: the form of the `exclude` patterns, and that a number is written as a whole number (`5`, not `5.0`). Name the schema in the config file:
 
 ```json
 {
@@ -33,7 +33,7 @@ Or to disable specific rules:
 }
 ```
 
-The URL above describes the development version. To match a release, use its tag in place of `main`. Zwanzig does not read the schema.
+The URL above describes the development version. To match a release, use its tag in place of `main`. The schema and the `$schema` key need a release after 0.21.0: an older zwanzig rejects the key as unknown. Zwanzig does not read the schema.
 
 ## Configuration precedence
 

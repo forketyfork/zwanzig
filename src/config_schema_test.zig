@@ -8,6 +8,8 @@ const config = @import("config.zig");
 const registry = @import("cli/registry.zig");
 const rule_names = @import("cli/rule_names.zig");
 const renamed_rules = @import("renamed_rules.zig");
+const engine_base = @import("engine/base.zig");
+const stack_escape = @import("checkers/stack_escape_engine.zig");
 
 const testing = std.testing;
 const Value = std.json.Value;
@@ -89,6 +91,36 @@ test "the schema has the keys, the enum values and the rule names of zwanzig" {
             try expectEnum(possible, std.meta.fieldNames(config.PossibleSeverity));
         }
     }
+}
+
+test "the schema states the defaults of zwanzig" {
+    const parsed = try readJson(schema_path);
+    defer parsed.deinit();
+    const properties = try member(parsed.value, "properties");
+    const limits: engine_base.AnalysisLimits = .{};
+
+    var checked: usize = 0;
+    inline for (comptime std.meta.fieldNames(engine_base.AnalysisLimits)) |name| {
+        const expected = @field(limits, name);
+        const default = try member(try member(properties, name), "default");
+        if (@TypeOf(expected) == bool) {
+            try testing.expectEqual(expected, default.bool);
+        } else {
+            try testing.expectEqual(@as(i64, @intCast(expected)), default.integer);
+        }
+        checked += 1;
+    }
+    const depth = try member(try member(properties, "escape_max_depth"), "default");
+    try testing.expectEqual(@as(i64, stack_escape.default_helper_depth), depth.integer);
+    checked += 1;
+
+    // A default that nothing above compares could be anything.
+    var defaults: usize = 0;
+    var entries = properties.object.iterator();
+    while (entries.next()) |entry| {
+        if (entry.value_ptr.object.get("default") != null) defaults += 1;
+    }
+    try testing.expectEqual(checked, defaults);
 }
 
 /// The part of JSON Schema that the schema uses. A keyword that it does not implement is an
@@ -239,12 +271,13 @@ const Verdicts = struct {
 
 /// Values of every JSON type, and the strings that one of the keys takes.
 const probes = [_][]const u8{
-    "true",        "null",         "0",       "1",          "-1",               "4294967295",
-    "4294967296",  "1.5",          "\"\"",    "\"x\"",      "\"todo\"",         "\"error\"",
-    "\"warning\"", "\"hint\"",     "\"off\"", "\"alloc\"",  "\"free_owned\"",   "\"return\"",
-    "\"Sink\"",    "\"std.Sink\"", "\"*T\"",  "\"a(u8)\"",  "\"@\\\"a b\\\"\"", "[]",
-    "[1]",         "[0]",          "[-1]",    "[\"todo\"]", "[\"x\"]",          "[4294967296]",
-    "[\"todos\"]", "[{}]",         "{}",      "{\"x\":1}",  "{\"todo\":{}}",    "[\"return-local-ptr\"]",
+    "true",                   "null",                "0",            "1",       "-1",         "4294967295",
+    "4294967296",             "9223372036854775808", "1.5",          "\"\"",    "\"x\"",      "\"todo\"",
+    "\"error\"",              "\"warning\"",         "\"hint\"",     "\"off\"", "\"alloc\"",  "\"free_owned\"",
+    "\"return\"",             "\"Sink\"",            "\"std.Sink\"", "\"*T\"",  "\"a(u8)\"",  "\"@\\\"a b\\\"\"",
+    "[]",                     "[1]",                 "[0]",          "[-1]",    "[\"todo\"]", "[\"x\"]",
+    "[4294967296]",           "[\"todos\"]",         "[{}]",         "{}",      "{\"x\":1}",  "{\"todo\":{}}",
+    "[\"return-local-ptr\"]",
 };
 
 test "the schema and zwanzig accept the same config files" {
@@ -279,8 +312,11 @@ test "the schema and zwanzig accept the same config files" {
 
         for (registry.known_names ++ .{ "todos", "return-local-ptr" }) |rule| {
             try verdicts.compare("{{\"rules\": {{\"{s}\": {s}}}}}", .{ rule, probe });
-            for ([_][]const u8{ "severity", "possible", "unknown" }) |key| {
-                try verdicts.compare("{{\"rules\": {{\"{s}\": {{\"{s}\": {s}}}}}}}", .{ rule, key, probe });
+            // The keys of the rule, and keys that it does not have.
+            for ([_][]const []const u8{ config.keysOfRule(rule), &.{ "possible", "unknown" } }) |keys| {
+                for (keys) |key| {
+                    try verdicts.compare("{{\"rules\": {{\"{s}\": {{\"{s}\": {s}}}}}}}", .{ rule, key, probe });
+                }
             }
         }
     }

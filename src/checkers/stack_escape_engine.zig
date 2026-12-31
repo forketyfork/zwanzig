@@ -25,7 +25,7 @@ const allocator_utils = @import("../analysis/allocator_utils.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
 const control_flow = @import("../analysis/control_flow.zig");
 
-const default_helper_depth: u32 = 3;
+pub const default_helper_depth: u32 = 3;
 
 pub const StackEscapeEngineChecker = struct {
     pub const checker: Checker = .{
