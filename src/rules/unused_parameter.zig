@@ -37,19 +37,11 @@ pub const UnusedParameterRule = struct {
             const name = tree.tokenSlice(decl.name_token);
             if (shouldSkipName(name)) continue;
 
-            const loc = try src.tokenLocation(decl.name_token);
             const message = try std.fmt.allocPrint(allocator, "Unused parameter '{s}'", .{name});
             defer allocator.free(message);
 
-            const diag = try Diagnostic.initAtLocation(
-                allocator,
-                src.getFilePath(),
-                rule.name,
-                .warning,
-                message,
-                loc.line,
-                loc.column,
-            );
+            const range = try src.tokenRange(decl.name_token);
+            const diag = try Diagnostic.init(allocator, src.getFilePath(), rule.name, .warning, message, range);
             try diagnostics.append(allocator, diag);
         }
     }

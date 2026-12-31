@@ -22,6 +22,7 @@ const CachedArtifacts = cached_artifacts_mod.CachedArtifacts;
 const ConsoleFormatter = @import("formatters/console.zig").ConsoleFormatter;
 const GithubFormatter = @import("formatters/github.zig").GithubFormatter;
 const SarifFormatter = @import("formatters/sarif.zig").SarifFormatter;
+const SourceLines = @import("source_lines.zig").SourceLines;
 const log = std.log.scoped(.analyzer);
 const diagnostic_mod = @import("diagnostic.zig");
 const suppression = @import("suppression.zig");
@@ -43,9 +44,7 @@ pub const Analyzer = struct {
     cache: ?Cache = null,
     use_cache: bool = false,
     analysis_stats: checker_mod.AnalysisStats = .{},
-    max_worklist_steps: ?usize = null,
-    max_states_per_point: ?u32 = null,
-    use_widening: ?bool = null,
+    analysis_limits: checker_mod.AnalysisLimits = .{},
     config: ?Config = null,
     dump_cfg_dir: ?[]const u8 = null,
     dump_exploded_graph_dir: ?[]const u8 = null,
@@ -140,16 +139,8 @@ pub const Analyzer = struct {
         self.build_metadata = try metadata.clone(self.allocator);
     }
 
-    pub fn setMaxWorklistSteps(self: *Analyzer, steps: usize) void {
-        self.max_worklist_steps = steps;
-    }
-
-    pub fn setMaxStatesPerPoint(self: *Analyzer, max: u32) void {
-        self.max_states_per_point = max;
-    }
-
-    pub fn setUseWidening(self: *Analyzer, use_w: bool) void {
-        self.use_widening = use_w;
+    pub fn setAnalysisLimits(self: *Analyzer, limits: checker_mod.AnalysisLimits) void {
+        self.analysis_limits = limits;
     }
 
     pub fn setDumpCfgDir(self: *Analyzer, dir: []const u8) void {
@@ -458,11 +449,7 @@ pub const Analyzer = struct {
             .build_metadata = self.getBuildMetadata(),
             .type_context = &type_ctx,
             .analysis_stats = analysis_stats,
-            .analysis_limits = .{
-                .max_worklist_steps = self.max_worklist_steps,
-                .max_states_per_point = self.max_states_per_point,
-                .use_widening = self.use_widening,
-            },
+            .analysis_limits = self.analysis_limits,
             .config = self.getConfig(),
             .cached_artifacts = cached_artifacts,
             .dump_cfg_dir = self.dump_cfg_dir,
@@ -515,10 +502,13 @@ pub const Analyzer = struct {
         defer stdout.deinit();
         const writer = stdout.writer();
 
+        var lines = SourceLines.init(self.allocator, self.getIoContext());
+        defer lines.deinit();
+
         switch (format) {
             .json => try self.printJsonResults(writer),
             .text => {
-                var formatter = ConsoleFormatter.init(self.allocator, self.getIoContext());
+                var formatter = ConsoleFormatter.init(&lines);
                 formatter.unparsed_file_count = self.unparsed_files.items.len;
                 try formatter.write(writer, self.diagnostics.items);
             },
@@ -528,6 +518,7 @@ pub const Analyzer = struct {
                     &self.checker_manager,
                     self.tool_version,
                     self.diagnostics.items,
+                    &lines,
                 );
                 formatter.parse_failures = self.sortedUnparsedFiles();
                 try formatter.write(writer);
@@ -753,7 +744,10 @@ test "Analyzer text output format" {
 
     var buffer: [512]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
-    var formatter = ConsoleFormatter.init(allocator, analyzer.getIoContext());
+    var lines = SourceLines.init(allocator, analyzer.getIoContext());
+    defer lines.deinit();
+    try lines.add("test.zig", "const demo = 1;\n");
+    var formatter = ConsoleFormatter.init(&lines);
     try formatter.write(&writer, analyzer.diagnostics.items);
 
     const output = writer.buffered();
@@ -794,7 +788,11 @@ test "Analyzer SARIF output format" {
 
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
-    var formatter = SarifFormatter.init(allocator, &analyzer.checker_manager, analyzer.tool_version, analyzer.diagnostics.items);
+    var lines = SourceLines.init(allocator, analyzer.getIoContext());
+    defer lines.deinit();
+    try lines.add("test1.zig", "const demo = 1;\n");
+    try lines.add("test2.zig", "\nconst demo = 1;\n");
+    var formatter = SarifFormatter.init(allocator, &analyzer.checker_manager, analyzer.tool_version, analyzer.diagnostics.items, &lines);
     try formatter.write(&output.writer);
 
     const result = output.written();
@@ -962,14 +960,16 @@ test "unparsed files are listed in path order" {
 test "text output does not claim that unparsed files have no issues" {
     const allocator = std.testing.allocator;
     var buffer: [128]u8 = undefined;
+    var lines = SourceLines.init(allocator, compat.defaultContext());
+    defer lines.deinit();
 
     var clean_writer: std.Io.Writer = .fixed(&buffer);
-    var clean = ConsoleFormatter.init(allocator, compat.defaultContext());
+    var clean = ConsoleFormatter.init(&lines);
     try clean.write(&clean_writer, &.{});
     try std.testing.expectEqualStrings("No issues found.\n", clean_writer.buffered());
 
     var partial_writer: std.Io.Writer = .fixed(&buffer);
-    var partial = ConsoleFormatter.init(allocator, compat.defaultContext());
+    var partial = ConsoleFormatter.init(&lines);
     partial.unparsed_file_count = 1;
     try partial.write(&partial_writer, &.{});
     try std.testing.expectEqualStrings("No issues found in the files that parse.\n", partial_writer.buffered());

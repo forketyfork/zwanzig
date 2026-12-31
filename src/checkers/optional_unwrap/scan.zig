@@ -1,5 +1,4 @@
 const std = @import("std");
-const assertions = @import("../../assertions.zig");
 const ast_walk = @import("../../ast_walk.zig");
 const checker_mod = @import("../../checker.zig");
 const Diagnostic = checker_mod.Diagnostic;
@@ -24,8 +23,6 @@ pub fn scanForUnsafeUnwraps(
     fn_node: ids.AstNodeId,
 ) CheckerError!void {
     const tags = tree.nodes.items(.tag);
-    const main_tokens = tree.nodes.items(.main_token);
-    const token_starts = tree.tokens.items(.start);
     const datas = tree.nodes.items(.data);
 
     // Scan only the AST nodes that are part of this function's body
@@ -38,9 +35,7 @@ pub fn scanForUnsafeUnwraps(
     @memset(parent_map, 0);
     ast_walk.fillParentMap(tree, fn_index, parent_map);
 
-    const allow_bare = tags[fn_index] == .test_decl;
-    var assertion_scope = try assertions.buildAssertionScope(allocator, tree, fn_index, allow_bare);
-    defer assertion_scope.deinit(allocator);
+    const in_test = tags[fn_index] == .test_decl;
 
     // Collect all unwrap_optional nodes within this function's body
     var unwraps: std.ArrayList(u32) = .empty;
@@ -54,7 +49,7 @@ pub fn scanForUnsafeUnwraps(
 
         // Skip unwraps inside test assertion calls (expectEqual, expectEqualStrings, etc.)
         // These are intentional - the test will panic if the value is null
-        if (diagnostics.isInsideTestAssertion(tree, ast_node, parent_map, &assertion_scope)) continue;
+        if (try diagnostics.isInsideTestAssertion(src, tree, ast_node, parent_map, in_test)) continue;
 
         // Skip unwraps inside comptime type expressions (@typeInfo, @TypeOf, etc.)
         // These are evaluated at compile time and will produce a compile error, not a runtime panic
@@ -95,14 +90,14 @@ pub fn scanForUnsafeUnwraps(
         const cfg_node_idx = findCfgNodeForAst(cfg, ast_node, tree, parent_map);
         const node_idx = cfg_node_idx orelse {
             // AST node not in CFG (possibly unreachable code) - report conservatively
-            try diagnostics.reportUnsafeUnwrap(src, allocator, diagnostics_list, main_tokens[ast_node], token_starts);
+            try diagnostics.reportUnsafeUnwrap(src, allocator, diagnostics_list, ast_node);
             try reported.put(ast_node, {});
             continue;
         };
 
         // Check if the variable is proven non-null at this point
         if (!isProvenNonNull(engine, node_idx, unwrapped_node, cfg, cfgNodeHolds(cfg, node_idx, ast_node, tree))) {
-            try diagnostics.reportUnsafeUnwrap(src, allocator, diagnostics_list, main_tokens[ast_node], token_starts);
+            try diagnostics.reportUnsafeUnwrap(src, allocator, diagnostics_list, ast_node);
             try reported.put(ast_node, {});
         }
     }

@@ -1,5 +1,5 @@
 // A compound assignment gives the variable the computed value.
-// EXPECT: line=20 rule=divide-by-zero-engine severity=error message=division by zero
+// EXPECT: line=20 rule=divide-by-zero-engine severity=error end_col=16 message=division by zero
 // EXPECT: line=26 rule=divide-by-zero-engine severity=error message=division by zero
 // EXPECT: line=32 rule=divide-by-zero-engine severity=error message=division by zero
 // EXPECT: line=38 rule=divide-by-zero-engine severity=error message=division by zero

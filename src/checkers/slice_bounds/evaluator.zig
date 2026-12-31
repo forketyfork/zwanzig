@@ -4,6 +4,7 @@ const ProgramState = @import("../../engine/state.zig").ProgramState;
 const ids = @import("../../ids.zig");
 const Cfg = @import("../../cfg.zig").Cfg;
 const AnalysisEngine = @import("../../engine.zig").AnalysisEngine;
+const ResolutionStack = @import("../../resolution_stack.zig").ResolutionStack;
 
 const BoundsRisk = enum {
     safe,
@@ -18,6 +19,13 @@ pub const BoundsSite = struct {
     index_node: u32,
 };
 
+/// The state of the program where the bounds are checked.
+const PathState = struct {
+    state: *const ProgramState,
+    engine: *AnalysisEngine,
+    cfg: *const Cfg,
+};
+
 pub fn assessBoundsRiskWithState(
     tree: *const std.zig.Ast,
     site: BoundsSite,
@@ -25,18 +33,146 @@ pub fn assessBoundsRiskWithState(
     engine: *AnalysisEngine,
     cfg: *const Cfg,
 ) BoundsRisk {
-    const index_value = evaluateExpr(tree, site.index_node, state, engine, cfg, 0);
-    const length_value = evaluateLength(tree, site.array_or_slice_node, state, engine, cfg, 0);
-
-    return compareBounds(index_value, length_value);
+    return assessBoundsRisk(tree, site, .{ .state = state, .engine = engine, .cfg = cfg });
 }
 
 pub fn assessBoundsRiskWithoutState(tree: *const std.zig.Ast, site: BoundsSite) BoundsRisk {
-    const index_value = evaluateExprWithoutState(tree, site.index_node);
-    const length_value = evaluateLengthWithoutState(tree, site.array_or_slice_node);
-
-    return compareBounds(index_value, length_value);
+    return assessBoundsRisk(tree, site, null);
 }
+
+fn assessBoundsRisk(tree: *const std.zig.Ast, site: BoundsSite, path: ?PathState) BoundsRisk {
+    var evaluator: Evaluator = .{ .tree = tree, .path = path };
+    return compareBounds(evaluator.valueOf(site.index_node), evaluator.lengthOf(site.array_or_slice_node));
+}
+
+/// Evaluates integer expressions and the lengths of arrays, following the initializers of the
+/// declarations that they name.
+const Evaluator = struct {
+    tree: *const std.zig.Ast,
+    /// Null when nothing is known about the path to the expression.
+    path: ?PathState,
+    open_questions: OpenQuestions = .{},
+
+    /// An operator evaluates two operands, and each can name a constant that has an operator in
+    /// its initializer. The depth therefore also bounds the work, which can double at every
+    /// second level.
+    const OpenQuestions = ResolutionStack(Question, 24);
+
+    const Question = struct {
+        node: u32,
+        asks_for: enum { value, length },
+    };
+
+    fn valueOf(self: *Evaluator, node: u32) AbstractValue {
+        const tree = self.tree;
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        if (node >= tags.len) return .unknown;
+
+        var frame: OpenQuestions.Frame = undefined;
+        if (!self.open_questions.enter(&frame, .{ .node = node, .asks_for = .value })) return .unknown;
+        defer self.open_questions.leave(&frame);
+
+        if (self.path) |path| {
+            if (path.engine.resolveVarIdFromExpr(node, path.cfg)) |var_id| {
+                if (resolveIndexValueFromState(path.state, var_id)) |value| return value;
+            }
+        }
+
+        switch (tags[node]) {
+            .number_literal => {
+                if (parseIntLiteral(tree, node)) |value| return .{ .concrete_int = value };
+                return .unknown;
+            },
+            .identifier => {
+                // The value of a `var` can be another one by now.
+                if (self.initializerFromPath(node)) |resolved| {
+                    if (resolved.is_const) return self.valueOf(resolved.init_node);
+                }
+                if (resolveIdentifierInitWithoutEngine(tree, node)) |resolved| {
+                    if (resolved.is_const) return self.valueOf(resolved.init_node);
+                }
+                return .unknown;
+            },
+            .grouped_expression, .unwrap_optional => return self.valueOf(@intFromEnum(datas[node].node_and_token[0])),
+            .@"try" => return self.valueOf(@intFromEnum(datas[node].node)),
+            .negation, .negation_wrap => return negateValue(self.valueOf(@intFromEnum(datas[node].node))),
+            .@"catch" => return self.valueOf(@intFromEnum(datas[node].node_and_node[0])),
+            .@"orelse" => {
+                const optional, const other = datas[node].node_and_node;
+                const value = self.valueOf(@intFromEnum(optional));
+                return if (value != .unknown) value else self.valueOf(@intFromEnum(other));
+            },
+            .add, .sub => {
+                const lhs, const rhs = datas[node].node_and_node;
+                return evalBinaryOp(tags[node], self.valueOf(@intFromEnum(lhs)), self.valueOf(@intFromEnum(rhs)));
+            },
+            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                const builtin_name = builtinName(tree, node) orelse return .unknown;
+                var buf: [2]std.zig.Ast.Node.Index = undefined;
+                const params = tree.builtinCallParams(&buf, @enumFromInt(node)) orelse return .unknown;
+
+                if (std.mem.eql(u8, builtin_name, "@as")) {
+                    return if (params.len < 2) .unknown else self.valueOf(@intFromEnum(params[1]));
+                }
+                for ([_][]const u8{ "@intCast", "@truncate", "@bitCast", "@enumFromInt" }) |cast| {
+                    if (!std.mem.eql(u8, builtin_name, cast)) continue;
+                    return if (params.len < 1) .unknown else self.valueOf(@intFromEnum(params[0]));
+                }
+                return .unknown;
+            },
+            else => return .unknown,
+        }
+    }
+
+    fn lengthOf(self: *Evaluator, node: u32) AbstractValue {
+        const tree = self.tree;
+        const tags = tree.nodes.items(.tag);
+        const datas = tree.nodes.items(.data);
+        if (node >= tags.len) return .unknown;
+
+        if (arrayLengthFromLiteral(tree, node)) |len| return .{ .concrete_int = len };
+        if (stringLengthFromLiteral(tree, node)) |len| return .{ .concrete_int = len };
+
+        var frame: OpenQuestions.Frame = undefined;
+        if (!self.open_questions.enter(&frame, .{ .node = node, .asks_for = .length })) return .unknown;
+        defer self.open_questions.leave(&frame);
+
+        switch (tags[node]) {
+            .identifier => {
+                const resolved = self.initializerFromPath(node) orelse
+                    resolveIdentifierInitWithoutEngine(tree, node) orelse return .unknown;
+                return self.lengthOf(resolved.init_node);
+            },
+            .field_access => {
+                const base, const field_token = datas[node].node_and_token;
+                if (!std.mem.eql(u8, tree.tokenSlice(field_token), "len")) return .unknown;
+                return self.lengthOf(@intFromEnum(base));
+            },
+            .grouped_expression, .unwrap_optional => return self.lengthOf(@intFromEnum(datas[node].node_and_token[0])),
+            .@"try", .address_of, .deref => return self.lengthOf(@intFromEnum(datas[node].node)),
+            .@"catch" => return self.lengthOf(@intFromEnum(datas[node].node_and_node[0])),
+            .@"orelse" => {
+                const optional, const other = datas[node].node_and_node;
+                const length = self.lengthOf(@intFromEnum(optional));
+                return if (length != .unknown) length else self.lengthOf(@intFromEnum(other));
+            },
+            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                const builtin_name = builtinName(tree, node) orelse return .unknown;
+                if (!std.mem.eql(u8, builtin_name, "@as")) return .unknown;
+                var buf: [2]std.zig.Ast.Node.Index = undefined;
+                const params = tree.builtinCallParams(&buf, @enumFromInt(node)) orelse return .unknown;
+                return if (params.len < 2) .unknown else self.lengthOf(@intFromEnum(params[1]));
+            },
+            else => return .unknown,
+        }
+    }
+
+    fn initializerFromPath(self: *const Evaluator, identifier_node: u32) ?IdentifierInit {
+        const path = self.path orelse return null;
+        return resolveIdentifierInitWithEngine(self.tree, identifier_node, path.engine, path.cfg);
+    }
+};
 
 fn compareBounds(index_value: AbstractValue, length_value: AbstractValue) BoundsRisk {
     // If index is a concrete value and length is a concrete value, we can check precisely
@@ -106,273 +242,6 @@ fn compareBounds(index_value: AbstractValue, length_value: AbstractValue) Bounds
     return .unknown;
 }
 
-fn evaluateExpr(
-    tree: *const std.zig.Ast,
-    node: u32,
-    state: *const ProgramState,
-    engine: *AnalysisEngine,
-    cfg: *const Cfg,
-    depth: u8,
-) AbstractValue {
-    if (depth > 24) return .unknown;
-
-    const tags = tree.nodes.items(.tag);
-    const datas = tree.nodes.items(.data);
-
-    if (node >= tags.len) return .unknown;
-
-    if (engine.resolveVarIdFromExpr(node, cfg)) |var_id| {
-        if (resolveIndexValueFromState(state, var_id)) |value| return value;
-    }
-
-    switch (tags[node]) {
-        .number_literal => {
-            if (parseIntLiteral(tree, node)) |value| {
-                return .{ .concrete_int = value };
-            }
-            return .unknown;
-        },
-        .identifier => {
-            if (resolveIdentifierInitWithEngine(tree, node, engine, cfg)) |resolved| {
-                if (resolved.is_const and resolved.init_node != node) {
-                    return evaluateExpr(tree, resolved.init_node, state, engine, cfg, depth + 1);
-                }
-            }
-            if (resolveIdentifierInitWithoutEngine(tree, node)) |resolved| {
-                if (resolved.is_const and resolved.init_node != node) {
-                    return evaluateExpr(tree, resolved.init_node, state, engine, cfg, depth + 1);
-                }
-            }
-            return .unknown;
-        },
-        .grouped_expression, .unwrap_optional => {
-            const child = @intFromEnum(datas[node].node_and_token[0]);
-            return evaluateExpr(tree, child, state, engine, cfg, depth + 1);
-        },
-        .@"try", .negation, .negation_wrap => {
-            const child = @intFromEnum(datas[node].node);
-            const child_value = evaluateExpr(tree, child, state, engine, cfg, depth + 1);
-            if (tags[node] == .@"try") return child_value;
-            return negateValue(child_value);
-        },
-        .@"catch" => {
-            const pair = datas[node].node_and_node;
-            return evaluateExpr(tree, @intFromEnum(pair[0]), state, engine, cfg, depth + 1);
-        },
-        .@"orelse" => {
-            const pair = datas[node].node_and_node;
-            const lhs = evaluateExpr(tree, @intFromEnum(pair[0]), state, engine, cfg, depth + 1);
-            if (lhs != .unknown) return lhs;
-            return evaluateExpr(tree, @intFromEnum(pair[1]), state, engine, cfg, depth + 1);
-        },
-        .add, .sub => {
-            const pair = datas[node].node_and_node;
-            const lhs = evaluateExpr(tree, @intFromEnum(pair[0]), state, engine, cfg, depth + 1);
-            const rhs = evaluateExpr(tree, @intFromEnum(pair[1]), state, engine, cfg, depth + 1);
-            return evalBinaryOp(tags[node], lhs, rhs);
-        },
-        .builtin_call,
-        .builtin_call_comma,
-        .builtin_call_two,
-        .builtin_call_two_comma,
-        => {
-            return evaluateBuiltinExpr(tree, node, state, engine, cfg, depth + 1);
-        },
-        else => return .unknown,
-    }
-}
-
-fn evaluateExprWithoutState(tree: *const std.zig.Ast, node: u32) AbstractValue {
-    const tags = tree.nodes.items(.tag);
-
-    if (node >= tags.len) return .unknown;
-
-    switch (tags[node]) {
-        .number_literal => {
-            if (parseIntLiteral(tree, node)) |value| {
-                return .{ .concrete_int = value };
-            }
-            return .unknown;
-        },
-        .identifier => {
-            if (resolveIdentifierInitWithoutEngine(tree, node)) |resolved| {
-                if (resolved.is_const and resolved.init_node != node) {
-                    return evaluateExprWithoutState(tree, resolved.init_node);
-                }
-            }
-            return .unknown;
-        },
-        .grouped_expression, .unwrap_optional => {
-            const child = @intFromEnum(tree.nodes.items(.data)[node].node_and_token[0]);
-            return evaluateExprWithoutState(tree, child);
-        },
-        .@"try", .negation, .negation_wrap => {
-            const child = @intFromEnum(tree.nodes.items(.data)[node].node);
-            const child_value = evaluateExprWithoutState(tree, child);
-            if (tags[node] == .@"try") return child_value;
-            return negateValue(child_value);
-        },
-        .@"catch" => {
-            const pair = tree.nodes.items(.data)[node].node_and_node;
-            return evaluateExprWithoutState(tree, @intFromEnum(pair[0]));
-        },
-        .@"orelse" => {
-            const pair = tree.nodes.items(.data)[node].node_and_node;
-            const lhs = evaluateExprWithoutState(tree, @intFromEnum(pair[0]));
-            if (lhs != .unknown) return lhs;
-            return evaluateExprWithoutState(tree, @intFromEnum(pair[1]));
-        },
-        .add, .sub => {
-            const pair = tree.nodes.items(.data)[node].node_and_node;
-            const lhs = evaluateExprWithoutState(tree, @intFromEnum(pair[0]));
-            const rhs = evaluateExprWithoutState(tree, @intFromEnum(pair[1]));
-            return evalBinaryOp(tags[node], lhs, rhs);
-        },
-        .builtin_call,
-        .builtin_call_comma,
-        .builtin_call_two,
-        .builtin_call_two_comma,
-        => {
-            return evaluateBuiltinExprWithoutState(tree, node);
-        },
-        else => return .unknown,
-    }
-}
-
-fn evaluateLength(
-    tree: *const std.zig.Ast,
-    node: u32,
-    state: *const ProgramState,
-    engine: *AnalysisEngine,
-    cfg: *const Cfg,
-    depth: u8,
-) AbstractValue {
-    if (depth > 24) return .unknown;
-
-    const tags = tree.nodes.items(.tag);
-    const datas = tree.nodes.items(.data);
-
-    if (node >= tags.len) return .unknown;
-
-    if (arrayLengthFromLiteral(tree, node)) |len| {
-        return .{ .concrete_int = len };
-    }
-
-    if (stringLengthFromLiteral(tree, node)) |len| {
-        return .{ .concrete_int = len };
-    }
-
-    switch (tags[node]) {
-        .identifier => {
-            if (resolveIdentifierInitWithEngine(tree, node, engine, cfg)) |resolved| {
-                if (resolved.init_node != node) {
-                    return evaluateLength(tree, resolved.init_node, state, engine, cfg, depth + 1);
-                }
-            }
-            if (resolveIdentifierInitWithoutEngine(tree, node)) |resolved| {
-                if (resolved.init_node != node) {
-                    return evaluateLength(tree, resolved.init_node, state, engine, cfg, depth + 1);
-                }
-            }
-            return .unknown;
-        },
-        .field_access => {
-            const pair = datas[node].node_and_token;
-            const field_token = pair[1];
-            const token_tags = tree.tokens.items(.tag);
-            if (field_token >= token_tags.len or token_tags[field_token] != .identifier) return .unknown;
-            if (!std.mem.eql(u8, tree.tokenSlice(field_token), "len")) return .unknown;
-            const base_node = @intFromEnum(pair[0]);
-            return evaluateLength(tree, base_node, state, engine, cfg, depth + 1);
-        },
-        .grouped_expression, .unwrap_optional => {
-            const child = @intFromEnum(datas[node].node_and_token[0]);
-            return evaluateLength(tree, child, state, engine, cfg, depth + 1);
-        },
-        .@"try", .address_of, .deref => {
-            const child = @intFromEnum(datas[node].node);
-            return evaluateLength(tree, child, state, engine, cfg, depth + 1);
-        },
-        .@"catch" => {
-            const pair = datas[node].node_and_node;
-            return evaluateLength(tree, @intFromEnum(pair[0]), state, engine, cfg, depth + 1);
-        },
-        .@"orelse" => {
-            const pair = datas[node].node_and_node;
-            const lhs = evaluateLength(tree, @intFromEnum(pair[0]), state, engine, cfg, depth + 1);
-            if (lhs != .unknown) return lhs;
-            return evaluateLength(tree, @intFromEnum(pair[1]), state, engine, cfg, depth + 1);
-        },
-        .builtin_call,
-        .builtin_call_comma,
-        .builtin_call_two,
-        .builtin_call_two_comma,
-        => {
-            return evaluateBuiltinLength(tree, node, state, engine, cfg, depth + 1);
-        },
-        else => return .unknown,
-    }
-}
-
-fn evaluateLengthWithoutState(tree: *const std.zig.Ast, node: u32) AbstractValue {
-    const tags = tree.nodes.items(.tag);
-    const datas = tree.nodes.items(.data);
-
-    if (node >= tags.len) return .unknown;
-
-    if (arrayLengthFromLiteral(tree, node)) |len| {
-        return .{ .concrete_int = len };
-    }
-
-    if (stringLengthFromLiteral(tree, node)) |len| {
-        return .{ .concrete_int = len };
-    }
-
-    switch (tags[node]) {
-        .identifier => {
-            if (resolveIdentifierInitWithoutEngine(tree, node)) |resolved| {
-                if (resolved.init_node != node) return evaluateLengthWithoutState(tree, resolved.init_node);
-            }
-            return .unknown;
-        },
-        .field_access => {
-            const pair = datas[node].node_and_token;
-            const field_token = pair[1];
-            const token_tags = tree.tokens.items(.tag);
-            if (field_token >= token_tags.len or token_tags[field_token] != .identifier) return .unknown;
-            if (!std.mem.eql(u8, tree.tokenSlice(field_token), "len")) return .unknown;
-            const base_node = @intFromEnum(pair[0]);
-            return evaluateLengthWithoutState(tree, base_node);
-        },
-        .grouped_expression, .unwrap_optional => {
-            const child = @intFromEnum(datas[node].node_and_token[0]);
-            return evaluateLengthWithoutState(tree, child);
-        },
-        .@"try", .address_of, .deref => {
-            const child = @intFromEnum(datas[node].node);
-            return evaluateLengthWithoutState(tree, child);
-        },
-        .@"catch" => {
-            const pair = datas[node].node_and_node;
-            return evaluateLengthWithoutState(tree, @intFromEnum(pair[0]));
-        },
-        .@"orelse" => {
-            const pair = datas[node].node_and_node;
-            const lhs = evaluateLengthWithoutState(tree, @intFromEnum(pair[0]));
-            if (lhs != .unknown) return lhs;
-            return evaluateLengthWithoutState(tree, @intFromEnum(pair[1]));
-        },
-        .builtin_call,
-        .builtin_call_comma,
-        .builtin_call_two,
-        .builtin_call_two_comma,
-        => {
-            return evaluateBuiltinLengthWithoutState(tree, node);
-        },
-        else => return .unknown,
-    }
-}
-
 fn evalBinaryOp(op: std.zig.Ast.Node.Tag, lhs: AbstractValue, rhs: AbstractValue) AbstractValue {
     if (lhs == .concrete_int and rhs == .concrete_int) {
         const result = switch (op) {
@@ -429,88 +298,6 @@ fn evalBinaryOp(op: std.zig.Ast.Node.Tag, lhs: AbstractValue, rhs: AbstractValue
             } },
             else => .unknown,
         };
-    }
-
-    return .unknown;
-}
-
-fn evaluateBuiltinExpr(
-    tree: *const std.zig.Ast,
-    node: u32,
-    state: *const ProgramState,
-    engine: *AnalysisEngine,
-    cfg: *const Cfg,
-    depth: u8,
-) AbstractValue {
-    const builtin_name = builtinName(tree, node) orelse return .unknown;
-    var buf: [2]std.zig.Ast.Node.Index = undefined;
-    const params = tree.builtinCallParams(&buf, @enumFromInt(node)) orelse return .unknown;
-
-    if (std.mem.eql(u8, builtin_name, "@as")) {
-        if (params.len < 2) return .unknown;
-        return evaluateExpr(tree, @intFromEnum(params[1]), state, engine, cfg, depth + 1);
-    }
-    if (std.mem.eql(u8, builtin_name, "@intCast") or
-        std.mem.eql(u8, builtin_name, "@truncate") or
-        std.mem.eql(u8, builtin_name, "@bitCast") or
-        std.mem.eql(u8, builtin_name, "@enumFromInt"))
-    {
-        if (params.len < 1) return .unknown;
-        return evaluateExpr(tree, @intFromEnum(params[0]), state, engine, cfg, depth + 1);
-    }
-
-    return .unknown;
-}
-
-fn evaluateBuiltinExprWithoutState(tree: *const std.zig.Ast, node: u32) AbstractValue {
-    const builtin_name = builtinName(tree, node) orelse return .unknown;
-    var buf: [2]std.zig.Ast.Node.Index = undefined;
-    const params = tree.builtinCallParams(&buf, @enumFromInt(node)) orelse return .unknown;
-
-    if (std.mem.eql(u8, builtin_name, "@as")) {
-        if (params.len < 2) return .unknown;
-        return evaluateExprWithoutState(tree, @intFromEnum(params[1]));
-    }
-    if (std.mem.eql(u8, builtin_name, "@intCast") or
-        std.mem.eql(u8, builtin_name, "@truncate") or
-        std.mem.eql(u8, builtin_name, "@bitCast") or
-        std.mem.eql(u8, builtin_name, "@enumFromInt"))
-    {
-        if (params.len < 1) return .unknown;
-        return evaluateExprWithoutState(tree, @intFromEnum(params[0]));
-    }
-
-    return .unknown;
-}
-
-fn evaluateBuiltinLength(
-    tree: *const std.zig.Ast,
-    node: u32,
-    state: *const ProgramState,
-    engine: *AnalysisEngine,
-    cfg: *const Cfg,
-    depth: u8,
-) AbstractValue {
-    const builtin_name = builtinName(tree, node) orelse return .unknown;
-    var buf: [2]std.zig.Ast.Node.Index = undefined;
-    const params = tree.builtinCallParams(&buf, @enumFromInt(node)) orelse return .unknown;
-
-    if (std.mem.eql(u8, builtin_name, "@as")) {
-        if (params.len < 2) return .unknown;
-        return evaluateLength(tree, @intFromEnum(params[1]), state, engine, cfg, depth + 1);
-    }
-
-    return .unknown;
-}
-
-fn evaluateBuiltinLengthWithoutState(tree: *const std.zig.Ast, node: u32) AbstractValue {
-    const builtin_name = builtinName(tree, node) orelse return .unknown;
-    var buf: [2]std.zig.Ast.Node.Index = undefined;
-    const params = tree.builtinCallParams(&buf, @enumFromInt(node)) orelse return .unknown;
-
-    if (std.mem.eql(u8, builtin_name, "@as")) {
-        if (params.len < 2) return .unknown;
-        return evaluateLengthWithoutState(tree, @intFromEnum(params[1]));
     }
 
     return .unknown;

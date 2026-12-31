@@ -374,6 +374,9 @@ Enforces the naming conventions of the [Zig style guide](https://ziglang.org/doc
 - Variables/constants/parameters/payloads: snake_case (lowercase); SCREAMING_SNAKE_CASE only when mirroring established external conventions (e.g., `std.posix.ENOENT`)
 - Namespaces/modules declared as `const` structs may use lowercase (e.g., `std.mem`)
 - Quoted identifiers (e.g., `@"weird-name"`) are exempt from these checks
+- Names that the author cannot choose are exempt:
+  - the name of an `extern` or `export` variable, constant or function, which is a linker symbol (`extern var kCFAllocatorDefault`). A Zig alias of such a symbol is checked, and so are the parameters of an `export fn`;
+  - the `pub` root declarations that `std` looks up by a name outside the style: `DllMain`, `EfiMain`, `WinMain`, `WinMainCRTStartup`, `std_options_FilePermissions`, `std_options_cwd`, `std_options_elf_debug_info_search_paths`, and `PATH_MAX` and `NAME_MAX` of `pub const os`
 - When type info is available, type aliases and function type aliases are treated as types and should use PascalCase; heuristics also treat C-style `*_t` aliases as types (lowercase `*_t` names are allowed when mirroring external conventions like `fd_t`)
 
 The rule works on syntax, so it recognizes a type-valued initializer only by its form: a container or type literal, a TitleCase name, field or callee, a TitleCase builtin (`@TypeOf`, `@FieldType`, `@Int`, ...), a type-valued field of `@typeInfo(...)` (`child`, `type`, `return_type`, `payload`, `error_set`, `tag_type`, `backing_integer`), or a `switch`/`if` whose branches are all types. Likewise, a lowercase name, field or callee is taken to be a value, because the style guide reserves TitleCase for types.
@@ -573,6 +576,8 @@ if (opt) |value| {
 std.debug.assert(opt != null);
 const value = opt.?;  // Safe: assert guarantees non-null
 ```
+
+An alias of the function guards in the same way, wherever the file declares it, such as `const assert = std.debug.assert;` or `const expect = testing.expect;`. A function of the file that is only named `assert` is not a guard.
 
 **Test assertion guard:**
 ```zig
@@ -908,7 +913,7 @@ fn getMembers(tree: *const Ast, node: Node.Index, buf: *[2]Node.Index) ?[]const 
 
 The result of a call points into the frame when the called function returns the argument that does. For a function or method of an analyzed file, also of one that is imported by path, its `return` statements tell which parameters it returns, and in which field of the result. A return on any path counts. A call that only reads the local, such as `return encode(&salt, out);` where `encode` returns a part of `out`, is not reported.
 
-A function whose declared return type holds no pointer, such as `usize`, is not reported for its return value. Locals of a `comptime { }` block and `comptime var` locals have static storage and are not reported either.
+A value whose declared type holds no pointer points nowhere, whatever it was read from: a scalar, an enum, a vector, or a struct, union, array, optional or error union of these. A call of `fn sum(bytes: []const u8) usize` gives such a value, and a function that returns one is not reported for its return value. Locals of a `comptime { }` block and `comptime var` locals have static storage and are not reported either.
 
 The result of an allocating method of an allocator is new memory, so `return allocator.dupe(u8, &buf);` is not reported. `dupe` copies the elements only: `gpa.dupe([]u8, &.{&buf})` still holds a pointer to `buf` and is reported.
 

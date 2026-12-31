@@ -8,6 +8,7 @@ test {
     _ = @import("analysis/fn_results.zig");
     _ = @import("analysis/import_resolver.zig");
     _ = @import("analyzer.zig");
+    _ = @import("assertions.zig");
     _ = @import("ast_walk.zig");
     _ = @import("bindings.zig");
     _ = @import("build_metadata.zig");
@@ -58,6 +59,7 @@ test {
     _ = @import("sarif_uri.zig");
     _ = @import("project_unused_decl.zig");
     _ = @import("renamed_rules.zig");
+    _ = @import("resolution_stack.zig");
     _ = @import("rules/identifier_style.zig");
     _ = @import("rules/sentinel_alloc.zig");
     _ = @import("rules/shadowed_variable.zig");
@@ -67,6 +69,7 @@ test {
     _ = @import("semantic/types.zig");
     _ = @import("semantic/views.zig");
     _ = @import("source.zig");
+    _ = @import("source_lines.zig");
     _ = @import("suppression.zig");
     _ = @import("type_context.zig");
     _ = @import("types/type_info.zig");
