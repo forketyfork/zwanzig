@@ -171,6 +171,38 @@ fn filledTwiceBySlices() void {
     for (threads) |t| t.join();
 }
 
+fn counterStartsAgain() void {
+    var n: u32 = 0;
+    var threads: [8]std.Thread = undefined;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) threads[i] = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+    i = 0;
+    while (i < 8) : (i += 1) threads[i] = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+    for (threads) |t| t.join();
+}
+
+fn counterWithoutStep() void {
+    var n: u32 = 0;
+    var threads: [8]std.Thread = undefined;
+    var count: usize = 0;
+    threads[count] = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+    threads[count] = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+    count += 1;
+    for (threads) |t| t.join();
+}
+
+fn counterWrapsAround() void {
+    var n: u32 = 0;
+    var threads: [8]std.Thread = undefined;
+    var count: usize = 0;
+    for (0..100) |_| {
+        threads[count] = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+        count += 1;
+        if (count == 8) count = 0;
+    }
+    for (threads) |t| t.join();
+}
+
 // EXPECT: line=10 rule=stack-escape-engine severity=error
 // EXPECT: line=17 rule=stack-escape-engine severity=error
 // EXPECT: line=17 rule=stack-escape-engine severity=error
@@ -193,3 +225,6 @@ fn filledTwiceBySlices() void {
 // EXPECT: line=153 rule=stack-escape-engine severity=error
 // EXPECT: line=161 rule=stack-escape-engine severity=error
 // EXPECT: line=169 rule=stack-escape-engine severity=error
+// EXPECT: line=178 rule=stack-escape-engine severity=error
+// EXPECT: line=188 rule=stack-escape-engine severity=error
+// EXPECT: line=199 rule=stack-escape-engine severity=error

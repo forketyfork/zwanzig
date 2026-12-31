@@ -192,3 +192,56 @@ fn joinedOnLaterError() !void {
     if (n == 7) return error.Failed;
     for (threads) |t| t.join();
 }
+
+fn guardedRestartThatFails() !void {
+    var n: u32 = 0;
+    var t: std.Thread = undefined;
+    for (0..3) |i| {
+        if (i > 0) t.join();
+        t = try std.Thread.spawn(.{}, work, .{&n});
+    }
+    t.join();
+}
+
+fn startedOnce() void {
+    var n: u32 = 0;
+    var t: std.Thread = undefined;
+    var started = false;
+    while (!started) {
+        t = std.Thread.spawn(.{}, work, .{&n}) catch continue;
+        started = true;
+    }
+    t.join();
+}
+
+fn startedInRoundAfterJump() void {
+    var n: u32 = 0;
+    var t: std.Thread = undefined;
+    for (0..3) |i| {
+        if (i != 1) continue;
+        t = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+    }
+    t.join();
+}
+
+fn retriedRestart() void {
+    var n: u32 = 0;
+    var t: std.Thread = undefined;
+    for (0..3) |i| {
+        if (i > 0) t.join();
+        while (true) {
+            t = std.Thread.spawn(.{}, work, .{&n}) catch continue;
+            break;
+        }
+    }
+    t.join();
+}
+
+fn counterStartsAgainForJoin() void {
+    var n: u32 = 0;
+    var threads: [8]std.Thread = undefined;
+    var i: usize = 0;
+    while (i < threads.len) : (i += 1) threads[i] = std.Thread.spawn(.{}, work, .{&n}) catch @panic("no thread");
+    i = 0;
+    while (i < threads.len) : (i += 1) threads[i].join();
+}
