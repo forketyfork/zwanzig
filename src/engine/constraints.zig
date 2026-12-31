@@ -2,7 +2,11 @@ const std = @import("std");
 const ids = @import("../ids.zig");
 const AbstractValue = @import("value.zig").AbstractValue;
 const Environment = @import("env.zig").Environment;
+const Change = @import("../semantic/unseen_writes.zig").Change;
 const VarId = ids.VarId;
+
+/// The variables that can have new values, and how sure that is.
+pub const ChangedVars = std.AutoHashMapUnmanaged(VarId, Change);
 
 /// Comparison operator for constraints.
 pub const CompareOp = enum {
@@ -262,7 +266,7 @@ pub const Constraint = union(enum) {
     }
 
     /// True when only a value that is not null satisfies the constraint.
-    fn impliesNonNull(self: Constraint) bool {
+    pub fn impliesNonNull(self: Constraint) bool {
         return switch (self) {
             .int_compare => |ic| ic.op != .ne,
             .null_check => |nc| !nc.is_null,
@@ -661,26 +665,35 @@ pub const ConstraintManager = struct {
         self.constraints.shrinkRetainingCapacity(kept);
     }
 
-    /// Removes what the constraints say about the variables of `changed`, which can have new
-    /// values. That a variable is not null stays as a weak check: most code between a check and
-    /// an unwrap leaves the optional as it is.
-    pub fn weakenConstraintsOn(self: *ConstraintManager, changed: *const std.AutoHashMapUnmanaged(VarId, void)) void {
+    /// Removes what the constraints say about the variables of `changed`. That a variable is not
+    /// null stays as a weak check: most code between a check and an unwrap leaves the optional as
+    /// it is. A null check of a variable that is not known to change stays as it is.
+    pub fn weakenConstraintsOn(self: *ConstraintManager, changed: *const ChangedVars) void {
         var kept: usize = 0;
         for (self.constraints.items) |constraint| {
-            const changed_var = for (constraint.variables()) |variable| {
+            var change: Change = .never;
+            var changed_var: VarId = undefined;
+            for (constraint.variables()) |variable| {
                 const var_id = variable orelse continue;
-                if (changed.contains(var_id)) break var_id;
-            } else {
-                self.constraints.items[kept] = constraint;
-                kept += 1;
-                continue;
+                const of_variable = changed.get(var_id) orelse continue;
+                if (@intFromEnum(of_variable) <= @intFromEnum(change)) continue;
+                change = of_variable;
+                changed_var = var_id;
+            }
+            const left: Constraint = switch (change) {
+                .never => constraint,
+                .unknown => if (constraint == .null_check)
+                    constraint
+                else if (constraint.impliesNonNull())
+                    Constraint.nullCheck(changed_var, false)
+                else
+                    continue,
+                .possible => if (constraint.impliesNonNull()) Constraint.guard(changed_var) else continue,
             };
-            if (!constraint.impliesNonNull()) continue;
-            const guard = Constraint.guard(changed_var);
             for (self.constraints.items[0..kept]) |existing| {
-                if (existing.eql(guard)) break;
+                if (existing.eql(left)) break;
             } else {
-                self.constraints.items[kept] = guard;
+                self.constraints.items[kept] = left;
                 kept += 1;
             }
         }
@@ -1089,9 +1102,9 @@ test "weakenConstraintsOn keeps one guard for a variable, and a later null check
     const testing = std.testing;
     const changing = ids.varId(1);
     const other = ids.varId(2);
-    var changed: std.AutoHashMapUnmanaged(VarId, void) = .empty;
+    var changed: ChangedVars = .empty;
     defer changed.deinit(testing.allocator);
-    try changed.put(testing.allocator, changing, {});
+    try changed.put(testing.allocator, changing, .possible);
     var env = Environment.init(testing.allocator);
     defer env.deinit();
     var cm = ConstraintManager.init(testing.allocator);
@@ -1107,6 +1120,27 @@ test "weakenConstraintsOn keeps one guard for a variable, and a later null check
     try testing.expectEqual(@as(usize, 2), cm.size());
     try testing.expect(cm.isSatisfiable(&env));
     try cm.addConstraint(Constraint.boolCheck(other, false));
+    try testing.expect(!cm.isSatisfiable(&env));
+}
+
+test "weakenConstraintsOn keeps the null check of a variable that is not known to change" {
+    const testing = std.testing;
+    const unclear = ids.varId(1);
+    var changed: ChangedVars = .empty;
+    defer changed.deinit(testing.allocator);
+    try changed.put(testing.allocator, unclear, .unknown);
+    var env = Environment.init(testing.allocator);
+    defer env.deinit();
+    var cm = ConstraintManager.init(testing.allocator);
+    defer cm.deinit();
+
+    try cm.addConstraint(Constraint.nullCheck(unclear, false));
+    try cm.addConstraint(Constraint.boolCheck(unclear, true));
+    cm.weakenConstraintsOn(&changed);
+    try testing.expectEqual(@as(usize, 1), cm.size());
+    try cm.addConstraint(Constraint.boolCheck(unclear, false));
+    try testing.expect(cm.isSatisfiable(&env));
+    try cm.addConstraint(Constraint.nullCheck(unclear, true));
     try testing.expect(!cm.isSatisfiable(&env));
 }
 
@@ -1814,9 +1848,9 @@ test "what two sets have in common" {
 }
 
 test "weakenConstraintsOn keeps only that a variable was not null" {
-    var changed: std.AutoHashMapUnmanaged(VarId, void) = .empty;
+    var changed: ChangedVars = .empty;
     defer changed.deinit(std.testing.allocator);
-    try changed.put(std.testing.allocator, TestSet.x, {});
+    try changed.put(std.testing.allocator, TestSet.x, .possible);
 
     var set = try TestSet.init(&.{ xIs(.ge, 1), xIs(.le, 5), xIsY(.lt), Constraint.boolCheck(TestSet.y, true) });
     defer set.deinit();

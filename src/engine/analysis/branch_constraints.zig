@@ -8,6 +8,7 @@ const CfgNode = @import("../../cfg.zig").CfgNode;
 const Source = @import("../../source.zig").Source;
 const Constraint = @import("../constraints.zig").Constraint;
 const CompareOp = @import("../constraints.zig").CompareOp;
+const Change = @import("../../semantic/unseen_writes.zig").Change;
 
 const Error = std.mem.Allocator.Error;
 
@@ -55,7 +56,7 @@ pub fn mixin(comptime _Engine: type) type {
             const operand = ir_node.operand_node orelse return no_facts;
 
             if (ir_node.operand2_node) |compared_value| {
-                return singleFact(self, Constraint.intCompare(ids.varId(operand), .eq, compared_value), truth);
+                return singleFact(self, Constraint.intCompare(ids.nodeVarId(operand), .eq, compared_value), truth);
             }
 
             const src = self.source orelse return no_facts;
@@ -288,7 +289,7 @@ pub fn mixin(comptime _Engine: type) type {
         /// variable that `node` assigns goes. A variable that `node` can change in another way, for
         /// example in a call, keeps only that it was not null, as a guard that contradicts nothing.
         fn afterEvaluating(self: *_Engine, cases: Cases, node: u32, current_cfg: *const Cfg) Error!Cases {
-            const effects = try self.effectsOf(node, .operand) orelse return cases;
+            const effects = try self.effectsOf(node, .all, current_cfg) orelse return cases;
             if (effects.assigned.len == 0 and !effects.writes_pointee) return cases;
             try self.scanChangeableVars(current_cfg);
 
@@ -300,10 +301,13 @@ pub fn mixin(comptime _Engine: type) type {
                     for (effects.assigned) |target| {
                         if (try isPartOfTarget(self, fact, target, current_cfg)) continue :next_fact;
                     }
-                    const can_change = for (fact.variables()) |variable| {
-                        if (self.canChangeVar(effects, variable orelse continue, fact)) break true;
-                    } else false;
-                    if (!can_change) {
+                    var change: Change = .never;
+                    for (fact.variables()) |variable| {
+                        const of_variable = self.changeOf(effects, variable orelse continue, fact);
+                        if (@intFromEnum(of_variable) > @intFromEnum(change)) change = of_variable;
+                    }
+                    const stays = change == .never or (change == .unknown and fact == .null_check);
+                    if (stays) {
                         try kept.append(arena, fact);
                     } else if (fact == .null_check and !fact.null_check.is_null) {
                         var guard = fact;
@@ -425,7 +429,7 @@ pub fn mixin(comptime _Engine: type) type {
             while (child != statement) {
                 const parent = parent_map[child];
                 if (parent == 0) break;
-                const evaluated_before = try operandsBefore(self, arena, tree, parent, child);
+                const evaluated_before = try operandsBefore(self, arena, tree, parent, child, current_cfg);
                 const cases = try stepCases(self, tree, parent, child, current_cfg);
                 if (evaluated_before.len > 0 or cases.len > 1 or cases[0].len > 0) {
                     try steps.append(arena, .{ .evaluated_before = evaluated_before, .cases = cases });
@@ -468,22 +472,23 @@ pub fn mixin(comptime _Engine: type) type {
         }
 
         /// The operands of `parent` that run before `child` and can change a variable.
-        fn operandsBefore(self: *_Engine, arena: std.mem.Allocator, tree: *const std.zig.Ast, parent: u32, child: u32) Error![]const u32 {
+        fn operandsBefore(self: *_Engine, arena: std.mem.Allocator, tree: *const std.zig.Ast, parent: u32, child: u32, current_cfg: *const Cfg) Error![]const u32 {
             const Collector = struct {
                 engine: *_Engine,
+                cfg: *const Cfg,
                 arena: std.mem.Allocator,
                 end: std.zig.Ast.TokenIndex,
                 found: std.ArrayList(u32) = .empty,
 
                 fn visitChild(walked_tree: *const std.zig.Ast, node: u32, collector: *@This()) Error!void {
                     if (node == 0 or walked_tree.lastToken(@enumFromInt(node)) >= collector.end) return;
-                    const effects = try collector.engine.effectsOf(node, .operand) orelse return;
+                    const effects = try collector.engine.effectsOf(node, .own, collector.cfg) orelse return;
                     if (effects.assigned.len > 0 or effects.writes_pointee) try collector.found.append(collector.arena, node);
                 }
             };
             // The target of an assignment is not evaluated before its value.
             if (tree.nodes.items(.tag)[parent] == .assign) return &.{};
-            var collector: Collector = .{ .engine = self, .arena = arena, .end = tree.firstToken(@enumFromInt(child)) };
+            var collector: Collector = .{ .engine = self, .cfg = current_cfg, .arena = arena, .end = tree.firstToken(@enumFromInt(child)) };
             try ast_walk.walkChildren(Collector, tree, parent, &collector, Collector.visitChild);
             return collector.found.items;
         }

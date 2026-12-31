@@ -28,6 +28,8 @@ pub fn mixin(comptime _Engine: type) type {
                 return self.assignPayload(state, holder, current_cfg);
             }
             const target_var = _Engine.var_resolution.resolveAssignedVarId(self, target_node, current_cfg) orelse return;
+            // `p += 1` moves the elements that `p[0]` and `p[i]` name.
+            try _Engine.regions.forgetParts(self, state, target_var, current_cfg);
 
             const new_value = try computedValue(self, state, tree, operation, ast_node, target_var, current_cfg);
             if (new_value == .unknown) {

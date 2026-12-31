@@ -180,6 +180,7 @@ fn emitDiagnostic(
         .division => if (is_definite) "division by zero can panic at runtime" else "possible division by zero can panic at runtime",
         .modulo => if (is_definite) "modulo by zero can panic at runtime" else "possible modulo by zero can panic at runtime",
     };
-    const diagnostic = Diagnostic.init(allocator, src.getFilePath(), "divide-by-zero-engine", severity, message, range) catch return;
+    var diagnostic = Diagnostic.init(allocator, src.getFilePath(), "divide-by-zero-engine", severity, message, range) catch return;
+    if (!is_definite) diagnostic.confidence = .possible;
     try diagnostics.append(allocator, diagnostic);
 }

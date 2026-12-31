@@ -9,6 +9,8 @@ const std = @import("std");
 const ast_walk = @import("../ast_walk.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
 const call_utils = @import("../analysis/call_utils.zig");
+const allocated_name = @import("origins.zig").allocated_name;
+const std_models = @import("std_models.zig");
 const types = @import("types.zig");
 const views = @import("views.zig");
 
@@ -21,7 +23,8 @@ pub const ReturnedParam = struct {
     index: u32,
     /// The fields between the parameter and the returned value: empty for the parameter itself,
     /// `{"items"}` for `return self.items;`. For a pointer parameter these are fields of the
-    /// pointee.
+    /// pointee. The last one is `allocated_name` for memory that the function gets from an
+    /// allocator: `{"gpa", allocated_name}` for `return self.gpa.create(T);`.
     fields: Fields = .{},
     /// The fields of the result that hold it: empty when the result is the value itself,
     /// `{"items"}` for `return .{ .items = buf };`.
@@ -141,7 +144,7 @@ const Body = struct {
             .identifier => {
                 if (self.paramPath(expr)) |returned| return self.add(returned);
                 if (links == 0) return;
-                if (self.localConstInit(expr)) |init| return self.addValue(init, links - 1);
+                if (self.localInit(expr)) |init| return self.addValue(init, links - 1);
             },
             .field_access => {
                 if (self.paramPath(expr)) |returned| return self.add(returned);
@@ -248,6 +251,7 @@ const Body = struct {
             }
             return;
         }
+        if (std_models.resultParts(call, null)) |parts| return self.addParts(call, parts, links);
         if (self.call_depth == 0) return;
         const callee = call.callee() orelse return;
         const inner = try returnedParams(self.allocator, callee, self.call_depth - 1);
@@ -271,6 +275,61 @@ const Body = struct {
             for (returned.fields.slice()) |name| {
                 if (!path.fields.append(name)) break;
             } else try self.add(path);
+        }
+    }
+
+    /// Adds what the result of a modeled call of the standard library holds.
+    fn addParts(self: *Body, call: Expr, parts: []const std_models.Part, links: u32) Error!void {
+        const outer = self.into;
+        defer self.into = outer;
+        for (parts) |part| {
+            self.into = outer;
+            const operand = part.from.of(call) orelse continue;
+            for (part.into) |name| {
+                if (!self.into.append(name)) break;
+            } else try self.addPart(part, operand, links);
+        }
+    }
+
+    fn addPart(self: *Body, part: std_models.Part, operand: Expr, links: u32) Error!void {
+        switch (part.what) {
+            .value => try self.addValue(operand, links),
+            .address => if (operand.isIndirect()) try self.addValue(operand, links) else try self.addAddress(operand, links),
+            .memory, .pointer_into_memory => try self.addMemory(operand, links),
+        }
+    }
+
+    /// Adds the parameters whose memory the allocator `allocator` hands out.
+    fn addMemory(self: *Body, allocator: Expr, links: u32) Error!void {
+        switch (allocator.tag()) {
+            .grouped_expression => return self.addMemory(allocator.at(allocator.data().node_and_token[0]), links),
+            .identifier => if (self.paramPath(allocator) == null and links > 0) {
+                return self.addMemory(self.localInit(allocator) orelse return, links - 1);
+            },
+            .call, .call_comma, .call_one, .call_one_comma => if (std_models.resultParts(allocator, null)) |parts| {
+                for (parts) |part| {
+                    if (part.into.len == 0 or !std.mem.eql(u8, part.into[0], allocated_name)) continue;
+                    try self.addPart(part, part.from.of(allocator) orelse continue, links);
+                }
+                return;
+            },
+            else => {},
+        }
+        var held: std.ArrayList(ReturnedParam) = .empty;
+        defer held.deinit(self.allocator);
+        var inner = self.*;
+        inner.found = &held;
+        inner.into = .{};
+        try inner.addValue(allocator, links);
+        for (held.items) |param| {
+            var returned = param;
+            if (param.into.len == 0) {
+                // The allocator is what the parameter holds.
+                if (!returned.fields.append(allocated_name)) continue;
+            } else {
+                returned.into = param.into.below(allocated_name) orelse continue;
+            }
+            try self.add(returned);
         }
     }
 
@@ -319,12 +378,13 @@ const Body = struct {
         return null;
     }
 
-    fn localConstInit(self: *const Body, ident: Expr) ?Expr {
+    fn localInit(self: *const Body, ident: Expr) ?Expr {
         if (!ident.file.isLocalOf(ident.node, self.fn_node)) return null;
         const decl = ident.file.varDeclOf(ident.node) orelse return null;
-        // A `var` may hold something else by the time it is returned.
-        if (!ident.file.isConst(decl)) return null;
-        return ident.at(decl.ast.init_node.unwrap() orelse return null);
+        const value = ident.at(decl.ast.init_node.unwrap() orelse return null);
+        // A `var` may hold something else by the time it is returned, but an allocator is a `var`
+        // because its methods change it.
+        return if (ident.file.isConst(decl) or std_models.isSetUpOnce(ident)) value else null;
     }
 };
 
@@ -346,8 +406,13 @@ fn castOperand(expr: Expr) ?Expr {
     return null;
 }
 
+fn shownName(name: []const u8) []const u8 {
+    return if (std.mem.eql(u8, name, allocated_name)) "MEMORY" else name;
+}
+
 /// Checks what the function `f` of `code` returns, written as `0`, `0.items`, or
-/// `0>data` for the parameter in the field `data` of the result.
+/// `0>data` for the parameter in the field `data` of the result. `MEMORY` is the memory that an
+/// allocator hands out.
 fn expectReturned(code: [:0]const u8, expected: []const []const u8) !void {
     const allocator = std.testing.allocator;
     var source = @import("../source.zig").Source.init(allocator, "test.zig", code);
@@ -361,8 +426,8 @@ fn expectReturned(code: [:0]const u8, expected: []const []const u8) !void {
     defer actual.deinit();
     for (returned) |param| {
         try actual.writer.print("{d}", .{param.index});
-        for (param.fields.slice()) |name| try actual.writer.print(".{s}", .{name});
-        for (param.into.slice(), 0..) |name, i| try actual.writer.print("{s}{s}", .{ if (i == 0) ">" else ".", name });
+        for (param.fields.slice()) |name| try actual.writer.print(".{s}", .{shownName(name)});
+        for (param.into.slice(), 0..) |name, i| try actual.writer.print("{s}{s}", .{ if (i == 0) ">" else ".", shownName(name) });
         try actual.writer.writeAll(" ");
     }
     var wanted: std.Io.Writer.Allocating = .init(allocator);
@@ -440,6 +505,25 @@ test "returnedParams: calls are followed up to the depth" {
     try expectReturned(helpers ++ "fn f(s: *S) []u8 { return s.all(); }", &.{"0.items"});
     try expectReturned(helpers ++ "fn f(buf: []u8) []u8 { return f(buf); }", &.{});
     try expectReturned("const std = @import(\"std\");\nfn f(buf: []u8) ![]u8 { return std.fmt.bufPrint(buf, \"\", .{}); }", &.{"0"});
+}
+
+test "returnedParams: memory of an allocator that the function gets" {
+    const code =
+        \\const std = @import("std");
+        \\const A = std.mem.Allocator;
+        \\const Fba = std.heap.FixedBufferAllocator;
+        \\const Arena = std.heap.ArenaAllocator;
+        \\const S = struct { gpa: A, arena: Arena };
+        \\
+    ;
+    try expectReturned(code ++ "fn f(gpa: A) !*u8 { return gpa.create(u8); }", &.{"0.MEMORY"});
+    try expectReturned(code ++ "fn f(s: *S) ![]u8 { const a = s.gpa; const m = try a.alloc(u8, 1); return m[0..]; }", &.{"0.gpa.MEMORY"});
+    try expectReturned(code ++ "fn f(s: *S) !*u8 { return s.arena.allocator().create(u8); }", &.{"0.arena.MEMORY"});
+    try expectReturned(code ++ "fn f(s: *S) A { return s.arena.allocator(); }", &.{ "0", "0.arena.MEMORY>MEMORY" });
+    try expectReturned(code ++ "fn f(buf: []u8) !*u8 { var fba = Fba.init(buf); return fba.allocator().create(u8); }", &.{"0"});
+    try expectReturned(code ++ "fn f(buf: []u8) Fba { return Fba.init(buf); }", &.{ "0", "0>MEMORY" });
+    try expectReturned(code ++ "fn f(gpa: A) !*u8 { var arena = Arena.init(gpa); return arena.allocator().create(u8); }", &.{"0.MEMORY"});
+    try expectReturned(code ++ "fn f(gpa: A) ![]u8 { return std.fmt.allocPrint(gpa, \"\", .{}); }", &.{"0.MEMORY"});
 }
 
 test "returnedParams: a constant that names itself ends" {

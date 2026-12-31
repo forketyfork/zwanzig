@@ -26,6 +26,9 @@ pub fn addCatch(self: *FlowBuilder, node: u32, at: Cursor) Error!?Cursor {
     const merge = try self.addMerge();
     try self.connect(.{ .node = catch_end.node, .kind = .catch_success }, merge);
 
+    const outer_handler = self.targets_outside_handler;
+    self.targets_outside_handler = self.targets.items.len;
+    defer self.targets_outside_handler = outer_handler;
     const handler_start: Cursor = .{ .node = catch_end.node, .kind = .catch_error };
     if (try self.statement(@intFromEnum(handler), handler_start)) |handler_end| {
         if (handler_end.node == catch_end.node) {

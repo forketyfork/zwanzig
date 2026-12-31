@@ -14,6 +14,7 @@ const branch_constraints_mod = @import("branch_constraints.zig");
 const Numbers = @import("../../semantic/numbers.zig").Numbers;
 const semantic_types = @import("../../semantic/types.zig");
 const unseen_writes = @import("../../semantic/unseen_writes.zig");
+const resource_calls_mod = @import("resource_calls.zig");
 const var_resolution_mod = @import("var_resolution.zig");
 const Source = @import("../../source.zig").Source;
 const BuildMetadata = @import("../../build_metadata.zig").BuildMetadata;
@@ -24,11 +25,13 @@ const EngineError = base.EngineError;
 const default_max_inline_depth = base.default_max_inline_depth;
 const AnalysisLimits = base.AnalysisLimits;
 const Constraint = @import("../constraints.zig").Constraint;
+const ChangedVars = @import("../constraints.zig").ChangedVars;
 const SummaryCache = @import("../summary.zig").SummaryCache;
 const ProgramPoint = @import("../state.zig").ProgramPoint;
 const ProgramState = @import("../state.zig").ProgramState;
 const WideningKey = @import("../state.zig").WideningKey;
 const ResourceState = @import("../store.zig").ResourceState;
+const PartTokens = @import("../store.zig").PartTokens;
 const ExplodedGraph = @import("../graph.zig").ExplodedGraph;
 const AstNodeId = ids.AstNodeId;
 const CfgNodeId = ids.CfgNodeId;
@@ -36,7 +39,16 @@ const CachedArtifacts = cached_artifacts_mod.CachedArtifacts;
 
 const VarSet = std.AutoHashMapUnmanaged(ids.VarId, void);
 
-const EffectsKey = struct { node: u32, role: unseen_writes.Role };
+const EffectsKey = struct {
+    node: u32,
+    parts: Parts,
+
+    const Parts = enum {
+        /// Without the parts that have nodes of their own: these ran at their nodes.
+        own,
+        all,
+    };
+};
 
 const FunctionCfgEntry = struct {
     cfg: *Cfg,
@@ -83,12 +95,12 @@ pub const AnalysisEngine = struct {
     condition_arena: std.heap.ArenaAllocator,
     /// The variables that can change without an assignment that names them, from the functions of
     /// `scanned_functions`
-    changeable_vars: VarSet,
+    changeable_vars: ChangedVars,
     /// The variables whose pointee the source reads or writes; the pointee has their id
     pointers: VarSet,
     /// The changeable variables by the fields on the way to them: `self.inner.count` is under `inner`
     /// and under `count`
-    changeable_by_field: std.StringHashMapUnmanaged(VarSet),
+    changeable_by_field: std.StringHashMapUnmanaged(ChangedVars),
     scanned_functions: std.AutoHashMapUnmanaged(AstNodeId, void),
     /// Cache of what the evaluation of each statement and operand does to variables; the slices are
     /// in `condition_arena`
@@ -113,6 +125,9 @@ pub const AnalysisEngine = struct {
     type_context: ?*TypeContext,
     /// Config for resource models (optional, not owned).
     config: ?*const Config,
+    part_tokens: PartTokens,
+    /// What each call of the function does to a resource, by its AST node
+    resource_calls_by_node: std.AutoHashMap(u32, ?resource_calls_mod.ResourceCall),
     /// Whether widening is enabled.
     use_widening: bool,
     /// Cached CFG artifacts for this source (optional, not owned).
@@ -122,6 +137,7 @@ pub const AnalysisEngine = struct {
     /// Scratch buffer for FQN construction
     fqn_buffer: [256]u8 = undefined,
 
+    pub const regions = @import("regions.zig").mixin(@This());
     pub const resource_calls = @import("resource_calls.zig").mixin(@This());
     pub const literals = @import("literals.zig").mixin(@This());
     pub const compound_assign = @import("compound_assign.zig").mixin(@This());
@@ -173,6 +189,8 @@ pub const AnalysisEngine = struct {
             .checker_name = null,
             .type_context = null,
             .config = null,
+            .part_tokens = PartTokens.init(allocator),
+            .resource_calls_by_node = std.AutoHashMap(u32, ?resource_calls_mod.ResourceCall).init(allocator),
             .use_widening = limits.use_widening,
             .cached_artifacts = null,
             .parent_map = null,
@@ -213,6 +231,8 @@ pub const AnalysisEngine = struct {
             field_vars.deinit(self.allocator);
         }
         self.field_vars.deinit();
+        self.resource_calls_by_node.deinit();
+        self.part_tokens.deinit();
         if (self.parent_map) |map| {
             self.allocator.free(map);
         }
@@ -491,7 +511,7 @@ pub const AnalysisEngine = struct {
 
         for (path.steps) |step| {
             for (states.list.items) |*state| {
-                for (step.evaluated_before) |operand| try self.applyEffectsOf(state, operand, .operand, current_cfg);
+                for (step.evaluated_before) |operand| try self.applyEffectsOf(state, operand, current_cfg);
             }
             if (step.cases.len == 1 and step.cases[0].len == 0) continue;
 
@@ -551,6 +571,11 @@ pub const AnalysisEngine = struct {
                         if (node.ir_node.ast_node) |ast_node| {
                             ownership.trackEscapesFromCall(self, &state_copy, ast_node, current_cfg);
                             try ownership.recordOwnershipFromCall(self, &state_copy, ast_node, current_cfg);
+                            // The parameters of an inlined function are variables of their own, so
+                            // what it stores through them is not seen here.
+                            if (!resource_calls.isReleaseCall(self, ast_node)) {
+                                try regions.forgetPassedToCalls(self, &state_copy, ast_node, current_cfg);
+                            }
                         }
 
                         const inline_result = try self.handleCallNode(node_index, node, &state_copy, current_cfg);
@@ -614,6 +639,11 @@ pub const AnalysisEngine = struct {
                             .catch_error => {
                                 // Entering catch block - error is being handled
                                 succ_state.setErrorState(.error_handled);
+                                if (cfg_node) |node| {
+                                    if (node.ir_node.ast_node) |ast_node| {
+                                        try resource_calls.forgetFailedCloses(self, &succ_state, ast_node, current_cfg);
+                                    }
+                                }
                             },
                             .catch_success => {
                                 // Exiting catch block - return to normal
@@ -949,33 +979,35 @@ pub const AnalysisEngine = struct {
         switch (ir_node.tag) {
             .var_decl => {
                 if (ir_node.ast_node) |ast_node| {
-                    const var_id = var_resolution.resolveVarIdFromVarDecl(self, ast_node) orelse ids.varId(ast_node);
-                    new_state.resetRegion(var_id);
+                    const var_id = var_resolution.resolveVarIdFromVarDecl(self, ast_node) orelse ids.nodeVarId(ast_node);
+                    const init_expr = var_resolution.resolveVarDeclInitNode(self, ast_node);
+                    if (init_expr) |init_node| try resource_calls.releaseOrUseValue(self, &new_state, init_node, current_cfg);
+                    try regions.rebind(self, &new_state, var_id, current_cfg);
                     // In a loop, the declaration makes a new variable each time.
                     new_state.dropConstraintsOn(var_id);
                     try self.forgetFieldsOf(&new_state, var_id, current_cfg);
                     // Try to evaluate literal value from init expression, fall back to unknown
-                    const init_value = if (var_resolution.resolveVarDeclInitNode(self, ast_node)) |init_node|
+                    const init_value = if (init_expr) |init_node|
                         literals.evaluateLiteral(self, init_node)
                     else
                         null;
                     try new_state.setVar(var_id, init_value orelse .unknown);
-                    if (var_resolution.resolveVarDeclInitNode(self, ast_node)) |init_node| {
+                    if (init_expr) |init_node| {
                         if (resource_calls.resolveResourceCall(self, init_node)) |call_info| {
                             switch (call_info.kind) {
                                 .alloc => try new_state.trackAllocation(var_id),
                                 .open => try new_state.trackOpen(var_id),
                                 else => {},
                             }
-                        } else if (var_resolution.resolveVarIdFromExpr(self, init_node, current_cfg)) |alias_target| {
+                        } else if (var_resolution.resolveResourceVar(self, init_node, current_cfg)) |alias_target| {
                             if (alias_target != var_id) {
                                 try new_state.trackAlias(var_id, alias_target);
                             }
                         } else if (resource_calls.isDefinitelyNonAlloc(self, init_node)) {
                             try new_state.trackNonAllocation(var_id);
                         }
+                        try regions.forgetPointedInto(self, &new_state, init_node, current_cfg);
                         try ownership.recordOwnershipFromExpr(self, &new_state, init_node, var_id, current_cfg);
-                        try ownership.checkUseAfterFreeInExpr(self, &new_state, init_node, current_cfg);
                     }
                 }
             },
@@ -990,8 +1022,15 @@ pub const AnalysisEngine = struct {
                     }
 
                     if (lhs_is_identifier) {
-                        const var_id = var_resolution.resolveVarIdFromIdentifier(self, lhs_node, current_cfg) orelse ids.varId(lhs_node);
-                        new_state.resetRegion(var_id);
+                        const var_id = var_resolution.resolveVarIdFromIdentifier(self, lhs_node, current_cfg) orelse ids.nodeVarId(lhs_node);
+                        const rhs_var = if (ir_node.operand2_node) |rhs| var_resolution.resolveResourceVar(self, rhs, current_cfg) else null;
+                        if (ir_node.operand2_node) |rhs| try resource_calls.releaseOrUseValue(self, &new_state, rhs, current_cfg);
+                        if (rhs_var == var_id) {
+                            // `buf = buf[1..]` keeps the resource and moves its elements.
+                            try regions.forgetParts(self, &new_state, var_id, current_cfg);
+                        } else {
+                            try regions.rebind(self, &new_state, var_id, current_cfg);
+                        }
                         // Try to evaluate literal value from RHS, fall back to unknown
                         const rhs_value = if (ir_node.operand2_node) |rhs|
                             literals.evaluateLiteral(self, rhs)
@@ -1008,15 +1047,16 @@ pub const AnalysisEngine = struct {
                                     .open => try new_state.trackOpen(var_id),
                                     else => {},
                                 }
-                            } else if (var_resolution.resolveVarIdFromExpr(self, rhs_node, current_cfg)) |alias_target| {
-                                if (alias_target != var_id) {
+                            } else if (rhs_var) |alias_target| {
+                                // After `node = node.next`, the name `node.next` stands for another value.
+                                if (alias_target != var_id and !try regions.isPartOf(self, alias_target, var_id, current_cfg)) {
                                     try new_state.trackAlias(var_id, alias_target);
                                 }
                             } else if (resource_calls.isDefinitelyNonAlloc(self, rhs_node)) {
                                 try new_state.trackNonAllocation(var_id);
                             }
+                            try regions.forgetPointedInto(self, &new_state, rhs_node, current_cfg);
                             try ownership.recordOwnershipFromExpr(self, &new_state, rhs_node, var_id, current_cfg);
-                            try ownership.checkUseAfterFreeInExpr(self, &new_state, rhs_node, current_cfg);
                         }
                     } else if (ir_node.operand2_node) |rhs_node| {
                         if (var_resolution.resolveAssignedPayloadHolder(self, lhs_node, current_cfg)) |holder| {
@@ -1028,7 +1068,8 @@ pub const AnalysisEngine = struct {
                             try new_state.forgetVar(target_var);
                             try self.forgetFieldsOf(&new_state, target_var, current_cfg);
                         }
-                        try ownership.checkUseAfterFreeInExpr(self, &new_state, rhs_node, current_cfg);
+                        try resource_calls.releaseOrUseValue(self, &new_state, rhs_node, current_cfg);
+                        try regions.rebindTarget(self, &new_state, lhs_node, current_cfg);
                         try ownership.markEscapedInExpr(self, &new_state, rhs_node, current_cfg);
                         try ownership.recordOwnershipFromFieldAssign(self, &new_state, lhs_node, rhs_node, current_cfg);
                         if (resource_calls.resolveResourceCall(self, rhs_node)) |call_info| {
@@ -1038,7 +1079,8 @@ pub const AnalysisEngine = struct {
                                         const tags = tree.nodes.items(.tag);
                                         const datas = tree.nodes.items(.data);
                                         if (lhs_node < tags.len and tags[lhs_node] == .field_access) {
-                                            if (var_resolution.resolveVarIdFromExpr(self, lhs_node, current_cfg)) |field_var| {
+                                            if (var_resolution.resolveResourceVar(self, lhs_node, current_cfg)) |field_var| {
+                                                try self.part_tokens.put(field_var, tree.firstToken(@enumFromInt(lhs_node)));
                                                 switch (call_info.kind) {
                                                     .alloc => try new_state.trackAllocation(field_var),
                                                     .open => try new_state.trackOpen(field_var),
@@ -1046,7 +1088,7 @@ pub const AnalysisEngine = struct {
                                                 }
                                                 const field_access_data = datas[lhs_node].node_and_token;
                                                 const base_node = @intFromEnum(field_access_data[0]);
-                                                if (var_resolution.resolveVarIdFromExpr(self, base_node, current_cfg)) |container_var| {
+                                                if (var_resolution.resolveResourceVar(self, base_node, current_cfg)) |container_var| {
                                                     try new_state.trackOwnership(field_var, container_var);
                                                     try ownership.escapeOwnedFromFieldBase(self, &new_state, tree, base_node, container_var, field_var);
                                                 }
@@ -1070,40 +1112,7 @@ pub const AnalysisEngine = struct {
                 // The call node itself doesn't change the abstract state significantly,
                 // but the return value (if captured) would be unknown.
                 if (ir_node.ast_node) |ast_node| {
-                    if (resource_calls.resolveResourceCall(self, ast_node)) |call_info| {
-                        switch (call_info.kind) {
-                            .free => {
-                                if (call_info.target_expr) |arg_node| {
-                                    if (var_resolution.resolveVarIdFromExpr(self, arg_node, current_cfg)) |var_id| {
-                                        const call_token = ownership.resolveCallToken(self, call_info.call_node);
-                                        try new_state.trackFree(var_id, call_token);
-                                    }
-                                }
-                            },
-                            .free_owned => {
-                                if (call_info.target_expr) |arg_node| {
-                                    if (var_resolution.resolveVarIdFromExpr(self, arg_node, current_cfg)) |var_id| {
-                                        const call_token = ownership.resolveCallToken(self, call_info.call_node);
-                                        try new_state.trackFreeOwned(var_id, call_token);
-                                    }
-                                }
-                            },
-                            .close => {
-                                if (call_info.target_expr) |arg_node| {
-                                    if (var_resolution.resolveVarIdFromExpr(self, arg_node, current_cfg)) |var_id| {
-                                        const call_token = ownership.resolveCallToken(self, call_info.call_node);
-                                        try new_state.trackClose(var_id, call_token);
-                                    }
-                                }
-                            },
-                            else => {},
-                        }
-                        if (call_info.kind != .free and call_info.kind != .free_owned and call_info.kind != .close) {
-                            try ownership.checkUseAfterFreeInCall(self, &new_state, ast_node, current_cfg);
-                        }
-                    } else {
-                        try ownership.checkUseAfterFreeInCall(self, &new_state, ast_node, current_cfg);
-                    }
+                    try resource_calls.releaseOrUse(self, &new_state, ast_node, current_cfg);
                     ownership.trackEscapesFromCall(self, &new_state, ast_node, current_cfg);
                     try ownership.recordOwnershipFromCall(self, &new_state, ast_node, current_cfg);
 
@@ -1130,7 +1139,7 @@ pub const AnalysisEngine = struct {
                         if (ast_node < data.len) {
                             if (data[ast_node].opt_node.unwrap()) |ret_expr| {
                                 const ret_expr_idx = @intFromEnum(ret_expr);
-                                try ownership.checkUseAfterFreeInExpr(self, &new_state, ret_expr_idx, current_cfg);
+                                try resource_calls.releaseOrUseValue(self, &new_state, ret_expr_idx, current_cfg);
 
                                 // Fast path: expression that is definitely an error value
                                 if (isDefinitelyErrorExpr(tree, ret_expr_idx)) {
@@ -1174,7 +1183,7 @@ pub const AnalysisEngine = struct {
                                     }
                                 }
 
-                                if (var_resolution.resolveVarIdFromExpr(self, ret_expr_idx, current_cfg)) |var_id| {
+                                if (var_resolution.resolveResourceVar(self, ret_expr_idx, current_cfg)) |var_id| {
                                     try new_state.trackEscapeOwned(var_id);
                                     new_state.trackEscape(var_id);
                                 }
@@ -1192,7 +1201,7 @@ pub const AnalysisEngine = struct {
             },
             .try_expr, .catch_expr => {
                 if (ir_node.ast_node) |ast_node| {
-                    try ownership.checkUseAfterFreeInExpr(self, &new_state, ast_node, current_cfg);
+                    try resource_calls.releaseOrUse(self, &new_state, ast_node, current_cfg);
                     ownership.trackEscapesInExpr(self, &new_state, ast_node, current_cfg);
                     try self.assumeAssertion(ast_node, &new_state, current_cfg);
                 }
@@ -1201,9 +1210,14 @@ pub const AnalysisEngine = struct {
                 if (ir_node.ast_node) |ast_node| {
                     try self.forgetDestructuredTargets(&new_state, ast_node, current_cfg);
                     try compound_assign.applyCompoundAssign(self, &new_state, ast_node, current_cfg);
-                    try self.applyJump(&new_state, ast_node, current_cfg);
-                    try ownership.checkUseAfterFreeInExpr(self, &new_state, ast_node, current_cfg);
+                    try self.escapeJumpValue(&new_state, ast_node, current_cfg);
+                    try resource_calls.releaseOrUse(self, &new_state, ast_node, current_cfg);
                     ownership.trackEscapesInExpr(self, &new_state, ast_node, current_cfg);
+                }
+            },
+            .branch, .loop_header => {
+                if (ir_node.ast_node) |ast_node| {
+                    try resource_calls.releaseInCondition(self, &new_state, ast_node, current_cfg);
                 }
             },
             .fn_exit => {
@@ -1212,7 +1226,7 @@ pub const AnalysisEngine = struct {
                 }
                 // Only record leaks at the exit of the top-level function, not inlined functions
                 if (new_state.getInlineDepth() == 0 and !new_state.isErrorPath()) {
-                    try new_state.trackLeaks();
+                    try new_state.trackLeaks(&self.part_tokens);
                 }
             },
             else => {},
@@ -1227,22 +1241,22 @@ pub const AnalysisEngine = struct {
         const ir_node = node.ir_node;
         switch (ir_node.tag) {
             .var_decl, .assign, .call, .expr, .ret, .try_expr, .catch_expr => {
-                try self.applyEffectsOf(state, ir_node.ast_node orelse return, .statement, current_cfg);
+                try self.applyEffectsOf(state, ir_node.ast_node orelse return, current_cfg);
             },
-            .branch => try self.applyEffectsOf(state, ir_node.operand_node orelse return, .operand, current_cfg),
+            .branch => try self.applyEffectsOf(state, ir_node.operand_node orelse return, current_cfg),
             .loop_header => {
-                if (ir_node.operand_node) |condition| return self.applyEffectsOf(state, condition, .operand, current_cfg);
+                if (ir_node.operand_node) |condition| return self.applyEffectsOf(state, condition, current_cfg);
                 const src = self.source orelse return;
                 const tree = try src.ast();
                 const full_for = tree.fullFor(@enumFromInt(ir_node.ast_node orelse return)) orelse return;
-                for (full_for.ast.inputs) |input| try self.applyEffectsOf(state, @intFromEnum(input), .operand, current_cfg);
+                for (full_for.ast.inputs) |input| try self.applyEffectsOf(state, @intFromEnum(input), current_cfg);
             },
             .fn_entry, .fn_exit, .block, .nop, .loop_body, .defer_stmt, .errdefer_stmt, .unreachable_stmt => {},
         }
     }
 
-    fn applyEffectsOf(self: *AnalysisEngine, state: *ProgramState, ast_node: u32, role: unseen_writes.Role, current_cfg: *const Cfg) std.mem.Allocator.Error!void {
-        const effects = try self.effectsOf(ast_node, role) orelse return;
+    fn applyEffectsOf(self: *AnalysisEngine, state: *ProgramState, ast_node: u32, current_cfg: *const Cfg) std.mem.Allocator.Error!void {
+        const effects = try self.effectsOf(ast_node, .own, current_cfg) orelse return;
         for (effects.assigned) |target| {
             if (var_resolution.resolveAssignedPayloadHolder(self, target, current_cfg)) |holder| {
                 try self.assignPayload(state, holder, current_cfg);
@@ -1270,26 +1284,29 @@ pub const AnalysisEngine = struct {
 
     /// What the evaluation of `node` does to variables besides its own assignment. Null when the
     /// engine has no source.
-    pub fn effectsOf(self: *AnalysisEngine, node: u32, role: unseen_writes.Role) std.mem.Allocator.Error!?unseen_writes.Effects {
+    pub fn effectsOf(self: *AnalysisEngine, node: u32, parts: EffectsKey.Parts, current_cfg: *const Cfg) std.mem.Allocator.Error!?unseen_writes.Effects {
         const src = self.source orelse return null;
-        const key: EffectsKey = .{ .node = node, .role = role };
+        const key: EffectsKey = .{ .node = node, .parts = parts };
         if (self.effects.get(key)) |known| return known;
-        const effects = try unseen_writes.effectsOf(self.condition_arena.allocator(), try src.semantics(), try src.addressTaken(), node, role);
+        const effects = try unseen_writes.effectsOf(self.condition_arena.allocator(), try src.semantics(), try src.addressTaken(), node, switch (parts) {
+            .own => &current_cfg.code_nodes,
+            .all => null,
+        });
         try self.effects.put(self.allocator, key, effects);
         return effects;
     }
 
-    /// True when the evaluation with these effects can change what `fact` says about the variable,
+    /// Whether the evaluation with these effects can change what `fact` says about the variable,
     /// besides its named assignments. `scanChangeableVars` must have run for the function.
-    pub fn canChangeVar(self: *const AnalysisEngine, effects: unseen_writes.Effects, var_id: ids.VarId, fact: Constraint) bool {
+    pub fn changeOf(self: *const AnalysisEngine, effects: unseen_writes.Effects, var_id: ids.VarId, fact: Constraint) unseen_writes.Change {
         // A null check is about the pointer itself.
-        if (fact != .null_check and effects.writes_pointee and self.pointers.contains(var_id)) return true;
-        if (effects.writes_unseen and self.changeable_vars.contains(var_id)) return true;
+        if (fact != .null_check and effects.writes_pointee and self.pointers.contains(var_id)) return .possible;
+        if (effects.writes_unseen) return self.changeable_vars.get(var_id) orelse .never;
         for (effects.written_fields) |name| {
             const changed = self.changeable_by_field.getPtr(name) orelse continue;
-            if (changed.contains(var_id)) return true;
+            if (changed.get(var_id)) |change| return change;
         }
-        return false;
+        return .never;
     }
 
     /// Adds the variables of the function that can change without an assignment that names them to
@@ -1314,17 +1331,18 @@ pub const AnalysisEngine = struct {
                     return collector.engine.pointers.put(collector.engine.allocator, pointer, {});
                 }
                 if (tag != .identifier and tag != .field_access) return;
-                if (!unseen_writes.canChangeUnseen(collector.file.expr(node), collector.address_taken)) return;
+                const change = unseen_writes.changeOf(collector.file.expr(node), collector.address_taken);
+                if (change == .never) return;
                 const engine = collector.engine;
                 const var_id = var_resolution.resolveVarIdFromExpr(engine, node, collector.cfg) orelse return;
-                try engine.changeable_vars.put(engine.allocator, var_id, {});
+                try engine.changeable_vars.put(engine.allocator, var_id, change);
 
                 var place: ?u32 = node;
-                while (place) |current| : (place = var_resolution_mod.holderOf(walked_tree, current)) {
+                while (place) |current| : (place = var_resolution_mod.innerExpr(walked_tree, current)) {
                     if (walked_tree.nodes.items(.tag)[current] != .field_access) continue;
                     const name = walked_tree.tokenSlice(walked_tree.nodes.items(.data)[current].node_and_token[1]);
                     const entry = try engine.changeable_by_field.getOrPutValue(engine.allocator, name, .empty);
-                    try entry.value_ptr.put(engine.allocator, var_id, {});
+                    try entry.value_ptr.put(engine.allocator, var_id, change);
                 }
             }
         };
@@ -1355,10 +1373,9 @@ pub const AnalysisEngine = struct {
         };
     }
 
-    /// A `break` or a `continue` in a `catch` handler ends the handling of the error, as the end of
-    /// the handler does. The value of a `break :label value` belongs to the code around the labeled
-    /// construct, where the engine does not follow it.
-    fn applyJump(self: *AnalysisEngine, state: *ProgramState, ast_node: u32, current_cfg: *const Cfg) EngineError!void {
+    /// The value of a `break :label value` belongs to the code around the labeled construct, where
+    /// the engine does not follow it.
+    fn escapeJumpValue(self: *AnalysisEngine, state: *ProgramState, ast_node: u32, current_cfg: *const Cfg) EngineError!void {
         const src = self.source orelse return;
         const tree = src.ast() catch return;
         if (ast_node >= tree.nodes.len) return;
@@ -1366,7 +1383,6 @@ pub const AnalysisEngine = struct {
             .@"break", .@"continue" => {},
             else => return,
         }
-        if (state.getErrorState() == .error_handled) state.setErrorState(.normal);
         const value = tree.nodes.items(.data)[ast_node].opt_token_and_opt_node[1].unwrap() orelse return;
         try ownership.checkUseAfterFreeInExpr(self, state, @intFromEnum(value), current_cfg);
         try ownership.markEscapedInExpr(self, state, @intFromEnum(value), current_cfg);
@@ -1384,6 +1400,11 @@ pub const AnalysisEngine = struct {
                 var_resolution.resolveVarIdFromVarDecl(self, target_node)
             else
                 var_resolution.resolveAssignedVarId(self, target_node, current_cfg);
+            if (tree.fullVarDecl(target) != null) {
+                if (target_var) |var_id| try regions.rebind(self, state, var_id, current_cfg);
+            } else {
+                try regions.rebindTarget(self, state, target_node, current_cfg);
+            }
             if (target_var) |var_id| {
                 try state.forgetVar(var_id);
                 try self.forgetFieldsOf(state, var_id, current_cfg);
@@ -1635,7 +1656,7 @@ test "AnalysisEngine with var_decl propagates state" {
     var found_var_decl_post = false;
     for (graph.nodes.items) |node| {
         if (node.point.node_index == var_decl and node.point.kind == .post) {
-            const val = node.state.getVar(ids.varId(100));
+            const val = node.state.getVar(ids.nodeVarId(100));
             try testing.expect(val != null);
             try testing.expect(val.?.isUnknown());
             found_var_decl_post = true;
@@ -1689,7 +1710,7 @@ test "AnalysisEngine branch constraint pruning" {
     // This simulates the effect of an assignment before the branch
     const entry_point = ProgramPoint.initPre(entry, &cfg);
     var initial_state = ProgramState.init(allocator);
-    try initial_state.setVar(ids.varId(100), .{ .concrete_int = 5 });
+    try initial_state.setVar(ids.nodeVarId(100), .{ .concrete_int = 5 });
     const result = try engine.graph.getOrCreateNode(entry_point, &initial_state);
     try engine.worklist.append(allocator, .{ .node_index = result.index, .edge_kind = .normal, .pending_constraint = null, .cfg = &cfg });
     if (result.caller_should_deinit) {
@@ -2771,4 +2792,40 @@ test "AnalysisEngine frees each state once when an allocation fails" {
         if (!failing.has_induced_failure) break;
     }
     try testing.expect(fail_index > 0);
+}
+
+test "AnalysisEngine inlines a function with parameters that nothing is known about" {
+    const testing = std.testing;
+    const code =
+        \\fn sink(p: ?u8, flag: bool) void {
+        \\    if (p == null) return;
+        \\    if (flag) return;
+        \\}
+        \\pub fn caller(a: ?u8, b: ?u8) void {
+        \\    sink(a, true);
+        \\    sink(b, false);
+        \\}
+    ;
+    var source = Source.init(testing.allocator, "test.zig", code);
+    defer source.deinit();
+    const tree = try source.ast();
+    var builder = CfgBuilder.init(testing.allocator);
+    var cfg = (try builder.buildFromFn(&source, ids.astId(@intFromEnum(tree.rootDecls()[1])))) orelse return error.TestUnexpectedResult;
+    defer cfg.deinit();
+    var engine = AnalysisEngine.initWithSource(testing.allocator, &cfg, &source);
+    defer engine.deinit();
+    engine.setUseSummaries(false);
+    try engine.run();
+
+    var entries: usize = 0;
+    var checked: usize = 0;
+    for (engine.getGraph().nodes.items) |*node| {
+        if (node.point.cfg == &cfg) continue;
+        if (node.state.constraintCount() > 0) checked += 1;
+        if (node.point.node_index != node.point.cfg.entry or node.point.kind != .pre) continue;
+        entries += 1;
+        try testing.expectEqual(@as(usize, 0), node.state.constraintCount());
+    }
+    try testing.expect(entries >= 2);
+    try testing.expect(checked > 0);
 }

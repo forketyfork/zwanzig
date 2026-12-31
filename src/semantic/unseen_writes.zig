@@ -5,9 +5,9 @@
 
 const std = @import("std");
 const ast_walk = @import("../ast_walk.zig");
-const control_flow = @import("../analysis/control_flow.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
 const bindings_mod = @import("../bindings.zig");
+const ids = @import("../ids.zig");
 const types = @import("types.zig");
 
 const Ast = std.zig.Ast;
@@ -31,6 +31,14 @@ pub const AddressTaken = struct {
         for (tree.nodes.items(.tag), 0..) |tag, i| switch (tag) {
             .call, .call_comma, .call_one, .call_one_comma => {
                 try self.addCall(allocator, file.expr(@intCast(i)), &read_only);
+            },
+            // `const p: *const T = &x;` gives no way to write `x`.
+            .simple_var_decl, .aligned_var_decl, .local_var_decl, .global_var_decl => {
+                const decl = tree.fullVarDecl(@enumFromInt(i)) orelse unreachable;
+                const type_node = decl.ast.type_node.unwrap() orelse continue;
+                const init_node = decl.ast.init_node.unwrap() orelse continue;
+                if (tree.nodeTag(init_node) != .address_of) continue;
+                if (!canWriteThrough(file.expr(@intFromEnum(type_node)), false)) try read_only.put(allocator, @intFromEnum(init_node), {});
             },
             else => {},
         };
@@ -172,39 +180,49 @@ fn fieldBuiltinBase(tree: *const Ast, node: u32) ?u32 {
     return if (params.len == 2) @intFromEnum(params[0]) else null;
 }
 
-/// True unless the source shows that only an assignment that names it changes the value of
-/// `place`: a parameter, a `const`, a local whose address is not taken, or a field that such a
-/// variable holds itself.
-pub fn canChangeUnseen(place: Expr, address_taken: *const AddressTaken) bool {
+/// Whether a place can change without an assignment that names it.
+pub const Change = enum {
+    /// The source shows that it cannot: a parameter, a `const`, a local whose address is not
+    /// taken, or a field that such a variable holds itself.
+    never,
+    /// The source does not show the type of a value on the way to the place, so it does not show
+    /// whether that value is a pointer.
+    unknown,
+    possible,
+};
+
+pub fn changeOf(place: Expr, address_taken: *const AddressTaken) Change {
     const file = place.file;
     const tree = file.tree;
     switch (place.tag()) {
         .identifier => {
-            const id = file.bindings.resolve(place.node) orelse return false;
+            const id = file.bindings.resolve(place.node) orelse return .never;
             const decl = file.bindings.decl(id);
             switch (decl.kind) {
-                .param, .capture, .container_fn => return false,
+                .param, .capture, .container_fn => return .never,
                 .container_var, .local_var => {
-                    const var_decl = tree.fullVarDecl(@enumFromInt(decl.node)) orelse return true;
-                    if (file.isConst(var_decl)) return false;
-                    return decl.kind == .container_var or address_taken.contains(id);
+                    const var_decl = tree.fullVarDecl(@enumFromInt(decl.node)) orelse return .possible;
+                    if (file.isConst(var_decl)) return .never;
+                    return if (decl.kind == .container_var or address_taken.contains(id)) .possible else .never;
                 },
             }
         },
-        .grouped_expression, .unwrap_optional => return canChangeUnseen(place.at(place.data().node_and_token[0]), address_taken),
+        .grouped_expression, .unwrap_optional => return changeOf(place.at(place.data().node_and_token[0]), address_taken),
         .field_access => {
             const base_node, const name_token = place.data().node_and_token;
             const base = place.at(base_node);
-            const base_type = base.declaredType() orelse return true;
+            const of_base = changeOf(base, address_taken);
+            if (of_base == .possible) return .possible;
+            const base_type = base.declaredType() orelse return .unknown;
             if (std.mem.eql(u8, tree.tokenSlice(name_token), "len")) {
-                if (base_type.pointeeOrSelf().isArrayType()) return false;
-                if (base_type.shape() == .slice) return canChangeUnseen(base, address_taken);
+                if (base_type.pointeeOrSelf().isArrayType()) return .never;
+                if (base_type.shape() == .slice) return of_base;
             }
+            if (base_type.shape() == .pointer) return .possible;
             // The fields of a container that is held by value are a part of the variable.
-            if (base_type.shape() == .pointer or base_type.container() == null) return true;
-            return canChangeUnseen(base, address_taken);
+            return if (base_type.container() == null) .unknown else of_base;
         },
-        else => return true,
+        else => return .possible,
     }
 }
 
@@ -222,30 +240,14 @@ pub const Effects = struct {
     assigned: []const u32 = &.{},
 };
 
-/// How the control flow graph holds an expression.
-pub const Role = enum {
-    /// A statement with a node of its own. The handler of its `catch` and the prongs of its `switch`
-    /// have nodes too, and do not count.
-    statement,
-    /// An operand, such as a condition: the graph does not show what is inside it.
-    operand,
-};
+/// The expressions that have a node in the control flow graph.
+pub const GraphNodes = std.AutoHashMapUnmanaged(u32, ids.CfgNodeId);
 
-/// The effects of the evaluation of `node` before its own assignment. A part that ends the
-/// function, as in `next() orelse { x = null; return; }`, does not count: where the code goes on,
-/// it did not run. The slices of the result belong to `arena`.
-pub fn effectsOf(arena: std.mem.Allocator, file: *const File, address_taken: *const AddressTaken, node: u32, role: Role) std.mem.Allocator.Error!Effects {
-    var collector: EffectCollector = .{ .arena = arena, .file = file, .address_taken = address_taken, .statement = node };
-    const tree = file.tree;
-    if (role == .statement) {
-        const operand = valueOperand(tree, node) orelse node;
-        switch (tree.nodes.items(.tag)[operand]) {
-            .@"catch" => collector.handler = @intFromEnum(tree.nodes.items(.data)[operand].node_and_node[1]),
-            .@"switch", .switch_comma => collector.switch_node = operand,
-            else => {},
-        }
-    }
-    try collector.scan(tree, node);
+/// The effects of the evaluation of `node` before its own assignment. A part of it that is in
+/// `elsewhere` does not count. The slices of the result belong to `arena`.
+pub fn effectsOf(arena: std.mem.Allocator, file: *const File, address_taken: *const AddressTaken, node: u32, elsewhere: ?*const GraphNodes) std.mem.Allocator.Error!Effects {
+    var collector: EffectCollector = .{ .arena = arena, .file = file, .address_taken = address_taken, .root = node, .elsewhere = elsewhere };
+    try collector.scan(file.tree, node);
     return .{
         .writes_unseen = collector.writes_unseen,
         .writes_pointee = collector.writes_unseen or collector.writes_pointee,
@@ -254,25 +256,12 @@ pub fn effectsOf(arena: std.mem.Allocator, file: *const File, address_taken: *co
     };
 }
 
-/// The expression whose value a declaration, an assignment or a `return` uses.
-fn valueOperand(tree: *const Ast, statement: u32) ?u32 {
-    if (tree.fullVarDecl(@enumFromInt(statement))) |var_decl| {
-        return @intFromEnum(var_decl.ast.init_node.unwrap() orelse return null);
-    }
-    return switch (tree.nodes.items(.tag)[statement]) {
-        .assign => @intFromEnum(tree.nodes.items(.data)[statement].node_and_node[1]),
-        .@"return" => @intFromEnum(tree.nodes.items(.data)[statement].opt_node.unwrap() orelse return null),
-        else => null,
-    };
-}
-
 const EffectCollector = struct {
     arena: std.mem.Allocator,
     file: *const File,
     address_taken: *const AddressTaken,
-    statement: u32,
-    handler: ?u32 = null,
-    switch_node: ?u32 = null,
+    root: u32,
+    elsewhere: ?*const GraphNodes,
     writes_unseen: bool = false,
     writes_pointee: bool = false,
     written_fields: std.ArrayList([]const u8) = .empty,
@@ -281,7 +270,10 @@ const EffectCollector = struct {
     const Error = std.mem.Allocator.Error;
 
     fn scan(self: *EffectCollector, tree: *const Ast, node: u32) Error!void {
-        if (node == 0 or node == self.handler) return;
+        if (node == 0) return;
+        if (self.elsewhere) |graph_nodes| {
+            if (node != self.root and graph_nodes.contains(node)) return;
+        }
         const tag = tree.nodes.items(.tag)[node];
         switch (tag) {
             // A function that is declared here does not run here.
@@ -299,41 +291,7 @@ const EffectCollector = struct {
             },
             else => if (isAssignment(tag)) try self.addTarget(node, @intFromEnum(tree.nodes.items(.data)[node].node_and_node[0])),
         }
-        switch (tag) {
-            .@"orelse", .@"catch" => {
-                const value, const alternative = tree.nodes.items(.data)[node].node_and_node;
-                try self.scan(tree, @intFromEnum(value));
-                return self.scanAlternative(tree, @intFromEnum(alternative));
-            },
-            .@"if", .if_simple => {
-                const full = tree.fullIf(@enumFromInt(node)) orelse unreachable;
-                try self.scan(tree, @intFromEnum(full.ast.cond_expr));
-                try self.scanAlternative(tree, @intFromEnum(full.ast.then_expr));
-                if (full.ast.else_expr.unwrap()) |else_expr| try self.scanAlternative(tree, @intFromEnum(else_expr));
-                return;
-            },
-            else => {},
-        }
-        if (node == self.switch_node) {
-            return self.scan(tree, @intFromEnum(tree.switchFull(@enumFromInt(node)).ast.condition));
-        }
         try ast_walk.walkChildren(EffectCollector, tree, node, self, scanChild);
-    }
-
-    fn scanAlternative(self: *EffectCollector, tree: *const Ast, node: u32) Error!void {
-        if (control_flow.neverYieldsValue(tree, node) and !holdsJump(tree, node)) return;
-        return self.scan(tree, node);
-    }
-
-    /// True when the tokens of the node hold a `break` or a `continue`. The code that these go to
-    /// can be in the function, and sees what ran before them.
-    fn holdsJump(tree: *const Ast, node: u32) bool {
-        const first = tree.firstToken(@enumFromInt(node));
-        const last = tree.lastToken(@enumFromInt(node));
-        for (tree.tokens.items(.tag)[first .. last + 1]) |tag| {
-            if (tag == .keyword_break or tag == .keyword_continue) return true;
-        }
-        return false;
     }
 
     fn scanChild(tree: *const Ast, node: u32, self: *EffectCollector) Error!void {
@@ -345,33 +303,50 @@ const EffectCollector = struct {
         const is_discard = tree.nodes.items(.tag)[target] == .identifier and
             std.mem.eql(u8, tree.tokenSlice(tree.nodes.items(.main_token)[target]), "_");
         if (is_discard) return;
-        if (assignment != self.statement) try self.assigned.append(self.arena, target);
-        if (canChangeUnseen(self.file.expr(target), self.address_taken)) self.writes_pointee = true;
+        if (assignment != self.root) try self.assigned.append(self.arena, target);
+        const can_change_unseen = changeOf(self.file.expr(target), self.address_taken) != .never;
+        if (can_change_unseen) self.writes_pointee = true;
         switch (tree.nodes.items(.tag)[target]) {
-            // Only this variable and its fields change.
-            .identifier => {},
-            .field_access => if (canChangeUnseen(self.file.expr(target), self.address_taken)) {
+            // Only this variable changes, unless a pointer to a part of it exists.
+            .identifier => if (can_change_unseen and self.mayHoldFields(assignment, target)) {
+                self.writes_unseen = true;
+            },
+            .field_access => if (can_change_unseen) {
+                if (self.mayHoldFields(assignment, target)) {
+                    self.writes_unseen = true;
+                    return;
+                }
                 const name = tree.tokenSlice(tree.nodes.items(.data)[target].node_and_token[1]);
                 try self.written_fields.append(self.arena, name);
             },
-            // An element that is a number or a bool is not a field of anything.
-            .array_access => if (!self.isScalar(target)) {
+            .array_access => if (self.mayHoldFields(assignment, target)) {
                 self.writes_unseen = true;
             },
             .builtin_call_two, .builtin_call_two_comma => {
                 self.writes_unseen = true;
                 if (rootOfPlace(tree, target)) |root| try self.assigned.append(self.arena, root);
             },
-            .unwrap_optional => if (canChangeUnseen(self.file.expr(target), self.address_taken)) {
+            .unwrap_optional => if (can_change_unseen) {
                 self.writes_unseen = true;
             },
             else => self.writes_unseen = true,
         }
     }
 
-    fn isScalar(self: *EffectCollector, node: u32) bool {
-        const declared = self.file.expr(node).declaredType() orelse return false;
-        return declared.shape() == .pointer_free and declared.container() == null;
+    /// True when the assigned value can be a struct, a union or an array: a pointer can point to a
+    /// part of it, so names of other fields can show the new value.
+    fn mayHoldFields(self: *EffectCollector, assignment: u32, target: u32) bool {
+        // `+=` and its relatives take numbers and vectors.
+        const tag = self.file.tree.nodes.items(.tag)[assignment];
+        if (tag != .assign and tag != .assign_destructure) return false;
+        const declared = (self.file.expr(target).declaredType() orelse return true).payloadType();
+        if (declared.container()) |container| return !container.isEnum();
+        return switch (declared.shape()) {
+            .pointer, .slice => false,
+            // An array of numbers has elements only, and these have the id of the array.
+            .pointer_free => false,
+            .other => true,
+        };
     }
 };
 
@@ -407,9 +382,11 @@ fn isAssignment(tag: Ast.Node.Tag) bool {
     };
 }
 
+const CfgBuilder = @import("../cfg.zig").CfgBuilder;
 const Source = @import("../source.zig").Source;
 
-/// Checks the effects of each statement in the body of the function `f`, in order. A line of
+/// Checks the effects of each statement in the body of the function `f`, in order, without the parts
+/// that have nodes of their own in the graph of `f`. A line of
 /// `expected` is the texts of the assigned targets, `.name` for a field that is written through a
 /// pointer, and `*` for a write that can change any memory.
 fn expectEffects(code: [:0]const u8, expected: []const []const u8) !void {
@@ -427,11 +404,14 @@ fn expectEffects(code: [:0]const u8, expected: []const []const u8) !void {
         const proto = tree.fullFnProto(&proto_buffer, decl) orelse continue;
         if (!std.mem.eql(u8, tree.tokenSlice(proto.name_token orelse continue), "f")) continue;
 
+        var builder = CfgBuilder.init(allocator);
+        var cfg = (try builder.buildFromFn(&src, ids.astId(@intFromEnum(decl)))) orelse return error.TestUnexpectedResult;
+        defer cfg.deinit();
         var buffer: [2]Ast.Node.Index = undefined;
         const statements = tree.blockStatements(&buffer, tree.nodeData(decl).node_and_node[1]) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(expected.len, statements.len);
         for (statements, expected) |statement, want| {
-            const effects = try effectsOf(arena.allocator(), try src.semantics(), try src.addressTaken(), @intFromEnum(statement), .statement);
+            const effects = try effectsOf(arena.allocator(), try src.semantics(), try src.addressTaken(), @intFromEnum(statement), &cfg.code_nodes);
             var text: std.ArrayList(u8) = .empty;
             if (effects.writes_unseen) try text.append(arena.allocator(), '*');
             for (effects.written_fields) |name| {
@@ -463,50 +443,67 @@ test "a statement shows the writes besides its own assignment" {
         \\    @memset(@as([]u8, &.{}), z);
         \\    _ = o orelse z;
         \\}
-    , &.{ "", "", "*", "*", "x", "", "i", "*", "" });
+    , &.{ "", "", "*", "*", "", "", "i", "*", "" });
 }
 
-test "a write through a pointer to a named field changes only fields of that name" {
+test "a write of a number through a pointer changes only fields of that name" {
     try expectEffects(
-        \\const Box = struct { n: u8, inner: struct { m: u8 } };
-        \\fn f(box: *Box, bytes: []u8, boxes: []Box) void {
+        \\const Mode = enum { fast, slow };
+        \\const Inner = struct { m: u8 };
+        \\const Box = struct { n: u8, inner: Inner, mode: Mode, name: []const u8, other: Unknown, limit: ?u32 };
+        \\fn f(box: *Box, bytes: []u8, boxes: []Box, modes: []Mode) void {
         \\    var local: Box = undefined;
         \\    box.n = 1;
         \\    box.inner.m += 1;
+        \\    box.mode = .fast;
+        \\    box.name = "a";
+        \\    box.limit = null;
         \\    local.n = 1;
         \\    bytes[0] = 1;
-        \\    boxes[0] = local;
+        \\    modes[0] = .slow;
         \\    boxes[0].n = 1;
-        \\    @field(local, "n") = 2;
         \\}
-    , &.{ "", ".n", ".m", "", "", "*", ".n", "* local" });
+    , &.{ "", ".n", ".m", ".mode", ".name", ".limit", "", "", "", ".n" });
 }
 
-test "a part of a statement that ends the function has no effect on the code after it" {
+test "a write of a whole struct can change every field" {
+    try expectEffects(
+        \\const Inner = struct { m: u8 };
+        \\const Box = struct { n: u8, inner: Inner, other: Unknown };
+        \\var global: Box = undefined;
+        \\var number: u8 = 0;
+        \\fn f(box: *Box, boxes: []Box) void {
+        \\    var local: Box = undefined;
+        \\    var shared: Box = undefined;
+        \\    const p = &shared;
+        \\    box.inner = .{ .m = 1 };
+        \\    box.other = undefined;
+        \\    boxes[0] = local;
+        \\    local = boxes[0];
+        \\    shared = local;
+        \\    global = local;
+        \\    number = 1;
+        \\    @field(local, "n") = 2;
+        \\    p.* = local;
+        \\}
+    , &.{ "", "", "", "*", "*", "*", "", "*", "*", "", "* local", "*" });
+}
+
+test "a part of a statement with nodes of its own has its effects there" {
     try expectEffects(
         \\fn g() ?u8 { return 1; }
+        \\fn h() !u8 { return 1; }
         \\fn f(o: ?u8, c: bool) void {
         \\    var x: ?u8 = o;
         \\    const a = o orelse { x = null; return; };
         \\    const b = if (c) a else { x = null; _ = g(); return; };
         \\    const d = blk: { if (c) { x = null; break :blk b; } break :blk a; };
-        \\    const e = o orelse { x = null; unreachable; };
-        \\    while (c) { const v = o orelse { x = null; break; }; _ = v; }
-        \\    _ = .{ d, e };
+        \\    const e = h() catch blk: { x = 2; break :blk 3; };
+        \\    const i = switch (a) { 0 => blk: { x = 4; break :blk 5; }, else => 6 };
+        \\    comptime { x = 7; }
+        \\    _ = .{ d, e, i };
         \\}
-    , &.{ "", "", "", "x", "", "x", "" });
-}
-
-test "the handler of a catch and the prongs of a switch are statements of their own" {
-    try expectEffects(
-        \\fn g() !u8 { return 1; }
-        \\fn f(c: u8) void {
-        \\    var x: u8 = c;
-        \\    const a = g() catch blk: { x = 2; break :blk 3; };
-        \\    const b = switch (c) { 0 => blk: { x = 4; break :blk 5; }, else => 6 };
-        \\    _ = .{ a, b };
-        \\}
-    , &.{ "", "*", "", "" });
+    , &.{ "", "", "", "", "", "", "x", "" });
 }
 
 /// Checks which of the root variables and locals named in `changeable` can change unseen, and
@@ -550,6 +547,8 @@ test "the ways to take the address of a variable" {
         \\    far(&far_argument);
         \\    var looked: u8 = 0;
         \\    look(&looked);
+        \\    var viewed: u8 = 0;
+        \\    const constant_view: *const u8 = &viewed;
         \\    var stored: u8 = 0;
         \\    const holder = .{ .p = &stored };
         \\    var field: Box = .{};
@@ -572,7 +571,7 @@ test "the ways to take the address of a variable" {
         \\    write(&@field(by_name, "n"));
         \\    var payload: ?Box = .{};
         \\    (payload orelse return).change();
-        \\    _ = .{ holder, view };
+        \\    _ = .{ holder, view, constant_view };
         \\}
     , &.{ "argument", "far_argument", "stored", "field", "changed", "array", "optional", "looped", "foreign", "by_name", "payload" });
 }
@@ -592,12 +591,11 @@ test "the output of assembly counts in its own function" {
     , &.{"x"});
 }
 
-test "the graph does not show the inside of an operand" {
+test "all parts of an operand count when the graph is not given" {
     const code =
-        \\fn g() !u8 { return 1; }
-        \\fn f() void {
+        \\fn f(o: ?u8) void {
         \\    var failed = false;
-        \\    _ = g() catch blk: { failed = true; break :blk 0; };
+        \\    _ = o orelse blk: { failed = true; break :blk 0; };
         \\}
     ;
     var src = Source.init(std.testing.allocator, "test.zig", code);
@@ -606,11 +604,48 @@ test "the graph does not show the inside of an operand" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const node = for (tree.nodes.items(.tag), 0..) |tag, node| {
-        if (tag == .@"catch") break @as(u32, @intCast(node));
+        if (tag == .@"orelse") break @as(u32, @intCast(node));
     } else return error.TestUnexpectedResult;
+    const effects = try effectsOf(arena.allocator(), try src.semantics(), try src.addressTaken(), node, null);
+    try std.testing.expectEqual(1, effects.assigned.len);
+}
 
-    const as_operand = try effectsOf(arena.allocator(), try src.semantics(), try src.addressTaken(), node, .operand);
-    try std.testing.expectEqual(1, as_operand.assigned.len);
-    const as_statement = try effectsOf(arena.allocator(), try src.semantics(), try src.addressTaken(), node, .statement);
-    try std.testing.expectEqual(0, as_statement.assigned.len);
+test "whether a place can change without an assignment that names it" {
+    const code =
+        \\const Box = struct { n: u8, inner: *Box, items: []u8 };
+        \\var global: Box = undefined;
+        \\fn f(by_value: Box, by_pointer: *Box, unknown: anytype) void {
+        \\    var local: Box = by_value;
+        \\    var shared: Box = by_value;
+        \\    const p = &shared;
+        \\    while (unknown.next()) |capture| {
+        \\        _ = .{ by_value.n, by_value.inner.n, by_value.items.len };
+        \\        _ = .{ by_pointer.n, by_pointer.items.len, unknown.n, capture.n };
+        \\        _ = .{ local.n, local.inner.n, shared.n, global.n, p.*, p.n };
+        \\    }
+        \\}
+    ;
+    const expected = [_]struct { []const u8, Change }{
+        .{ "by_value.n", .never },              .{ "by_value.inner.n", .possible },
+        .{ "by_value.items.len", .never },      .{ "by_pointer.n", .possible },
+        .{ "by_pointer.items.len", .possible }, .{ "unknown.n", .unknown },
+        .{ "capture.n", .unknown },             .{ "local.n", .never },
+        .{ "local.inner.n", .possible },        .{ "shared.n", .possible },
+        .{ "global.n", .possible },             .{ "p.*", .possible },
+        .{ "by_value", .never },                .{ "capture", .never },
+    };
+    var src = Source.init(std.testing.allocator, "test.zig", code);
+    defer src.deinit();
+    const tree = try src.ast();
+    try std.testing.expectEqual(0, tree.errors.len);
+    const file = try src.semantics();
+    for (expected) |case| {
+        const node = for (0..tree.nodes.len) |node| {
+            if (std.mem.eql(u8, tree.getNodeSource(@enumFromInt(node)), case[0])) break @as(u32, @intCast(node));
+        } else return error.TestUnexpectedResult;
+        std.testing.expectEqual(case[1], changeOf(file.expr(node), try src.addressTaken())) catch |err| {
+            std.debug.print("place: {s}\n", .{case[0]});
+            return err;
+        };
+    }
 }

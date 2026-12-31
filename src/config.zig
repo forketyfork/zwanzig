@@ -2,6 +2,10 @@ const std = @import("std");
 const compat = @import("compat.zig");
 const RuleFilter = @import("rule_filter.zig").RuleFilter;
 const name_suggestion = @import("name_suggestion.zig");
+const diagnostic_mod = @import("diagnostic.zig");
+
+const Severity = diagnostic_mod.Severity;
+const Confidence = diagnostic_mod.Confidence;
 
 /// Resource model kind matching store.zig ResourceKind
 pub const ResourceModelKind = enum {
@@ -60,8 +64,96 @@ pub const ResourceModel = struct {
     }
 };
 
+/// A severity as the config file and `--fail-on` write it.
+pub const SeverityName = enum {
+    @"error",
+    warning,
+    hint,
+
+    pub fn severity(self: SeverityName) Severity {
+        return switch (self) {
+            .@"error" => .err,
+            .warning => .warning,
+            .hint => .hint,
+        };
+    }
+};
+
+/// What the config file can say about the possible findings of a rule.
+pub const PossibleSeverity = enum {
+    @"error",
+    warning,
+    hint,
+    off,
+};
+
+/// A naming style that `identifier-style` can accept.
+pub const NamingStyle = enum { PascalCase, camelCase, snake_case, SCREAMING_SNAKE_CASE };
+
+pub const NamingStyles = std.EnumSet(NamingStyle);
+
+/// The styles that `identifier-style` accepts for each kind of name. Null keeps the default of
+/// the Zig style guide, and an empty set means that the kind is not checked.
+pub const NamingOptions = struct {
+    /// Types and functions that return a type.
+    types: ?NamingStyles = null,
+    /// Functions and other callables.
+    functions: ?NamingStyles = null,
+    constants: ?NamingStyles = null,
+    /// Variables, parameters and payloads.
+    variables: ?NamingStyles = null,
+};
+
+/// The object of one rule in "rules".
+pub const RuleSettings = struct {
+    rule: []const u8,
+    severity: ?Severity = null,
+    possible: ?PossibleSeverity = null,
+    /// `swallowed-error`: also report a handler that is one value or one jump.
+    report_defaults: bool = false,
+    /// `identifier-style`: the accepted styles.
+    naming: NamingOptions = .{},
+
+    /// The severity of a finding under these settings, or null when they turn it off.
+    /// "severity" is about the definite findings; it can lower a possible one, but it does
+    /// not raise it, so that a team can fail on the definite findings only.
+    pub fn severityOf(self: RuleSettings, default: Severity, confidence: Confidence) ?Severity {
+        switch (confidence) {
+            .definite => return self.severity orelse default,
+            .possible => {
+                if (self.possible) |possible| return switch (possible) {
+                    .@"error" => .err,
+                    .warning => .warning,
+                    .hint => .hint,
+                    .off => null,
+                };
+                const highest = self.severity orelse return default;
+                return if (default.atLeast(highest)) highest else default;
+            },
+        }
+    }
+};
+
+/// The keys that the object of each rule in "rules" can have. Every rule has "severity"; a rule
+/// with more keys is listed here.
+const rule_keys = [_]struct { rule: []const u8, keys: []const []const u8 }{
+    .{ .rule = "identifier-style", .keys = &([_][]const u8{"severity"} ++ std.meta.fieldNames(NamingOptions).*) },
+    .{ .rule = "divide-by-zero-engine", .keys = &.{ "severity", "possible" } },
+    .{ .rule = "slice-bounds-engine", .keys = &.{ "severity", "possible" } },
+    .{ .rule = "swallowed-error", .keys = &.{ "severity", "report_defaults" } },
+};
+
+pub fn keysOfRule(rule: []const u8) []const []const u8 {
+    for (rule_keys) |entry| {
+        if (std.mem.eql(u8, entry.rule, rule)) return entry.keys;
+    }
+    return &.{"severity"};
+}
+
 pub const Config = struct {
     rule_filter: RuleFilter,
+    /// The settings of the rules that "rules" names.
+    rules: []const RuleSettings = &.{},
     max_worklist_steps: ?usize = null,
     max_states_per_point: ?u32 = null,
     /// Enable widening for convergence (loop headers and join points)
@@ -81,8 +173,16 @@ pub const Config = struct {
             .none => {},
         }
         freeStrings(allocator, self.exclude);
+        freeRuleSettings(allocator, self.rules, self.rules);
         freeResourceModels(allocator, self.resource_models, self.resource_models);
         freeEscapeModels(allocator, self.escape_models, self.escape_models);
+    }
+
+    pub fn ruleSettings(self: *const Config, rule: []const u8) ?RuleSettings {
+        for (self.rules) |settings| {
+            if (std.mem.eql(u8, settings.rule, rule)) return settings;
+        }
+        return null;
     }
 
     /// Match a call against resource models.
@@ -263,9 +363,11 @@ pub fn parseConfig(allocator: std.mem.Allocator, content: []const u8, diagnostic
     return parser.config(parsed.value);
 }
 
-const top_level_keys = [_][]const u8{
+pub const top_level_keys = [_][]const u8{
+    "$schema",
     "enabled_rules",
     "disabled_rules",
+    "rules",
     "exclude",
     "max_worklist_steps",
     "max_states_per_point",
@@ -275,14 +377,16 @@ const top_level_keys = [_][]const u8{
     "escape_models",
 };
 
-const resource_model_keys = [_][]const u8{ "kind", "method_name", "receiver_type", "return_type", "fqn" };
+pub const resource_model_keys = [_][]const u8{ "kind", "method_name", "receiver_type", "return_type", "fqn" };
 
-const escape_model_keys = [_][]const u8{ "fqn", "method_name", "receiver_type", "param_indices", "captures_into" };
+pub const escape_model_keys = [_][]const u8{ "fqn", "method_name", "receiver_type", "param_indices", "captures_into" };
 
 /// The place of a value in the config file, as the messages print it: `"exclude"`,
-/// `"exclude[1]"`, `"resource_models[1]"`, `"resource_models[1].kind"`.
+/// `"exclude[1]"`, `"resource_models[1]"`, `"resource_models[1].kind"`, `"rules.todo.severity"`.
 const KeyPath = struct {
     key: []const u8,
+    /// The name of an entry of an object, such as a rule in "rules".
+    name: ?[]const u8 = null,
     index: ?usize = null,
     field: ?[]const u8 = null,
 
@@ -291,11 +395,12 @@ const KeyPath = struct {
     }
 
     fn in(self: KeyPath, field: []const u8) KeyPath {
-        return .{ .key = self.key, .index = self.index, .field = field };
+        return .{ .key = self.key, .name = self.name, .index = self.index, .field = field };
     }
 
     pub fn format(self: KeyPath, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.print("\"{s}", .{self.key});
+        if (self.name) |name| try writer.print(".{s}", .{name});
         if (self.index) |index| try writer.print("[{d}]", .{index});
         if (self.field) |field| try writer.print(".{s}", .{field});
         try writer.writeByte('"');
@@ -330,6 +435,10 @@ const Parser = struct {
         if (root != .object) return self.fail("the top level must be an object", .{});
         const obj = root.object;
         try self.rejectUnknownKeys(obj, &top_level_keys, null);
+        // Editors read the schema that the file names. Zwanzig only checks that it is a name.
+        if (obj.get("$schema")) |value| {
+            if (value != .string) return self.fail("\"$schema\" must be a string", .{});
+        }
 
         const enabled_rules = obj.get("enabled_rules");
         const disabled_rules = obj.get("disabled_rules");
@@ -353,6 +462,9 @@ const Parser = struct {
         if (obj.get("use_widening")) |value| {
             if (value != .bool) return self.fail("\"use_widening\" must be true or false", .{});
             result.use_widening = value.bool;
+        }
+        if (obj.get("rules")) |value| {
+            result.rules = try self.ruleSettingsList(value, .{ .key = "rules" });
         }
         if (obj.get("resource_models")) |value| {
             result.resource_models = try self.resourceModels(value, .{ .key = "resource_models" });
@@ -452,6 +564,57 @@ const Parser = struct {
         return self.fail("{f} must be " ++ expected, .{parent.in(field)});
     }
 
+    fn ruleSettingsList(self: *Parser, value: std.json.Value, path: KeyPath) ConfigError![]const RuleSettings {
+        if (value != .object) return self.fail("{f} must be an object with a key for each rule", .{path});
+
+        const list = try self.allocator.alloc(RuleSettings, value.object.count());
+        var filled: usize = 0;
+        errdefer freeRuleSettings(self.allocator, list[0..filled], list);
+        var entries = value.object.iterator();
+        while (entries.next()) |entry| {
+            list[filled] = try self.ruleSettings(entry.key_ptr.*, entry.value_ptr.*, path);
+            filled += 1;
+        }
+        return list;
+    }
+
+    fn ruleSettings(self: *Parser, rule: []const u8, value: std.json.Value, parent: KeyPath) ConfigError!RuleSettings {
+        const path: KeyPath = .{ .key = parent.key, .name = rule };
+        if (value != .object) return self.fail("{f} must be an object", .{path});
+        const obj = value.object;
+        try self.rejectUnknownKeys(obj, keysOfRule(rule), path);
+
+        var settings: RuleSettings = .{ .rule = "" };
+        if (obj.get("severity") != null) {
+            settings.severity = (try self.enumTag(SeverityName, obj, path, "severity")).severity();
+        }
+        if (obj.get("possible") != null) {
+            settings.possible = try self.enumTag(PossibleSeverity, obj, path, "possible");
+        }
+        if (obj.get("report_defaults")) |flag| {
+            if (flag != .bool) return self.fail("{f} must be true or false", .{path.in("report_defaults")});
+            settings.report_defaults = flag.bool;
+        }
+        inline for (comptime std.meta.fieldNames(NamingOptions)) |name| {
+            if (obj.get(name)) |styles| {
+                @field(settings.naming, name) = try self.namingStyles(styles, path.in(name));
+            }
+        }
+        settings.rule = try self.allocator.dupe(u8, rule);
+        return settings;
+    }
+
+    fn namingStyles(self: *Parser, value: std.json.Value, path: KeyPath) ConfigError!NamingStyles {
+        const expected = "{f} must be an array of " ++ comptime quotedTags(NamingStyle);
+        if (value != .array) return self.fail(expected, .{path});
+        var styles: NamingStyles = .{};
+        for (value.array.items) |item| {
+            if (item != .string) return self.fail(expected, .{path});
+            styles.insert(std.meta.stringToEnum(NamingStyle, item.string) orelse return self.fail(expected, .{path}));
+        }
+        return styles;
+    }
+
     fn resourceModels(self: *Parser, value: std.json.Value, path: KeyPath) ConfigError![]const ResourceModel {
         if (value != .array) return self.fail("{f} must be an array of objects", .{path});
         const items = value.array.items;
@@ -545,6 +708,11 @@ const Parser = struct {
 pub fn freeStrings(allocator: std.mem.Allocator, strings: []const []const u8) void {
     for (strings) |string| allocator.free(string);
     allocator.free(strings);
+}
+
+pub fn freeRuleSettings(allocator: std.mem.Allocator, list: []const RuleSettings, storage: []const RuleSettings) void {
+    for (list) |settings| allocator.free(settings.rule);
+    allocator.free(storage);
 }
 
 /// Frees `models` and the strings of its entries. `storage` is the allocation that holds
@@ -875,10 +1043,10 @@ test "parseConfig: an unknown top-level key is an error with the closest key" {
     try expectInvalid("unknown key \"excludes\"; did you mean \"exclude\"?",
         \\{"enabled_rules": ["dupe-import"], "excludes": ["vendor"]}
     );
-    try expectInvalid("unknown key \"rules\"; the known keys are \"enabled_rules\", \"disabled_rules\", \"exclude\", " ++
+    try expectInvalid("unknown key \"models\"; the known keys are \"$schema\", \"enabled_rules\", \"disabled_rules\", \"rules\", \"exclude\", " ++
         "\"max_worklist_steps\", \"max_states_per_point\", \"use_widening\", \"escape_max_depth\", " ++
         "\"resource_models\", \"escape_models\"",
-        \\{"rules": {}}
+        \\{"models": {}}
     );
 }
 
@@ -1024,4 +1192,71 @@ test "writeError: names the config file" {
     );
     try expectErrorMessage("Error: config file not found: custom.json\n", "custom.json", ConfigError.FileNotFound, "");
     try expectErrorMessage("Error: cannot read config file conf: IsDir\n", "conf", ConfigError.ReadFailed, "IsDir");
+}
+
+test "parseConfig: the settings of rules" {
+    const allocator = std.testing.allocator;
+    var diagnostic: Diagnostic = .{};
+    defer diagnostic.deinit(allocator);
+    var parsed = try parseConfig(allocator,
+        \\{"rules": {
+        \\  "todo": {"severity": "error"},
+        \\  "identifier-style": {},
+        \\  "divide-by-zero-engine": {"severity": "warning", "possible": "off"}
+        \\}}
+    , &diagnostic);
+    defer parsed.deinit(allocator);
+
+    const todo = parsed.ruleSettings("todo") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?Severity, .err), todo.severity);
+    const identifier_style = parsed.ruleSettings("identifier-style") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?Severity, null), identifier_style.severity);
+    const divide = parsed.ruleSettings("divide-by-zero-engine") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?Severity, .warning), divide.severity);
+    try std.testing.expectEqual(@as(?PossibleSeverity, .off), divide.possible);
+    try std.testing.expect(parsed.ruleSettings("unused-decl") == null);
+}
+
+test "parseConfig: invalid settings of rules say where they are wrong" {
+    try expectInvalid("\"rules\" must be an object with a key for each rule",
+        \\{"rules": ["todo"]}
+    );
+    try expectInvalid("\"rules.todo\" must be an object",
+        \\{"rules": {"todo": "error"}}
+    );
+    try expectInvalid("\"rules.todo.severity\" must be \"error\", \"warning\" or \"hint\"",
+        \\{"rules": {"todo": {"severity": "off"}}}
+    );
+    try expectInvalid("unknown key \"severty\" in \"rules.todo\"; did you mean \"severity\"?",
+        \\{"rules": {"todo": {"severty": "hint"}}}
+    );
+    // Only a rule that tells definite and possible findings apart has "possible".
+    try expectInvalid("unknown key \"possible\" in \"rules.todo\"; the known keys are \"severity\"",
+        \\{"rules": {"todo": {"possible": "off"}}}
+    );
+    // The entries before the invalid one are freed.
+    try expectInvalid("\"rules.slice-bounds-engine.possible\" must be \"error\", \"warning\", \"hint\" or \"off\"",
+        \\{"rules": {"todo": {"severity": "hint"}, "slice-bounds-engine": {"severity": "hint", "possible": "never"}}}
+    );
+}
+
+test "RuleSettings: \"severity\" sets the definite findings and never raises the possible ones" {
+    const expect = std.testing.expectEqual;
+    const none: RuleSettings = .{ .rule = "r" };
+    try expect(@as(?Severity, .warning), none.severityOf(.warning, .definite));
+    try expect(@as(?Severity, .warning), none.severityOf(.warning, .possible));
+
+    const to_error: RuleSettings = .{ .rule = "r", .severity = .err };
+    try expect(@as(?Severity, .err), to_error.severityOf(.warning, .definite));
+    try expect(@as(?Severity, .warning), to_error.severityOf(.warning, .possible));
+
+    const to_hint: RuleSettings = .{ .rule = "r", .severity = .hint };
+    try expect(@as(?Severity, .hint), to_hint.severityOf(.err, .definite));
+    try expect(@as(?Severity, .hint), to_hint.severityOf(.err, .possible));
+
+    const own: RuleSettings = .{ .rule = "r", .severity = .hint, .possible = .@"error" };
+    try expect(@as(?Severity, .err), own.severityOf(.warning, .possible));
+    const off: RuleSettings = .{ .rule = "r", .possible = .off };
+    try expect(@as(?Severity, null), off.severityOf(.warning, .possible));
+    try expect(@as(?Severity, .err), off.severityOf(.err, .definite));
 }

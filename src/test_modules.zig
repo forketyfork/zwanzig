@@ -2,10 +2,10 @@
 //! `scripts/check-test-roots.sh` fails when a file with tests is missing here.
 
 test {
-    _ = @import("analysis/call_resolver.zig");
     _ = @import("analysis/type_exprs.zig");
     _ = @import("analysis/control_flow.zig");
     _ = @import("analysis/fn_results.zig");
+    _ = @import("analysis/handlers.zig");
     _ = @import("analysis/import_resolver.zig");
     _ = @import("analyzer.zig");
     _ = @import("assertions.zig");
@@ -39,6 +39,7 @@ test {
     _ = @import("comments.zig");
     _ = @import("compat.zig");
     _ = @import("config.zig");
+    _ = @import("config_schema_test.zig");
     _ = @import("diagnostic.zig");
     _ = @import("engine/analysis/engine.zig");
     _ = @import("engine/constraints.zig");
@@ -51,7 +52,9 @@ test {
     _ = @import("engine/summary.zig");
     _ = @import("engine/value.zig");
     _ = @import("file_discovery.zig");
+    _ = @import("ids.zig");
     _ = @import("formatters/console.zig");
+    _ = @import("formatters/github.zig");
     _ = @import("formatters/sarif.zig");
     _ = @import("ir.zig");
     _ = @import("name_suggestion.zig");
@@ -68,9 +71,13 @@ test {
     _ = @import("rules/suspicious_expression.zig");
     _ = @import("semantic/comptime_known.zig");
     _ = @import("semantic/numbers.zig");
+    _ = @import("semantic/members.zig");
+    _ = @import("semantic/origins.zig");
     _ = @import("semantic/kinds.zig");
     _ = @import("semantic/project.zig");
     _ = @import("semantic/returned_params.zig");
+    _ = @import("semantic/std_handles.zig");
+    _ = @import("semantic/std_models.zig");
     _ = @import("semantic/types.zig");
     _ = @import("semantic/unseen_writes.zig");
     _ = @import("semantic/views.zig");
