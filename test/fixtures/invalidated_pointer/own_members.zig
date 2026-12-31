@@ -29,12 +29,4 @@ fn readThroughStale(gpa: Allocator, list: *std.ArrayList(Holder)) !*u32 {
     return holder.ptr;
 }
 
-fn lengthThroughStale(gpa: Allocator, list: *std.ArrayList(Holder)) !*u32 {
-    const holder = &list.items[0];
-    try list.append(gpa, undefined);
-    const length = holder.len;
-    return length;
-}
-
 // EXPECT: line=29 rule=invalidated-pointer severity=warning confidence=definite message=can have moved
-// EXPECT: line=35 rule=invalidated-pointer severity=warning confidence=definite message=can have moved

@@ -601,7 +601,7 @@ pub fn givesAway(method: []const u8) bool {
 }
 
 /// What the result of a method holds that points to elements.
-pub const ElementResult = enum { element, slice, entry, iterator, slices };
+pub const ElementResult = enum { element, slice, entry, iterator, pointer_iterator, slices };
 
 const list_accessors = [_][]const u8{
     "addOne",                "addOneAssumeCapacity", "addOneBounded",         "addManyAsArray", "addManyAsArrayAssumeCapacity",
@@ -616,16 +616,18 @@ const map_accessors = [_][]const u8{
 /// What the result of the method holds that points to elements of the container.
 pub fn resultHolds(container: *const Container, method: []const u8) ?ElementResult {
     const layout = layoutOf(container) orelse return null;
-    if (contains(&.{ "iterator", "keyIterator", "valueIterator" }, method)) return if (layout == .list) null else .iterator;
     switch (layout) {
         .list => {
             if (!contains(&list_accessors, method)) return null;
             return if (std.mem.startsWith(u8, method, "addOne") or std.mem.startsWith(u8, method, "addManyAsArray")) .element else .slice;
         },
         .multi_list => return if (std.mem.eql(u8, method, "items")) .slice else if (std.mem.eql(u8, method, "slice")) .slices else null,
+        // The iterators of these two read the container itself, and give copies.
         .deque => return if (contains(&.{ "frontPtr", "backPtr" }, method)) .element else null,
         .queue => return null,
         .hash_map, .array_hash_map => {
+            if (std.mem.eql(u8, method, "iterator")) return .iterator;
+            if (contains(&.{ "keyIterator", "valueIterator" }, method)) return .pointer_iterator;
             if (layout == .array_hash_map and contains(&.{ "keys", "values" }, method)) return .slice;
             if (!contains(&map_accessors, method)) return null;
             return if (std.mem.indexOf(u8, method, "Ptr") != null) .element else .entry;

@@ -100,10 +100,13 @@ pub const InvalidatedPointerChecker = struct {
     }
 };
 
-/// On which paths the pointer is valid. Both can hold after a join.
+/// On which paths the pointer is valid. More than one can hold after a join.
 const Level = struct {
+    /// It points into the container, which has not grown since.
     valid: bool,
     stale: bool,
+    /// The variable points elsewhere, so that growth does not matter.
+    elsewhere: bool = false,
     /// The call that can have moved the elements, when `stale`.
     growth: u32 = no_growth,
 
@@ -180,7 +183,9 @@ const Flow = struct {
                 if (growth.failsAlong(edge.kind)) continue;
                 for (self.scratch.items) |*entry| {
                     if (entry.container != growth.container or entry.detached or !entry.level.valid) continue;
-                    entry.level = .{ .valid = false, .stale = true, .growth = @min(growth.call, entry.level.growth) };
+                    entry.level.valid = false;
+                    entry.level.stale = true;
+                    entry.level.growth = @min(growth.call, entry.level.growth);
                 }
             }
         }
@@ -212,7 +217,8 @@ const Flow = struct {
                 var entry = self.scratch.items[index];
                 if (entry.variable != from.variable) continue;
                 entry.kind = from.access.of(entry.kind) orelse continue;
-                if (from.access == .payload and entry.level.valid) {
+                const can_be_null = from.access == .payload or from.access == .unless_grown;
+                if (can_be_null and entry.level.valid) {
                     entry.level = .{ .valid = true, .stale = false };
                 } else if (from.access.onlyWhenValid()) {
                     if (!entry.level.valid) continue;
@@ -221,6 +227,12 @@ const Flow = struct {
                 entry.variable = binding.variable;
                 try self.addValue(old_len, entry);
             },
+            .elsewhere => {},
+        };
+        if (binding.sources.len > 1) for (self.scratch.items[old_len..]) |*value| {
+            for (binding.sources) |source| {
+                if (!gives(source, self.scratch.items[0..old_len], value.*)) value.level.elsewhere = true;
+            }
         };
         var index: usize = 0;
         var kept: usize = 0;
@@ -230,6 +242,17 @@ const Flow = struct {
             kept += 1;
         }
         self.scratch.shrinkRetainingCapacity(kept);
+    }
+
+    fn gives(source: events_mod.PointerSource, old: []const Entry, value: Entry) bool {
+        switch (source) {
+            .container => |container| return container.id == value.container and container.kind == value.kind,
+            .variable => |from| for (old) |entry| {
+                if (entry.variable == from.variable and entry.container == value.container and from.access.of(entry.kind) == value.kind) return true;
+            },
+            .elsewhere => {},
+        }
+        return false;
     }
 
     /// Adds to the entries from `first` on, which are the new values of a variable.
@@ -261,13 +284,24 @@ const Flow = struct {
                 index += 1;
                 continue;
             }
+            if (entry.detached) {
+                index += 1;
+                continue;
+            }
             var detached = entry.*;
             detached.detached = true;
-            const is_first = entry.detached or find(self.scratch, detached) == null;
-            if (entry.level.stale and is_first) {
-                entry.detached = true;
-                index += 1;
-            } else _ = self.scratch.swapRemove(index);
+            detached.level.elsewhere = detached.level.elsewhere or detached.level.valid;
+            detached.level.valid = false;
+            if (detached.level.stale) {
+                if (find(self.scratch, detached)) |other| {
+                    other.level = joined(other.level, detached.level);
+                } else {
+                    entry.* = detached;
+                    index += 1;
+                    continue;
+                }
+            }
+            _ = self.scratch.swapRemove(index);
         }
     }
 
@@ -295,23 +329,27 @@ const Flow = struct {
                 if (std.meta.eql(level, entry.level)) continue;
                 entry.level = level;
             } else {
-                // On the other paths the variable points elsewhere, which counts as valid.
                 var added = incoming;
-                added.level.valid = true;
+                added.level.elsewhere = true;
                 try current.append(self.arena, added);
             }
             changed = true;
         }
         for (current.items) |*entry| {
-            if (entry.level.valid or find(self.scratch, entry.*) != null) continue;
-            entry.level.valid = true;
+            if (entry.level.elsewhere or find(self.scratch, entry.*) != null) continue;
+            entry.level.elsewhere = true;
             changed = true;
         }
         return changed;
     }
 
     fn joined(a: Level, b: Level) Level {
-        return .{ .valid = a.valid or b.valid, .stale = a.stale or b.stale, .growth = @min(a.growth, b.growth) };
+        return .{
+            .valid = a.valid or b.valid,
+            .stale = a.stale or b.stale,
+            .elsewhere = a.elsewhere or b.elsewhere,
+            .growth = @min(a.growth, b.growth),
+        };
     }
 
     // Reports, from the states after the last change.
@@ -348,10 +386,10 @@ const Flow = struct {
 
     fn reportUse(self: *Flow, reporter: *Reporter, reported: *Reported, state: PointerState, use: events_mod.Use) CheckerError!void {
         for (state.items) |entry| {
-            if (entry.variable != use.variable or !entry.level.stale or use.harmless_for == entry.kind) continue;
+            if (entry.variable != use.variable or !entry.level.stale or use.harmless_for.contains(entry.kind)) continue;
             const slot = try reported.getOrPut(self.arena, .{ .variable = use.variable, .growth = entry.level.growth });
             if (slot.found_existing) continue;
-            const confidence: Confidence = if (entry.level.valid) .possible else .definite;
+            const confidence: Confidence = if (entry.level.valid or entry.level.elsewhere) .possible else .definite;
             try reporter.use(use, self.events.containerOf(entry.container), entry.level.growth, confidence);
         }
     }
@@ -385,7 +423,7 @@ const Reporter = struct {
         const tree = try self.src.ast();
         const message = try std.fmt.allocPrint(self.allocator, "'{s}' copies from its own elements, which it can have moved before the copy", .{self.events.methodName(tree, own.call)});
         defer self.allocator.free(message);
-        try self.add(own.argument, try self.src.nodeRange(@enumFromInt(own.call)), message, .definite);
+        try self.add(own.argument, try self.src.nodeRange(@enumFromInt(own.call)), message, if (own.is_certain) .definite else .possible);
     }
 
     fn add(self: *Reporter, node: u32, related: checker_mod.SourceRange, message: []const u8, confidence: Confidence) CheckerError!void {

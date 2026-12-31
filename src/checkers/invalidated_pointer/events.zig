@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const ast_walk = @import("../../ast_walk.zig");
+const control_flow = @import("../../analysis/control_flow.zig");
 const graph = @import("../../cfg/graph.zig");
 const ids = @import("../../ids.zig");
 const std_models = @import("../../semantic/std_models.zig");
@@ -42,7 +43,10 @@ pub const PointerKind = enum {
     slice,
     /// The result of `getOrPut` or `getEntry`, which holds pointers.
     entry,
+    /// An iterator that gives entries.
     iterator,
+    /// An iterator that gives pointers to keys or values.
+    pointer_iterator,
     /// The result of `MultiArrayList.slice`.
     slices,
 };
@@ -50,10 +54,10 @@ pub const PointerKind = enum {
 /// How a value is taken from another variable.
 pub const Access = enum {
     copy,
-    /// The same pointer. Code that runs only when it is null can have grown the container.
+    /// `p` in `p orelse blk: { try map.put(...); ... }`. When the container has grown on some paths
+    /// only, these can be the ones on which `p` is null.
     unless_grown,
-    /// What `if (p) |v|` captures. When the container has grown on some paths only, these can be the
-    /// ones on which `p` is null: `if (p == null) try map.put(...);`.
+    /// What `if (p) |v|` captures, after `if (p == null) try map.put(...);`. As above.
     payload,
     /// An address in the memory that the pointer shows: `&p.field`, `&s[i]`.
     address,
@@ -79,9 +83,13 @@ pub const Access = enum {
             .part => if (kind == .element or kind == .slice) .slice else null,
             .ptr_field => if (kind == .slice) .element else null,
             .entry_field => if (kind == .entry) .element else null,
-            .next => if (kind == .iterator) .entry else null,
+            .next => switch (kind) {
+                .iterator => .entry,
+                .pointer_iterator => .element,
+                .element, .slice, .entry, .slices => null,
+            },
             .items => if (kind == .slices) .slice else null,
-            .loop_element => if (kind == .slice) .element else null,
+            .loop_element => if (kind == .slice or kind == .element) .element else null,
         };
     }
 
@@ -89,8 +97,8 @@ pub const Access = enum {
     /// and the result is not judged again.
     pub fn onlyWhenValid(self: Access) bool {
         return switch (self) {
-            .next, .items, .loop_element, .unless_grown => true,
-            .copy, .payload, .address, .part, .ptr_field, .entry_field => false,
+            .next, .items, .loop_element => true,
+            .copy, .payload, .unless_grown, .address, .part, .ptr_field, .entry_field => false,
         };
     }
 };
@@ -100,11 +108,14 @@ pub const PointerSource = union(enum) {
     container: struct { id: ContainerId, kind: PointerKind },
     /// A pointer that comes from another variable.
     variable: struct { variable: Variable, access: Access },
+    /// A value of which nothing is known, as one of the alternatives of an `if` or an `orelse`.
+    elsewhere,
 };
 
 pub const Binding = struct {
     variable: Variable,
-    /// Empty when the variable gets a value that is not a pointer into a container.
+    /// The alternatives, of which the variable gets one. Empty when the variable gets a value that
+    /// is not a pointer into a container.
     sources: []const PointerSource,
     when: enum { always, on_true } = .always,
     group: u32 = undefined,
@@ -114,9 +125,9 @@ pub const Use = struct {
     variable: Variable,
     node: u32,
     kind: enum { pointer, loop } = .pointer,
-    /// For a variable of this kind, the code reads only what is stored in the variable, as
-    /// `slice.len` does.
-    harmless_for: ?PointerKind = null,
+    /// For a variable of these kinds, the code reads only what is stored in the variable, as
+    /// `slice.ptr` does.
+    harmless_for: std.EnumSet(PointerKind) = .initEmpty(),
 };
 
 /// A place that gets a new value, so that its path names another container from then on.
@@ -143,7 +154,12 @@ pub const Growth = struct {
 };
 
 /// A growing call that copies from the container that it grows.
-pub const OwnSlice = struct { call: u32, argument: u32 };
+pub const OwnSlice = struct {
+    call: u32,
+    argument: u32,
+    /// The argument has no alternative that leads elsewhere.
+    is_certain: bool,
+};
 
 /// An edge on which control leaves a block, so that the `defer` statements before it run.
 pub const BlockExit = struct {
@@ -371,7 +387,7 @@ const Collector = struct {
                 for (bindings) |binding| {
                     const variable = try groups.indexOf(binding.variable);
                     for (binding.sources) |source| switch (source) {
-                        .container => {},
+                        .container, .elsewhere => {},
                         .variable => |from| groups.unite(variable, try groups.indexOf(from.variable)),
                     };
                 }
@@ -518,6 +534,8 @@ const Collector = struct {
     }
 
     fn replace(self: *Collector, statement: u32, target: u32) Error!void {
+        // `list.items.len = n;` keeps the memory.
+        if (std.mem.eql(u8, self.tree.tokenSlice(self.tree.lastToken(@enumFromInt(target))), "len")) return;
         const place = self.pathOf(target) orelse return;
         const lists = self.listsOf(statement) orelse return;
         try lists.replacements.append(self.arena, .{ .place = place, .places = try self.placesOf(target) });
@@ -635,9 +653,11 @@ const Collector = struct {
         var buffer: [1]Node.Index = undefined;
         const full = self.tree.fullCall(&buffer, @enumFromInt(node)) orelse return;
         for (full.ast.params) |argument| {
-            for (try self.sources(@intFromEnum(argument))) |source| {
-                if (source == .container and source.container.id == call.id)
-                    try lists.own_slices.append(self.arena, .{ .call = node, .argument = @intFromEnum(argument) });
+            const found = try self.sources(@intFromEnum(argument));
+            for (found) |source| {
+                if (source != .container or source.container.id != call.id) continue;
+                try lists.own_slices.append(self.arena, .{ .call = node, .argument = @intFromEnum(argument), .is_certain = found.len == 1 });
+                break;
             }
         }
     }
@@ -656,21 +676,25 @@ const Collector = struct {
 
     fn visitIdentifier(self: *Collector, node: u32) Error!void {
         const variable = self.variableOf(node) orelse return;
-        const harmless_for = self.plainFieldKind(node);
-        if (harmless_for == null and !self.isUse(node)) return;
-        if (harmless_for == .slice and self.isPointerField(node) and self.isUse(node)) return self.addUse(node, .{ .variable = variable, .node = node });
-        if (harmless_for == .entry and self.isPointerField(node) and self.isUse(node)) return self.addUse(node, .{ .variable = variable, .node = node });
-        return self.addUse(node, .{ .variable = variable, .node = node, .harmless_for = harmless_for });
+        const harmless_for = self.plainField(node) orelse {
+            if (!self.isUse(node)) return;
+            return self.addUse(node, .{ .variable = variable, .node = node });
+        };
+        // `v.ptr` and `v.value_ptr` are pointers, and the code can go on to use them.
+        const goes_on = self.isPointerField(node) and self.isUse(node);
+        return self.addUse(node, .{ .variable = variable, .node = node, .harmless_for = if (goes_on) .initEmpty() else harmless_for });
     }
 
-    /// For `v.len` and the like, the kind of variable for which this reads no element.
-    fn plainFieldKind(self: *Collector, ident: u32) ?PointerKind {
+    /// For `v.ptr` and the like, the kinds of a variable for which this reads no element.
+    fn plainField(self: *Collector, ident: u32) ?std.EnumSet(PointerKind) {
         const parent: Node.Index = @enumFromInt(self.parent_map[ident]);
         if (self.tree.nodeTag(parent) != .field_access) return null;
-        // `v.len.*` or a call of `v.next()` is no such read.
         const name = self.tree.tokenSlice(self.tree.nodeData(parent).node_and_token[1]);
-        for ([_][]const u8{ "len", "ptr" }) |field| if (std.mem.eql(u8, name, field)) return .slice;
-        for ([_][]const u8{ "found_existing", "index", "key_ptr", "value_ptr" }) |field| if (std.mem.eql(u8, name, field)) return .entry;
+        // The length of an array is a part of its type, so a pointer to one is not read either.
+        if (std.mem.eql(u8, name, "len")) return .initFull();
+        if (std.mem.eql(u8, name, "ptr")) return .initOne(.slice);
+        if (std.mem.eql(u8, name, "index")) return .initMany(&.{ .entry, .iterator, .pointer_iterator });
+        for ([_][]const u8{ "found_existing", "key_ptr", "value_ptr" }) |field| if (std.mem.eql(u8, name, field)) return .initOne(.entry);
         return null;
     }
 
@@ -710,7 +734,7 @@ const Collector = struct {
                 },
                 .field_access => {
                     const name = self.tree.tokenSlice(data.node_and_token[1]);
-                    for ([_][]const u8{ "len", "found_existing", "index" }) |plain| {
+                    for ([_][]const u8{ "len", "found_existing" }) |plain| {
                         if (std.mem.eql(u8, name, plain)) return false;
                     }
                     const gives_pointer = for ([_][]const u8{ "ptr", "key_ptr", "value_ptr" }) |pointer| {
@@ -769,17 +793,17 @@ const Collector = struct {
             .@"try" => try self.appendSources(@intFromEnum(data.node), out),
             .@"orelse", .@"catch" => {
                 const first = out.items.len;
-                try self.appendSources(@intFromEnum(data.node_and_node[0]), out);
+                try self.appendAlternative(@intFromEnum(data.node_and_node[0]), out);
                 // `old orelse blk: { try map.put(...); ... }` grows the map only when `old` is null.
                 for (out.items[first..]) |*source| {
                     if (source.* == .variable and source.variable.access == .copy) source.variable.access = .unless_grown;
                 }
-                try self.appendSources(@intFromEnum(data.node_and_node[1]), out);
+                try self.appendAlternative(@intFromEnum(data.node_and_node[1]), out);
             },
             .@"if", .if_simple => {
                 const full = self.tree.fullIf(@enumFromInt(node)) orelse return;
-                try self.appendSources(@intFromEnum(full.ast.then_expr), out);
-                if (full.ast.else_expr.unwrap()) |else_expr| try self.appendSources(@intFromEnum(else_expr), out);
+                try self.appendAlternative(@intFromEnum(full.ast.then_expr), out);
+                if (full.ast.else_expr.unwrap()) |else_expr| try self.appendAlternative(@intFromEnum(else_expr), out);
             },
             .identifier => if (self.variableOf(node)) |variable| try out.append(self.arena, .{ .variable = .{ .variable = variable, .access = .copy } }),
             .address_of => try self.appendPlace(@intFromEnum(data.node), out),
@@ -818,6 +842,7 @@ const Collector = struct {
                         .slice => .slice,
                         .entry => .entry,
                         .iterator => .iterator,
+                        .pointer_iterator => .pointer_iterator,
                         .slices => .slices,
                     }, out);
                 }
@@ -829,6 +854,14 @@ const Collector = struct {
         }
     }
 
+    fn appendAlternative(self: *Collector, node: u32, out: *std.ArrayList(PointerSource)) Error!void {
+        const before = out.items.len;
+        try self.appendSources(node, out);
+        if (out.items.len > before) return;
+        if (control_flow.neverYieldsValue(self.tree, node) or self.file.expr(node).isNoReturnCall()) return;
+        try out.append(self.arena, .elsewhere);
+    }
+
     /// What `access` takes from the pointers that `base` gives.
     fn appendAccess(self: *Collector, base: u32, access: Access, out: *std.ArrayList(PointerSource)) Error!void {
         for (try self.sources(base)) |source| switch (source) {
@@ -837,10 +870,11 @@ const Collector = struct {
                 try out.append(self.arena, .{ .container = .{ .id = container.id, .kind = kind } });
             },
             .variable => |from| {
-                // Two accesses at once are not described.
-                if (from.access != .copy) continue;
-                try out.append(self.arena, .{ .variable = .{ .variable = from.variable, .access = access } });
+                // Of two accesses at once, only `s[a..b].ptr` is described.
+                const combined = if (from.access == .copy) access else if (from.access == .part and access == .ptr_field) Access.address else continue;
+                try out.append(self.arena, .{ .variable = .{ .variable = from.variable, .access = combined } });
             },
+            .elsewhere => try out.append(self.arena, .elsewhere),
         };
     }
 
@@ -874,6 +908,7 @@ const Collector = struct {
             .container => |*container| container.kind = .slice,
             // A slice of an array that lies in the memory of the pointer.
             .variable => |*from| from.access = .part,
+            .elsewhere => {},
         };
     }
 
