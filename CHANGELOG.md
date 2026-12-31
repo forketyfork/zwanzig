@@ -14,7 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--fail-on <severity>` sets the lowest severity of a finding that fails the run. With `--fail-on error`, warnings and hints are reported and zwanzig exits with status 0. (#285)
 
 - `--format github` writes GitHub Actions workflow commands, so that a workflow shows the findings as annotations on a pull request without code scanning. (#284)
+- The `errdefer-without-error` rule reports an `errdefer` in a function whose return type cannot hold an error, such as `?[]u8` or `void`. It never runs, so its cleanup does not happen. The rule is on by default and gives a warning; turn it off with `--skip errdefer-without-error` or `disabled_rules`. (#342)
 - The `suspicious-expression` rule reports code that compiles and is nearly always a typo: the same expression on both sides of an operator (`a.len == a.len`), `x != 1 or x != 2`, an assignment of a value to itself, an `if` with two equal branches, a condition that repeats an earlier one of the same `else if` chain, and `x >= 0` or `x < 0` for an unsigned value, as in `while (i >= 0) : (i -= 1)`. The rule is on by default and gives a warning; turn it off with `--skip suspicious-expression` or `disabled_rules`. (#328)
+
 ### Changed
 
 - A path that does not exist or cannot be read no longer stops the run. Zwanzig analyzes the other files, names the path and the cause on stderr, and exits with 1. The `json` output has the new array `read_failures`, and `sarif` reports a notification with the id `read-error`. (#274)
@@ -22,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `identifier-style` asks what a name holds instead of guessing from its spelling: captures and parameters that hold a type are PascalCase (#318), a TitleCase field or function no longer makes a constant a "type alias" (#319), an annotated constant such as `const allocator: std.mem.Allocator = ...` is not reported as a type, also in the message of `unused-decl` (#320), and names of functions may be camelCase. An underscore between two digits is accepted in a PascalCase name (`Sha3_256`).
 - Files larger than 10 MB are now analyzed. Before, one such file ended the run with `error: StreamTooLong` and no file name. (#274)
 - On a file that does not parse, only the rules that read its text or tokens report: `todo`, `dupe-import` and `unknown-suppression`. The other rules reported names as unused because the parser had dropped their uses. `unused-decl` now counts every name in such a file as used in the other files too. (#317)
 - The range of an `unreachable-code-engine` finding no longer includes the blank lines after the code. (#293)

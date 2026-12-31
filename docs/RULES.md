@@ -221,6 +221,36 @@ fn foo() !void {
 }
 ```
 
+### errdefer-without-error
+
+Reports an `errdefer` in a function that cannot return an error. It never runs. The compiler accepts it, and the resource leaks when the function leaves early.
+
+**Bad:**
+```zig
+fn read(allocator: std.mem.Allocator) ?[]u8 {
+    const buf = allocator.alloc(u8, 4) catch return null;
+    errdefer allocator.free(buf); // never runs
+    if (buf[0] == 0) return null; // leaks `buf`
+    return buf;
+}
+```
+
+**Good:**
+```zig
+fn read(allocator: std.mem.Allocator) ?[]u8 {
+    const buf = allocator.alloc(u8, 4) catch return null;
+    if (buf[0] == 0) {
+        allocator.free(buf);
+        return null;
+    }
+    return buf;
+}
+```
+
+The rule reads the return type of the innermost function around the `errdefer`, also through aliases. It reports a scalar, a pointer, a slice, an array, `void`, `type`, a container, and an optional of one of these. It reports nothing for an error union, an error set or an optional of one, and nothing for a type that zwanzig cannot find, such as a generic `T` or a type of another package.
+
+`errdefer unreachable;`, `errdefer comptime unreachable;`, and an `errdefer` with only `@compileError` or `@panic` are not reported: they state that no error follows. An `errdefer` in a `test` is not reported either.
+
 ### shadowed-variable
 
 Detects variable shadowing across scopes, including payloads (if/for/while/switch/catch/errdefer).
@@ -367,28 +397,24 @@ fn run() !void {
 Enforces the naming conventions of the [Zig style guide](https://ziglang.org/documentation/master/#Names):
 
 - Types and other type-valued names: PascalCase. This covers:
-  - functions whose return type is `type` (`fn ArrayList(comptime T: type) type`);
+  - functions whose return type is `type` (`fn ArrayList(comptime T: type) type`), and parameters that are such functions;
   - parameters of type `type`, with or without `comptime` (`T: type`);
-  - constants holding a type, local or container-level (`const Child = @typeInfo(P).pointer.child;`, `const Field = @FieldType(S, "a");`, `const Chosen: type = ...`); a C-style `*_t` name is also accepted.
-- Functions: camelCase. A function whose every `return` gives a struct with no fields (a namespace, as `std.log.scoped` does) may also use camelCase.
-- Variables/constants/parameters/payloads: snake_case (lowercase); SCREAMING_SNAKE_CASE only when mirroring established external conventions (e.g., `std.posix.ENOENT`)
-- Namespaces/modules declared as `const` structs may use lowercase (e.g., `std.mem`)
+  - constants and payloads that hold a type, local or container-level (`const Child = @typeInfo(P).pointer.child;`, `inline for (.{ u8, u16 }) |T|`, `if (maybe_type) |Inner|`, `switch (T) { u8 => |Int| ... }`); a C-style `*_t` name is also accepted.
+- Callables: camelCase. This covers functions, and parameters, payloads and constants that hold a function (`comptime lessThan: fn (u8, u8) bool`, `if (self.on_end) |onEnd| onEnd();`). A function whose every `return` gives a struct with no fields (a namespace, as `std.log.scoped` does) may also use camelCase. A callable parameter, payload or constant may also use snake_case.
+- Other variables, constants, parameters and payloads: snake_case (lowercase); SCREAMING_SNAKE_CASE only when mirroring established external conventions (e.g., `std.posix.ENOENT`)
+- Namespaces (a struct or an imported file without fields) may use snake_case or PascalCase
+- An underscore between two digits separates numbers in a PascalCase name (`Sha3_256`)
 - Quoted identifiers (e.g., `@"weird-name"`) are exempt from these checks
 - Names that the author cannot choose are exempt:
   - the name of an `extern` or `export` variable, constant or function, which is a linker symbol (`extern var kCFAllocatorDefault`). A Zig alias of such a symbol is checked, and so are the parameters of an `export fn`;
-  - the `pub` root declarations that `std` looks up by a name outside the style: `DllMain`, `EfiMain`, `WinMain`, `WinMainCRTStartup`, `std_options_FilePermissions`, `std_options_cwd`, `std_options_elf_debug_info_search_paths`, and `PATH_MAX` and `NAME_MAX` of `pub const os`
-- When type info is available, type aliases and function type aliases are treated as types and should use PascalCase; heuristics also treat C-style `*_t` aliases as types (lowercase `*_t` names are allowed when mirroring external conventions like `fd_t`)
+  - the `pub` root declarations that `std` looks up by a name outside the style: `DllMain`, `EfiMain`, `WinMain`, `WinMainCRTStartup`, `std_options_FilePermissions`, `std_options_cwd`, `std_options_elf_debug_info_search_paths`, and `PATH_MAX` and `NAME_MAX` of `pub const os`;
+  - a constant that re-exports a declaration under its own name (`pub const uint8_T = c.uint8_T;`). The name is checked where it is declared.
 
-The rule works on syntax, so it recognizes a type-valued initializer only by its form: a container or type literal, a TitleCase name, field or callee, a TitleCase builtin (`@TypeOf`, `@FieldType`, `@Int`, ...), a type-valued field of `@typeInfo(...)` (`child`, `type`, `return_type`, `payload`, `error_set`, `tag_type`, `backing_integer`), or a `switch`/`if` whose branches are all types. Likewise, a lowercase name, field or callee is taken to be a value, because the style guide reserves TitleCase for types.
+What a name holds comes from the syntax and the declarations, also those of files imported by path: an annotation decides, then the initializer or the operand of the capture. Files of packages, including `std`, are not read. For a reference to a declaration that zwanzig does not find, the spelling of its name is read by the style guide: a lowercase name is a value and a camelCase name a function. A TitleCase or ALL-CAPS name may be a type or a value, and so may a `*_t` name. For these, and for every other constant whose kind it cannot tell, the rule accepts snake_case, camelCase and PascalCase. A constant annotated with a type that is not found may hold a function and may be camelCase. A runtime `var` cannot hold a type. A constant, parameter or payload that the file calls is callable.
 
-When it cannot tell whether a `const` (or `comptime var`) holds a type, the rule accepts a PascalCase name instead of guessing. It skips:
+The branches of an `if`, a `switch` or a labeled block and the elements of a tuple need not have one kind, so the kind is known only when each of them has it. A branch that is `void`, `{}`, `null`, `undefined` or never returns does not count. A SCREAMING_SNAKE_CASE constant also mirrors an external convention when one of the branches refers to such a name, or when an ALL-CAPS function computes it, as the port of a C macro does (`const TIOCEXCL = IOCTL.IO('t', 13);`).
 
-- `@import`, `@cImport`, `@field`, `@call` and `@compileError` results;
-- labeled blocks, array elements (`types[0]`) and other expressions it does not classify;
-- type-valued field names on a base it cannot resolve (`field.type` inside `inline for (@typeInfo(S).@"struct".fields) |field|`);
-- calls and references to ALL-CAPS names, which may be C types (`HANDLE`) or C constants (`IOR(...)`).
-
-A runtime `var` cannot hold a type, so PascalCase `var` names are always reported.
+A capture can hold a type when it comes from `inline for`, `inline while`, `if`, `switch`, or a loop under `comptime`, outside functions or in a function that returns `type`. When its kind is unknown there, PascalCase is accepted too.
 
 **Bad:**
 ```zig
