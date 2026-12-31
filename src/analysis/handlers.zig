@@ -30,8 +30,49 @@ pub fn isHandledOnPurpose(
     const handler = tree.nodeData(catch_node).node_and_node[1];
     const catch_token = tree.nodeMainToken(catch_node);
     if (hasComment(tree, catch_token, handler)) return true;
-    if (control_flow.neverGoesOn(tree, @intFromEnum(handler))) return true;
+    if (control_flow.endsInFailure(tree, @intFromEnum(handler)) and !jumpsOut(tree, handler)) return true;
     return usesError(allocator, tree, bindings, catch_token, handler);
+}
+
+/// True when a `break` or a `continue` of the handler has its target outside of it.
+fn jumpsOut(tree: *const Ast, handler: Ast.Node.Index) bool {
+    const first = tree.firstToken(handler);
+    const last = tree.lastToken(handler);
+    for (tree.nodes.items(.tag), 0..) |tag, i| {
+        if (tag != .@"break" and tag != .@"continue") continue;
+        const node: Ast.Node.Index = @enumFromInt(i);
+        const token = tree.nodeMainToken(node);
+        if (token < first or token > last) continue;
+        if (tree.tokenTag(token + 1) == .colon) {
+            if (!declaresLabel(tree, first, token, tree.tokenSlice(token + 2))) return true;
+        } else if (!isInLoop(tree, first, token)) return true;
+    }
+    return false;
+}
+
+/// True when a block, a loop or a `switch` between the two tokens has the label `name`.
+fn declaresLabel(tree: *const Ast, first: Ast.TokenIndex, end: Ast.TokenIndex, name: []const u8) bool {
+    var token = first;
+    while (token + 1 < end) : (token += 1) {
+        if (tree.tokenTag(token) != .identifier or tree.tokenTag(token + 1) != .colon) continue;
+        // `break :name` and `continue :name` use a label.
+        if (token > 0 and tree.tokenTag(token - 1) == .colon) continue;
+        if (std.mem.eql(u8, tree.tokenSlice(token), name)) return true;
+    }
+    return false;
+}
+
+/// True when `token` lies in a loop that starts at or after `first`.
+fn isInLoop(tree: *const Ast, first: Ast.TokenIndex, token: Ast.TokenIndex) bool {
+    for (tree.nodes.items(.tag), 0..) |tag, i| {
+        switch (tag) {
+            .@"while", .while_simple, .while_cont, .@"for", .for_simple => {},
+            else => continue,
+        }
+        const node: Ast.Node.Index = @enumFromInt(i);
+        if (tree.firstToken(node) >= first and token > tree.firstToken(node) and token <= tree.lastToken(node)) return true;
+    }
+    return false;
 }
 
 /// True when the handler reads the error as a value: stores it, returns it or passes it on. A
@@ -56,8 +97,13 @@ fn usesError(
     var mere_reads: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty;
     defer mere_reads.deinit(allocator);
 
-    for (tree.nodes.items(.tag), 0..) |tag, i| {
-        const node: Ast.Node.Index = @enumFromInt(i);
+    // From the last node to the first: a `switch` comes after the ones inside it, and the
+    // captures of its prongs must be known there.
+    var index = tree.nodes.len;
+    while (index > 0) {
+        index -= 1;
+        const node: Ast.Node.Index = @enumFromInt(index);
+        const tag = tree.nodeTag(node);
         switch (tag) {
             .@"switch", .switch_comma, .equal_equal, .bang_equal, .assign => {},
             else => continue,

@@ -35,3 +35,21 @@ pub fn explained(count: *u32) void {
         count.* += 1;
     };
 }
+
+pub fn comptimeAsserted() void {
+    write() catch comptime unreachable;
+}
+
+// A jump that stays in the handler does not leave it.
+pub fn loops(n: *u32) void {
+    write() catch {
+        while (n.* < 10) : (n.* += 1) {
+            if (n.* == 1) continue;
+            if (n.* == 2) break;
+        }
+        inner: {
+            if (n.* == 3) break :inner;
+        }
+        unreachable;
+    };
+}

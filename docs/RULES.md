@@ -810,7 +810,7 @@ A handler that was written on purpose is not reported:
 
 - It has a comment, between `catch` and the end of the handler, that says why. A comment above or behind the statement does not count.
 - It reads the captured error as a value: stores it (`out.* = err;`), puts it in a struct (`.{ .failed = err }`), yields it, or passes it on, also through the capture of a `switch` prong (`else => |e| e`). A `switch (err)` or a comparison only chooses what to do, and `_ = err;` drops the error.
-- On every path it returns or asserts that it is not reached: `catch |err| switch (err) { error.WriteFailed => unreachable }`. A `break` or a `continue` goes on in the function and does not count.
+- On every path it returns, yields another error (`catch error.InvalidAddress`) or asserts that it is not reached (`catch |err| switch (err) { error.WriteFailed => unreachable }`). A handler with a `break` or a `continue` that leaves it goes on in the function and does not count.
 
 So `catch |err| switch (err) { error.NotFound => {} }` is reported, until the prong or the handler has a comment.
 

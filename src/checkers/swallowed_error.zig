@@ -63,11 +63,12 @@ pub const SwallowedErrorChecker = struct {
                 const catch_ast = cfg_node.ir_node.ast_node orelse continue;
                 const handler_node: u32 = @intFromEnum(data[catch_ast].node_and_node[1]);
                 if (isProngLessSwitch(tree, handler_node)) continue;
-                const bindings = try src.bindings();
-                if (try handlers.isHandledOnPurpose(allocator, tree, bindings, @enumFromInt(catch_ast))) continue;
                 const handler_ast = ids.astId(handler_node);
                 const engine_ptr: ?*const AnalysisEngine = if (engine_ok) run.engine else null;
                 if (try isErrorSwallowed(cfg, cfg_node.index, handler_ast, tree, engine_ptr, allocator)) {
+                    // Asked last: it reads the whole tree.
+                    const bindings = try src.bindings();
+                    if (try handlers.isHandledOnPurpose(allocator, tree, bindings, @enumFromInt(catch_ast))) continue;
                     // Get source range from IR node
                     if (cfg_node.ir_node.source_range) |range| {
                         const diag = Diagnostic.init(

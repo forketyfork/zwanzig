@@ -39,3 +39,38 @@ pub fn prong(out: *anyerror) void {
         },
     };
 }
+
+pub fn nestedProng(out: *anyerror) void {
+    _ = parse() catch |err| switch (err) {
+        else => |e| switch (e) {
+            else => |e2| {
+                out.* = e2;
+                return;
+            },
+        },
+    };
+}
+
+pub fn storedInProng(out: *anyerror) void {
+    _ = parse() catch |err| {
+        switch (err) {
+            else => |e| {
+                if (e != error.Bad) return;
+                switch (e) {
+                    else => |e2| out.* = e2,
+                }
+            },
+        }
+    };
+}
+
+// Another error passes the failure on.
+pub fn translated() error{Invalid}!u32 {
+    return parse() catch error.Invalid;
+}
+
+pub fn translatedByKind() error{ Invalid, TooLong }!u32 {
+    return parse() catch |err| switch (err) {
+        error.Bad => error.Invalid,
+    };
+}
