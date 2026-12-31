@@ -6,8 +6,16 @@ const ProgramState = @import("../state.zig").ProgramState;
 
 pub fn mixin(comptime _Engine: type) type {
     return struct {
+        /// The variable that a capture declares, given the first token after the `|`: the name, or the
+        /// `*` before it for a capture by pointer.
+        pub fn payloadVar(self: *_Engine, payload_token: u32) ids.VarId {
+            const src = self.source orelse return ids.varId(payload_token);
+            const tree = src.ast() catch return ids.varId(payload_token);
+            return ids.varId(if (tree.tokenTag(payload_token) == .asterisk) payload_token + 1 else payload_token);
+        }
+
         pub fn bindPayloadAlias(self: *_Engine, state: *ProgramState, payload_token: u32, expr_node: u32, current_cfg: *const Cfg) !void {
-            const var_id = ids.varId(payload_token);
+            const var_id = payloadVar(self, payload_token);
             try _Engine.regions.rebind(self, state, var_id, current_cfg);
             state.dropConstraintsOn(var_id);
             try state.setVar(var_id, .unknown);
@@ -19,7 +27,7 @@ pub fn mixin(comptime _Engine: type) type {
         }
 
         pub fn bindPayloadUnknown(self: *_Engine, state: *ProgramState, payload_token: u32, current_cfg: *const Cfg) !void {
-            const var_id = ids.varId(payload_token);
+            const var_id = payloadVar(self, payload_token);
             try _Engine.regions.rebind(self, state, var_id, current_cfg);
             state.dropConstraintsOn(var_id);
             try state.setVar(var_id, .unknown);

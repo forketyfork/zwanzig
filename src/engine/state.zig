@@ -302,6 +302,11 @@ pub const ProgramState = struct {
         self.invalidateCache();
     }
 
+    pub fn forgetErrdeferred(self: *ProgramState) !void {
+        try self.store.forgetErrdeferred();
+        self.invalidateCache();
+    }
+
     pub fn adoptDeferred(self: *ProgramState, other: *const ProgramState) !void {
         try self.store.adoptDeferred(&other.store);
         self.invalidateCache();
@@ -319,6 +324,11 @@ pub const ProgramState = struct {
 
     pub fn trackEscapeOwned(self: *ProgramState, region: VarId) std.mem.Allocator.Error!void {
         try self.store.escapeOwned(region);
+        self.invalidateCache();
+    }
+
+    pub fn trackEscapeOwnedWithoutDefer(self: *ProgramState, region: VarId) std.mem.Allocator.Error!void {
+        try self.store.escapeOwnedWithoutDefer(region);
         self.invalidateCache();
     }
 
@@ -415,6 +425,14 @@ pub const ProgramState = struct {
             .literal_bool => null, // No variable to refine for literal bool constraints
         };
 
+        // `dir.openDir(...) catch null` opened nothing where the value is null.
+        if (constraint == .null_check and constraint.null_check.is_null) {
+            if (self.store.getState(constraint.null_check.var_id)) |resource_state| switch (resource_state) {
+                .allocated, .open => try self.store.markUnknown(constraint.null_check.var_id),
+                .unknown, .freed, .closed, .non_allocated => {},
+            };
+        }
+
         if (var_id) |vid| {
             if (self.env.get(vid)) |current_val| {
                 if (ConstraintManager.refineValue(current_val, constraint)) |refined| {
@@ -510,13 +528,18 @@ pub const ProgramState = struct {
 
     /// Check if there's a constraint proving a variable is non-null.
     pub fn hasNonNullConstraint(self: *const ProgramState, var_id: VarId) bool {
+        return self.hasNullCheck(var_id, false);
+    }
+
+    /// Whether the path conditions say that the variable is null.
+    pub fn hasNullConstraint(self: *const ProgramState, var_id: VarId) bool {
+        return self.hasNullCheck(var_id, true);
+    }
+
+    fn hasNullCheck(self: *const ProgramState, var_id: VarId, is_null: bool) bool {
         for (self.constraints.constraints.items) |constraint| {
             switch (constraint) {
-                .null_check => |nc| {
-                    if (nc.var_id == var_id and !nc.is_null) {
-                        return true;
-                    }
-                },
+                .null_check => |check| if (check.var_id == var_id and check.is_null == is_null) return true,
                 else => {},
             }
         }

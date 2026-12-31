@@ -12,6 +12,7 @@ const AnalysisEngine = engine_mod.AnalysisEngine;
 const ProgramState = @import("../../engine/state.zig").ProgramState;
 const cfg_mod = @import("../../cfg.zig");
 const Cfg = cfg_mod.Cfg;
+const ShownComptime = @import("../../semantic/shown_comptime.zig").ShownComptime;
 
 pub fn scanForUnsafeUnwraps(
     src: *Source,
@@ -36,13 +37,20 @@ pub fn scanForUnsafeUnwraps(
     @memset(parent_map, 0);
     ast_walk.fillParentMap(tree, fn_index, parent_map);
 
-    const in_test = tags[fn_index] == .test_decl;
-
     // Collect all unwrap_optional nodes within this function's body
     var unwraps: std.ArrayList(u32) = .empty;
     defer unwraps.deinit(allocator);
 
     try collectUnwrapsInSubtree(tree, fn_index, allocator, &unwraps);
+
+    if (unwraps.items.len == 0) return;
+
+    // A function that is declared in a test, such as a callback, is a part of the test
+    const in_test = tags[fn_index] == .test_decl or isDeclaredInTest(tree, fn_index);
+
+    const file = try src.semantics();
+    const shown: ShownComptime = .{ .file = file, .fn_node = fn_index, .parent_map = parent_map };
+    if (shown.isTypeFunction()) return;
 
     for (unwraps.items) |ast_node| {
         // Skip if already reported
@@ -58,6 +66,10 @@ pub fn scanForUnsafeUnwraps(
 
         // Get the variable being unwrapped
         const unwrapped_node = @intFromEnum(datas[ast_node].node_and_token[0]);
+
+        // The compiler runs the unwrap, or the value is the same in each run, so that the first
+        // call shows a null
+        if (shown.isUnderComptime(ast_node) or shown.isFixed(unwrapped_node)) continue;
 
         // Check if the unwrap is guarded by short-circuit evaluation (and/or operators)
         // or by a ternary if expression. These are AST-level guards that the CFG
@@ -92,11 +104,26 @@ pub fn scanForUnsafeUnwraps(
         // Check if the variable is proven non-null at this point
         const statement = cfg.nodes.items[ids.cfgIndex(node_idx)].ir_node.ast_node orelse unreachable;
         const cases = try engine.operandCases(ast_node, statement, parent_map, cfg);
-        if (!try isProvenNonNull(engine, node_idx, unwrapped_node, cfg, cases)) {
+        const is_unsafe = if (in_test)
+            // A panic makes the test fail, which is what an unwrap in a test is for
+            try isNullOnSomePath(engine, node_idx, unwrapped_node, cfg, cases)
+        else
+            !try isProvenNonNull(engine, node_idx, unwrapped_node, cfg, cases);
+        if (is_unsafe) {
             try diagnostics.reportUnsafeUnwrap(src, allocator, diagnostics_list, ast_node);
             try reported.put(ast_node, {});
         }
     }
+}
+
+fn isDeclaredInTest(tree: *const std.zig.Ast, fn_node: u32) bool {
+    const fn_token = tree.nodes.items(.main_token)[fn_node];
+    for (tree.nodes.items(.tag), 0..) |tag, i| {
+        if (tag != .test_decl) continue;
+        const node: std.zig.Ast.Node.Index = @enumFromInt(i);
+        if (tree.firstToken(node) < fn_token and fn_token < tree.lastToken(node)) return true;
+    }
+    return false;
 }
 
 const UnwrapCollector = struct {
@@ -165,6 +192,32 @@ fn holdsNonNullInCases(engine: *AnalysisEngine, before: *const ProgramState, var
         if (!holdsNonNull(&state, var_id)) return false;
     }
     return true;
+}
+
+/// Whether the engine reaches the unwrap in a state where the value is known to be null.
+fn isNullOnSomePath(
+    engine: *AnalysisEngine,
+    cfg_node_idx: ids.CfgNodeId,
+    unwrapped_node: u32,
+    cfg: *const Cfg,
+    cases: AnalysisEngine.Cases,
+) CheckerError!bool {
+    const var_id = engine.resolveVarIdFromExpr(unwrapped_node, cfg) orelse return false;
+    for (engine.getGraph().nodes.items) |exploded_node| {
+        if (exploded_node.point.cfg != cfg or exploded_node.point.node_index != cfg_node_idx) continue;
+        if (exploded_node.point.kind != .pre) continue;
+        for (cases) |facts| {
+            var state = try exploded_node.state.clone(engine.allocator);
+            defer state.deinit();
+            try state.addConstraints(facts);
+            if (!state.isSatisfiable()) continue;
+            if (state.getVar(var_id)) |value| {
+                if (value == .null_val) return true;
+            }
+            if (state.hasNullConstraint(var_id)) return true;
+        }
+    }
+    return false;
 }
 
 fn holdsNonNull(state: *const ProgramState, var_id: ids.VarId) bool {

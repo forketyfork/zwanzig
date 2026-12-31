@@ -327,6 +327,15 @@ pub const Store = struct {
         try self.owners.put(resource_root, container_root);
     }
 
+    pub fn isOwner(self: *const Store, container: VarId) bool {
+        const root = self.canonical(container);
+        var owners = self.owners.valueIterator();
+        while (owners.next()) |owner| {
+            if (owner.* == root) return true;
+        }
+        return false;
+    }
+
     fn removeOwnershipFor(self: *Store, region: VarId) void {
         const root = self.canonical(region);
         _ = self.owners.remove(root);
@@ -337,6 +346,20 @@ pub const Store = struct {
                 self.owners.removeByPtr(entry.key_ptr);
             }
         }
+    }
+
+    /// Like `escapeOwned`, but a resource with a pending `defer` stays with the function.
+    pub fn escapeOwnedWithoutDefer(self: *Store, container: VarId) std.mem.Allocator.Error!void {
+        const container_root = self.canonical(container);
+        var to_escape: std.ArrayList(VarId) = .empty;
+        defer to_escape.deinit(self.allocator);
+        var iter = self.owners.iterator();
+        while (iter.next()) |entry| {
+            if (entry.value_ptr.* == container_root and !self.hasPendingRelease(entry.key_ptr.*)) {
+                try to_escape.append(self.allocator, entry.key_ptr.*);
+            }
+        }
+        for (to_escape.items) |resource| self.escapeRegion(resource);
     }
 
     pub fn escapeOwned(self: *Store, container: VarId) std.mem.Allocator.Error!void {
@@ -752,6 +775,28 @@ pub const Store = struct {
 
     /// Return the AST node of the lexical scope owning the pending defer-free
     /// for `region`, if any is queued and the scope was recorded.
+    /// It is not known whether the function returns an error here, and with it whether the
+    /// `errdefer` statements run.
+    pub fn forgetErrdeferred(self: *Store) !void {
+        var iter = self.errdeferred.keyIterator();
+        while (iter.next()) |resource| {
+            const state = self.resources.getPtr(resource.*) orelse continue;
+            if (state.* == .allocated or state.* == .open) state.* = .unknown;
+        }
+    }
+
+    pub fn hasLiveResource(self: *const Store) bool {
+        var states = self.resources.valueIterator();
+        while (states.next()) |state| {
+            if (state.* == .allocated or state.* == .open) return true;
+        }
+        return false;
+    }
+
+    pub fn hasPendingRelease(self: *const Store, region: VarId) bool {
+        return self.deferred.contains(self.canonical(region));
+    }
+
     pub fn pendingDeferredFreeScope(self: *const Store, region: VarId) ?u32 {
         const root = self.canonical(region);
         const entry = self.deferred.get(root) orelse return null;

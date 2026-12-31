@@ -7,11 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `optional-unwrap` no longer reports an unwrap in a `test`, or in a function that is declared in one, because the panic is the assertion there. It still reports one where a null check shows that the value is `null`. Helper functions outside of a test are checked as before. (#349)
+
 ### Fixed
 
 - The engine checkers no longer keep the known value of a variable that code can change without an assignment to it: a local whose address is given to a function or stored in a pointer, a global after a call, a capture by pointer, the output of `asm`, and an assignment in a labeled block or a `comptime` block. `var x: u8 = 0; init(&x); return 10 / x;` is no longer reported as a division by zero. A branch on such a variable, such as `if (ok)` after `var ok = false; set(&ok);`, is now analyzed. (#266)
+- `store-violations-engine` now follows who owns a resource. It no longer reports a leak for a resource that is stored in a variable of a container, also of a `struct` inside a function (#301), that is returned or passed on through a cast, a branch, a nested literal or a call (#303), or that a function may keep or free. It now reports a leak when a function only reads the resource (`return buf.len;`), passes it to functions that only read or fill it, or returns it on some paths only.
+- `store-violations-engine` no longer reports the free of an empty slice, and of memory whose origin is not known, as "free without tracked allocation". (#305)
+- `optional-unwrap` no longer reports an unwrap of `@typeInfo` data, such as `@typeInfo(T).@"union".tag_type.?`, also through constants and captures, of a `comptime` parameter or a field of one, and an unwrap in a function that returns `type`. The outcome of these is fixed when the program is compiled. (#311)
 - `identifier-style` now knows what a call gives when the called function is reached through a constant, such as `pub const TaggedUnion = @import("union.zig").TaggedUnion;`. (#307)
 - `stack-escape-engine` no longer reports the address of a field or an element of a local whose type is not known, such as `const run = b.addSystemCommand(...); return &run.step;`: the local may be a pointer. `&run` itself is still reported, and so is `&x.field` when the type of `x` is known to be a value. (#307)
+- `stack-escape-engine` no longer reports threads that are kept in a local array or list and joined by a later loop, such as `for (threads) |t| t.join();`, also in a `defer`. It now reports a thread whose handle another `spawn` overwrites before the join, and the threads of earlier rounds when a `spawn` in a loop fails and the function returns without a join. (#308)
+- `stack-escape-engine` no longer reports `const final = buf; return &final;` in a private function that is called at compile time only. (#309)
 
 ## [0.22.0] - 2026-12-31
 
