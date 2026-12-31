@@ -45,8 +45,10 @@ pub const Project = struct {
     };
 
     /// `allocator` must be thread-safe, and `paths` must outlive the result.
-    pub fn init(allocator: std.mem.Allocator, io_context: *compat.Context, paths: []const []const u8) std.mem.Allocator.Error!Project {
-        var lookup = try import_resolver.FileLookup.init(allocator, paths);
+    pub fn init(allocator: std.mem.Allocator, io_context: *compat.Context, paths: []const []const u8) !Project {
+        const current_dir = try compat.currentPathAlloc(io_context, allocator);
+        defer allocator.free(current_dir);
+        var lookup = try import_resolver.FileLookup.init(allocator, current_dir, paths);
         errdefer lookup.deinit();
         const entries = try allocator.alloc(Entry, paths.len);
         for (entries) |*entry| entry.* = .{};
@@ -96,7 +98,8 @@ pub const Project = struct {
         return if (code == 0) null else @errorFromInt(code);
     }
 
-    fn fileAt(self: *Project, index: usize) ?*const types.File {
+    /// The file with its bindings, or null when it does not parse or cannot be read.
+    pub fn fileAt(self: *Project, index: usize) ?*const types.File {
         return self.load(index) catch |err| {
             _ = self.failure.cmpxchgStrong(0, @intFromError(err), .release, .monotonic);
             return null;
@@ -160,6 +163,13 @@ pub const Location = struct {
     pub fn importedFile(self: Location, import_path: []const u8) ?*const types.File {
         const index = self.project.lookup.resolvePathImport(self.project.paths[self.index], import_path) orelse return null;
         return self.project.fileAt(index);
+    }
+
+    /// The analyzed files that a package named `name` can have as its root. The build script sets
+    /// the root, so this is a guess by the name of the file. It is good for the question which
+    /// files an import may use, and not for the type of a value.
+    pub fn packageFiles(self: Location, name: []const u8) import_resolver.FileList {
+        return self.project.lookup.filesWithPackageName(name);
     }
 
     pub fn eql(self: Location, other: Location) bool {
