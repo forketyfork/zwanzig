@@ -55,6 +55,8 @@ error: 1 file(s) do not parse; rules that need the syntax tree skipped them:
 
 A file that does not parse fails the run (see "Exit status" below); the version warning does not. The `json`, `sarif` and `github` formats stay on stdout, and the parse failures are part of them: `github` writes an `error` annotation for each file, `json` has a `parse_failures` array (`file`, `line`, `column`, `message`), and `sarif` reports an unsuccessful invocation (`runs[].invocations[].executionSuccessful: false`) with one `toolExecutionNotifications` entry of level `error` per file. The stderr messages are printed in every format.
 
+Code that nests more than 5,000 levels deep counts as code that does not parse. Zwanzig names the file and the place, and analyzes the other files. A chain such as `a + b + c + ...` has one level for each operator, so generated code can reach the limit without any brackets.
+
 ### Files that cannot be read
 
 A file or directory that cannot be read, because it does not exist, its permissions do not allow it, or it is larger than 1 GiB, does not stop the run. Zwanzig analyzes the other files, names the path on stderr and fails the run:

@@ -10,7 +10,10 @@ fn leakyHelper(allocator: std.mem.Allocator, size: usize) void {
 }
 
 fn caller(allocator: std.mem.Allocator) void {
-    leakyHelper(allocator, 10,); // trailing comma produces .call_comma AST node
+    leakyHelper(
+        allocator,
+        10,
+    ); // trailing comma produces .call_comma AST node
 }
 
 // EXPECT: line=8 rule=store-violations-engine severity=error message=resource leak

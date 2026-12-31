@@ -5,7 +5,8 @@
 # clean result does not claim that the unparsed file has no issues, that the run fails,
 # and that the json, sarif and github outputs carry the parse failure. A project that parses
 # completely must still exit with 0. A path that cannot be read must be named on every
-# output and fail the run, while the other files are still analyzed.
+# output and fail the run, while the other files are still analyzed. So must a file whose
+# code nests too deeply, which would overflow the stack.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -110,3 +111,14 @@ unread_status=0
 [ "$unread_status" -eq 1 ] || fail "expected exit status 1 when no path can be read, got $unread_status"
 expect_in "$work_dir/stdout.txt" "No issues found in the files that could be read."
 echo "CLI reports a path that cannot be read on every output and analyzes the others."
+
+# The first file has a deep tree, and the second one would make the parser recurse.
+{ printf 'pub const a = 1'; printf ' + 1%.0s' $(seq 20000); printf ';\n'; } > "$work_dir/chain.zig"
+{ printf 'pub const b = '; printf '(%.0s' $(seq 100000); } > "$work_dir/nested.zig"
+deep_status=0
+"$zwanzig" "$work_dir" > "$work_dir/stdout.txt" 2> "$work_dir/stderr.txt" || deep_status=$?
+[ "$deep_status" -eq 1 ] || fail "expected exit status 1 for code that nests too deeply, got $deep_status"
+expect_in "$work_dir/stdout.txt" "ok.zig"
+expect_in "$work_dir/stderr.txt" "error: 2 file(s) do not parse"
+expect_in "$work_dir/stderr.txt" "the code nests more than 5000 levels deep, which is the limit of zwanzig"
+echo "CLI reports code that nests too deeply and analyzes the other files."

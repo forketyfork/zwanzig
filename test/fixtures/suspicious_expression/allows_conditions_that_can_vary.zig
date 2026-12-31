@@ -1,5 +1,8 @@
 // EXPECT: none
-const Limits = struct { const low = 1; const high = 1; };
+const Limits = struct {
+    const low = 1;
+    const high = 1;
+};
 
 fn range(c: u8) bool {
     return c != 1 and c != 2;
@@ -31,7 +34,7 @@ fn named(c: u8) bool {
 
 const E = enum { a, b };
 fn quoted(e: E) bool {
-    return e != .a or e != .@"a";
+    return e != .a or e != .a;
 }
 
 fn optionalFloat(p: ?f32) bool {

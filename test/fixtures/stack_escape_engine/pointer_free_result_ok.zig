@@ -20,7 +20,11 @@ const Stats = struct {
 const State = struct { stats: Stats, mode: Mode, count: usize };
 
 fn Pair(comptime T: type) type {
-    return struct { first: u32, second: Mode, const Item = T; };
+    return struct {
+        first: u32,
+        second: Mode,
+        const Item = T;
+    };
 }
 
 fn sum(bytes: []const u8) usize {

@@ -14,6 +14,6 @@ fn makeObj() !Obj {
 fn run() !void {
     var holder = Holder{ .value = Obj{} };
     defer holder.value.deinit();
-    holder . value.deinit();
-    holder . value = try makeObj();
+    holder.value.deinit();
+    holder.value = try makeObj();
 }

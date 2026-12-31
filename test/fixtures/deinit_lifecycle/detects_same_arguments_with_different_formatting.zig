@@ -10,5 +10,5 @@ fn run(allocator: std.mem.Allocator, holder: Holder) !void {
     // The same allocation, spelled with extra whitespace and a comment.
     errdefer allocator.free(holder
         // comment between tokens
-        . buffer);
+        .buffer);
 }

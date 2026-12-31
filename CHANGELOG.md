@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A very deep expression, such as a chain of 20,000 operators in generated code, no longer crashes the run. Zwanzig reports a file with more than 5,000 levels as one that does not parse, and analyzes the other files. (#295)
+- A build of zwanzig with safety checks no longer panics on some files with syntax errors, such as `fn f(g fn ()) void {}`. (#346)
 - `unused-decl` no longer reports a public declaration that another file uses through an alias of a re-exported file (`const windows = os.windows;`), through a chain of re-exports or through a conditional import. (#315)
 - `unused-decl` no longer reports a declaration that is used through `anytype`, a type parameter, a field of a generic type or another value whose type it does not know. On the Zig 0.16.0 standard library, this and #315 remove about a third of the reports of the rule. (#316)
 - `unused-decl` and `stack-escape-engine` resolve an `@import` path relative to the importing file only. `../../a.zig` was taken for `a.zig`, an absolute path for a relative one, and a path relative to the current directory matched from any file. (#276)
