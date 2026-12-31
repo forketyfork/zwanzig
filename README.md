@@ -171,6 +171,7 @@ Engine-backed checkers:
 - stack-escape-engine: pointers and slices to locals that escape through a return, a store or a thread
 - divide-by-zero-engine: path-sensitive divide/modulo-by-zero detection
 - slice-bounds-engine: array/slice out-of-bounds access detection
+- invalidated-pointer: pointers into a list or map that are used after it has grown
 
 ## Limitations
 

@@ -139,6 +139,7 @@ pub const RuleSettings = struct {
 const rule_keys = [_]struct { rule: []const u8, keys: []const []const u8 }{
     .{ .rule = "identifier-style", .keys = &([_][]const u8{"severity"} ++ std.meta.fieldNames(NamingOptions).*) },
     .{ .rule = "divide-by-zero-engine", .keys = &.{ "severity", "possible" } },
+    .{ .rule = "invalidated-pointer", .keys = &.{ "severity", "possible" } },
     .{ .rule = "slice-bounds-engine", .keys = &.{ "severity", "possible" } },
     .{ .rule = "swallowed-error", .keys = &.{ "severity", "report_defaults" } },
 };
