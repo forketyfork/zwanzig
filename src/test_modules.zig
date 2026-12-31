@@ -65,9 +65,11 @@ test {
     _ = @import("rules/suspicious_expression.zig");
     _ = @import("semantic/comptime_known.zig");
     _ = @import("semantic/members.zig");
+    _ = @import("semantic/origins.zig");
     _ = @import("semantic/kinds.zig");
     _ = @import("semantic/project.zig");
     _ = @import("semantic/returned_params.zig");
+    _ = @import("semantic/std_models.zig");
     _ = @import("semantic/types.zig");
     _ = @import("semantic/views.zig");
     _ = @import("source.zig");

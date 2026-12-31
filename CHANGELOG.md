@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `stack-escape-engine` now knows where the memory of a standard allocator or container lies. It reports a returned `FixedBufferAllocator`, arena or `ArrayList.initBuffer` list over a local buffer, memory from such an allocator also through struct fields, reassignments and called functions, memory of `stackFallback`, and an allocator that points to a local arena, as in `return .{ .arena = arena, .gpa = arena.allocator() };`. A local with the name `allocator` is no longer taken for one with heap memory by its name. (#237)
 - The `suspicious-expression` rule reports code that compiles and is nearly always a typo: the same expression on both sides of an operator (`a.len == a.len`), `x != 1 or x != 2`, an assignment of a value to itself, an `if` with two equal branches, a condition that repeats an earlier one of the same `else if` chain, and `x >= 0` or `x < 0` for an unsigned value, as in `while (i >= 0) : (i -= 1)`. The rule is on by default and gives a warning; turn it off with `--skip suspicious-expression` or `disabled_rules`. (#328)
 
 ### Changed
