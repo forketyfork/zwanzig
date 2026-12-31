@@ -7,13 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-31
+
 ### Added
 
 - `identifier-style` takes the accepted styles of types, functions, constants and variables from the config file, for C bindings and for projects with another convention. (#362)
 - A JSON Schema of the config file, `zwanzig.schema.json`, so that an editor can complete and check `.zwanzig.json`. The file can name it with the key `$schema`. (#286)
 - `rules` in the config file sets the severity of a rule, for example `"rules": { "todo": { "severity": "error" } }`. For `divide-by-zero-engine` and `slice-bounds-engine`, `possible` sets the severity of the findings that hold on some paths only, or turns them off. (#285)
 - `--fail-on <severity>` sets the lowest severity of a finding that fails the run. With `--fail-on error`, warnings and hints are reported and zwanzig exits with status 0. (#285)
-
 - `--format github` writes GitHub Actions workflow commands, so that a workflow shows the findings as annotations on a pull request without code scanning. (#284)
 - The `errdefer-without-error` rule reports an `errdefer` in a function whose return type cannot hold an error, such as `?[]u8` or `void`. It never runs, so its cleanup does not happen. The rule is on by default and gives a warning; turn it off with `--skip errdefer-without-error` or `disabled_rules`. (#342)
 - `stack-escape-engine` now knows where the memory of a standard allocator or container lies. It reports a returned `FixedBufferAllocator`, arena or `ArrayList.initBuffer` list over a local buffer, memory from such an allocator also through struct fields, reassignments and called functions, memory of `stackFallback`, and an allocator that points to a local arena, as in `return .{ .arena = arena, .gpa = arena.allocator() };`. A local with the name `allocator` is no longer taken for one with heap memory by its name. (#237)
