@@ -9,7 +9,6 @@ const std_models = @import("../../semantic/std_models.zig");
 const type_exprs = @import("../../analysis/type_exprs.zig");
 const types = @import("../../semantic/types.zig");
 const AnalysisEngine = @import("../../engine.zig").AnalysisEngine;
-const Source = @import("../../source.zig").Source;
 
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
@@ -49,6 +48,7 @@ pub const Binding = struct {
     /// Empty when the variable gets a value that is not a pointer into a container.
     sources: []const PointerSource,
     when: enum { always, on_true } = .always,
+    group: u32 = undefined,
 };
 
 pub const Use = struct {
@@ -67,48 +67,71 @@ pub const Growth = struct {
 /// A growing call that copies from the container that it grows.
 pub const OwnSlice = struct { call: u32, argument: u32 };
 
+/// An edge on which control leaves a block, so that the `defer` statements before it run.
+pub const BlockExit = struct {
+    /// Index into the edges of the graph.
+    edge: u32,
+    first_token: Ast.TokenIndex,
+    is_error: bool,
+};
+
 /// A use in the body of a `defer`, which runs when control leaves its block.
 pub const DeferredUse = struct {
     use: Use,
-    statement: u32,
-    block: u32,
+    /// The last token of the `defer` statement.
+    last_token: Ast.TokenIndex,
     only_on_error: bool,
+    block: u32,
+    block_exits: []const BlockExit = &.{},
+    group: u32 = undefined,
 
-    /// Whether the body runs between the nodes of `edge`.
-    pub fn runsOn(self: DeferredUse, arena: Allocator, cfg: *const Cfg, src: *Source, parent_map: []const u32, edge: graph.CfgEdge) error{OutOfMemory}!bool {
-        const tree = try src.ast();
-        const from = codeOf(cfg, edge.from) orelse return false;
-        if (!ast_walk.isAncestor(self.block, from, parent_map)) return false;
-        if (tree.firstToken(@enumFromInt(from)) <= tree.lastToken(@enumFromInt(self.statement))) return false;
-        if (self.only_on_error and edge.kind != .try_error) {
-            // `return error.Failed;`
-            if (tree.nodeTag(@enumFromInt(from)) != .@"return") return false;
-            const operand = tree.nodeData(@enumFromInt(from)).opt_node.unwrap() orelse return false;
-            if (tree.nodeTag(operand) != .error_value) return false;
-        }
-
-        // Nodes without code join paths; what follows them tells where control goes.
-        var pending: std.ArrayList(graph.CfgNodeId) = .empty;
-        var seen: std.AutoHashMapUnmanaged(graph.CfgNodeId, void) = .empty;
-        try pending.append(arena, edge.to);
-        while (pending.pop()) |node| {
-            if ((try seen.getOrPut(arena, node)).found_existing) continue;
-            if (node == cfg.exit) return true;
-            if (codeOf(cfg, node)) |code| {
-                if (!ast_walk.isAncestor(self.block, code, parent_map)) return true;
-                continue;
-            }
-            for (cfg.edges.items) |next| {
-                if (next.from == node) try pending.append(arena, next.to);
-            }
-        }
-        return false;
-    }
-
-    fn codeOf(cfg: *const Cfg, node: graph.CfgNodeId) ?u32 {
-        return (cfg.getNode(node) orelse return null).ir_node.ast_node;
+    pub fn runsOn(self: *const DeferredUse, exit: BlockExit) bool {
+        return exit.first_token > self.last_token and (exit.is_error or !self.only_on_error);
     }
 };
+
+/// The edges on which control leaves `block`.
+fn exitsOf(arena: Allocator, tree: *const Ast, cfg: *const Cfg, next_nodes: []const []const graph.CfgNodeId, parent_map: []const u32, block: u32) error{OutOfMemory}![]const BlockExit {
+    var exits: std.ArrayList(BlockExit) = .empty;
+    for (cfg.edges.items, 0..) |edge, index| {
+        const from = codeOf(cfg, edge.from) orelse continue;
+        if (!ast_walk.isAncestor(block, from, parent_map)) continue;
+        if (!try leaves(arena, cfg, next_nodes, parent_map, block, edge.to)) continue;
+        // `return error.Failed;` and the error edge of a `try`
+        const returns_error = switch (tree.nodeTag(@enumFromInt(from))) {
+            .@"return" => if (tree.nodeData(@enumFromInt(from)).opt_node.unwrap()) |operand| tree.nodeTag(operand) == .error_value else false,
+            else => false,
+        };
+        try exits.append(arena, .{
+            .edge = @intCast(index),
+            .first_token = tree.firstToken(@enumFromInt(from)),
+            .is_error = edge.kind == .try_error or returns_error,
+        });
+    }
+    return exits.items;
+}
+
+/// Whether control is out of the block at `start`. Nodes without code join paths; what follows
+/// them tells where control goes.
+fn leaves(arena: Allocator, cfg: *const Cfg, next_nodes: []const []const graph.CfgNodeId, parent_map: []const u32, block: u32, start: graph.CfgNodeId) error{OutOfMemory}!bool {
+    var pending: std.ArrayList(graph.CfgNodeId) = .empty;
+    var seen: std.AutoHashMapUnmanaged(graph.CfgNodeId, void) = .empty;
+    try pending.append(arena, start);
+    while (pending.pop()) |node| {
+        if (node == cfg.exit) return true;
+        if (codeOf(cfg, node)) |code| {
+            if (!ast_walk.isAncestor(block, code, parent_map)) return true;
+            continue;
+        }
+        if ((try seen.getOrPut(arena, node)).found_existing) continue;
+        try pending.appendSlice(arena, next_nodes[ids.cfgIndex(node)]);
+    }
+    return false;
+}
+
+fn codeOf(cfg: *const Cfg, node: graph.CfgNodeId) ?u32 {
+    return (cfg.getNode(node) orelse return null).ir_node.ast_node;
+}
 
 pub const NodeEvents = struct {
     /// These see the state before the node.
@@ -127,11 +150,19 @@ pub const NodeEvents = struct {
 pub const Events = struct {
     nodes: []const NodeEvents,
     containers: []const ContainerInfo,
-    variables: []const Variable,
+    /// Variables that can get a value from each other are in one group.
+    group_count: u32,
     deferred: []const DeferredUse,
 
     pub fn at(self: *const Events, node: graph.CfgNodeId) *const NodeEvents {
         return &self.nodes[ids.cfgIndex(node)];
+    }
+
+    pub fn containerOf(self: *const Events, id: ContainerId) *const ContainerInfo {
+        for (self.containers) |*container| {
+            if (container.id == id) return container;
+        }
+        unreachable;
     }
 
     /// The name of the method that `call` calls.
@@ -159,9 +190,8 @@ pub fn collect(arena: Allocator, file: *const File, cfg: *const Cfg, parent_map:
     if (!collector.has_growth) return null;
     try ast_walk.walk(Collector, file.tree, fn_node, &collector);
 
-    var variables: std.ArrayList(Variable) = .empty;
-    var names = collector.variables.keyIterator();
-    while (names.next()) |variable| try variables.append(arena, variable.*);
+    const group_count = try collector.formGroups();
+    try collector.findExits();
 
     const nodes = try arena.alloc(NodeEvents, lists.len);
     for (nodes, lists) |*node, list| node.* = .{
@@ -176,7 +206,7 @@ pub fn collect(arena: Allocator, file: *const File, cfg: *const Cfg, parent_map:
     return .{
         .nodes = nodes,
         .containers = collector.containers.items,
-        .variables = variables.items,
+        .group_count = group_count,
         .deferred = collector.deferred.items,
     };
 }
@@ -238,6 +268,92 @@ const Collector = struct {
             }
         }
     };
+
+    /// Gives each binding and each deferred use the number of its group.
+    fn formGroups(self: *Collector) Error!u32 {
+        var groups: Groups = .{ .arena = self.arena };
+        for (self.lists) |list| {
+            for ([_][]const Binding{ list.bindings.items, list.loop_slices.items }) |bindings| {
+                for (bindings) |binding| {
+                    const variable = try groups.indexOf(binding.variable);
+                    for (binding.sources) |source| switch (source) {
+                        .container => {},
+                        .variable, .read_through => |other| groups.unite(variable, try groups.indexOf(other)),
+                    };
+                }
+            }
+        }
+
+        // The groups get consecutive numbers, by the index of their first member.
+        const numbers = try self.arena.alloc(u32, groups.parents.items.len);
+        var count: u32 = 0;
+        for (numbers, 0..) |*number, index| {
+            const root = groups.rootOf(@intCast(index));
+            number.* = if (root == index) count else numbers[root];
+            if (root == index) count += 1;
+        }
+        for (self.lists) |list| {
+            for ([_][]Binding{ list.bindings.items, list.loop_slices.items }) |bindings| {
+                for (bindings) |*binding| binding.group = numbers[groups.indices.get(binding.variable).?];
+            }
+        }
+        var kept: usize = 0;
+        for (self.deferred.items) |deferred| {
+            const index = groups.indices.get(deferred.use.variable) orelse continue;
+            self.deferred.items[kept] = deferred;
+            self.deferred.items[kept].group = numbers[index];
+            kept += 1;
+        }
+        self.deferred.shrinkRetainingCapacity(kept);
+        return count;
+    }
+
+    /// Sets of variables. The root of a set is its member with the lowest index.
+    const Groups = struct {
+        arena: Allocator,
+        indices: std.AutoHashMapUnmanaged(Variable, u32) = .empty,
+        parents: std.ArrayList(u32) = .empty,
+
+        fn indexOf(self: *Groups, variable: Variable) Error!u32 {
+            const slot = try self.indices.getOrPut(self.arena, variable);
+            if (!slot.found_existing) {
+                slot.value_ptr.* = @intCast(self.parents.items.len);
+                try self.parents.append(self.arena, slot.value_ptr.*);
+            }
+            return slot.value_ptr.*;
+        }
+
+        fn rootOf(self: *Groups, index: u32) u32 {
+            var current = index;
+            while (self.parents.items[current] != current) {
+                self.parents.items[current] = self.parents.items[self.parents.items[current]];
+                current = self.parents.items[current];
+            }
+            return current;
+        }
+
+        fn unite(self: *Groups, a: u32, b: u32) void {
+            const first = self.rootOf(a);
+            const second = self.rootOf(b);
+            self.parents.items[@max(first, second)] = @min(first, second);
+        }
+    };
+
+    fn findExits(self: *Collector) Error!void {
+        if (self.deferred.items.len == 0) return;
+        const next_nodes = try self.arena.alloc(std.ArrayList(graph.CfgNodeId), self.cfg.nodeCount());
+        @memset(next_nodes, .empty);
+        for (self.cfg.edges.items) |edge| try next_nodes[ids.cfgIndex(edge.from)].append(self.arena, edge.to);
+        const next_slices = try self.arena.alloc([]const graph.CfgNodeId, next_nodes.len);
+        for (next_slices, next_nodes) |*slice, list| slice.* = list.items;
+
+        var by_block: std.AutoHashMapUnmanaged(u32, []const BlockExit) = .empty;
+        for (self.deferred.items) |*deferred| {
+            const slot = try by_block.getOrPut(self.arena, deferred.block);
+            if (!slot.found_existing) slot.value_ptr.* = try exitsOf(self.arena, self.tree, self.cfg, next_slices, self.parent_map, deferred.block);
+            deferred.block_exits = slot.value_ptr.*;
+        }
+    }
 
     // The second pass.
 
@@ -382,7 +498,7 @@ const Collector = struct {
             if (!self.isOwn(node)) return;
             return self.deferred.append(self.arena, .{
                 .use = use,
-                .statement = statement,
+                .last_token = self.tree.lastToken(@enumFromInt(statement)),
                 .block = self.parent_map[statement],
                 .only_on_error = self.tree.nodeTag(@enumFromInt(statement)) == .@"errdefer",
             });
