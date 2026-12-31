@@ -501,7 +501,7 @@ pub const ProgramState = struct {
             if (!changed.contains(entry.key_ptr.*)) continue;
             const was_non_null = isNonNullValue(entry.value_ptr.*);
             entry.value_ptr.* = .unknown;
-            if (was_non_null) try self.constraints.addConstraint(weakGuard(entry.key_ptr.*));
+            if (was_non_null) try self.constraints.addGuardForValue(entry.key_ptr.*);
         }
         self.invalidateCache();
     }
@@ -697,15 +697,11 @@ pub const ProgramState = struct {
         }
     }
 
-    /// Adds everything that the state knows not to be null, for a join with a path that exists only
+    /// Adds what the conditions of the state say not to be null, for a join with a path that exists only
     /// when code changed an optional unseen. That path is no evidence against a guard.
     fn addGuardsOf(common: *ConstraintManager, state: *const ProgramState) !void {
         for (state.constraints.constraints.items) |constraint| {
             if (constraint == .null_check and !constraint.null_check.is_null) try common.addConstraint(weakGuard(constraint.null_check.var_id));
-        }
-        var values = state.env.bindings.iterator();
-        while (values.next()) |entry| {
-            if (isNonNullValue(entry.value_ptr.*)) try common.addConstraint(weakGuard(entry.key_ptr.*));
         }
     }
 
@@ -1481,7 +1477,6 @@ test "ProgramState.widen with a path that needs an unseen change keeps the guard
     const testing = std.testing;
     const checked = ids.varId(1);
     const other = ids.varId(2);
-    const assigned = ids.varId(3);
     var changed: ChangedVars = .empty;
     defer changed.deinit(testing.allocator);
     try changed.put(testing.allocator, checked, .possible);
@@ -1500,14 +1495,13 @@ test "ProgramState.widen with a path that needs an unseen change keeps the guard
     var certain = try before.clone(testing.allocator);
     defer certain.deinit();
     try certain.addConstraint(Constraint.nullCheck(other, false));
-    try certain.setVar(assigned, .non_null);
     try testing.expect(!certain.needs_unseen_change);
 
     for ([_][2]*const ProgramState{ .{ &certain, &doubtful }, .{ &doubtful, &certain } }) |pair| {
         var joined = try pair[0].widen(pair[1]);
         defer joined.deinit();
         try testing.expect(!joined.needs_unseen_change);
-        for ([_]VarId{ checked, other, assigned }) |variable| try testing.expect(joined.hasNonNullConstraint(variable));
+        for ([_]VarId{ checked, other }) |variable| try testing.expect(joined.hasNonNullConstraint(variable));
         var again = try joined.widen(pair[1]);
         defer again.deinit();
         try testing.expect(again.eql(&joined));

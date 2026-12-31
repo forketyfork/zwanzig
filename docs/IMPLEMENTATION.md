@@ -1430,7 +1430,7 @@ A checker asks `AnalysisEngine.operandCases` for the facts that hold where a sta
 
 #### ConstraintManager
 
-The `ConstraintManager` tracks active constraints on a path. Operations: `addConstraint`, `removeConstraintsOn`, `isSatisfiable`, `refineValue`, `clone`. A state holds at most 100 constraints, because each state has its own copy of them. The oldest one makes room for a new one.
+The `ConstraintManager` tracks active constraints on a path. Operations: `addConstraint`, `removeConstraintsOn`, `isSatisfiable`, `refineValue`, `clone`. A state holds at most 50 constraints, because each state has its own copy of them. A full set takes no new one. It does not drop an old one instead: a join of paths would bring that back, and a loop would not converge.
 
 #### Assignments
 
