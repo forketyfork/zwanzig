@@ -580,6 +580,91 @@ pub const Expr = struct {
         return declared.isArrayType();
     }
 
+    /// True when the expression is known to yield a struct, an array or another value itself, so
+    /// that a variable initialized with it holds the fields and elements. False when it yields a
+    /// pointer or a slice, and also when nothing tells, as for a call of a function that is not
+    /// analyzed.
+    pub fn isHeldByValue(self: Expr) bool {
+        return self.isHeldByValueAt(max_depth);
+    }
+
+    fn isHeldByValueAt(self: Expr, depth: u32) bool {
+        if (depth == 0) return false;
+        const tree = self.file.tree;
+        if (self.valueTypeAt(depth)) |value_type| {
+            if (!value_type.isParameter()) return value_type.isValueType();
+        }
+        var buffer: [2]Ast.Node.Index = undefined;
+        if (tree.fullStructInit(&buffer, @enumFromInt(self.node)) != null) return true;
+        if (tree.fullArrayInit(&buffer, @enumFromInt(self.node)) != null) return true;
+        switch (self.tag()) {
+            .deref => return true,
+            .call, .call_comma, .call_one, .call_one_comma => {
+                // `fn create(comptime T: type) T` returns what the caller asks for.
+                const target = self.calleeAt(depth) orelse return false;
+                const return_type = returnTypeOf(target.function) orelse return false;
+                const argument = target.argument(self, return_type.errorUnionPayload().parameterIndex() orelse return false) orelse return false;
+                return !argument.isParameter() and argument.isTypeValued() and argument.isValueType();
+            },
+            .grouped_expression => return self.at(self.data().node_and_token[0]).isHeldByValueAt(depth - 1),
+            .@"try", .@"comptime" => return self.at(self.data().node).isHeldByValueAt(depth - 1),
+            .identifier => {
+                const decl = self.file.varDeclOf(self.node) orelse return false;
+                return self.at(decl.ast.init_node.unwrap() orelse return false).isHeldByValueAt(depth - 1);
+            },
+            // Alternatives have one type in common, so one of them tells for all.
+            .@"catch", .@"orelse" => {
+                const operand, const other = self.data().node_and_node;
+                return self.at(operand).isHeldByValueAt(depth - 1) or self.isAlternativeHeldByValue(other, depth);
+            },
+            .@"if", .if_simple => {
+                const full = tree.fullIf(@enumFromInt(self.node)) orelse return false;
+                const else_expr = full.ast.else_expr.unwrap() orelse return false;
+                return self.isAlternativeHeldByValue(full.ast.then_expr, depth) or self.isAlternativeHeldByValue(else_expr, depth);
+            },
+            .@"switch", .switch_comma => {
+                for (tree.switchFull(@enumFromInt(self.node)).ast.cases) |case_node| {
+                    const case = tree.fullSwitchCase(case_node) orelse continue;
+                    if (self.isAlternativeHeldByValue(case.ast.target_expr, depth)) return true;
+                }
+                return false;
+            },
+            else => return false,
+        }
+    }
+
+    fn isValueType(self: Expr) bool {
+        return switch (self.shape()) {
+            .pointer, .slice => false,
+            .pointer_free, .other => true,
+        };
+    }
+
+    fn isParameter(self: Expr) bool {
+        return self.tag() == .identifier and self.file.paramOf(self.node) != null;
+    }
+
+    /// The position of the parameter that an identifier names.
+    fn parameterIndex(self: Expr) ?u32 {
+        if (self.tag() != .identifier) return null;
+        const decl = self.file.declOf(self.node) orelse return null;
+        if (decl.kind != .param) return null;
+        const tree = self.file.tree;
+        var buffer: [1]Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, @enumFromInt(decl.node)) orelse return null;
+        var params = proto.iterate(tree);
+        var index: u32 = 0;
+        while (params.next()) |param| : (index += 1) {
+            if (param.name_token == decl.name_token) return index;
+        }
+        return null;
+    }
+
+    fn isAlternativeHeldByValue(self: Expr, node: Ast.Node.Index, depth: u32) bool {
+        if (control_flow.neverYieldsValue(self.file.tree, @intFromEnum(node))) return false;
+        return self.at(node).isHeldByValueAt(depth - 1);
+    }
+
     /// True when the declared type of the expression is a pointer or a slice.
     pub fn isIndirect(self: Expr) bool {
         const declared = self.declaredType() orelse return false;

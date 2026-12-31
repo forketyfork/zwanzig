@@ -2107,27 +2107,11 @@ pub const StackEscapeEngineChecker = struct {
         return if (makes_one) .pointer else .slice;
     }
 
-    /// True when the local `ident_node` holds the result of a call whose return type is declared
-    /// in another file, such as `const keys = slice.items(.key);`. Its elements are taken to lie
-    /// outside the frame: a call that indexes into its result returns a slice or pointer far more
-    /// often than an array by value. A struct by value is as common as a pointer, so the address of
-    /// a field of such a local is still judged as frame storage.
-    fn isUnresolvedCallResult(ctx: *AnalysisContext, ident_node: u32) bool {
-        const tree = ctx.tree;
-        const full = ctx.file.varDeclOf(ident_node) orelse return false;
-        if (full.ast.type_node != .none) return false;
-        const init_node: u32 = @intFromEnum(full.ast.init_node.unwrap() orelse return false);
-        if (unwrapCallNode(tree, init_node) == null) return false;
-        // `make() catch @as([4]u8, @splat(0))` may yield the handler's array by value.
-        if (tree.nodes.items(.tag)[init_node] == .@"catch" and
-            !control_flow.neverYieldsValue(tree, @intFromEnum(tree.nodes.items(.data)[init_node].node_and_node[1]))) return false;
-        return ctx.file.expr(init_node).declaredType() == null;
-    }
-
     /// True when `expr_node` is storage in this stack frame, so that the address of one of its
     /// fields or elements points into the frame. A local, or a chain of by-value fields and array
     /// elements under one, qualifies; reaching through a pointer, a slice's elements, or a
-    /// heap-backed local does not.
+    /// heap-backed local does not. A local that nothing tells the type of may be a pointer, so its
+    /// fields and elements are not taken for storage of the frame.
     fn isFrameStorage(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, access: views.Access) bool {
         const tree = ctx.tree;
         const tags = tree.nodes.items(.tag);
@@ -2137,10 +2121,11 @@ pub const StackEscapeEngineChecker = struct {
         switch (tags[expr_node]) {
             .identifier => {
                 if (!isFrameLocal(ctx, expr_node) or isHeapBacked(ctx, state, expr_node)) return false;
-                const indirection = declaredIndirection(ctx, expr_node);
-                return switch (access) {
-                    .field => indirection != .pointer,
-                    .element => indirection == .none and !isUnresolvedCallResult(ctx, expr_node),
+                return switch (declaredIndirection(ctx, expr_node)) {
+                    .none => ctx.file.expr(expr_node).isHeldByValue(),
+                    // `ptr` and `len` are fields of the slice itself.
+                    .slice => access == .field,
+                    .pointer => false,
                 };
             },
             .grouped_expression => return isFrameStorage(ctx, state, @intFromEnum(datas[expr_node].node_and_token[0]), access),
