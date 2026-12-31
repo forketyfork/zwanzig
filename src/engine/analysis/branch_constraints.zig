@@ -1,5 +1,6 @@
 const std = @import("std");
 const assertions = @import("../../assertions.zig");
+const ast_walk = @import("../../ast_walk.zig");
 const call_utils = @import("../../analysis/call_utils.zig");
 const ids = @import("../../ids.zig");
 const Cfg = @import("../../cfg.zig").Cfg;
@@ -22,6 +23,21 @@ pub const no_facts: Cases = &.{&.{}};
 
 /// More cases than this become one case without facts. Each case is a state of its own.
 const max_cases = 8;
+
+/// The way that the evaluation of a statement takes to one of its operands.
+pub const OperandPath = struct {
+    /// From the statement to the operand.
+    steps: []const Step,
+    /// The operand is in the body of a `defer`, which does not run where the statement is.
+    is_deferred: bool = false,
+
+    pub const Step = struct {
+        /// The operands that run first and can change a variable.
+        evaluated_before: []const u32,
+        /// What holds after them when the evaluation goes on to the operand.
+        cases: Cases,
+    };
+};
 
 /// What the cases of a node depend on: nothing but the syntax tree.
 pub const CaseKey = struct {
@@ -285,7 +301,7 @@ pub fn mixin(comptime _Engine: type) type {
                         if (try isPartOfTarget(self, fact, target, current_cfg)) continue :next_fact;
                     }
                     const can_change = for (fact.variables()) |variable| {
-                        if (self.canChangeVar(effects, variable orelse continue)) break true;
+                        if (self.canChangeVar(effects, variable orelse continue, fact)) break true;
                     } else false;
                     if (!can_change) {
                         try kept.append(arena, fact);
@@ -390,54 +406,86 @@ pub fn mixin(comptime _Engine: type) type {
             }
         }
 
-        /// The cases in which the evaluation of the statement `statement` reaches its operand
-        /// `expr_node`: the right side of `a orelse b` runs only when `a` is null, and the
-        /// branches of an `if` expression depend on its condition. A condition around a `defer`
-        /// does not count, because the body of the `defer` runs later.
-        pub fn operandCases(
+        /// The way that the evaluation of `statement` takes to its operand `expr_node`.
+        pub fn operandPath(
             self: *_Engine,
             expr_node: u32,
             statement: u32,
             parent_map: []const u32,
             current_cfg: *const Cfg,
-        ) Error!Cases {
-            const src = self.source orelse return no_facts;
+        ) Error!OperandPath {
+            const src = self.source orelse return .{ .steps = &.{} };
             const tree = try src.ast();
-            const datas = tree.nodes.items(.data);
-            if (isDeferred(tree, expr_node, statement, parent_map)) return no_facts;
+            // The body of a `defer` runs later, when the variables can have other values.
+            if (isDeferred(tree, expr_node, statement, parent_map)) return .{ .steps = &.{}, .is_deferred = true };
 
-            var cases = no_facts;
+            const arena = self.condition_arena.allocator();
+            var steps: std.ArrayList(OperandPath.Step) = .empty;
             var child = expr_node;
             while (child != statement) {
                 const parent = parent_map[child];
                 if (parent == 0) break;
-                const step: Cases = switch (tree.nodes.items(.tag)[parent]) {
-                    .bool_and, .bool_or => |tag| blk: {
-                        const lhs, const rhs = datas[parent].node_and_node;
-                        if (@intFromEnum(rhs) != child) break :blk no_facts;
-                        break :blk try conditionCases(self, @intFromEnum(lhs), tag == .bool_and, current_cfg);
-                    },
-                    .@"orelse" => blk: {
-                        const lhs, const rhs = datas[parent].node_and_node;
-                        if (@intFromEnum(rhs) != child) break :blk no_facts;
-                        break :blk try payloadCases(self, @intFromEnum(lhs), false, current_cfg);
-                    },
-                    .@"if", .if_simple => blk: {
-                        const full_if = tree.fullIf(@enumFromInt(parent)) orelse unreachable;
-                        if (@intFromEnum(full_if.ast.cond_expr) == child) break :blk no_facts;
-                        const truth = @intFromEnum(full_if.ast.then_expr) == child;
-                        break :blk switch (operandTest(tree, parent)) {
-                            .payload => try payloadCases(self, @intFromEnum(full_if.ast.cond_expr), truth, current_cfg),
-                            .boolean => try conditionCases(self, @intFromEnum(full_if.ast.cond_expr), truth, current_cfg),
-                            .other => unreachable,
-                        };
-                    },
-                    else => no_facts,
-                };
-                cases = try combined(self, try afterEvaluating(self, step, child, current_cfg), cases);
+                const evaluated_before = try operandsBefore(self, arena, tree, parent, child);
+                const cases = try stepCases(self, tree, parent, child, current_cfg);
+                if (evaluated_before.len > 0 or cases.len > 1 or cases[0].len > 0) {
+                    try steps.append(arena, .{ .evaluated_before = evaluated_before, .cases = cases });
+                }
                 child = parent;
             }
-            return cases;
+            std.mem.reverse(OperandPath.Step, steps.items);
+            return .{ .steps = steps.items };
+        }
+
+        /// What holds where the evaluation of `parent` gets to its operand `child`: the right side of
+        /// `a orelse b` runs only when `a` is null, and the branches of an `if` expression depend on
+        /// its condition.
+        fn stepCases(self: *_Engine, tree: *const std.zig.Ast, parent: u32, child: u32, current_cfg: *const Cfg) Error!Cases {
+            const datas = tree.nodes.items(.data);
+            switch (tree.nodes.items(.tag)[parent]) {
+                .bool_and, .bool_or => |tag| {
+                    const lhs, const rhs = datas[parent].node_and_node;
+                    if (@intFromEnum(rhs) != child) return no_facts;
+                    return conditionCases(self, @intFromEnum(lhs), tag == .bool_and, current_cfg);
+                },
+                .@"orelse" => {
+                    const lhs, const rhs = datas[parent].node_and_node;
+                    if (@intFromEnum(rhs) != child) return no_facts;
+                    return payloadCases(self, @intFromEnum(lhs), false, current_cfg);
+                },
+                .@"if", .if_simple => {
+                    const full_if = tree.fullIf(@enumFromInt(parent)) orelse unreachable;
+                    const condition = @intFromEnum(full_if.ast.cond_expr);
+                    if (condition == child) return no_facts;
+                    const truth = @intFromEnum(full_if.ast.then_expr) == child;
+                    return switch (operandTest(tree, parent)) {
+                        .payload => payloadCases(self, condition, truth, current_cfg),
+                        .boolean => conditionCases(self, condition, truth, current_cfg),
+                        .other => unreachable,
+                    };
+                },
+                else => return no_facts,
+            }
+        }
+
+        /// The operands of `parent` that run before `child` and can change a variable.
+        fn operandsBefore(self: *_Engine, arena: std.mem.Allocator, tree: *const std.zig.Ast, parent: u32, child: u32) Error![]const u32 {
+            const Collector = struct {
+                engine: *_Engine,
+                arena: std.mem.Allocator,
+                end: std.zig.Ast.TokenIndex,
+                found: std.ArrayList(u32) = .empty,
+
+                fn visitChild(walked_tree: *const std.zig.Ast, node: u32, collector: *@This()) Error!void {
+                    if (node == 0 or walked_tree.lastToken(@enumFromInt(node)) >= collector.end) return;
+                    const effects = try collector.engine.effectsOf(node, .operand) orelse return;
+                    if (effects.assigned.len > 0 or effects.writes_pointee) try collector.found.append(collector.arena, node);
+                }
+            };
+            // The target of an assignment is not evaluated before its value.
+            if (tree.nodes.items(.tag)[parent] == .assign) return &.{};
+            var collector: Collector = .{ .engine = self, .arena = arena, .end = tree.firstToken(@enumFromInt(child)) };
+            try ast_walk.walkChildren(Collector, tree, parent, &collector, Collector.visitChild);
+            return collector.found.items;
         }
 
         /// True when a `defer` or `errdefer` that is `statement`, or inside it, holds the node.

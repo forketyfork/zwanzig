@@ -461,12 +461,58 @@ pub const AnalysisEngine = struct {
         return null;
     }
 
-    pub const Cases = branch_constraints_mod.Cases;
+    pub const OperandPath = branch_constraints_mod.OperandPath;
 
-    /// The ways in which the statement `statement` gets to its operand `expr_node`; see
-    /// `branch_constraints.operandCases`.
-    pub fn operandCases(self: *AnalysisEngine, expr_node: u32, statement: u32, parent_map: []const u32, current_cfg: *const Cfg) std.mem.Allocator.Error!Cases {
-        return branch_constraints.operandCases(self, expr_node, statement, parent_map, current_cfg);
+    /// The way that the evaluation of the graph node takes to the expression `expr_node`.
+    pub fn operandPath(self: *AnalysisEngine, expr_node: u32, node_index: CfgNodeId, parent_map: []const u32, current_cfg: *const Cfg) std.mem.Allocator.Error!OperandPath {
+        const node = current_cfg.getNode(node_index) orelse unreachable;
+        const statement = node.ir_node.ast_node orelse unreachable; // only a node with code evaluates something
+        return branch_constraints.operandPath(self, expr_node, statement, parent_map, current_cfg);
+    }
+
+    /// The states in which an operand is evaluated.
+    pub const OperandStates = struct {
+        allocator: std.mem.Allocator,
+        list: std.ArrayList(ProgramState) = .empty,
+
+        pub fn deinit(self: *OperandStates) void {
+            for (self.list.items) |*state| state.deinit();
+            self.list.deinit(self.allocator);
+        }
+    };
+
+    /// The states at the end of `path` for a state before its statement. None when the evaluation
+    /// does not get to the operand in this state.
+    pub fn statesAtOperand(self: *AnalysisEngine, before: *const ProgramState, path: OperandPath, current_cfg: *const Cfg) std.mem.Allocator.Error!OperandStates {
+        var states: OperandStates = .{ .allocator = self.allocator };
+        errdefer states.deinit();
+        try states.list.ensureUnusedCapacity(self.allocator, 1);
+        states.list.appendAssumeCapacity(try before.clone(self.allocator));
+
+        for (path.steps) |step| {
+            for (states.list.items) |*state| {
+                for (step.evaluated_before) |operand| try self.applyEffectsOf(state, operand, .operand, current_cfg);
+            }
+            if (step.cases.len == 1 and step.cases[0].len == 0) continue;
+
+            var next: OperandStates = .{ .allocator = self.allocator };
+            errdefer next.deinit();
+            for (states.list.items) |*state| {
+                for (step.cases) |facts| {
+                    try next.list.ensureUnusedCapacity(self.allocator, 1);
+                    var case_state = try state.clone(self.allocator);
+                    next.list.appendAssumeCapacity(case_state);
+                    const added = &next.list.items[next.list.items.len - 1];
+                    try added.addConstraints(facts);
+                    if (added.isSatisfiable()) continue;
+                    case_state = next.list.pop() orelse unreachable;
+                    case_state.deinit();
+                }
+            }
+            states.deinit();
+            states = next;
+        }
+        return states;
     }
 
     pub fn resolveVarIdFromExpr(self: *AnalysisEngine, expr_node: u32, current_cfg: *const Cfg) ?ids.VarId {
@@ -1195,7 +1241,7 @@ pub const AnalysisEngine = struct {
         }
     }
 
-    fn applyEffectsOf(self: *AnalysisEngine, state: *ProgramState, ast_node: u32, role: unseen_writes.Role, current_cfg: *const Cfg) EngineError!void {
+    fn applyEffectsOf(self: *AnalysisEngine, state: *ProgramState, ast_node: u32, role: unseen_writes.Role, current_cfg: *const Cfg) std.mem.Allocator.Error!void {
         const effects = try self.effectsOf(ast_node, role) orelse return;
         for (effects.assigned) |target| {
             if (var_resolution.resolveAssignedPayloadHolder(self, target, current_cfg)) |holder| {
@@ -1233,10 +1279,11 @@ pub const AnalysisEngine = struct {
         return effects;
     }
 
-    /// True when the evaluation with these effects can change the variable, besides its named
-    /// assignments. `scanChangeableVars` must have run for the function.
-    pub fn canChangeVar(self: *const AnalysisEngine, effects: unseen_writes.Effects, var_id: ids.VarId) bool {
-        if (effects.writes_pointee and self.pointers.contains(var_id)) return true;
+    /// True when the evaluation with these effects can change what `fact` says about the variable,
+    /// besides its named assignments. `scanChangeableVars` must have run for the function.
+    pub fn canChangeVar(self: *const AnalysisEngine, effects: unseen_writes.Effects, var_id: ids.VarId, fact: Constraint) bool {
+        // A null check is about the pointer itself.
+        if (fact != .null_check and effects.writes_pointee and self.pointers.contains(var_id)) return true;
         if (effects.writes_unseen and self.changeable_vars.contains(var_id)) return true;
         for (effects.written_fields) |name| {
             const changed = self.changeable_by_field.getPtr(name) orelse continue;

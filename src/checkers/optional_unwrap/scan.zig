@@ -89,10 +89,8 @@ pub fn scanForUnsafeUnwraps(
 
         const node_idx = cfg.nodeOf(tree, parent_map, ast_node) orelse continue;
 
-        // Check if the variable is proven non-null at this point
-        const statement = cfg.nodes.items[ids.cfgIndex(node_idx)].ir_node.ast_node orelse unreachable;
-        const cases = try engine.operandCases(ast_node, statement, parent_map, cfg);
-        if (!try isProvenNonNull(engine, node_idx, unwrapped_node, cfg, cases)) {
+        const path = try engine.operandPath(ast_node, node_idx, parent_map, cfg);
+        if (!try isProvenNonNull(engine, node_idx, unwrapped_node, cfg, path)) {
             try diagnostics.reportUnsafeUnwrap(src, allocator, diagnostics_list, ast_node);
             try reported.put(ast_node, {});
         }
@@ -120,36 +118,26 @@ fn collectUnwrapsInSubtree(
 }
 
 /// The unwrap runs before the statement of the node takes effect, as in `x = x.?.next`, so only the
-/// states before the node count. `cases` are the ways in which the statement gets to the unwrap.
+/// states before the node count. An unwrap that no state gets to does not run.
 fn isProvenNonNull(
     engine: *AnalysisEngine,
     cfg_node_idx: ids.CfgNodeId,
     unwrapped_node: u32,
     cfg: *const Cfg,
-    cases: AnalysisEngine.Cases,
-) CheckerError!bool {
+    path: AnalysisEngine.OperandPath,
+) std.mem.Allocator.Error!bool {
     const var_id = engine.resolveVarIdFromExpr(unwrapped_node, cfg) orelse return false;
-
-    var found_states = false;
-    for (engine.getGraph().nodes.items) |exploded_node| {
+    for (engine.getGraph().nodes.items) |*exploded_node| {
         if (exploded_node.point.cfg != cfg or exploded_node.point.node_index != cfg_node_idx) continue;
         if (exploded_node.point.kind != .pre) continue;
-        found_states = true;
 
-        for (cases) |facts| {
-            if (facts.len == 0) {
-                if (!holdsNonNull(&exploded_node.state, var_id)) return false;
-                continue;
-            }
-            var state = try exploded_node.state.clone(engine.allocator);
-            defer state.deinit();
-            try state.addConstraints(facts);
-            if (state.isSatisfiable() and !holdsNonNull(&state, var_id)) return false;
+        var states = try engine.statesAtOperand(&exploded_node.state, path, cfg);
+        defer states.deinit();
+        for (states.list.items) |*state| {
+            if (!holdsNonNull(state, var_id)) return false;
         }
     }
-
-    // If we found no states at this point, be conservative
-    return found_states;
+    return true;
 }
 
 fn holdsNonNull(state: *const ProgramState, var_id: ids.VarId) bool {

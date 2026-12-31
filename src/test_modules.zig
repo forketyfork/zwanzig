@@ -24,6 +24,7 @@ test {
     _ = @import("checkers/engine_scan.zig");
     _ = @import("checkers/optional_unwrap/guards.zig");
     _ = @import("checkers/optional_unwrap_engine.zig");
+    _ = @import("checkers/path_values.zig");
     _ = @import("checkers/slice_bounds_engine.zig");
     _ = @import("checkers/stack_escape_engine.zig");
     _ = @import("checkers/store_violations_engine.zig");

@@ -9,14 +9,52 @@ const cfg_mod = @import("../../cfg.zig");
 const Cfg = cfg_mod.Cfg;
 const engine_mod = @import("../../engine.zig");
 const AnalysisEngine = engine_mod.AnalysisEngine;
-const evaluator = @import("evaluator.zig");
+const ProgramState = @import("../../engine/state.zig").ProgramState;
+const semantic_types = @import("../../semantic/types.zig");
+const Evaluator = @import("../path_values.zig").Evaluator;
+const path_verdict = @import("../path_verdict.zig");
 
-const BoundsSite = evaluator.BoundsSite;
+const BoundsSite = struct {
+    ast_node: u32,
+    array_or_slice_node: u32,
+    index_node: u32,
+};
 
-const BoundsOutcome = enum {
-    safe,
-    definitely_oob,
-    possibly_oob,
+/// What a state says about the index of a site.
+const IndexCheck = struct {
+    engine: *AnalysisEngine,
+    file: *const semantic_types.File,
+    cfg: *const Cfg,
+    site: BoundsSite,
+
+    pub fn outcome(self: IndexCheck, state: ?*const ProgramState) std.mem.Allocator.Error!path_verdict.Outcome {
+        var evaluator: Evaluator = .{ .engine = self.engine, .file = self.file, .cfg = self.cfg, .state = state };
+        defer evaluator.deinit();
+        if (try evaluator.relationToLength(self.site.index_node, self.site.array_or_slice_node)) |relation| switch (relation) {
+            .lt => return .right,
+            .eq, .gt, .ge => return .wrong,
+            // The check allows the index that is one too large.
+            .le => return .can_go_wrong,
+            .ne => {},
+        };
+
+        const index = try evaluator.valueOf(self.site.index_node);
+        const length = try evaluator.lengthOf(self.site.array_or_slice_node);
+        const highest = index.range.max orelse {
+            const lowest = index.range.min orelse return .unknown;
+            return if (length.range.max != null and lowest >= length.range.max.?) .wrong else .unknown;
+        };
+        if (highest < 0) return .wrong;
+        const can_be_negative = index.is_attained and index.range.min != null and index.range.min.? < 0;
+        if (length.range.max) |longest| {
+            if (index.range.min != null and index.range.min.? >= longest) return .wrong;
+            if (highest >= longest) return .can_go_wrong;
+        }
+        if (can_be_negative) return .can_go_wrong;
+        const shortest = length.range.min orelse return .unknown;
+        if (highest < shortest) return .right;
+        return if (length.is_attained) .can_go_wrong else .unknown;
+    }
 };
 
 pub fn scanForBoundsViolations(
@@ -29,8 +67,7 @@ pub fn scanForBoundsViolations(
     fn_node: ids.AstNodeId,
     reported: *std.AutoHashMap(u32, void),
 ) CheckerError!void {
-    _ = engine.getGraph();
-
+    const file = try src.semantics();
     const tags = tree.nodes.items(.tag);
     const datas = tree.nodes.items(.data);
 
@@ -64,20 +101,15 @@ pub fn scanForBoundsViolations(
     for (sites.items) |site| {
         if (reported.contains(site.ast_node)) continue;
 
-        const cfg_node = cfg.nodeOf(tree, parent_map, site.ast_node) orelse continue;
-        const outcome = try assessWithCfg(allocator, tree, engine, cfg, cfg_node, site);
-
-        switch (outcome) {
-            .safe => continue,
-            .definitely_oob => {
-                try emitDiagnostic(src, allocator, diagnostics, tree, site, true);
-                try reported.put(site.ast_node, {});
-            },
-            .possibly_oob => {
-                try emitDiagnostic(src, allocator, diagnostics, tree, site, false);
-                try reported.put(site.ast_node, {});
-            },
-        }
+        const verdict = try path_verdict.judge(engine, tree, parent_map, cfg, site.index_node, IndexCheck{
+            .engine = engine,
+            .file = file,
+            .cfg = cfg,
+            .site = site,
+        });
+        if (verdict == .none) continue;
+        try emitDiagnostic(src, allocator, diagnostics, tree, site, verdict == .definite);
+        try reported.put(site.ast_node, {});
     }
 }
 
@@ -95,69 +127,6 @@ fn isInFunctionSubtree(node: u32, fn_index: u32, parent_map: []const u32) bool {
     }
 
     return false;
-}
-
-fn assessWithCfg(
-    allocator: std.mem.Allocator,
-    tree: *const std.zig.Ast,
-    engine: *AnalysisEngine,
-    cfg: *const Cfg,
-    cfg_node_idx: ids.CfgNodeId,
-    site: BoundsSite,
-) std.mem.Allocator.Error!BoundsOutcome {
-    const graph = engine.getGraph();
-
-    var reached_paths: usize = 0;
-    var saw_definite_oob = false;
-    var saw_possible_oob = false;
-    var saw_safe = false;
-    var informative_paths: usize = 0;
-
-    for (graph.nodes.items) |exploded_node| {
-        if (exploded_node.point.cfg != cfg) continue;
-        if (exploded_node.point.kind != .pre) continue;
-        if (exploded_node.point.node_index != cfg_node_idx) continue;
-
-        reached_paths += 1;
-        const risk = try evaluator.assessBoundsRiskWithState(allocator, tree, site, &exploded_node.state, engine, cfg);
-        switch (risk) {
-            .definitely_oob => {
-                saw_definite_oob = true;
-                informative_paths += 1;
-            },
-            .possibly_oob => {
-                saw_possible_oob = true;
-                informative_paths += 1;
-            },
-            .safe => {
-                saw_safe = true;
-                informative_paths += 1;
-            },
-            .unknown => {},
-        }
-    }
-
-    if (reached_paths == 0) {
-        return .safe;
-    }
-    if (informative_paths == 0) {
-        return assessWithoutCfg(allocator, tree, site);
-    }
-    if (saw_definite_oob and !saw_possible_oob and !saw_safe) {
-        return .definitely_oob;
-    }
-    if (saw_definite_oob or saw_possible_oob) {
-        return .possibly_oob;
-    }
-    return .safe;
-}
-
-fn assessWithoutCfg(allocator: std.mem.Allocator, tree: *const std.zig.Ast, site: BoundsSite) std.mem.Allocator.Error!BoundsOutcome {
-    return switch (try evaluator.assessBoundsRiskWithoutState(allocator, tree, site)) {
-        .definitely_oob => .definitely_oob,
-        .possibly_oob => .possibly_oob,
-        .unknown, .safe => .safe,
-    };
 }
 
 fn emitDiagnostic(
