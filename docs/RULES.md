@@ -574,6 +574,8 @@ std.debug.assert(opt != null);
 const value = opt.?;  // Safe: assert guarantees non-null
 ```
 
+An alias of the function guards in the same way, wherever the file declares it, such as `const assert = std.debug.assert;` or `const expect = testing.expect;`. A function of the file that is only named `assert` is not a guard.
+
 **Test assertion guard:**
 ```zig
 try std.testing.expect(entry.expires_at != null);
