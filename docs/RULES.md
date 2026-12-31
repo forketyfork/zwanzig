@@ -580,6 +580,8 @@ std.debug.assert(opt != null);
 const value = opt.?;  // Safe: assert guarantees non-null
 ```
 
+An alias of the function guards in the same way, wherever the file declares it, such as `const assert = std.debug.assert;` or `const expect = testing.expect;`. A function of the file that is only named `assert` is not a guard.
+
 **Test assertion guard:**
 ```zig
 try std.testing.expect(entry.expires_at != null);
@@ -914,7 +916,7 @@ fn getMembers(tree: *const Ast, node: Node.Index, buf: *[2]Node.Index) ?[]const 
 
 The result of a call points into the frame when the called function returns the argument that does. For a function or method of an analyzed file, also of one that is imported by path, its `return` statements tell which parameters it returns, and in which field of the result. A return on any path counts. A call that only reads the local, such as `return encode(&salt, out);` where `encode` returns a part of `out`, is not reported.
 
-A function whose declared return type holds no pointer, such as `usize`, is not reported for its return value. Locals of a `comptime { }` block and `comptime var` locals have static storage and are not reported either.
+A value whose declared type holds no pointer points nowhere, whatever it was read from: a scalar, an enum, a vector, or a struct, union, array, optional or error union of these. A call of `fn sum(bytes: []const u8) usize` gives such a value, and a function that returns one is not reported for its return value. Locals of a `comptime { }` block and `comptime var` locals have static storage and are not reported either.
 
 The result of an allocating method of an allocator is new memory, so `return allocator.dupe(u8, &buf);` is not reported. `dupe` copies the elements only: `gpa.dupe([]u8, &.{&buf})` still holds a pointer to `buf` and is reported.
 

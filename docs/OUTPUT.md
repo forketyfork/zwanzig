@@ -48,9 +48,17 @@ Example:
       }
     }
   ],
-  "total": 2
+  "total": 2,
+  "parse_failures": [
+    {"file": "src/newer.zig", "line": 4, "column": 9, "message": "expected ';' after statement"}
+  ],
+  "read_failures": [
+    {"file": "src/closed.zig", "message": "access denied"}
+  ]
 }
 ```
+
+`parse_failures` and `read_failures` list the files that the run could not check. Both are empty when there are none.
 
 JSON works well with CI pipelines and editor integrations.
 

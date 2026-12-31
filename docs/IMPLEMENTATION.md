@@ -537,7 +537,7 @@ The pass must stay about linear in the size of the analyzed code, in time and in
 - `ImportTargets` (`src/analysis/import_resolver.zig`) resolves an expression to the list of files it may refer to, memoized per import string, alias, public member and field-access node. Equal lists share one copy; a set with one bit per file for each answer made the memory grow with files times nodes. Testing the left side of `root.a.b` against every file at each level grew as `files^depth`.
 - `ProjectTypeCache` (`src/analysis/call_resolver.zig`) memoizes the type of each expression, type node, binding and named declaration that `ProjectTypeResolver` resolves. The nearest earlier binding of a name comes from a per-file list sorted by position, so a reference resolves only the bindings it needs instead of every earlier binding with the same name.
 - A reference with an unknown receiver counts for every declaration with the name. The receiver is known when a file or a container that the resolvers found has a member with the name, or when the file alone shows that the member is not one of another file (`Expr.isFromStd`, a slice, a container that the file declares). The check of the member is necessary, because `ProjectTypeResolver` ignores scopes and can find the type of another value with the same name.
-- The references of a file that does not parse are not known. Its declarations are not candidates, and every identifier in its tokens counts as a use of each declaration with that name.
+- The references of a file that does not parse are not known. Its declarations are not candidates, and every word in its text counts as a use of each declaration with that name. When it is the root of a package, every file that it imports is public API.
 - A declaration that becomes used goes to a worklist, and its public surface is scanned once for the declarations of its file that it names.
 
 Memoization does not change results: each memoized value depends only on its file and on the node or name it is keyed by. The exceptions are a declaration that depends on itself and a chain of more than 256 steps, whose type is unknown; see [Resolvers that follow declarations](#resolvers-that-follow-declarations). New lookups in the pass should follow the same rule: resolve once per key, and find files and declarations by key instead of by a loop over all of them.
@@ -1444,6 +1444,10 @@ The condition of a `while` is true on the `branch_true` edge from the loop heade
 A fact replaces what the state knew about the variable, and never prunes the path. The state at the header can be out of date: a call in the body can change a variable through a pointer, and the engine does not follow that. The condition was evaluated last, so it wins.
 
 The engine does not use other loop conditions, such as `i < n`.
+
+#### Assertions
+
+After a call of an assertion function of `std.debug` or `std.testing`, the engine applies what the assertion proves about `null`, such as `x != null` after `assert(x != null)`. `src/assertions.zig` recognizes the function: it follows the callee through the `const` declarations of the file with the name bindings. A fact that contradicts the state voids what the state knew about the variable, and never prunes the path: `assert(self.value == null); self.load(); assert(self.value != null);` is a normal sequence, because the call can change the field (`ProgramState.assumeProven`). A fact that agrees with the state adds to it, so a known value stays known.
 
 #### ProgramState with constraints
 
