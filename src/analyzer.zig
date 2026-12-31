@@ -247,10 +247,13 @@ pub const Analyzer = struct {
         return self.isRuleEnabled("unused-decl");
     }
 
+    /// `files` are those of `setProjectFiles`, when that was called.
     pub fn analyzeProjectUnusedDecls(self: *Analyzer, files: []const []const u8) !void {
         if (!self.shouldRunProjectUnusedDecls()) return;
+        if (self.project == null) try self.setProjectFiles(files);
         const reported_from = self.diagnostics.items.len;
-        try project_unused_decl.analyze(self.getIoContext(), self.allocator, files, &self.diagnostics, &self.read_failures);
+        // zwanzig-disable-next-line: optional-unwrap
+        try project_unused_decl.analyze(self.allocator, &self.project.?, &self.diagnostics, &self.read_failures);
         self.applyRuleSettings(reported_from);
         std.mem.sort(Diagnostic, self.diagnostics.items, {}, Diagnostic.lessThan);
     }
