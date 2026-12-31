@@ -1,21 +1,22 @@
 // A slice without the sentinel receives each marked allocation.
-// EXPECT: line=25 rule=sentinel-alloc severity=warning
-// EXPECT: line=30 rule=sentinel-alloc severity=warning
-// EXPECT: line=35 rule=sentinel-alloc severity=warning
-// EXPECT: line=39 rule=sentinel-alloc severity=warning
-// EXPECT: line=46 rule=sentinel-alloc severity=warning
-// EXPECT: line=53 rule=sentinel-alloc severity=warning
-// EXPECT: line=59 rule=sentinel-alloc severity=warning
-// EXPECT: line=64 rule=sentinel-alloc severity=warning
-// EXPECT: line=68 rule=sentinel-alloc severity=warning
-// EXPECT: line=73 rule=sentinel-alloc severity=warning
-// EXPECT: line=78 rule=sentinel-alloc severity=warning
-// EXPECT: line=84 rule=sentinel-alloc severity=warning
-// EXPECT: line=93 rule=sentinel-alloc severity=warning
-// EXPECT: line=100 rule=sentinel-alloc severity=warning
-// EXPECT: line=108 rule=sentinel-alloc severity=warning
-// EXPECT: line=115 rule=sentinel-alloc severity=warning
-// EXPECT: line=122 rule=sentinel-alloc severity=warning
+// EXPECT: line=26 rule=sentinel-alloc severity=warning
+// EXPECT: line=31 rule=sentinel-alloc severity=warning
+// EXPECT: line=36 rule=sentinel-alloc severity=warning
+// EXPECT: line=40 rule=sentinel-alloc severity=warning
+// EXPECT: line=47 rule=sentinel-alloc severity=warning
+// EXPECT: line=54 rule=sentinel-alloc severity=warning
+// EXPECT: line=60 rule=sentinel-alloc severity=warning
+// EXPECT: line=65 rule=sentinel-alloc severity=warning
+// EXPECT: line=69 rule=sentinel-alloc severity=warning
+// EXPECT: line=74 rule=sentinel-alloc severity=warning
+// EXPECT: line=79 rule=sentinel-alloc severity=warning
+// EXPECT: line=85 rule=sentinel-alloc severity=warning
+// EXPECT: line=94 rule=sentinel-alloc severity=warning
+// EXPECT: line=101 rule=sentinel-alloc severity=warning
+// EXPECT: line=109 rule=sentinel-alloc severity=warning
+// EXPECT: line=116 rule=sentinel-alloc severity=warning
+// EXPECT: line=123 rule=sentinel-alloc severity=warning
+// EXPECT: line=133 rule=sentinel-alloc severity=warning
 const std = @import("std");
 
 const Bytes = []u8;
@@ -126,4 +127,8 @@ pub fn readByHelper(gpa: std.mem.Allocator) ![]const u8 {
 
 fn show(s: [:0]const u8) void {
     std.debug.print("{s}\n", .{s});
+}
+
+pub fn freedAtOnce(gpa: std.mem.Allocator, flag: bool, other: []u8) !void {
+    gpa.free(if (flag) try gpa.dupeZ(u8, "abc") else other); // lost
 }

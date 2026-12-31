@@ -154,6 +154,9 @@ pub const SentinelAllocRule = struct {
             borrowed,
             /// The use can keep the value, or give it to an owner that the rule cannot see.
             unknown,
+            /// The value goes to an `extern fn`, which can keep the pointer or, for the C
+            /// allocator, free it. A function that returns the value still owns it.
+            foreign,
             /// The holder with the sentinel is freed, as it should be.
             freed,
             /// The function returns the value without its sentinel.
@@ -413,6 +416,7 @@ pub const SentinelAllocRule = struct {
             }
             // The value of a variable says more than its type.
             if (self.file.varDeclOf(@intFromEnum(node))) |decl| {
+                if (!self.file.isConst(decl)) return false;
                 return self.isFreeingAllocatorAt(decl.ast.init_node.unwrap() orelse return false, depth - 1);
             }
             switch (expr.tag()) {
@@ -439,7 +443,7 @@ pub const SentinelAllocRule = struct {
             if (seen.contains(.unknown)) return false;
             // A function can free the value on one path and return it on another.
             if (seen.contains(.returned)) return true;
-            return !seen.contains(.freed) and (seen.contains(.lost) or seen.contains(.stored));
+            return !seen.contains(.foreign) and !seen.contains(.freed) and (seen.contains(.lost) or seen.contains(.stored));
         }
 
         /// What happens to the values of `holders`, and of the locals that they are copied to.
@@ -539,7 +543,10 @@ pub const SentinelAllocRule = struct {
                             return .unknown;
                         }
                     },
-                    .field_access => return if (self.isLengthRead(parent) or self.isExternArgument(parent)) .borrowed else .unknown,
+                    .field_access => {
+                        if (self.isLengthRead(parent)) return .borrowed;
+                        return if (self.isExternArgument(parent)) .foreign else .unknown;
+                    },
                     .array_access, .equal_equal, .bang_equal, .for_simple, .@"for" => return .borrowed,
                     .struct_init,
                     .struct_init_comma,
@@ -668,16 +675,16 @@ pub const SentinelAllocRule = struct {
                     const receiver = tree.nodeData(call.ast.fn_expr).node_and_token[0];
                     if (!self.isFreeingAllocator(receiver)) return .unknown;
                     return switch (mode) {
-                        .plain => .lost,
+                        .plain, .fresh_plain => .lost,
                         // After an error the value goes nowhere else.
                         .sentinel => if (self.enclosing(call_node, .@"errdefer") != null) .borrowed else .freed,
-                        .fresh, .fresh_plain, .part => .unknown,
+                        .fresh, .part => .unknown,
                     };
                 }
             }
             if (self.keptArgumentType(call_node, argument)) |element_type| return typeFate(element_type, mode, .stored);
             if (self.isReadingStdCall(call_node)) return .borrowed;
-            if (self.isExternArgument(argument)) return .borrowed;
+            if (self.isExternArgument(argument)) return if (mode.isFresh()) .unknown else .foreign;
 
             const parameter = self.parameterOf(call_node, argument) orelse return .unknown;
             const fate = try self.parameterFate(parameter.decl);
@@ -711,8 +718,7 @@ pub const SentinelAllocRule = struct {
             return false;
         }
 
-        /// True for an argument of an `extern fn`. Code outside Zig cannot free memory of a Zig
-        /// allocator.
+        /// True for an argument of an `extern fn`: a slice, or its `ptr`.
         fn isExternArgument(self: *const Flow, argument: u32) bool {
             const tree = self.file.tree;
             if (tree.nodeTag(@enumFromInt(argument)) == .field_access) {
@@ -830,12 +836,12 @@ pub const SentinelAllocRule = struct {
             var buffer: [2]Ast.Node.Index = undefined;
             return switch (tree.nodeTag(parent)) {
                 .array_access, .for_simple, .@"for" => true,
-                .field_access => self.isLengthRead(@intFromEnum(parent)) or self.isExternArgument(@intFromEnum(parent)),
+                .field_access => self.isLengthRead(@intFromEnum(parent)),
                 .assign => blk: {
                     const target = tree.nodeData(parent).node_and_node[0];
                     break :blk tree.nodeTag(target) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(target)), "_");
                 },
-                .call, .call_comma, .call_one, .call_one_comma => self.isReadingStdCall(@intFromEnum(parent)) or self.isExternArgument(use),
+                .call, .call_comma, .call_one, .call_one_comma => self.isReadingStdCall(@intFromEnum(parent)),
                 else => tree.fullArrayInit(&buffer, parent) != null and self.isReadingStdCall(self.parents[@intFromEnum(parent)]),
             };
         }

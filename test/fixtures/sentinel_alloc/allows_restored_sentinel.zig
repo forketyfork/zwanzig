@@ -107,3 +107,20 @@ const my_fmt = struct {
 pub fn otherFunction(gpa: std.mem.Allocator) ![]u8 {
     return my_fmt.allocPrintSentinel(gpa, "abc", null);
 }
+
+extern fn keepPath(path: [*:0]const u8) void;
+
+pub fn keptByC(gpa: std.mem.Allocator, view: *View) !void {
+    const z = try gpa.dupeZ(u8, "abc");
+    keepPath(z.ptr);
+    view.s = z;
+}
+
+pub fn replacedAllocator(gpa: std.mem.Allocator) !void {
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    var a = gpa;
+    a = state.allocator();
+    const s: []const u8 = try a.dupeZ(u8, "abc");
+    std.debug.print("{s}\n", .{s});
+}

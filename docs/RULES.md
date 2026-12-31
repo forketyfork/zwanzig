@@ -333,16 +333,16 @@ const content = try allocator.dupeZ(u8, "hi");  // reported: the caller gets a [
 return content;
 ```
 
-A use of the local that the rule does not know ends the search without a report. Known uses are the ones above, a read of `len` or of an element, a loop, a comparison, `@memcpy` and `@memset`, an argument of an `extern fn`, of a function of the same file that only reads it, and of some functions of `std`, such as `std.debug.print` and `std.mem.eql`. So `&s`, `s.ptr[0..n :0]` or `s.len += 1` give no report.
+A use of the local that the rule does not know ends the search without a report. Known uses are the ones above, a read of `len` or of an element, a loop, a comparison, `@memcpy` and `@memset`, an argument of a function of the same file that only reads it, and of some functions of `std`, such as `std.debug.print` and `std.mem.eql`. An argument of an `extern fn` counts as known only when the function also returns the value, because C code can keep or free the pointer. So `&s`, `s.ptr[0..n :0]` or `s.len += 1` give no report.
 
 Also not reported:
 
-- An allocator that the rule does not know. It knows a parameter or a field of the type `std.mem.Allocator`, `std.testing.allocator`, and `page_allocator`, `c_allocator`, `raw_c_allocator`, `smp_allocator` and `wasm_allocator` of `std.heap`. It does not know the result of a call, such as `gpa.allocator()`.
+- An allocator that the rule does not know. It knows a parameter or a field of the type `std.mem.Allocator`, `std.testing.allocator`, and `page_allocator`, `c_allocator`, `raw_c_allocator`, `smp_allocator` and `wasm_allocator` of `std.heap`. It does not know the result of a call, such as `gpa.allocator()`, or an allocator in a `var`.
 - An allocator with `arena` in its name or path. An arena frees all its memory at once.
-- A branch that depends on a condition which is not read from a `var` or from a parameter of a function that is not `inline`. The condition can be known at compile time, and then the branches do not share a type.
+- A type that comes only from another branch, when the condition is not read from a `var` or from a parameter of a function that is not `inline`. The condition can be known at compile time, and then the branches do not share a type.
 - `free(s[0..n])`, and a local with an explicit type such as `[:0]u8`.
 
-The rule does not see code that restores the sentinel of a field or a global in another function. Suppress the report there, or give the field a type with the sentinel.
+The rule does not see code that restores the sentinel of a field, an element or a global before it frees the memory. Suppress the report there, or give the field a type with the sentinel.
 
 Without a config file and without `--do`/`--skip`, the rule is skipped.
 
