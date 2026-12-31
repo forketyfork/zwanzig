@@ -342,6 +342,17 @@ pub const ImportTargets = struct {
                 const tree = self.targets.files[file_index].tree;
                 const tags = tree.nodes.items(.tag);
 
+                if (tree.errors.len != 0) {
+                    // The tree lacks declarations, so every import may be a re-export.
+                    for (tree.tokens.items(.tag), 0..) |tag, token| {
+                        if (tag != .builtin or !std.mem.eql(u8, tree.tokenSlice(@intCast(token)), "@import")) continue;
+                        const import_path = importPathFromBuiltinToken(tree, token) orelse continue;
+                        for (try self.targets.importTargets(file_index, import_path)) |target_index| {
+                            self.reached.set(target_index);
+                        }
+                    }
+                }
+
                 for (tree.rootDecls()) |decl_idx| {
                     const idx = @intFromEnum(decl_idx);
                     if (idx >= tags.len or !isVarDeclTag(tags[idx])) continue;
@@ -985,7 +996,8 @@ test "re-export walks follow usingnamespace chains and end on a cycle" {
     var reached = try FileSet.initEmpty(allocator, paths.len);
     defer reached.deinit(allocator);
 
-    // `a.zig` and `b.zig` re-export each other; the private imports of both stay out.
+    // `a.zig` and `b.zig` re-export each other. No supported Zig release parses them, so their
+    // private imports count too, but not the imports of `d.zig`.
     try targets.addReexportedFiles(0, &reached);
-    try expectFileSet(&.{ 0, 1, 2 }, reached);
+    try expectFileSet(&.{ 0, 1, 2, 3, 5 }, reached);
 }

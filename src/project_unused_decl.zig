@@ -631,7 +631,7 @@ fn collectProjectUsedDecls(
     };
     defer references.deinit();
     for (files, 0..) |*file, file_index| {
-        if (parses(&file.tree)) try references.scanFile(file_index) else try references.scanTokens(&file.tree);
+        if (parses(&file.tree)) try references.scanFile(file_index) else try references.scanWords(file.content);
     }
     try references.markNamesOfUnknownFiles();
 
@@ -728,14 +728,23 @@ const ReferenceScanner = struct {
     }
 
     /// The syntax tree of a file that does not parse lacks parts of the file, so its
-    /// references are not known. Every name in it may be a use.
-    fn scanTokens(self: *ReferenceScanner, tree: *const std.zig.Ast) Error!void {
-        for (tree.tokens.items(.tag), 0..) |tag, token| {
-            if (tag != .identifier) continue;
-            const name_id = self.table.nameId(normalizeIdentifier(tree.tokenSlice(@intCast(token)))) orelse continue;
+    /// references are not known. Every word in it may be a use. The tokens do not have every
+    /// word: an invalid token, such as a string without its end, takes the rest of the line.
+    fn scanWords(self: *ReferenceScanner, source: []const u8) Error!void {
+        var words = std.mem.tokenizeAny(u8, source, not_in_words);
+        while (words.next()) |word| {
+            const name_id = self.table.nameId(word) orelse continue;
             try self.names_of_unknown_files.put(self.allocator, name_id, {});
         }
     }
+
+    const not_in_words = blk: {
+        var bytes: []const u8 = "";
+        for (0..128) |byte| {
+            if (!std.ascii.isAlphanumeric(byte) and byte != '_') bytes = bytes ++ .{byte};
+        }
+        break :blk bytes;
+    };
 
     fn markNamesOfUnknownFiles(self: *ReferenceScanner) Error!void {
         if (self.names_of_unknown_files.count() == 0) return;
@@ -1309,12 +1318,14 @@ test "project unused declarations: a file that does not parse may use every name
         \\const lib = @import("lib.zig");
         \\pub fn size() u32 {
         \\    const s: newer struct { n: u32 } = .{ .n = lib.used() };
+        \\    print("no end, lib.usedAfterInvalidToken());
         \\    return s.n;
         \\}
         \\
     );
     try project.addFile("lib.zig",
         \\pub const Result = u32;
+        \\pub fn usedAfterInvalidToken() void {}
         \\pub fn used() Result {
         \\    return 1;
         \\}
@@ -1384,4 +1395,21 @@ test "project unused declarations: a chain of declarations as long as the file e
         .{ "x.zig", content.items },
         .{ "y.zig", "pub const value = 1;\npub const used = 2;\n" },
     }, &.{"value"}, &.{"used"});
+}
+
+test "project unused declarations: the imports of a package root that does not parse are public" {
+    const allocator = std.testing.allocator;
+    var project = try GeneratedProject.init(allocator);
+    defer project.deinit();
+
+    try project.addFile("build.zig", "pub fn build(b: *B) void {\n    _ = b.addModule(\"m\", .{ .root_source_file = b.path(\"root.zig\") });\n}\n");
+    // The parser stops at the first line.
+    try project.addFile("root.zig", "}\npub const lib = @import(\"lib.zig\");\n");
+    try project.addFile("lib.zig", "pub fn api() void {}\n");
+    try project.addFile("other.zig", "pub fn unused() void {}\n");
+    try project.analyzeProject();
+
+    try std.testing.expect(!project.reports("api"));
+    try std.testing.expect(project.reports("unused"));
+    try std.testing.expectEqual(@as(usize, 1), project.diagnostics.items.len);
 }

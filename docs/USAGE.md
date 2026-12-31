@@ -57,7 +57,7 @@ A file that does not parse fails the run (see "Exit status" below); the version 
 
 ### Files that cannot be read
 
-A file or directory that cannot be read, because it does not exist, its permissions do not allow it, or it is larger than the 4 GiB that the Zig parser takes, does not stop the run. Zwanzig analyzes the other files, names the path on stderr and fails the run:
+A file or directory that cannot be read, because it does not exist, its permissions do not allow it, or it is larger than 1 GiB, does not stop the run. Zwanzig analyzes the other files, names the path on stderr and fails the run:
 
 ```text
 No issues found in the files that could be read.

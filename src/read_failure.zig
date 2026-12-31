@@ -8,8 +8,9 @@ const std = @import("std");
 const compat = @import("compat.zig");
 const sarif_uri = @import("sarif_uri.zig");
 
-/// The parser of Zig stores a position in the source as a `u32`.
-const max_source_size = std.math.maxInt(u32);
+/// Far above the size of any source file. The parser of Zig could take 4 GiB, but `std` reads a
+/// file with one system call, and some systems reject a call for 2 GiB or more.
+const max_source_size = 1024 * 1024 * 1024;
 
 /// Reads a source file. The caller frees `content.len + 1` bytes: the sentinel counts.
 pub fn readSource(io_context: *compat.Context, allocator: std.mem.Allocator, path: []const u8) ![:0]u8 {
@@ -37,7 +38,7 @@ pub const ReadFailure = struct {
         return switch (self.cause) {
             error.FileNotFound => "no such file or directory",
             error.AccessDenied, error.PermissionDenied => "access denied",
-            error.StreamTooLong, error.FileTooBig => "larger than 4 GiB, which is the limit of the Zig parser",
+            error.StreamTooLong, error.FileTooBig => "larger than 1 GiB",
             else => |err| @errorName(err),
         };
     }
@@ -136,6 +137,6 @@ test "a path is listed once, in path order" {
     const sorted = failures.sorted();
     try std.testing.expectEqual(@as(usize, 2), sorted.len);
     try std.testing.expectEqualStrings("a.zig", sorted[0].path);
-    try std.testing.expect(std.mem.indexOf(u8, sorted[0].message(), "4 GiB") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sorted[0].message(), "1 GiB") != null);
     try std.testing.expectEqualStrings("no such file or directory", sorted[1].message());
 }
