@@ -160,8 +160,7 @@ pub const TypeContext = struct {
 
         if (ast_node >= tags.len) return null;
 
-        // An initializer or the default value of a field can lead back to the expression, as in
-        // `const a = b; const b = a;`.
+        // An initializer can lead back to the expression, as in `const a = b; const b = a;`.
         var frame: OpenExpressions.Frame = undefined;
         if (!self.open_expressions.enter(&frame, ast_node)) return null;
         defer self.open_expressions.leave(&frame);
@@ -281,7 +280,7 @@ pub const TypeContext = struct {
         const base_type_name = base_type.type_str orelse return null;
 
         const container_node = self.findContainerDeclForType(tree, base_type_name) orelse return null;
-        return self.getContainerFieldType(tree, container_node, field_name, use_known_methods, use_cache);
+        return self.getContainerFieldType(tree, container_node, field_name);
     }
 
     fn findContainerDeclForType(self: *TypeContext, tree: *const std.zig.Ast, type_name: []const u8) ?u32 {
@@ -327,65 +326,21 @@ pub const TypeContext = struct {
         tree: *const std.zig.Ast,
         container_node: u32,
         field_name: []const u8,
-        use_known_methods: bool,
-        use_cache: bool,
     ) ?TypeInfo {
-        const tags = tree.nodes.items(.tag);
         const token_tags = tree.tokens.items(.tag);
 
         var buf: [2]std.zig.Ast.Node.Index = undefined;
         const container = tree.fullContainerDecl(&buf, @enumFromInt(container_node)) orelse return null;
 
         for (container.ast.members) |member| {
-            const member_idx: usize = @intCast(@intFromEnum(member));
-            if (member_idx >= tags.len) continue;
-            switch (tags[member_idx]) {
-                .container_field => {
-                    const field = tree.containerField(member);
-                    if (field.ast.tuple_like) continue;
-                    const name_token = field.ast.main_token;
-                    if (name_token >= token_tags.len or token_tags[name_token] != .identifier) continue;
-                    const name = tree.tokenSlice(name_token);
-                    if (!std.mem.eql(u8, name, field_name)) continue;
-                    if (field.ast.type_expr.unwrap()) |type_node| {
-                        return self.getTypeFromAstNode(@intFromEnum(type_node));
-                    }
-                    if (field.ast.value_expr.unwrap()) |value_node| {
-                        return self.getExpressionTypeInternal(@intFromEnum(value_node), use_known_methods, use_cache);
-                    }
-                },
-                .container_field_init => {
-                    const field = tree.containerFieldInit(member);
-                    if (field.ast.tuple_like) continue;
-                    const name_token = field.ast.main_token;
-                    if (name_token >= token_tags.len or token_tags[name_token] != .identifier) continue;
-                    const name = tree.tokenSlice(name_token);
-                    if (!std.mem.eql(u8, name, field_name)) continue;
-                    if (field.ast.type_expr.unwrap()) |type_node| {
-                        return self.getTypeFromAstNode(@intFromEnum(type_node));
-                    }
-                    if (field.ast.value_expr.unwrap()) |value_node| {
-                        return self.getExpressionTypeInternal(@intFromEnum(value_node), use_known_methods, use_cache);
-                    }
-                },
-                .container_field_align => {
-                    const field = tree.containerFieldAlign(member);
-                    if (field.ast.tuple_like) continue;
-                    const name_token = field.ast.main_token;
-                    if (name_token >= token_tags.len or token_tags[name_token] != .identifier) continue;
-                    const name = tree.tokenSlice(name_token);
-                    if (!std.mem.eql(u8, name, field_name)) continue;
-                    if (field.ast.type_expr.unwrap()) |type_node| {
-                        return self.getTypeFromAstNode(@intFromEnum(type_node));
-                    }
-                    if (field.ast.value_expr.unwrap()) |value_node| {
-                        return self.getExpressionTypeInternal(@intFromEnum(value_node), use_known_methods, use_cache);
-                    }
-                },
-                else => {},
-            }
+            const field = tree.fullContainerField(member) orelse continue;
+            if (field.ast.tuple_like) continue;
+            const name_token = field.ast.main_token;
+            if (name_token >= token_tags.len or token_tags[name_token] != .identifier) continue;
+            if (!std.mem.eql(u8, tree.tokenSlice(name_token), field_name)) continue;
+            // The parser takes a field without a type for a tuple field.
+            return self.getTypeFromAstNode(@intFromEnum(field.ast.type_expr.unwrap() orelse return null));
         }
-
         return null;
     }
 
@@ -1206,17 +1161,6 @@ test "TypeContext stops at initializers that lead back to the same declaration" 
         \\    _ = a;
         \\}
     , "a", &.{ "untyped", "untyped" });
-}
-
-test "TypeContext stops at a field whose default value leads back to it" {
-    try expectIdentifierTypes(
-        \\const S = struct { a = s.b, b = s.a };
-        \\const s = S{};
-        \\fn read() void {
-        \\    const x = s.a;
-        \\    _ = x;
-        \\}
-    , "x", &.{null});
 }
 
 test "TypeContext gives up on a chain of declarations as long as the file" {
