@@ -837,7 +837,7 @@ A deferred statement runs where control leaves its block, so that is where its n
 
 1. **The statement itself** has a `defer_stmt` or an `errdefer_stmt` node where it is written. This node only says that the statement is armed from here on.
 2. **The body** has nodes on each way out of the block: at the end of the block, and on the way of a `break`, a `continue`, a `return` and the error of a `try` that leave it. The bodies run in the reverse order of the statements. A statement that control has not reached at the jump does not run.
-3. **An `errdefer`** runs only on the ways out with an error: the error path of a `try`, and the `errdefer_edge` of a `return`. A `return` gets this second edge when an `errdefer` is armed; its `jump` edge is the way out without an error. The engine takes one of them, or both when it does not know if the returned value is an error.
+3. **An `errdefer`** runs only on the ways out with an error: the error path of a `try`, and the `errdefer_edge` of a `return`. A `return` gets this second edge when an `errdefer` is armed; its `jump` edge is the way out without an error. The engine takes one of them. When it does not know if the value is an error, it takes the `jump` edge, and the state of the resources that an `errdefer` releases is unknown from there on.
 4. **Copies**: The same body can have nodes on several ways out. They have the flag `is_deferred`. Ways out that lead to the same place share one copy, so nested blocks with many exits do not multiply the nodes. A checker that goes from an expression to its node (`Cfg.nodeOf`) gets the first copy; `Cfg.hasSameCode` tells whether another node is a copy of it.
 
 **Example:** `{ defer a(); try b(); c(); }`
