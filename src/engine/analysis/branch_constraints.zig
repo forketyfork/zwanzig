@@ -169,7 +169,7 @@ pub fn mixin(comptime _Engine: type) type {
         /// variable that `node` assigns goes. A variable that `node` can change in another way, for
         /// example in a call, keeps only that it was not null, as a guard that contradicts nothing.
         fn afterEvaluating(self: *_Engine, cases: Cases, node: u32, current_cfg: *const Cfg) Error!Cases {
-            const effects = try self.effectsOf(node, .operand) orelse return cases;
+            const effects = try self.effectsOf(node, .all, current_cfg) orelse return cases;
             if (effects.assigned.len == 0 and !effects.writes_unseen and effects.written_fields.len == 0) return cases;
             try self.scanChangeableVars(current_cfg);
 
