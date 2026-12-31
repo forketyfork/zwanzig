@@ -13,7 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--fail-on <severity>` sets the lowest severity of a finding that fails the run. With `--fail-on error`, warnings and hints are reported and zwanzig exits with status 0. (#285)
 
 - `--format github` writes GitHub Actions workflow commands, so that a workflow shows the findings as annotations on a pull request without code scanning. (#284)
+- The `errdefer-without-error` rule reports an `errdefer` in a function whose return type cannot hold an error, such as `?[]u8` or `void`. It never runs, so its cleanup does not happen. The rule is on by default and gives a warning; turn it off with `--skip errdefer-without-error` or `disabled_rules`. (#342)
 - The `suspicious-expression` rule reports code that compiles and is nearly always a typo: the same expression on both sides of an operator (`a.len == a.len`), `x != 1 or x != 2`, an assignment of a value to itself, an `if` with two equal branches, a condition that repeats an earlier one of the same `else if` chain, and `x >= 0` or `x < 0` for an unsigned value, as in `while (i >= 0) : (i -= 1)`. The rule is on by default and gives a warning; turn it off with `--skip suspicious-expression` or `disabled_rules`. (#328)
+
 ### Changed
 
 - `swallowed-error` no longer reports a handler that is one value or one jump, such as `catch null`, `catch 0` or `catch continue`, also as the prong of a `switch`. The rule option `report_defaults` brings these reports back. (#363)

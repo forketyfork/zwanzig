@@ -221,6 +221,36 @@ fn foo() !void {
 }
 ```
 
+### errdefer-without-error
+
+Reports an `errdefer` in a function that cannot return an error. It never runs. The compiler accepts it, and the resource leaks when the function leaves early.
+
+**Bad:**
+```zig
+fn read(allocator: std.mem.Allocator) ?[]u8 {
+    const buf = allocator.alloc(u8, 4) catch return null;
+    errdefer allocator.free(buf); // never runs
+    if (buf[0] == 0) return null; // leaks `buf`
+    return buf;
+}
+```
+
+**Good:**
+```zig
+fn read(allocator: std.mem.Allocator) ?[]u8 {
+    const buf = allocator.alloc(u8, 4) catch return null;
+    if (buf[0] == 0) {
+        allocator.free(buf);
+        return null;
+    }
+    return buf;
+}
+```
+
+The rule reads the return type of the innermost function around the `errdefer`, also through aliases. It reports a scalar, a pointer, a slice, an array, `void`, `type`, a container, and an optional of one of these. It reports nothing for an error union, an error set or an optional of one, and nothing for a type that zwanzig cannot find, such as a generic `T` or a type of another package.
+
+`errdefer unreachable;`, `errdefer comptime unreachable;`, and an `errdefer` with only `@compileError` or `@panic` are not reported: they state that no error follows. An `errdefer` in a `test` is not reported either.
+
 ### shadowed-variable
 
 Detects variable shadowing across scopes, including payloads (if/for/while/switch/catch/errdefer).

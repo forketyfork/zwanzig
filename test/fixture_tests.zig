@@ -9,6 +9,7 @@ const compat = src.compat;
 const DupeImportRule = src.rules.dupe_import.DupeImportRule;
 const TodoCommentRule = src.rules.todo_comment.TodoCommentRule;
 const EmptyErrdeferRule = src.rules.empty_errdefer.EmptyErrdeferRule;
+const ErrdeferWithoutErrorRule = src.rules.errdefer_without_error.ErrdeferWithoutErrorRule;
 const EmptyDeferRule = src.rules.empty_defer.EmptyDeferRule;
 const UnreachableCodeRule = src.rules.unreachable_code.UnreachableCodeRule;
 const FileAsStructRule = src.rules.file_as_struct.FileAsStructRule;
@@ -530,6 +531,10 @@ test "unused_parameter fixtures" {
 
 test "deinit_lifecycle fixtures" {
     try runFixturesInDir(std.testing.allocator, &DeinitLifecycleRule.rule, "test/fixtures/deinit_lifecycle");
+}
+
+test "errdefer_without_error fixtures" {
+    try runFixturesInDir(std.testing.allocator, &ErrdeferWithoutErrorRule.rule, "test/fixtures/errdefer_without_error");
 }
 
 test "suspicious_expression fixtures" {
