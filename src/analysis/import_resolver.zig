@@ -304,18 +304,6 @@ pub const ImportTargets = struct {
         try walk.run();
     }
 
-    /// Adds to `reached` every file whose public declarations file `file_index`
-    /// brings into its scope with a `usingnamespace` import, `pub` or not: the
-    /// targets of the import and the files that its first target re-exports.
-    pub fn addUsingnamespaceFiles(self: *ImportTargets, file_index: usize, reached: *FileSet) Error!void {
-        var walk = try ReexportWalk.init(self, reached);
-        defer walk.deinit();
-        for (try self.usingnamespaceImports(file_index)) |site| {
-            try walk.follow(file_index, site.import_path);
-        }
-        try walk.run();
-    }
-
     /// Follows chains of `usingnamespace` imports. Each file is expanded once, so
     /// files that import each other in a cycle end the walk.
     const ReexportWalk = struct {
@@ -353,6 +341,17 @@ pub const ImportTargets = struct {
             while (self.pending.pop()) |file_index| {
                 const tree = self.targets.files[file_index].tree;
                 const tags = tree.nodes.items(.tag);
+
+                if (tree.errors.len != 0) {
+                    // The tree lacks declarations, so every import may be a re-export.
+                    for (tree.tokens.items(.tag), 0..) |tag, token| {
+                        if (tag != .builtin or !std.mem.eql(u8, tree.tokenSlice(@intCast(token)), "@import")) continue;
+                        const import_path = importPathFromBuiltinToken(tree, token) orelse continue;
+                        for (try self.targets.importTargets(file_index, import_path)) |target_index| {
+                            self.reached.set(target_index);
+                        }
+                    }
+                }
 
                 for (tree.rootDecls()) |decl_idx| {
                     const idx = @intFromEnum(decl_idx);
@@ -974,7 +973,7 @@ fn expectFileSet(expected: []const usize, set: FileSet) !void {
 
 test "re-export walks follow usingnamespace chains and end on a cycle" {
     const allocator = std.testing.allocator;
-    const paths = [_][]const u8{ "a.zig", "b.zig", "c.zig", "d.zig", "e.zig", "user.zig", "f.zig" };
+    const paths = [_][]const u8{ "a.zig", "b.zig", "c.zig", "d.zig", "e.zig", "f.zig" };
     const sources = [_][:0]const u8{
         \\pub const c = @import("c.zig");
         \\const private = @import("f.zig");
@@ -986,7 +985,6 @@ test "re-export walks follow usingnamespace chains and end on a cycle" {
         "pub const value = 1;\n",
         "pub const e = @import(\"e.zig\");\n",
         "pub const value = 2;\n",
-        "usingnamespace @import(\"d.zig\");\n",
         "pub const value = 3;\n",
     };
 
@@ -998,20 +996,8 @@ test "re-export walks follow usingnamespace chains and end on a cycle" {
     var reached = try FileSet.initEmpty(allocator, paths.len);
     defer reached.deinit(allocator);
 
-    // `a.zig` and `b.zig` re-export each other; the private imports of both stay out.
+    // `a.zig` and `b.zig` re-export each other. No supported Zig release parses them, so their
+    // private imports count too, but not the imports of `d.zig`.
     try targets.addReexportedFiles(0, &reached);
-    try expectFileSet(&.{ 0, 1, 2 }, reached);
-
-    reached.unsetAll();
-    try targets.addUsingnamespaceFiles(5, &reached);
-    try expectFileSet(&.{ 3, 4 }, reached);
-
-    // A private `usingnamespace` counts for the file that writes it.
-    reached.unsetAll();
-    try targets.addUsingnamespaceFiles(1, &reached);
-    try expectFileSet(&.{ 0, 1, 2, 3, 4 }, reached);
-
-    reached.unsetAll();
-    try targets.addUsingnamespaceFiles(2, &reached);
-    try expectFileSet(&.{}, reached);
+    try expectFileSet(&.{ 0, 1, 2, 3, 5 }, reached);
 }
