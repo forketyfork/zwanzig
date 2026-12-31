@@ -139,6 +139,7 @@ pub fn mixin(comptime _Engine: type) type {
         ) EngineError!void {
             const src = self.source orelse return;
             const tree = src.ast() catch return;
+            if (argument_use.isPlainRead(carried.value)) return;
             var is_part = false;
             var node = carried.value.node;
             var addressed = carried.addressed;
@@ -148,7 +149,10 @@ pub fn mixin(comptime _Engine: type) type {
                     const region_state = state.getRegionState(var_id);
                     const stays = (is_part and !addressed and region_state == .allocated) or
                         (carried.receiver_of_std and region_state == .open);
-                    try state.trackEscapeOwned(var_id);
+                    switch (when) {
+                        .always => try state.trackEscapeOwned(var_id),
+                        .unless_pending => try state.trackEscapeOwnedWithoutDefer(var_id),
+                    }
                     if (!stays) state.trackEscape(var_id);
                 }
                 if (tree.nodeTag(@enumFromInt(node)) == .field_access) {
@@ -438,6 +442,7 @@ pub fn mixin(comptime _Engine: type) type {
                 },
             };
             try checkInsertion(self, state, call_node, current_cfg);
+            if (!state.store.hasLiveResource()) return;
 
             var buffer: [1]std.zig.Ast.Node.Index = undefined;
             const full_call = tree.fullCall(&buffer, @enumFromInt(call_node)) orelse return;
@@ -505,6 +510,21 @@ pub fn mixin(comptime _Engine: type) type {
             for (carried.items) |item| try escapeValue(self, state, item, .unless_pending, current_cfg);
         }
 
+        /// Captures take parts of the value: the resources that a variable owns, and those that a call
+        /// gives back, as in `if (wrap(buf)) |holder|`.
+        pub fn releaseParts(self: *_Engine, state: *ProgramState, value_node: u32, current_cfg: *const Cfg) EngineError!void {
+            if (_Engine.var_resolution.resolveResourceVar(self, value_node, current_cfg)) |var_id| {
+                return state.trackEscapeOwnedWithoutDefer(var_id);
+            }
+            const expr = (try _Engine.resource_calls.exprOf(self, value_node)) orelse return;
+            var carried: std.ArrayList(carried_values.Carried) = .empty;
+            defer carried.deinit(self.allocator);
+            try carried_values.collect(self.allocator, expr, &carried);
+            for (carried.items) |item| {
+                if (item.wrapped) try escapeValue(self, state, item, .unless_pending, current_cfg);
+            }
+        }
+
         /// `free(holder.items)` releases a resource that `holder` got as a part of a literal. The store
         /// knows that `holder` owns it, but not in which field.
         pub fn releaseHeld(self: *_Engine, state: *ProgramState, target_node: u32, current_cfg: *const Cfg) EngineError!void {
@@ -513,8 +533,7 @@ pub fn mixin(comptime _Engine: type) type {
             var current = target_node;
             while (var_resolution_mod.innerExpr(tree, current)) |inner| : (current = inner) {
                 const holder = _Engine.var_resolution.resolveResourceVar(self, inner, current_cfg) orelse continue;
-                try state.store.escapeOwnedWithoutDefer(holder);
-                state.invalidateCache();
+                try state.trackEscapeOwnedWithoutDefer(holder);
             }
         }
 
@@ -556,7 +575,7 @@ pub fn mixin(comptime _Engine: type) type {
                     if (item.receiver_of_std and state.getRegionState(var_id) == .open) continue;
                     try state.trackOwnership(var_id, container_var);
                 } else if (item.conditional) {
-                    try escapeValue(self, state, item, .always, current_cfg);
+                    try escapeValue(self, state, item, .unless_pending, current_cfg);
                 }
             }
         }

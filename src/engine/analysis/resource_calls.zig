@@ -6,6 +6,7 @@ const allocator_utils = @import("../../analysis/allocator_utils.zig");
 const Config = @import("../../config.zig").Config;
 const Cfg = @import("../../cfg.zig").Cfg;
 const ids = @import("../../ids.zig");
+const carried_values = @import("../../semantic/carried_values.zig");
 const std_handles = @import("../../semantic/std_handles.zig");
 const Expr = @import("../../semantic/types.zig").Expr;
 const var_resolution_mod = @import("var_resolution.zig");
@@ -55,7 +56,14 @@ pub fn mixin(comptime _Engine: type) type {
             const src = self.source orelse return null;
             const tree = src.ast() catch return null;
             const call_info = (try resolveResourceCallFromCall(self, tree, call_node)) orelse return null;
-            const target = call_info.target_expr orelse return null;
+            var target = call_info.target_expr orelse return null;
+            // `close(@intCast(fd))` closes `fd`, when `fd` is known to be a resource. Any other number
+            // is no name of what it leads to.
+            while (try exprOf(self, target)) |expr| {
+                const operand = carried_values.castOperand(expr) orelse break;
+                if (carried_values.pointerCastOperand(expr) == null and !isKnownResource(self, state, operand.node, current_cfg)) break;
+                target = operand.node;
+            }
             const var_id = switch (call_info.kind) {
                 .alloc, .open => return null,
                 .free, .free_owned => _Engine.var_resolution.resolveResourceVar(self, target, current_cfg),
@@ -97,6 +105,15 @@ pub fn mixin(comptime _Engine: type) type {
                 if (trackedHandle(self, state, tree, arg, current_cfg)) |var_id| return var_id;
             }
             return try declaredHandle(self, tree, target, current_cfg);
+        }
+
+        fn isKnownResource(self: *_Engine, state: *const ProgramState, expr_node: u32, current_cfg: *const Cfg) bool {
+            const var_id = _Engine.var_resolution.resolveResourceVar(self, expr_node, current_cfg) orelse return false;
+            if (state.store.isOwner(var_id)) return true;
+            return switch (state.getRegionState(var_id) orelse return false) {
+                .allocated, .open, .freed, .closed => true,
+                .unknown, .non_allocated => false,
+            };
         }
 
         fn isOpenOrClosed(state: *const ProgramState, var_id: ids.VarId) bool {
@@ -242,19 +259,25 @@ pub fn mixin(comptime _Engine: type) type {
             const src = self.source orelse return;
             const tree = src.ast() catch return;
             const node: std.zig.Ast.Node.Index = @enumFromInt(branch_node);
-            const condition = switch (tree.nodeTag(node)) {
-                .@"if", .if_simple => (tree.fullIf(node) orelse return).ast.cond_expr,
-                .@"while", .while_simple, .while_cont => (tree.fullWhile(node) orelse return).ast.cond_expr,
-                .@"switch", .switch_comma => tree.switchFull(node).ast.condition,
+            var condition: std.zig.Ast.Node.Index = undefined;
+            var has_capture = true;
+            switch (tree.nodeTag(node)) {
+                .@"if", .if_simple => {
+                    const full = tree.fullIf(node) orelse return;
+                    condition = full.ast.cond_expr;
+                    has_capture = full.payload_token != null;
+                },
+                .@"while", .while_simple, .while_cont => {
+                    const full = tree.fullWhile(node) orelse return;
+                    condition = full.ast.cond_expr;
+                    has_capture = full.payload_token != null;
+                },
+                .@"switch", .switch_comma => condition = tree.switchFull(node).ast.condition,
                 else => return,
-            };
+            }
             try _Engine.regions.applyCalls(self, state, @intFromEnum(condition), current_cfg);
             // The arms capture parts of the value, and the engine does not follow which.
-            if (tree.nodeTag(node) == .@"switch" or tree.nodeTag(node) == .switch_comma) {
-                if (_Engine.var_resolution.resolveResourceVar(self, @intFromEnum(condition), current_cfg)) |var_id| {
-                    try state.trackEscapeOwned(var_id);
-                }
-            }
+            if (has_capture) try _Engine.ownership.releaseParts(self, state, @intFromEnum(condition), current_cfg);
             const calls = try releasesIn(self, @intFromEnum(condition));
             defer self.allocator.free(calls);
             for (calls) |call_node| try releaseOrUse(self, state, call_node, current_cfg);
@@ -511,16 +534,6 @@ pub fn mixin(comptime _Engine: type) type {
                 },
                 else => return false,
             }
-        }
-
-        /// True for `var buf: [N]u8`, which is memory of the stack frame.
-        pub fn declaresArray(self: *_Engine, var_decl_node: u32) EngineError!bool {
-            const src = self.source orelse return false;
-            const tree = src.ast() catch return false;
-            const full = tree.fullVarDecl(@enumFromInt(var_decl_node)) orelse return false;
-            const type_node = full.ast.type_node.unwrap() orelse return false;
-            const declared = (try exprOf(self, @intFromEnum(type_node))) orelse return false;
-            return declared.isArrayType();
         }
 
         pub fn isDefinitelyNonAllocExpr(self: *_Engine, tree: *const std.zig.Ast, expr_node: u32) EngineError!bool {

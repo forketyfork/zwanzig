@@ -293,6 +293,11 @@ pub const ProgramState = struct {
         self.invalidateCache();
     }
 
+    pub fn forgetErrdeferred(self: *ProgramState) void {
+        self.store.forgetErrdeferred();
+        self.invalidateCache();
+    }
+
     pub fn adoptPendingReleases(self: *ProgramState, other: *const ProgramState) !void {
         try self.store.adoptPendingReleases(&other.store);
         self.invalidateCache();
@@ -313,6 +318,11 @@ pub const ProgramState = struct {
         self.invalidateCache();
     }
 
+    pub fn trackEscapeOwnedWithoutDefer(self: *ProgramState, region: VarId) std.mem.Allocator.Error!void {
+        try self.store.escapeOwnedWithoutDefer(region);
+        self.invalidateCache();
+    }
+
     pub fn trackEscapeByName(self: *ProgramState, tree: *const std.zig.Ast, name: []const u8) !void {
         try self.store.escapeByName(tree, name);
         self.invalidateCache();
@@ -324,7 +334,7 @@ pub const ProgramState = struct {
         self.invalidateCache();
     }
 
-    /// A `defer` releases the region later.
+    /// A `defer` or an `errdefer` releases the region later.
     pub fn trackPendingRelease(self: *ProgramState, region: VarId, pending: store_mod.PendingRelease) !void {
         try self.store.markPendingRelease(region, pending);
         self.invalidateCache();

@@ -237,7 +237,7 @@ pub fn mixin(comptime _Engine: type) type {
                 },
                 .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
                     const file = src.semantics() catch return null;
-                    const operand = carried_values.castOperand(file.expr(expr_node)) orelse return null;
+                    const operand = carried_values.pointerCastOperand(file.expr(expr_node)) orelse return null;
                     return resolveResourceVar(self, operand.node, current_cfg);
                 },
                 .@"catch", .@"orelse" => {

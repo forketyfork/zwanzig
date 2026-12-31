@@ -1,18 +1,23 @@
 const std = @import("std");
+const compat = @import("../../compat.zig");
 const Cfg = @import("../../cfg.zig").Cfg;
 const ProgramState = @import("../state.zig").ProgramState;
 const EngineError = @import("../base.zig").EngineError;
 
 pub fn mixin(comptime _Engine: type) type {
     return struct {
-        /// Records which resources the `defer` releases at the end of its block.
+        const Scope = struct { block: u32, on_error_only: bool };
+
+        /// Records which resources the `defer` or `errdefer` releases at the end of its block.
         pub fn recordPendingReleases(self: *_Engine, state: *ProgramState, defer_node: u32, current_cfg: *const Cfg) EngineError!void {
             const src = self.source orelse return;
             const tree = try src.ast();
-            const body_node = @intFromEnum(tree.nodeData(@enumFromInt(defer_node)).node);
+            const node: std.zig.Ast.Node.Index = @enumFromInt(defer_node);
+            const on_error_only = tree.nodeTag(node) == .@"errdefer";
+            const body_node = @intFromEnum(if (on_error_only) compat.errdeferData(tree.nodeData(node)).body_node else tree.nodeData(node).node);
             const parent_map = try self.getParentMap(tree);
-            const scope_node = findEnclosingBlock(tree.nodes.items(.tag), parent_map, defer_node) orelse return;
-            try scanDeferredBody(self, state, body_node, current_cfg, scope_node);
+            const block = findEnclosingBlock(tree.nodes.items(.tag), parent_map, defer_node) orelse return;
+            try scanDeferredBody(self, state, body_node, current_cfg, .{ .block = block, .on_error_only = on_error_only });
         }
 
         fn scanDeferredBody(
@@ -20,7 +25,7 @@ pub fn mixin(comptime _Engine: type) type {
             state: *ProgramState,
             node: u32,
             current_cfg: *const Cfg,
-            scope_node: u32,
+            scope: Scope,
         ) EngineError!void {
             const src = self.source orelse return;
             const tree = src.ast() catch return;
@@ -30,13 +35,13 @@ pub fn mixin(comptime _Engine: type) type {
             if (node == 0 or node >= tags.len) return;
 
             switch (tags[node]) {
-                .assign => try scanDeferredBody(self, state, @intFromEnum(datas[node].node_and_node[1]), current_cfg, scope_node),
+                .assign => try scanDeferredBody(self, state, @intFromEnum(datas[node].node_and_node[1]), current_cfg, scope),
                 .@"catch" => {
                     const operand, const handler = datas[node].node_and_node;
                     var on_error = try state.clone(self.allocator);
                     defer on_error.deinit();
-                    try scanDeferredBody(self, state, @intFromEnum(operand), current_cfg, scope_node);
-                    try scanDeferredBody(self, &on_error, @intFromEnum(handler), current_cfg, scope_node);
+                    try scanDeferredBody(self, state, @intFromEnum(operand), current_cfg, scope);
+                    try scanDeferredBody(self, &on_error, @intFromEnum(handler), current_cfg, scope);
                     try state.adoptPendingReleases(&on_error);
                 },
                 .block, .block_semicolon, .block_two, .block_two_semicolon => {
@@ -67,24 +72,24 @@ pub fn mixin(comptime _Engine: type) type {
                     }
 
                     for (statements) |stmt| {
-                        try scanDeferredBody(self, state, stmt, current_cfg, scope_node);
+                        try scanDeferredBody(self, state, stmt, current_cfg, scope);
                     }
                 },
                 .@"if", .if_simple => {
                     const full_if = tree.fullIf(@enumFromInt(node)) orelse return;
-                    try pendingReleasesIn(self, state, @intFromEnum(full_if.ast.cond_expr), current_cfg, scope_node);
+                    try pendingReleasesIn(self, state, @intFromEnum(full_if.ast.cond_expr), current_cfg, scope);
                     var in_else = try state.clone(self.allocator);
                     defer in_else.deinit();
                     if (full_if.payload_token) |tok| {
                         try _Engine.payloads.bindPayloadAlias(self, state, tok, @intFromEnum(full_if.ast.cond_expr), current_cfg);
-                        try scanDeferredBody(self, state, @intFromEnum(full_if.ast.then_expr), current_cfg, scope_node);
+                        try scanDeferredBody(self, state, @intFromEnum(full_if.ast.then_expr), current_cfg, scope);
                         state.resetRegion(_Engine.payloads.payloadVar(self, tok));
                     } else {
-                        try scanDeferredBody(self, state, @intFromEnum(full_if.ast.then_expr), current_cfg, scope_node);
+                        try scanDeferredBody(self, state, @intFromEnum(full_if.ast.then_expr), current_cfg, scope);
                     }
                     if (full_if.ast.else_expr.unwrap()) |else_node| {
                         if (full_if.error_token) |tok| try _Engine.payloads.bindPayloadUnknown(self, &in_else, tok, current_cfg);
-                        try scanDeferredBody(self, &in_else, @intFromEnum(else_node), current_cfg, scope_node);
+                        try scanDeferredBody(self, &in_else, @intFromEnum(else_node), current_cfg, scope);
                         if (full_if.error_token) |tok| in_else.resetRegion(_Engine.payloads.payloadVar(self, tok));
                         try state.adoptPendingReleases(&in_else);
                     }
@@ -93,18 +98,18 @@ pub fn mixin(comptime _Engine: type) type {
                     const full_while = tree.fullWhile(@enumFromInt(node)) orelse return;
                     if (full_while.payload_token) |tok| {
                         try _Engine.payloads.bindPayloadAlias(self, state, tok, @intFromEnum(full_while.ast.cond_expr), current_cfg);
-                        try scanDeferredBody(self, state, @intFromEnum(full_while.ast.then_expr), current_cfg, scope_node);
+                        try scanDeferredBody(self, state, @intFromEnum(full_while.ast.then_expr), current_cfg, scope);
                         state.resetRegion(_Engine.payloads.payloadVar(self, tok));
                     } else {
-                        try scanDeferredBody(self, state, @intFromEnum(full_while.ast.then_expr), current_cfg, scope_node);
+                        try scanDeferredBody(self, state, @intFromEnum(full_while.ast.then_expr), current_cfg, scope);
                     }
                     if (full_while.ast.else_expr.unwrap()) |else_node| {
                         if (full_while.error_token) |tok| {
                             try _Engine.payloads.bindPayloadUnknown(self, state, tok, current_cfg);
-                            try scanDeferredBody(self, state, @intFromEnum(else_node), current_cfg, scope_node);
+                            try scanDeferredBody(self, state, @intFromEnum(else_node), current_cfg, scope);
                             state.resetRegion(_Engine.payloads.payloadVar(self, tok));
                         } else {
-                            try scanDeferredBody(self, state, @intFromEnum(else_node), current_cfg, scope_node);
+                            try scanDeferredBody(self, state, @intFromEnum(else_node), current_cfg, scope);
                         }
                     }
                 },
@@ -112,28 +117,28 @@ pub fn mixin(comptime _Engine: type) type {
                     const full_for = tree.fullFor(@enumFromInt(node)) orelse return;
                     if (full_for.payload_token != 0) {
                         try _Engine.payloads.bindForPayloads(self, state, full_for.payload_token, current_cfg);
-                        try scanDeferredBody(self, state, @intFromEnum(full_for.ast.then_expr), current_cfg, scope_node);
+                        try scanDeferredBody(self, state, @intFromEnum(full_for.ast.then_expr), current_cfg, scope);
                     } else {
-                        try scanDeferredBody(self, state, @intFromEnum(full_for.ast.then_expr), current_cfg, scope_node);
+                        try scanDeferredBody(self, state, @intFromEnum(full_for.ast.then_expr), current_cfg, scope);
                     }
                     if (full_for.ast.else_expr.unwrap()) |else_node| {
-                        try scanDeferredBody(self, state, @intFromEnum(else_node), current_cfg, scope_node);
+                        try scanDeferredBody(self, state, @intFromEnum(else_node), current_cfg, scope);
                     }
                 },
                 .@"switch", .switch_comma => {
                     const full_switch = tree.switchFull(@enumFromInt(node));
-                    try pendingReleasesIn(self, state, @intFromEnum(full_switch.ast.condition), current_cfg, scope_node);
+                    try pendingReleasesIn(self, state, @intFromEnum(full_switch.ast.condition), current_cfg, scope);
                     var before = try state.clone(self.allocator);
                     defer before.deinit();
                     for (full_switch.ast.cases) |case_node| {
                         const full_case = tree.fullSwitchCase(case_node) orelse continue;
                         var in_case = try before.clone(self.allocator);
                         defer in_case.deinit();
-                        try scanDeferredBody(self, &in_case, @intFromEnum(full_case.ast.target_expr), current_cfg, scope_node);
+                        try scanDeferredBody(self, &in_case, @intFromEnum(full_case.ast.target_expr), current_cfg, scope);
                         try state.adoptPendingReleases(&in_case);
                     }
                 },
-                else => try pendingReleasesIn(self, state, node, current_cfg, scope_node),
+                else => try pendingReleasesIn(self, state, node, current_cfg, scope),
             }
         }
 
@@ -142,15 +147,15 @@ pub fn mixin(comptime _Engine: type) type {
             state: *ProgramState,
             expr_node: u32,
             current_cfg: *const Cfg,
-            scope_node: u32,
+            scope: Scope,
         ) EngineError!void {
             const calls = try _Engine.resource_calls.releasesIn(self, expr_node);
             defer self.allocator.free(calls);
             for (calls) |call_node| {
                 const release = (try _Engine.resource_calls.resolveRelease(self, state, call_node, current_cfg)) orelse continue;
                 try state.trackPendingRelease(release.var_id, .{
-                    .scope_node = scope_node,
-                    .action = switch (release.action) {
+                    .scope_node = scope.block,
+                    .action = if (scope.on_error_only) .on_error else switch (release.action) {
                         .free, .free_owned => .free,
                         .close => .close,
                     },

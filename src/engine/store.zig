@@ -52,19 +52,20 @@ pub const StoreViolation = struct {
     }
 };
 
-/// What a `defer` does with a resource, and the block whose end runs it.
+/// What a `defer` does with a resource, and the block whose end runs it. An `errdefer` that releases
+/// the resource in any way is `on_error`.
 pub const PendingRelease = packed struct(u64) {
     scope_node: u32,
-    action: enum(u32) { free, close },
+    action: enum(u32) { free, close, on_error },
 };
 
 pub const Store = struct {
     resources: std.AutoHashMap(VarId, ResourceState),
     violations: std.ArrayList(StoreViolation),
     aliases: std.AutoHashMap(VarId, VarId),
-    /// The resources that a `defer` releases later. Such a resource still belongs to the function,
-    /// and a container that outlives the block must not get it. The release itself happens where
-    /// the graph runs the `defer`.
+    /// The resources that a `defer` or an `errdefer` releases later. One with a `defer` still
+    /// belongs to the function, and a container that outlives the block must not get it. The release
+    /// itself happens where the graph runs the statement.
     pending_releases: std.AutoHashMap(VarId, PendingRelease),
     owners: std.AutoHashMap(VarId, VarId),
     allocator: std.mem.Allocator,
@@ -505,7 +506,8 @@ pub const Store = struct {
     }
 
     pub fn markPendingRelease(self: *Store, region: VarId, pending: PendingRelease) !void {
-        try self.pending_releases.put(self.canonical(region), pending);
+        const slot = try self.pending_releases.getOrPut(self.canonical(region));
+        if (!slot.found_existing or pending.action != .on_error) slot.value_ptr.* = pending;
     }
 
     /// Reports each resource that is still allocated or open at the exit of the function.
@@ -529,8 +531,30 @@ pub const Store = struct {
         return self.violations.items;
     }
 
+    /// It is not known whether the function returns an error here, and with it whether the
+    /// `errdefer` statements run.
+    pub fn forgetErrdeferred(self: *Store) void {
+        var iter = self.pending_releases.iterator();
+        while (iter.next()) |entry| {
+            if (entry.value_ptr.action != .on_error) continue;
+            const state = self.resources.getPtr(entry.key_ptr.*) orelse continue;
+            if (state.* == .allocated or state.* == .open) state.* = .unknown;
+        }
+    }
+
+    pub fn hasLiveResource(self: *const Store) bool {
+        var states = self.resources.valueIterator();
+        while (states.next()) |state| {
+            if (state.* == .allocated or state.* == .open) return true;
+        }
+        return false;
+    }
+
+    /// True when a `defer` releases the region. An `errdefer` does not count: without an error, the
+    /// region goes to somebody else.
     pub fn hasPendingRelease(self: *const Store, region: VarId) bool {
-        return self.pending_releases.contains(self.canonical(region));
+        const pending = self.pending_releases.get(self.canonical(region)) orelse return false;
+        return pending.action != .on_error;
     }
 
     /// The block whose end frees `region` through a `defer`, if there is one.

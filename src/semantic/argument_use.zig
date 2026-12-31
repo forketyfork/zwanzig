@@ -293,6 +293,13 @@ const Body = struct {
                 if (tree.nodeTag(node) == .array_access) self.visit(@intFromEnum(expr.data().node_and_node[1]), false);
                 self.visit(@intFromEnum(base), kept and !isPlainRead(expr));
             },
+            // A pointer to the parameter itself gives access to its bytes.
+            .address_of => {
+                const operand = expr.data().node;
+                const is_param = tree.nodeTag(operand) == .identifier and
+                    if (self.file.declOf(@intFromEnum(operand))) |decl| decl.name_token == self.param_token else false;
+                self.visit(@intFromEnum(operand), kept or is_param);
+            },
             .deref => self.visit(@intFromEnum(expr.data().node), kept and !isPlainRead(expr)),
             .assign => {
                 const target, const value = expr.data().node_and_node;
@@ -300,8 +307,8 @@ const Body = struct {
                 self.visit(@intFromEnum(value), !isDiscard(tree, target));
             },
             .@"return" => {
-                const value = expr.data().opt_node.unwrap() orelse return;
-                self.visit(@intFromEnum(value), !expr.at(value).isPointerFreeRead());
+                // What the function returns goes back to the caller, which follows the result.
+                self.visit(@intFromEnum(expr.data().opt_node.unwrap() orelse return), false);
             },
             .equal_equal,
             .bang_equal,
@@ -326,7 +333,10 @@ const Body = struct {
                 const full = tree.fullFor(node) orelse return;
                 // A capture is an element, and what the loop does with elements that hold
                 // pointers is not followed.
-                for (full.ast.inputs) |input| self.visit(@intFromEnum(input), !hasScalarElements(self.file.expr(@intFromEnum(input))));
+                const by_pointer = capturesPointer(tree, full.payload_token);
+                for (full.ast.inputs) |input| {
+                    self.visit(@intFromEnum(input), (by_pointer and self.storesCapture(full)) or !hasScalarElements(self.file.expr(@intFromEnum(input))));
+                }
                 self.visit(@intFromEnum(full.ast.then_expr), kept);
                 if (full.ast.else_expr.unwrap()) |else_expr| self.visit(@intFromEnum(else_expr), kept);
             },
@@ -345,7 +355,6 @@ const Body = struct {
             // The value of the operand is a part of this value, or this value itself.
             .grouped_expression,
             .unwrap_optional,
-            .address_of,
             .@"try",
             .@"comptime",
             .@"nosuspend",
@@ -379,6 +388,26 @@ const Body = struct {
                 ast_walk.walkChildren(Children, tree, node_index, &walker, Children.visit) catch |err| switch (err) {};
             },
         }
+    }
+
+    /// True when the loop uses a capture by pointer in another way than through `x.*` or `x.name`.
+    fn storesCapture(self: *const Body, full: Ast.full.For) bool {
+        const tree = self.file.tree;
+        var token = full.payload_token;
+        while (tree.tokenTag(token) != .pipe) : (token += 1) {
+            if (tree.tokenTag(token) != .asterisk) continue;
+            const name = tree.tokenSlice(token + 1);
+            var use = tree.firstToken(full.ast.then_expr);
+            const last = tree.lastToken(full.ast.then_expr);
+            while (use <= last) : (use += 1) {
+                if (tree.tokenTag(use) != .identifier or !std.mem.eql(u8, tree.tokenSlice(use), name)) continue;
+                switch (tree.tokenTag(use + 1)) {
+                    .period_asterisk, .period => {},
+                    else => return true,
+                }
+            }
+        }
+        return false;
     }
 
     const Children = struct {
@@ -448,9 +477,15 @@ pub fn storedOperand(tree: *const Ast, node: u32) ?u32 {
 }
 
 /// True for a read of a number or a truth value that is no descriptor.
-fn isPlainRead(expr: Expr) bool {
+pub fn isPlainRead(expr: Expr) bool {
+    if (expr.tag() == .field_access) {
+        const name = expr.file.tree.tokenSlice(expr.data().node_and_token[1]);
+        if (std.mem.eql(u8, name, "len")) return true;
+    }
     if (!expr.isPointerFreeRead()) return false;
     const declared = expr.declaredType() orelse return true;
+    // A struct of numbers can hold a descriptor.
+    if (declared.container() != null) return false;
     if (declared.tag() != .identifier) return true;
     const type_name = declared.file.tree.getNodeSource(@enumFromInt(declared.node));
     for ([_][]const u8{ "i32", "c_int" }) |number| {
@@ -472,6 +507,14 @@ fn isRelease(call: Expr) bool {
 
 fn isDiscard(tree: *const Ast, target: Ast.Node.Index) bool {
     return tree.nodeTag(target) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(target)), "_");
+}
+
+fn capturesPointer(tree: *const Ast, payload_token: Ast.TokenIndex) bool {
+    var token = payload_token;
+    while (tree.tokenTag(token) != .pipe) : (token += 1) {
+        if (tree.tokenTag(token) == .asterisk) return true;
+    }
+    return false;
 }
 
 fn hasScalarElements(list: Expr) bool {
@@ -515,7 +558,13 @@ test "a function that reads or fills an argument does not keep it" {
     try expectKeeps("b: []u8, w: anytype", "try w.writeAll(b[1..]);", false);
 }
 
-test "a function that stores, frees, returns or passes on an argument may keep it" {
+test "an argument that comes back in the result is still with the caller" {
+    try expectKeeps("b: []u8, h: *H", "_ = h; return b;", false);
+    try expectKeeps("b: []u8, h: *H", "return .{ .items = b[1..], .n = h.n };", false);
+    try expectKeeps("b: []u8, x: anytype", "return x.run(b);", true);
+}
+
+test "a function that stores, frees or passes on an argument may keep it" {
     try expectKeeps("b: []u8, h: *H", "h.items = b;", true);
     try expectKeeps("b: []u8, h: *H", "h.* = .{ .items = b[1..], .n = 0 };", true);
     try expectKeeps("b: []u8, h: *H", "global = b; h.n = 0;", true);
