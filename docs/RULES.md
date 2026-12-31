@@ -183,7 +183,7 @@ fn bar(x: i32) void {
 
 ### empty-defer
 
-Flags empty `defer {}` blocks.
+Flags empty `defer {}` blocks. A block with a comment is not empty: the comment says why there is nothing to do.
 
 **Bad:**
 ```zig
@@ -202,7 +202,7 @@ fn foo() !void {
 
 ### empty-errdefer
 
-Flags empty `errdefer {}` blocks.
+Flags empty `errdefer {}` blocks. A block with a comment is not empty: the comment says why there is nothing to do.
 
 **Bad:**
 ```zig
@@ -776,7 +776,7 @@ Limitations:
 
 ### empty-catch-engine
 
-Detects empty `catch {}` blocks.
+Detects empty `catch {}` blocks. A comment between `catch` and the end of the block says why the error is ignored, and such a block is not reported. A comment above or behind the statement does not count.
 
 **Bad:**
 ```zig
@@ -791,6 +791,12 @@ const file = std.fs.cwd().openFile("test.txt", .{}) catch |err| {
 };
 ```
 
+```zig
+wakeup.notify() catch {
+    // The reader polls again after a second, so a lost wakeup is harmless.
+};
+```
+
 ### swallowed-error
 
 Detects catch blocks that ignore errors without rethrowing or logging. An error is "swallowed" when the handler:
@@ -799,6 +805,14 @@ Detects catch blocks that ignore errors without rethrowing or logging. An error 
 - Doesn't rethrow the error
 - Doesn't call any functions (potential logging)
 - Simply continues execution
+
+A handler that was written on purpose is not reported:
+
+- It has a comment, between `catch` and the end of the handler, that says why. A comment above or behind the statement does not count.
+- It reads the captured error as a value: stores it (`out.* = err;`), puts it in a struct (`.{ .failed = err }`), yields it, or passes it on, also through the capture of a `switch` prong (`else => |e| e`). A `switch (err)` or a comparison only chooses what to do, and `_ = err;` drops the error.
+- On every path it returns or asserts that it is not reached: `catch |err| switch (err) { error.WriteFailed => unreachable }`. A `break` or a `continue` goes on in the function and does not count.
+
+So `catch |err| switch (err) { error.NotFound => {} }` is reported, until the prong or the handler has a comment.
 
 **Bad:**
 ```zig

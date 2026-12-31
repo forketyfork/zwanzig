@@ -9,11 +9,24 @@ const Ast = std.zig.Ast;
 /// an exit statement, `unreachable`, `@panic(...)`, `@trap()`, or a block, `if` or `switch` that
 /// ends in them. A labeled block is rejected, because a `break` to its label yields a value.
 pub fn neverYieldsValue(tree: *const Ast, node: u32) bool {
+    return leaves(tree, node, .jumps_leave);
+}
+
+/// True for an expression after which the function does not go on: it returns, or it asserts
+/// that it is not reached. A `break` or a `continue` goes on in the function.
+pub fn neverGoesOn(tree: *const Ast, node: u32) bool {
+    return leaves(tree, node, .jumps_go_on);
+}
+
+const Jumps = enum { jumps_leave, jumps_go_on };
+
+fn leaves(tree: *const Ast, node: u32, jumps: Jumps) bool {
     const tags = tree.nodes.items(.tag);
 
     switch (tags[node]) {
-        .@"return", .@"break", .@"continue", .unreachable_literal => return true,
-        .grouped_expression => return neverYieldsValue(tree, @intFromEnum(tree.nodes.items(.data)[node].node_and_token[0])),
+        .@"return", .unreachable_literal => return true,
+        .@"break", .@"continue" => return jumps == .jumps_leave,
+        .grouped_expression => return leaves(tree, @intFromEnum(tree.nodes.items(.data)[node].node_and_token[0]), jumps),
         .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
             const name = type_exprs.builtinCallName(tree, node) orelse return false;
             return std.mem.eql(u8, name, "@panic") or std.mem.eql(u8, name, "@trap");
@@ -25,19 +38,19 @@ pub fn neverYieldsValue(tree: *const Ast, node: u32) bool {
             var buf: [2]Ast.Node.Index = undefined;
             const statements = tree.blockStatements(&buf, @enumFromInt(node)) orelse return false;
             if (statements.len == 0) return false;
-            return neverYieldsValue(tree, @intFromEnum(statements[statements.len - 1]));
+            return leaves(tree, @intFromEnum(statements[statements.len - 1]), jumps);
         },
         .@"if", .if_simple => {
             const full = tree.fullIf(@enumFromInt(node)) orelse return false;
             const else_node = full.ast.else_expr.unwrap() orelse return false;
-            return neverYieldsValue(tree, @intFromEnum(full.ast.then_expr)) and
-                neverYieldsValue(tree, @intFromEnum(else_node));
+            return leaves(tree, @intFromEnum(full.ast.then_expr), jumps) and
+                leaves(tree, @intFromEnum(else_node), jumps);
         },
         .@"switch", .switch_comma => {
             const full = tree.switchFull(@enumFromInt(node));
             for (full.ast.cases) |case_node| {
                 const case = tree.fullSwitchCase(case_node) orelse return false;
-                if (!neverYieldsValue(tree, @intFromEnum(case.ast.target_expr))) return false;
+                if (!leaves(tree, @intFromEnum(case.ast.target_expr), jumps)) return false;
             }
             return full.ast.cases.len > 0;
         },

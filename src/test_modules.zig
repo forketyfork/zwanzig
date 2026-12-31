@@ -6,6 +6,7 @@ test {
     _ = @import("analysis/type_exprs.zig");
     _ = @import("analysis/control_flow.zig");
     _ = @import("analysis/fn_results.zig");
+    _ = @import("analysis/handlers.zig");
     _ = @import("analysis/import_resolver.zig");
     _ = @import("analyzer.zig");
     _ = @import("assertions.zig");
