@@ -1473,7 +1473,7 @@ fn createWidget(config: WidgetConfig) Widget {
 
 ## Per-Rule Configuration
 
-Extend the configuration system to support rule-specific options and common overrides.
+Extend the objects of "rules" in the config file (see [CONFIG.md](CONFIG.md#settings-of-a-rule)) with more common overrides and with the options of new rules.
 
 ### Common Options
 
@@ -1481,7 +1481,6 @@ Every rule supports these common configuration options:
 
 | Option | Type | Description |
 |--------|------|-------------|
-| `severity` | `string` | Override default severity: `"error"`, `"warning"`, `"hint"`, or `"off"` |
 | `exclude_tests` | `bool` | Skip checking inside `test` blocks (default varies by rule) |
 | `exclude_files` | `[]string` | Glob patterns for files to skip (e.g., `["*_test.zig", "vendor/**"]`) |
 
@@ -1493,18 +1492,15 @@ Every rule supports these common configuration options:
   "disabled_rules": ["todo"],
   "rules": {
     "unsafe-undefined": {
-      "severity": "error",
       "exclude_tests": true,
       "allowed_types": ["ThreadPool", "Thread.Pool", "CustomBuffer"],
       "allow_arrays": true
     },
     "no-print": {
-      "severity": "warning",
       "exclude_tests": true,
       "exclude_files": ["examples/**"]
     },
     "no-panic": {
-      "severity": "warning",
       "exclude_tests": true,
       "allowed_messages": ["unimplemented"]
     },
@@ -1530,17 +1526,13 @@ Every rule supports these common configuration options:
 
 ### Implementation Tasks
 
-1. **Extend config parser** (`src/cli/config.zig`):
-   - Parse `rules` object from JSON
-   - Store rule configs as `StringHashMap(json.Value)` or typed structs
-   - Validate rule names exist
-   - Support common options for all rules
+1. **Extend config parser** (`src/config.zig`):
+   - Add the keys to `RuleSettings` and to the table of keys of each rule
 
 2. **Add `RuleConfig` type**:
    ```zig
    pub const RuleConfig = struct {
        // Common fields (all rules)
-       severity: ?Severity = null,
        exclude_tests: ?bool = null,
        exclude_files: ?[]const []const u8 = null,
 

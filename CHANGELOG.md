@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `rules` in the config file sets the severity of a rule, for example `"rules": { "todo": { "severity": "error" } }`. For `divide-by-zero-engine` and `slice-bounds-engine`, `possible` sets the severity of the findings that hold on some paths only, or turns them off. (#285)
+- `--fail-on <severity>` sets the lowest severity of a finding that fails the run. With `--fail-on error`, warnings and hints are reported and zwanzig exits with status 0. (#285)
+
 ### Changed
 
 - Every finding now has the range of the code that it is about, with the end after its last character. Before, many findings had an empty range at their first character, so the text output drew one caret and SARIF marked nothing. A finding that pointed at the `(` or `=` in the middle of a call or statement now starts where that call or statement starts on the same line, so its column can differ; its line does not. A finding about a whole file is an empty range at its start. (#293)

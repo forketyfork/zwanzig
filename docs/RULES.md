@@ -697,6 +697,8 @@ The checker is path-sensitive and tracks:
 - branch constraints such as `x == 0`, `x != 0`, `x > 0`, `x <= -1`
 - mixed-path outcomes (reports "possible" when some paths are safe and some are unsafe)
 
+A definite finding is an error and a possible one a warning. The config key [`possible`](CONFIG.md#settings-of-a-rule) sets the severity of the possible findings or turns them off.
+
 Supported operations:
 - binary operators: `/` and `%`
 - builtins: `@divTrunc`, `@divFloor`, `@divExact`, `@mod`, `@rem`
@@ -977,6 +979,8 @@ The checker tracks index values and array/slice lengths through the dataflow eng
 
 - **Definite OOB**: index is provably outside the valid range on all reaching paths
 - **Possible OOB**: index may be outside the valid range on some paths
+
+Both are errors. The config key [`possible`](CONFIG.md#settings-of-a-rule) sets the severity of the possible findings or turns them off.
 
 Supported sources of length information:
 - Array literals (e.g., `[_]u8{ 1, 2, 3 }` — length 3)

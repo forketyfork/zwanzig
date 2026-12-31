@@ -66,16 +66,40 @@ Widening is on by default. Use `--use-widening` to force it on from the CLI (ove
 - `escape_models`: Array of escape model definitions for `stack-escape-engine` (see below)
 - `escape_max_depth`: Max helper-call depth for stack escape tracking (positive integer, default: 3)
 - `exclude`: Array of patterns for files and directories that a directory scan skips (see below)
+- `rules`: Object with the settings of single rules (see [Settings of a rule](#settings-of-a-rule))
 - `enabled_rules` and `disabled_rules` are mutually exclusive - only one can be present
 
 Sample config: [docs/zwanzig.sample.json](zwanzig.sample.json)
+
+## Settings of a rule
+
+`rules` has an object for each rule that it changes. The key is the name of the rule.
+
+```json
+{
+  "rules": {
+    "unused-parameter": { "severity": "error" },
+    "identifier-style": { "severity": "hint" },
+    "divide-by-zero-engine": { "severity": "error", "possible": "off" }
+  }
+}
+```
+
+- `severity`: `"error"`, `"warning"` or `"hint"`. It replaces the severity of the findings of the rule, in every output format. `rules` does not turn a rule on or off; `enabled_rules`, `disabled_rules`, `--do` and `--skip` do.
+- `possible`: `"error"`, `"warning"`, `"hint"` or `"off"`, for `divide-by-zero-engine` and `slice-bounds-engine`. These rules tell a *definite* finding, which holds on every path, from a *possible* one, which holds on some paths. `possible` sets the severity of the possible findings or turns them off.
+
+`severity` can lower a possible finding, but it does not raise it: with `"severity": "error"` a possible finding keeps its own severity unless `possible` says otherwise.
+
+The names in `rules` must be current rule names; an old name of a rule is an error. A config file with `rules` and without `enabled_rules` or `disabled_rules` runs all rules, as every config file does.
+
+To adopt a rule without failing CI, give it the severity `warning` and run `zwanzig --fail-on error` (see [USAGE.md](USAGE.md#exit-status)).
 
 ## Errors in the config file
 
 Zwanzig checks the whole config file before it analyzes a file. Each of these is an error: zwanzig prints the path of the config file and what is wrong, and exits with status 1.
 
 - **The file is not JSON.** The message has the line and the column where the parser stopped.
-- **A key that zwanzig does not know**, at the top level or in an entry of `resource_models` or `escape_models`. The message has the nearest known key, or the list of known keys.
+- **A key that zwanzig does not know**, at the top level, in an entry of `resource_models` or `escape_models`, or in the object of a rule in `rules`. The message has the nearest known key, or the list of known keys.
 - **A value of the wrong type or out of range.** The message has the key, with the index of the entry for a list, and what the value must be.
 - **A file that `--config` names and that does not exist or cannot be read.** A missing `.zwanzig.json` in the current directory is not an error.
 

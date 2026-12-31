@@ -244,8 +244,29 @@ pub const Analyzer = struct {
 
     pub fn analyzeProjectUnusedDecls(self: *Analyzer, files: []const []const u8) !void {
         if (!self.shouldRunProjectUnusedDecls()) return;
+        const reported_from = self.diagnostics.items.len;
         try project_unused_decl.analyze(self.getIoContext(), self.allocator, files, &self.diagnostics);
+        self.applyRuleSettings(reported_from);
         std.mem.sort(Diagnostic, self.diagnostics.items, {}, Diagnostic.lessThan);
+    }
+
+    /// Gives the findings from index `start` on the severity of the config file, and drops
+    /// the ones that it turns off.
+    fn applyRuleSettings(self: *Analyzer, start: usize) void {
+        const cfg = self.getConfig() orelse return;
+        var kept = start;
+        for (self.diagnostics.items[start..]) |diag| {
+            var finding = diag;
+            if (cfg.ruleSettings(finding.rule_id)) |settings| {
+                finding.severity = settings.severityOf(finding.severity, finding.confidence) orelse {
+                    finding.deinit(self.allocator);
+                    continue;
+                };
+            }
+            self.diagnostics.items[kept] = finding;
+            kept += 1;
+        }
+        self.diagnostics.shrinkRetainingCapacity(kept);
     }
 
     pub fn analyzeFile(self: *Analyzer, file_path: []const u8) !void {
@@ -262,9 +283,11 @@ pub const Analyzer = struct {
         // can safely free result's diagnostics.
         try self.diagnostics.ensureUnusedCapacity(self.allocator, result.diagnostics.items.len);
         if (result.parse_failure != null) try self.unparsed_files.ensureUnusedCapacity(self.allocator, 1);
+        const merged_from = self.diagnostics.items.len;
         for (result.diagnostics.items) |diag| {
             self.diagnostics.appendAssumeCapacity(diag);
         }
+        self.applyRuleSettings(merged_from);
         // Only free the backing array, not the diagnostics (now owned by self)
         result.diagnostics.deinit(self.allocator);
         result.diagnostics = .empty;
@@ -302,6 +325,7 @@ pub const Analyzer = struct {
         var source = Source.init(scratch_allocator, file_path, content);
         defer source.deinit();
         if (self.project) |*project| source.project = project;
+        source.config = self.getConfig();
         const type_info_available = source.hasTypeInfo();
 
         var cached_artifacts: ?CachedArtifacts = null;
@@ -580,9 +604,14 @@ pub const Analyzer = struct {
         return self.unparsed_files.items;
     }
 
-    /// True when the run does not end clean: it found issues or a file does not parse.
-    pub fn hasFailures(self: *const Analyzer) bool {
-        return self.diagnostics.items.len > 0 or self.unparsed_files.items.len > 0;
+    /// True when the run does not end clean: it has a finding of at least the severity
+    /// `fail_on`, or a file does not parse.
+    pub fn hasFailures(self: *const Analyzer, fail_on: diagnostic_mod.Severity) bool {
+        if (self.unparsed_files.items.len > 0) return true;
+        for (self.diagnostics.items) |diag| {
+            if (diag.severity.atLeast(fail_on)) return true;
+        }
+        return false;
     }
 
     pub fn hasDiagnostics(self: *Analyzer) bool {
@@ -999,10 +1028,10 @@ test "a file that does not parse fails the run and appears in the json output" {
     defer project.deinit();
 
     try project.analyze("ok.zig", "pub fn ok() void {}\n");
-    try std.testing.expect(!project.analyzer.hasFailures());
+    try std.testing.expect(!project.analyzer.hasFailures(.hint));
 
     try project.analyze("broken.zig", "const x = ;\n");
-    try std.testing.expect(project.analyzer.hasFailures());
+    try std.testing.expect(project.analyzer.hasFailures(.hint));
     try std.testing.expect(!project.analyzer.hasDiagnostics());
 
     var output: std.Io.Writer.Allocating = .init(allocator);

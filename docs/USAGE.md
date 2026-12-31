@@ -59,8 +59,10 @@ A file that does not parse fails the run (see "Exit status" below); the version 
 
 | Status | Meaning |
 |---|---|
-| 0 | Every file parses and no issue is found. |
-| 1 | The run did not end clean: an issue is found, a file does not parse, or the command line, the config or the file discovery failed. |
+| 0 | Every file parses and no issue of the `--fail-on` severity or higher is found. |
+| 1 | The run did not end clean: such an issue is found, a file does not parse, or the command line, the config or the file discovery failed. |
+
+`--fail-on <severity>` takes `error`, `warning` or `hint`. The default is `hint`, so every issue fails the run. With `--fail-on error`, warnings and hints are reported and the run passes. A file that does not parse fails the run at every threshold. The severity of a rule can be set in the config file, see [CONFIG.md](CONFIG.md#settings-of-a-rule).
 
 Zwanzig has no separate code per cause: issues and usage errors already share 1, and a CI step fails on any non-zero status. A file that does not parse uses 1 for the same reason, because the run could not check it. To tell the causes apart, read the `json` output: `total` counts issues and `parse_failures` lists the files that do not parse.
 

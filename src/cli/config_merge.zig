@@ -9,6 +9,7 @@ const CliArgs = args_mod.CliArgs;
 
 pub const MergedConfig = struct {
     rule_filter: RuleFilter,
+    rules: []const config.RuleSettings = &.{},
     analysis_limits: AnalysisLimits,
     resource_models: []const config.ResourceModel = &.{},
     escape_models: []const config.EscapeModel = &.{},
@@ -72,6 +73,7 @@ pub fn mergeLoadedConfig(allocator: std.mem.Allocator, cli_args: CliArgs, loaded
     return .{
         .rule_filter = rule_filter,
         .analysis_limits = (AnalysisLimits{}).withOverrides(loaded_config).withOverrides(cli_args),
+        .rules = loaded_config.rules,
         .resource_models = loaded_config.resource_models,
         .escape_models = loaded_config.escape_models,
         .escape_max_depth = loaded_config.escape_max_depth,
@@ -117,6 +119,7 @@ pub fn freeMergedConfig(allocator: std.mem.Allocator, cli_args: CliArgs, merged:
     }
 
     config.freeStrings(allocator, merged.config_exclude);
+    config.freeRuleSettings(allocator, merged.rules, merged.rules);
 
     config.freeResourceModels(allocator, merged.resource_models, merged.resource_models);
     config.freeEscapeModels(allocator, merged.escape_models, merged.escape_models);

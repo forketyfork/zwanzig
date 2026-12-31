@@ -2,10 +2,10 @@ const std = @import("std");
 const compat = @import("compat.zig");
 const RuleFilter = @import("rule_filter.zig").RuleFilter;
 const name_suggestion = @import("name_suggestion.zig");
-const diagnostic = @import("diagnostic.zig");
+const diagnostic_mod = @import("diagnostic.zig");
 
-const Severity = diagnostic.Severity;
-const Confidence = diagnostic.Confidence;
+const Severity = diagnostic_mod.Severity;
+const Confidence = diagnostic_mod.Confidence;
 
 /// Resource model kind matching store.zig ResourceKind
 pub const ResourceModelKind = enum {
@@ -995,10 +995,10 @@ test "parseConfig: an unknown top-level key is an error with the closest key" {
     try expectInvalid("unknown key \"excludes\"; did you mean \"exclude\"?",
         \\{"enabled_rules": ["dupe-import"], "excludes": ["vendor"]}
     );
-    try expectInvalid("unknown key \"rules\"; the known keys are \"enabled_rules\", \"disabled_rules\", \"exclude\", " ++
+    try expectInvalid("unknown key \"models\"; the known keys are \"enabled_rules\", \"disabled_rules\", \"rules\", \"exclude\", " ++
         "\"max_worklist_steps\", \"max_states_per_point\", \"use_widening\", \"escape_max_depth\", " ++
         "\"resource_models\", \"escape_models\"",
-        \\{"rules": {}}
+        \\{"models": {}}
     );
 }
 
@@ -1144,4 +1144,69 @@ test "writeError: names the config file" {
     );
     try expectErrorMessage("Error: config file not found: custom.json\n", "custom.json", ConfigError.FileNotFound, "");
     try expectErrorMessage("Error: cannot read config file conf: IsDir\n", "conf", ConfigError.ReadFailed, "IsDir");
+}
+
+test "parseConfig: the settings of rules" {
+    const allocator = std.testing.allocator;
+    var diagnostic: Diagnostic = .{};
+    defer diagnostic.deinit(allocator);
+    var parsed = try parseConfig(allocator,
+        \\{"rules": {
+        \\  "todo": {"severity": "error"},
+        \\  "identifier-style": {},
+        \\  "divide-by-zero-engine": {"severity": "warning", "possible": "off"}
+        \\}}
+    , &diagnostic);
+    defer parsed.deinit(allocator);
+
+    try std.testing.expectEqual(@as(?Severity, .err), parsed.ruleSettings("todo").?.severity);
+    try std.testing.expectEqual(@as(?Severity, null), parsed.ruleSettings("identifier-style").?.severity);
+    const divide = parsed.ruleSettings("divide-by-zero-engine").?;
+    try std.testing.expectEqual(@as(?Severity, .warning), divide.severity);
+    try std.testing.expectEqual(@as(?PossibleSeverity, .off), divide.possible);
+    try std.testing.expect(parsed.ruleSettings("unused-decl") == null);
+}
+
+test "parseConfig: invalid settings of rules say where they are wrong" {
+    try expectInvalid("\"rules\" must be an object with a key for each rule",
+        \\{"rules": ["todo"]}
+    );
+    try expectInvalid("\"rules.todo\" must be an object",
+        \\{"rules": {"todo": "error"}}
+    );
+    try expectInvalid("\"rules.todo.severity\" must be \"error\", \"warning\" or \"hint\"",
+        \\{"rules": {"todo": {"severity": "off"}}}
+    );
+    try expectInvalid("unknown key \"severty\" in \"rules.todo\"; did you mean \"severity\"?",
+        \\{"rules": {"todo": {"severty": "hint"}}}
+    );
+    // Only a rule that tells definite and possible findings apart has "possible".
+    try expectInvalid("unknown key \"possible\" in \"rules.todo\"; the known keys are \"severity\"",
+        \\{"rules": {"todo": {"possible": "off"}}}
+    );
+    // The entries before the invalid one are freed.
+    try expectInvalid("\"rules.slice-bounds-engine.possible\" must be \"error\", \"warning\", \"hint\" or \"off\"",
+        \\{"rules": {"todo": {"severity": "hint"}, "slice-bounds-engine": {"severity": "hint", "possible": "never"}}}
+    );
+}
+
+test "RuleSettings: \"severity\" sets the definite findings and never raises the possible ones" {
+    const expect = std.testing.expectEqual;
+    const none: RuleSettings = .{ .rule = "r" };
+    try expect(@as(?Severity, .warning), none.severityOf(.warning, .definite));
+    try expect(@as(?Severity, .warning), none.severityOf(.warning, .possible));
+
+    const to_error: RuleSettings = .{ .rule = "r", .severity = .err };
+    try expect(@as(?Severity, .err), to_error.severityOf(.warning, .definite));
+    try expect(@as(?Severity, .warning), to_error.severityOf(.warning, .possible));
+
+    const to_hint: RuleSettings = .{ .rule = "r", .severity = .hint };
+    try expect(@as(?Severity, .hint), to_hint.severityOf(.err, .definite));
+    try expect(@as(?Severity, .hint), to_hint.severityOf(.err, .possible));
+
+    const own: RuleSettings = .{ .rule = "r", .severity = .hint, .possible = .@"error" };
+    try expect(@as(?Severity, .err), own.severityOf(.warning, .possible));
+    const off: RuleSettings = .{ .rule = "r", .possible = .off };
+    try expect(@as(?Severity, null), off.severityOf(.warning, .possible));
+    try expect(@as(?Severity, .err), off.severityOf(.err, .definite));
 }
