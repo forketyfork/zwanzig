@@ -1614,7 +1614,7 @@ Where paths meet, the widening makes a resource `unknown` when its states differ
 
 #### Calls of functions in the same file
 
-When the engine goes into a called function, the parameters and their fields start without a state, and each parameter names the resource of its argument. So a release in a helper is a release in the caller, and two calls with two resources do not mix.
+When the engine goes into a called function, the parameters and their fields start without a state, so two calls with two resources do not mix. A parameter that the function releases on every path names the resource of its argument, so a release in such a helper is a release in the caller. A release on some paths only stays in the function: it can depend on a reference count or on another argument, and the engine does not follow these across the call.
 
 #### Ownership escape heuristics
 

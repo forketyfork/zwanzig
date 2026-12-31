@@ -62,6 +62,15 @@ pub const StoreViolation = struct {
     }
 };
 
+/// What a `defer` does with a resource, and the block whose end runs it. An `errdefer` that releases
+/// the resource in any way is `on_error`.
+pub const PendingRelease = packed struct(u64) {
+    scope_node: u32,
+    action: enum(u31) { free, close, on_error },
+    /// The release is not under a condition in the deferred code.
+    is_certain: bool,
+};
+
 pub const Owner = struct {
     container: VarId,
     how: How,
@@ -76,15 +85,6 @@ pub const Owner = struct {
     fn eql(self: Owner, other: Owner) bool {
         return self.container == other.container and self.how == other.how;
     }
-};
-
-/// What a `defer` does with a resource, and the block whose end runs it. An `errdefer` that releases
-/// the resource in any way is `on_error`.
-pub const PendingRelease = packed struct(u64) {
-    scope_node: u32,
-    action: enum(u31) { free, close, on_error },
-    /// The release is not under a condition in the deferred code.
-    is_certain: bool,
 };
 
 pub const Store = struct {
