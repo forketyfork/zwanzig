@@ -3,6 +3,7 @@ const ast_walk = @import("../../ast_walk.zig");
 const ids = @import("../../ids.zig");
 const Cfg = @import("../../cfg.zig").Cfg;
 const control_flow = @import("../../analysis/control_flow.zig");
+const carried_values = @import("../../semantic/carried_values.zig");
 
 /// The declaration of a `const` or `var`.
 pub const VarDeclInfo = struct {
@@ -228,6 +229,11 @@ pub fn mixin(comptime _Engine: type) type {
                 .grouped_expression, .unwrap_optional, .address_of, .@"try", .slice, .slice_open, .slice_sentinel => {
                     return resolveResourceVar(self, innerExpr(tree, expr_node) orelse return null, current_cfg);
                 },
+                .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                    const file = src.semantics() catch return null;
+                    const operand = carried_values.castOperand(file.expr(expr_node)) orelse return null;
+                    return resolveResourceVar(self, operand.node, current_cfg);
+                },
                 .@"catch", .@"orelse" => {
                     const value, const other = datas[expr_node].node_and_node;
                     if (!control_flow.neverYieldsValue(tree, @intFromEnum(other))) return null;
@@ -262,6 +268,15 @@ pub fn mixin(comptime _Engine: type) type {
                 },
                 else => return null,
             }
+        }
+
+        /// True for the name of a variable of a container, also of a `struct` inside a function.
+        /// Such a variable has static storage.
+        pub fn isStaticVar(self: *_Engine, identifier_node: u32) bool {
+            const src = self.source orelse return false;
+            const bindings = src.bindings() catch return false;
+            const id = bindings.resolve(identifier_node) orelse return false;
+            return bindings.decl(id).kind == .container_var;
         }
 
         /// The variable that an index expression reads, when it keeps its value for as long as it is

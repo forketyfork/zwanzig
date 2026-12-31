@@ -6,8 +6,9 @@
 
 const std = @import("std");
 const ast_walk = @import("../ast_walk.zig");
+const type_exprs = @import("../analysis/type_exprs.zig");
+const carried_values = @import("carried_values.zig");
 const types = @import("types.zig");
-const std_handles = @import("std_handles.zig");
 
 const Ast = std.zig.Ast;
 const Expr = types.Expr;
@@ -22,10 +23,19 @@ pub const Passed = union(enum) {
 /// Functions of the standard library that take over an argument, by the start of their name: the
 /// insertions of the containers, the start of a concurrent task, and a reallocation.
 const std_keepers = [_][]const u8{
-    "add",      "append", "async",   "concurrent", "enqueue", "fetchPut", "fromOwned", "getOrPut", "insert",
-    "prepend",  "push",   "put",     "realloc",    "register", "remap",   "set",       "spawn",    "store",
+    "add",     "append", "async", "concurrent", "enqueue",  "fetchPut", "fromOwned", "getOrPut", "insert",
+    "prepend", "push",   "put",   "realloc",    "register", "remap",    "set",       "spawn",    "store",
     "swap",
 };
+
+/// Methods of the standard library that end the life of the receiver or give away what it owns,
+/// by the start of their name.
+const std_enders = [_][]const u8{
+    "await", "cancel", "close", "deinit", "destroy", "detach", "finish", "free", "join", "kill", "toOwned", "wait",
+};
+
+/// Functions of the C library that keep a pointer.
+const c_keepers = [_][]const u8{ "atexit", "epoll_ctl", "kevent", "pthread_create", "pthread_setspecific", "sigaction" };
 
 /// Methods of readers and writers that use a buffer during the call only. The receiver is often
 /// an `anytype`, so its type does not tell.
@@ -60,20 +70,24 @@ fn mayKeepAt(call: Expr, passed: Passed, depth: u32) bool {
         if (std.mem.eql(u8, name, method)) return false;
     }
     if (!isStdValue(fn_expr)) return true;
-    for (std_keepers) |keeper| {
-        if (std.mem.startsWith(u8, name, keeper)) return true;
-    }
-    return switch (passed) {
-        // A method that ends the life of the value, such as `child.wait()` or `list.deinit()`,
-        // also ends what the value owns.
-        .receiver => !isHandleValue(fn_expr),
-        .argument => false,
+    const givers: []const []const u8 = switch (passed) {
+        .receiver => &std_enders,
+        .argument => if (isCopyOfElements(name)) return false else &std_keepers,
     };
+    if (startsWithAny(name, givers)) return true;
+    return passed == .argument and startsWithAny(name, &c_keepers);
 }
 
-fn isHandleValue(fn_expr: Expr) bool {
-    if (fn_expr.tag() != .field_access) return false;
-    return std_handles.isHandle(fn_expr.at(fn_expr.data().node_and_token[0]));
+/// `list.appendSlice(gpa, buf)` copies the elements of `buf`.
+fn isCopyOfElements(name: []const u8) bool {
+    return startsWithAny(name, &.{ "append", "insert" }) and std.mem.indexOf(u8, name, "Slice") != null;
+}
+
+fn startsWithAny(name: []const u8, starts: []const []const u8) bool {
+    for (starts) |start| {
+        if (std.mem.startsWith(u8, name, start)) return true;
+    }
+    return false;
 }
 
 fn calledName(fn_expr: Expr) ?[]const u8 {
@@ -107,10 +121,7 @@ pub fn returnsNoArgument(call: Expr) bool {
     const fn_expr = call.at(full.ast.fn_expr);
     const name = calledName(fn_expr) orelse return false;
     if (!isStdValue(fn_expr)) return false;
-    for (std_keepers) |keeper| {
-        if (std.mem.startsWith(u8, name, keeper)) return false;
-    }
-    return true;
+    return !startsWithAny(name, &std_keepers);
 }
 
 /// True when the expression names something of the standard library, has a type of it, or is the
@@ -121,11 +132,11 @@ pub fn isStdValue(expr: Expr) bool {
 
 fn isStdValueAt(expr: Expr, depth: u32) bool {
     if (depth == 0) return false;
-    if (isStdName(expr, depth)) return true;
+    if (isStdName(expr)) return true;
     if (expr.declaredType()) |declared| {
         const value_type = declared.payloadType().pointeeOrSelf();
-        if (isStdName(value_type, depth)) return true;
-        if (value_type.genericFunction()) |function| return isStdName(function, depth);
+        if (isStdName(value_type)) return true;
+        if (value_type.genericFunction()) |function| return isStdName(function);
         return false;
     }
     const tree = expr.file.tree;
@@ -148,9 +159,9 @@ fn isStdValueAt(expr: Expr, depth: u32) bool {
 }
 
 /// True for `std` and every name below it, also through aliases.
-fn isStdName(expr: Expr, depth: u32) bool {
+fn isStdName(expr: Expr) bool {
     var current = expr;
-    for (0..depth) |_| {
+    for (0..types.max_depth) |_| {
         switch (current.tag()) {
             .identifier => current = current.aliasInit() orelse return false,
             .field_access => current = current.at(current.data().node_and_token[0]),
@@ -250,11 +261,43 @@ const Body = struct {
             },
             .call, .call_comma, .call_one, .call_one_comma => self.visitCall(expr, kept),
             .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
-                const copies = isCopyBuiltin(expr);
-                var walker: Children = .{ .body = self, .kept = !copies };
+                const goes_on = kept or (!isCopyBuiltin(expr) and carried_values.castOperand(expr) == null);
+                var walker: Children = .{ .body = self, .kept = goes_on };
                 ast_walk.walkChildren(Children, tree, node_index, &walker, Children.visit) catch |err| switch (err) {};
             },
             .fn_decl, .test_decl => {},
+            // The value of the operand is a part of this value, or this value itself.
+            .grouped_expression,
+            .unwrap_optional,
+            .address_of,
+            .@"try",
+            .@"comptime",
+            .@"nosuspend",
+            .@"catch",
+            .@"orelse",
+            .slice,
+            .slice_open,
+            .slice_sentinel,
+            .struct_init,
+            .struct_init_comma,
+            .struct_init_one,
+            .struct_init_one_comma,
+            .struct_init_dot,
+            .struct_init_dot_comma,
+            .struct_init_dot_two,
+            .struct_init_dot_two_comma,
+            .array_init,
+            .array_init_comma,
+            .array_init_one,
+            .array_init_one_comma,
+            .array_init_dot,
+            .array_init_dot_comma,
+            .array_init_dot_two,
+            .array_init_dot_two_comma,
+            => {
+                var walker: Children = .{ .body = self, .kept = kept };
+                ast_walk.walkChildren(Children, tree, node_index, &walker, Children.visit) catch |err| switch (err) {};
+            },
             else => {
                 var walker: Children = .{ .body = self, .kept = true };
                 ast_walk.walkChildren(Children, tree, node_index, &walker, Children.visit) catch |err| switch (err) {};
@@ -329,9 +372,8 @@ fn hasScalarElements(list: Expr) bool {
 
 /// A builtin that copies memory or reads a number, and keeps no pointer.
 fn isCopyBuiltin(expr: Expr) bool {
-    const type_exprs = @import("../analysis/type_exprs.zig");
     const name = type_exprs.builtinCallName(expr.file.tree, expr.node) orelse return false;
-    for ([_][]const u8{ "@memcpy", "@memmove", "@memset", "@min", "@max", "@mod", "@rem", "@divTrunc", "@divFloor", "@divExact" }) |copy| {
+    for ([_][]const u8{ "@memcpy", "@memmove", "@prefetch", "@memset", "@min", "@max", "@mod", "@rem", "@divTrunc", "@divFloor", "@divExact" }) |copy| {
         if (std.mem.eql(u8, name, copy)) return true;
     }
     return false;

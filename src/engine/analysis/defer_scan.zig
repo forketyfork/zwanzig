@@ -165,8 +165,10 @@ pub fn mixin(comptime _Engine: type) type {
         ) EngineError!void {
             const calls = try _Engine.resource_calls.releasesIn(self, expr_node);
             defer self.allocator.free(calls);
+            // A deferred call that is not a release may still end what it gets: `defer node.deinit()`.
+            if (calls.len == 0 and !error_only) try _Engine.regions.applyCalls(self, state, expr_node, current_cfg);
             for (calls) |call_node| {
-                const release = _Engine.resource_calls.resolveRelease(self, state, call_node, current_cfg) orelse {
+                const release = (try _Engine.resource_calls.resolveRelease(self, state, call_node, current_cfg)) orelse {
                     try _Engine.resource_calls.forgetUnresolved(self, state, call_node, current_cfg);
                     continue;
                 };

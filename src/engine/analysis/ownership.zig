@@ -4,7 +4,10 @@ const ast_walk = @import("../../ast_walk.zig");
 const Cfg = @import("../../cfg.zig").Cfg;
 const ProgramState = @import("../state.zig").ProgramState;
 const EngineError = @import("../base.zig").EngineError;
+const argument_use = @import("../../semantic/argument_use.zig");
+const carried_values = @import("../../semantic/carried_values.zig");
 const std_handles = @import("../../semantic/std_handles.zig");
+const Expr = @import("../../semantic/types.zig").Expr;
 const var_resolution_mod = @import("var_resolution.zig");
 
 pub fn mixin(comptime _Engine: type) type {
@@ -104,88 +107,52 @@ pub fn mixin(comptime _Engine: type) type {
             const var_id = _Engine.var_resolution.resolveResourceVar(self, expr_node, current_cfg) orelse return;
             if (state.getRegionState(var_id) == .closed) {
                 // The number of a closed descriptor may still be a key: `map.remove(self.fd)`.
-                const value = _Engine.resource_calls.exprOf(self, expr_node) orelse return;
+                const value = (try _Engine.resource_calls.exprOf(self, expr_node)) orelse return;
                 if (std_handles.isDescriptor(value)) return;
             }
             try state.trackUse(var_id, resolveCallToken(self, expr_node));
         }
 
+        /// The value of the expression goes to a place that outlives the function or that the
+        /// engine does not follow: every resource that it may carry is no longer tracked.
         pub fn markEscapedInExpr(self: *_Engine, state: *ProgramState, expr_node: u32, current_cfg: *const Cfg) EngineError!void {
+            const expr = (try _Engine.resource_calls.exprOf(self, expr_node)) orelse return;
+            var carried: std.ArrayList(carried_values.Carried) = .empty;
+            defer carried.deinit(self.allocator);
+            try carried_values.collect(self.allocator, expr, &carried);
+            for (carried.items) |item| try escapeValue(self, state, item, current_cfg);
+        }
+
+        /// `p.name` and `p.*` read what is in the memory of `p`, so they carry the resources that
+        /// were stored there, but not the memory itself. `&p.name`, `p.items[0..n]` and `p.ptr` can
+        /// point into it. A part of a handle, such as `file.handle`, is the handle.
+        fn escapeValue(self: *_Engine, state: *ProgramState, carried: carried_values.Carried, current_cfg: *const Cfg) EngineError!void {
             const src = self.source orelse return;
             const tree = src.ast() catch return;
-            const tags = tree.nodes.items(.tag);
-            const datas = tree.nodes.items(.data);
-            const main_tokens = tree.nodes.items(.main_token);
-            const token_tags = tree.tokens.items(.tag);
-
-            if (expr_node >= tags.len) return;
-
-            switch (tags[expr_node]) {
-                .identifier => {
-                    if (_Engine.var_resolution.resolveVarIdFromIdentifier(self, expr_node, current_cfg)) |var_id| {
-                        try state.trackEscapeOwned(var_id);
-                        state.trackEscape(var_id);
-                        const token = main_tokens[expr_node];
-                        if (ids.varIndex(var_id) == token and token < token_tags.len and token_tags[token] == .identifier) {
-                            const name = tree.tokenSlice(token);
-                            try state.trackEscapeByName(tree, name);
-                        }
-                    }
-                },
-                .grouped_expression, .unwrap_optional => {
-                    const data = datas[expr_node].node_and_token;
-                    try markEscapedInExpr(self, state, @intFromEnum(data[0]), current_cfg);
-                },
-                .slice, .slice_open, .slice_sentinel => {
-                    const slice = tree.fullSlice(@enumFromInt(expr_node)) orelse return;
-                    try markEscapedInExpr(self, state, @intFromEnum(slice.ast.sliced), current_cfg);
-                },
-                .array_access => {
-                    const pair = datas[expr_node].node_and_node;
-                    try markEscapedInExpr(self, state, @intFromEnum(pair[0]), current_cfg);
-                },
-                .field_access => {
-                    const data = datas[expr_node].node_and_token;
-                    try markEscapedInExpr(self, state, @intFromEnum(data[0]), current_cfg);
-                },
-                .address_of, .deref, .@"try" => {
-                    const child = datas[expr_node].node;
-                    try markEscapedInExpr(self, state, @intFromEnum(child), current_cfg);
-                },
-                .@"catch" => {
-                    const pair = datas[expr_node].node_and_node;
-                    try markEscapedInExpr(self, state, @intFromEnum(pair[0]), current_cfg);
-                    try markEscapedInExpr(self, state, @intFromEnum(pair[1]), current_cfg);
-                },
-                .struct_init, .struct_init_comma, .struct_init_one, .struct_init_one_comma, .struct_init_dot, .struct_init_dot_comma, .struct_init_dot_two, .struct_init_dot_two_comma => {
-                    var buf: [2]std.zig.Ast.Node.Index = undefined;
-                    const struct_init = tree.fullStructInit(&buf, @enumFromInt(expr_node)) orelse return;
-                    for (struct_init.ast.fields) |field| {
-                        try markEscapedInExpr(self, state, @intFromEnum(field), current_cfg);
-                    }
-                },
-                .container_field, .container_field_init, .container_field_align => {
-                    const field = tree.fullContainerField(@enumFromInt(expr_node)) orelse return;
-                    if (field.ast.value_expr.unwrap()) |value_expr| {
-                        try markEscapedInExpr(self, state, @intFromEnum(value_expr), current_cfg);
-                    } else if (field.ast.tuple_like) {
-                        if (field.ast.type_expr.unwrap()) |value_expr| {
-                            try markEscapedInExpr(self, state, @intFromEnum(value_expr), current_cfg);
-                        }
-                    }
-                },
-                .array_init, .array_init_comma, .array_init_one, .array_init_one_comma, .array_init_dot, .array_init_dot_comma, .array_init_dot_two, .array_init_dot_two_comma => {
-                    var buf: [2]std.zig.Ast.Node.Index = undefined;
-                    const array_init = tree.fullArrayInit(&buf, @enumFromInt(expr_node)) orelse return;
-                    for (array_init.ast.elements) |elem| {
-                        try markEscapedInExpr(self, state, @intFromEnum(elem), current_cfg);
-                    }
-                },
-                else => {},
+            var is_part = false;
+            var node = carried.value.node;
+            var addressed = carried.addressed;
+            while (true) {
+                if (_Engine.var_resolution.resolveResourceVar(self, node, current_cfg)) |var_id| {
+                    const stays = is_part and !addressed and state.getRegionState(var_id) == .allocated;
+                    try state.trackEscapeOwned(var_id);
+                    if (!stays) state.trackEscape(var_id);
+                }
+                if (tree.nodeTag(@enumFromInt(node)) == .field_access) {
+                    const name_token = tree.nodeData(@enumFromInt(node)).node_and_token[1];
+                    if (std.mem.eql(u8, tree.tokenSlice(name_token), "ptr")) addressed = true;
+                }
+                is_part = is_part or switch (tree.nodeTag(@enumFromInt(node))) {
+                    .field_access, .array_access, .deref => true,
+                    else => false,
+                };
+                node = var_resolution_mod.innerExpr(tree, node) orelse return;
             }
         }
 
-        pub fn trackEscapesFromCall(self: *_Engine, state: *ProgramState, call_node: u32, current_cfg: *const Cfg) void {
+        /// Reports a value that a pending `defer` frees and that the call puts into a container that
+        /// lives longer. This must run before the value counts as moved, which drops the `defer`.
+        fn checkInsertion(self: *_Engine, state: *ProgramState, call_node: u32, current_cfg: *const Cfg) EngineError!void {
             const src = self.source orelse return;
             const tree = src.ast() catch return;
             const tags = tree.nodes.items(.tag);
@@ -247,40 +214,8 @@ pub fn mixin(comptime _Engine: type) type {
                         std.mem.eql(u8, fn_name, "insertSlice");
                     const skip_escape_check = is_slice_store and isDirectSliceCopyArgument(tree, tags, datas, item_node);
                     if (!skip_escape_check) {
-                        checkDeferFreesEscapeeIntoContainer(self, state, call_node, receiver_node, item_node, current_cfg) catch return;
+                        try checkDeferFreesEscapeeIntoContainer(self, state, call_node, receiver_node, item_node, current_cfg);
                     }
-                }
-                markEscapedInExpr(self, state, item_node, current_cfg) catch return;
-                return;
-            }
-
-            if (std.mem.eql(u8, fn_name, "put") or
-                std.mem.eql(u8, fn_name, "putNoClobber") or
-                std.mem.eql(u8, fn_name, "putAssumeCapacity") or
-                std.mem.eql(u8, fn_name, "putNoClobberAssumeCapacity"))
-            {
-                if (full_call.ast.params.len >= 1) {
-                    const key_node = @intFromEnum(full_call.ast.params[0]);
-                    markEscapedInExpr(self, state, key_node, current_cfg) catch return;
-                }
-                if (full_call.ast.params.len >= 2) {
-                    const value_node = @intFromEnum(full_call.ast.params[1]);
-                    markEscapedInExpr(self, state, value_node, current_cfg) catch return;
-                }
-                return;
-            }
-
-            if (std.mem.startsWith(u8, fn_name, "init") or
-                std.mem.startsWith(u8, fn_name, "setup") or
-                std.mem.startsWith(u8, fn_name, "set") or
-                std.mem.startsWith(u8, fn_name, "store") or
-                std.mem.startsWith(u8, fn_name, "register") or
-                std.mem.startsWith(u8, fn_name, "add") or
-                std.mem.startsWith(u8, fn_name, "push"))
-            {
-                for (full_call.ast.params) |param| {
-                    const param_node = @intFromEnum(param);
-                    markEscapedInExpr(self, state, param_node, current_cfg) catch return;
                 }
             }
         }
@@ -472,132 +407,67 @@ pub fn mixin(comptime _Engine: type) type {
             return null;
         }
 
-        /// Record ownership when passing resources to functions that take a pointer as first argument.
-        /// This handles patterns like `initCache(cache, entries, ...)` where entries becomes owned by cache.
-        pub fn recordOwnershipFromCall(self: *_Engine, state: *ProgramState, call_node: u32, current_cfg: *const Cfg) EngineError!void {
+        /// Applies what the call does with the resources that it gets. A function that only reads or
+        /// fills an argument leaves the resource with the caller. After any other call the owner is
+        /// not known, and neither is it for the resources that a passed container holds.
+        pub fn passToCall(self: *_Engine, state: *ProgramState, call_node: u32, current_cfg: *const Cfg) EngineError!void {
             const src = self.source orelse return;
             const tree = src.ast() catch return;
-            const tags = tree.nodes.items(.tag);
-            const datas = tree.nodes.items(.data);
-            const main_tokens = tree.nodes.items(.main_token);
-            const token_tags = tree.tokens.items(.tag);
+            // `allocator.dupe(u8, name)` and `dir.openFile(io, path, .{})` keep no argument.
+            if ((try _Engine.resource_calls.resolveResourceCall(self, call_node)) != null) return;
+            try checkInsertion(self, state, call_node, current_cfg);
 
-            if (call_node >= tags.len) return;
-
-            var call_buf: [1]std.zig.Ast.Node.Index = undefined;
-            const full_call = switch (tags[call_node]) {
-                .call, .call_comma, .call_one, .call_one_comma => tree.fullCall(&call_buf, @enumFromInt(call_node)),
-                else => null,
-            } orelse return;
-
-            if (full_call.ast.params.len < 2) return;
-
-            const first_arg_node = @intFromEnum(full_call.ast.params[0]);
-            const first_arg_var = _Engine.var_resolution.resolveResourceVar(self, first_arg_node, current_cfg) orelse return;
-
-            const first_arg_is_ptr = blk: {
-                if (self.type_context) |type_ctx| {
-                    const token = ids.varIndex(first_arg_var);
-                    if (token < token_tags.len and token_tags[token] == .identifier) {
-                        const name = tree.tokenSlice(token);
-                        if (type_ctx.getDeclType(name)) |type_info| {
-                            if (type_info.kind == .pointer) break :blk true;
-                        }
-                    }
-                }
-                if (first_arg_node < tags.len and tags[first_arg_node] == .address_of) {
-                    break :blk true;
-                }
-                if (state.getRegionState(first_arg_var)) |rs| {
-                    if (rs == .allocated) break :blk true;
-                }
-                break :blk false;
-            };
-
-            const callee_is_init_fn = blk: {
-                const callee_node: u32 = @intFromEnum(full_call.ast.fn_expr);
-                if (callee_node >= tags.len) break :blk false;
-                const fn_name_token = switch (tags[callee_node]) {
-                    .identifier => main_tokens[callee_node],
-                    .field_access => datas[callee_node].node_and_token[1],
-                    else => break :blk false,
-                };
-                if (fn_name_token >= token_tags.len or token_tags[fn_name_token] != .identifier) break :blk false;
-                const fn_name = tree.tokenSlice(fn_name_token);
-                break :blk std.mem.startsWith(u8, fn_name, "init");
-            };
-
-            for (full_call.ast.params[1..]) |param| {
-                const param_node = @intFromEnum(param);
-                if (_Engine.var_resolution.resolveResourceVar(self, param_node, current_cfg)) |param_var| {
-                    if (state.getRegionState(param_var)) |rs| {
-                        if (rs == .allocated or rs == .open) {
-                            if (first_arg_is_ptr or callee_is_init_fn) {
-                                try state.trackOwnership(param_var, first_arg_var);
-                                try state.trackEscapeOwned(param_var);
-                                state.trackEscape(param_var);
-                            }
-                        }
-                    }
-                }
+            var buffer: [1]std.zig.Ast.Node.Index = undefined;
+            const full_call = tree.fullCall(&buffer, @enumFromInt(call_node)) orelse return;
+            const call = (try _Engine.resource_calls.exprOf(self, call_node)) orelse return;
+            if (tree.nodeTag(full_call.ast.fn_expr) == .field_access) {
+                const receiver = @intFromEnum(tree.nodeData(full_call.ast.fn_expr).node_and_token[0]);
+                try passArgument(self, state, call, .receiver, receiver, current_cfg);
+            }
+            for (full_call.ast.params, 0..) |param, i| {
+                try passArgument(self, state, call, .{ .argument = @intCast(i) }, @intFromEnum(param), current_cfg);
             }
         }
 
-        pub fn trackEscapesInExpr(self: *_Engine, state: *ProgramState, expr_node: u32, current_cfg: *const Cfg) void {
-            const src = self.source orelse return;
-            const tree = src.ast() catch return;
-            const tags = tree.nodes.items(.tag);
-            const datas = tree.nodes.items(.data);
-
-            if (expr_node >= tags.len) return;
-
-            switch (tags[expr_node]) {
-                .call, .call_comma, .call_one, .call_one_comma => {
-                    trackEscapesFromCall(self, state, expr_node, current_cfg);
-                },
-                .grouped_expression, .unwrap_optional => {
-                    const data = datas[expr_node].node_and_token;
-                    trackEscapesInExpr(self, state, @intFromEnum(data[0]), current_cfg);
-                },
-                .slice, .slice_open, .slice_sentinel => {
-                    const slice = tree.fullSlice(@enumFromInt(expr_node)) orelse return;
-                    trackEscapesInExpr(self, state, @intFromEnum(slice.ast.sliced), current_cfg);
-                },
-                .array_access => {
-                    const pair = datas[expr_node].node_and_node;
-                    trackEscapesInExpr(self, state, @intFromEnum(pair[0]), current_cfg);
-                },
-                .field_access => {
-                    const data = datas[expr_node].node_and_token;
-                    trackEscapesInExpr(self, state, @intFromEnum(data[0]), current_cfg);
-                },
-                .address_of, .deref, .@"try" => {
-                    const child = datas[expr_node].node;
-                    trackEscapesInExpr(self, state, @intFromEnum(child), current_cfg);
-                },
-                .@"catch" => {
-                    const pair = datas[expr_node].node_and_node;
-                    trackEscapesInExpr(self, state, @intFromEnum(pair[0]), current_cfg);
-                    trackEscapesInExpr(self, state, @intFromEnum(pair[1]), current_cfg);
-                },
-                .struct_init, .struct_init_comma, .struct_init_one, .struct_init_one_comma, .struct_init_dot, .struct_init_dot_comma, .struct_init_dot_two, .struct_init_dot_two_comma => {
-                    var buf: [2]std.zig.Ast.Node.Index = undefined;
-                    const struct_init = tree.fullStructInit(&buf, @enumFromInt(expr_node)) orelse return;
-                    for (struct_init.ast.fields) |field| {
-                        trackEscapesInExpr(self, state, @intFromEnum(field), current_cfg);
-                    }
-                },
-                .array_init, .array_init_comma, .array_init_one, .array_init_one_comma, .array_init_dot, .array_init_dot_comma, .array_init_dot_two, .array_init_dot_two_comma => {
-                    var buf: [2]std.zig.Ast.Node.Index = undefined;
-                    const array_init = tree.fullArrayInit(&buf, @enumFromInt(expr_node)) orelse return;
-                    for (array_init.ast.elements) |elem| {
-                        trackEscapesInExpr(self, state, @intFromEnum(elem), current_cfg);
-                    }
-                },
-                else => {},
-            }
+        fn passArgument(
+            self: *_Engine,
+            state: *ProgramState,
+            call: Expr,
+            passed: argument_use.Passed,
+            argument_node: u32,
+            current_cfg: *const Cfg,
+        ) EngineError!void {
+            var carried: std.ArrayList(carried_values.Carried) = .empty;
+            defer carried.deinit(self.allocator);
+            try carried_values.collect(self.allocator, call.at(argument_node), &carried);
+            // The question about the function is the expensive part, and few arguments are tracked.
+            const has_resource = for (carried.items) |item| {
+                if (holdsResource(self, state, item.value.node, current_cfg)) break true;
+            } else false;
+            if (!has_resource or !argument_use.mayKeep(call, passed)) return;
+            for (carried.items) |item| try escapeValue(self, state, item, current_cfg);
         }
 
+        /// True when the expression, or a value that it is read from, is a live resource or holds
+        /// one.
+        fn holdsResource(self: *_Engine, state: *const ProgramState, expr_node: u32, current_cfg: *const Cfg) bool {
+            const src = self.source orelse return false;
+            const tree = src.ast() catch return false;
+            var current: ?u32 = expr_node;
+            while (current) |node| : (current = var_resolution_mod.innerExpr(tree, node)) {
+                const var_id = _Engine.var_resolution.resolveResourceVar(self, node, current_cfg) orelse continue;
+                if (state.store.isOwner(var_id)) return true;
+                switch (state.getRegionState(var_id) orelse continue) {
+                    .allocated, .open => return true,
+                    .unknown, .freed, .closed, .non_allocated => {},
+                }
+            }
+            return false;
+        }
+
+        /// The variable `container_var` got the value of the expression. It holds the resources that
+        /// are parts of the value, as in `.{ .items = buf }` and `wrap(buf)`. When the value is one
+        /// of several resources, it is not known which of them the variable names.
         pub fn recordOwnershipFromExpr(
             self: *_Engine,
             state: *ProgramState,
@@ -605,77 +475,16 @@ pub fn mixin(comptime _Engine: type) type {
             container_var: ids.VarId,
             current_cfg: *const Cfg,
         ) EngineError!void {
-            const src = self.source orelse return;
-            const tree = src.ast() catch return;
-            const tags = tree.nodes.items(.tag);
-            const datas = tree.nodes.items(.data);
-
-            if (expr_node >= tags.len) return;
-
-            switch (tags[expr_node]) {
-                .struct_init,
-                .struct_init_comma,
-                .struct_init_one,
-                .struct_init_one_comma,
-                .struct_init_dot,
-                .struct_init_dot_comma,
-                .struct_init_dot_two,
-                .struct_init_dot_two_comma,
-                => try recordOwnershipFromStructInit(self, state, expr_node, container_var, current_cfg),
-                .grouped_expression, .unwrap_optional => {
-                    const data = datas[expr_node].node_and_token;
-                    try recordOwnershipFromExpr(self, state, @intFromEnum(data[0]), container_var, current_cfg);
-                },
-                .@"try" => try recordOwnershipFromExpr(self, state, @intFromEnum(datas[expr_node].node), container_var, current_cfg),
-                .@"catch" => {
-                    const pair = datas[expr_node].node_and_node;
-                    try recordOwnershipFromExpr(self, state, @intFromEnum(pair[0]), container_var, current_cfg);
-                    try recordOwnershipFromExpr(self, state, @intFromEnum(pair[1]), container_var, current_cfg);
-                },
-                else => {},
-            }
-        }
-
-        pub fn recordOwnershipFromStructInit(
-            self: *_Engine,
-            state: *ProgramState,
-            struct_node: u32,
-            container_var: ids.VarId,
-            current_cfg: *const Cfg,
-        ) EngineError!void {
-            const src = self.source orelse return;
-            const tree = src.ast() catch return;
-            const tags = tree.nodes.items(.tag);
-
-            if (struct_node >= tags.len) return;
-
-            var buf: [2]std.zig.Ast.Node.Index = undefined;
-            const struct_init = tree.fullStructInit(&buf, @enumFromInt(struct_node)) orelse return;
-
-            for (struct_init.ast.fields) |field| {
-                const field_idx = @intFromEnum(field);
-                if (field_idx >= tags.len) continue;
-
-                switch (tags[field_idx]) {
-                    .container_field, .container_field_init, .container_field_align => {
-                        const full_field = tree.fullContainerField(@enumFromInt(field_idx)) orelse continue;
-                        if (full_field.ast.value_expr.unwrap()) |value_expr| {
-                            if (_Engine.var_resolution.resolveResourceVar(self, @intFromEnum(value_expr), current_cfg)) |var_id| {
-                                try state.trackOwnership(var_id, container_var);
-                            }
-                        } else if (full_field.ast.tuple_like) {
-                            if (full_field.ast.type_expr.unwrap()) |value_expr| {
-                                if (_Engine.var_resolution.resolveResourceVar(self, @intFromEnum(value_expr), current_cfg)) |var_id| {
-                                    try state.trackOwnership(var_id, container_var);
-                                }
-                            }
-                        }
-                    },
-                    else => {
-                        if (_Engine.var_resolution.resolveResourceVar(self, field_idx, current_cfg)) |var_id| {
-                            try state.trackOwnership(var_id, container_var);
-                        }
-                    },
+            const expr = (try _Engine.resource_calls.exprOf(self, expr_node)) orelse return;
+            var carried: std.ArrayList(carried_values.Carried) = .empty;
+            defer carried.deinit(self.allocator);
+            try carried_values.collect(self.allocator, expr, &carried);
+            for (carried.items) |item| {
+                if (item.wrapped) {
+                    const var_id = _Engine.var_resolution.resolveResourceVar(self, item.value.node, current_cfg) orelse continue;
+                    try state.trackOwnership(var_id, container_var);
+                } else if (item.conditional) {
+                    try escapeValue(self, state, item, current_cfg);
                 }
             }
         }
@@ -750,102 +559,6 @@ pub fn mixin(comptime _Engine: type) type {
             const resource_var = _Engine.var_resolution.resolveResourceVar(self, rhs_node, current_cfg) orelse return;
             try state.trackOwnership(resource_var, container_var);
             try _Engine.ownership.escapeOwnedFromFieldBase(self, state, tree, base_node, container_var, resource_var);
-        }
-
-        pub fn escapeReturnedVars(self: *_Engine, state: *ProgramState, fn_node: ids.AstNodeId, current_cfg: *const Cfg) EngineError!void {
-            const src = self.source orelse return;
-            const tree = src.ast() catch return;
-            const tags = tree.nodes.items(.tag);
-            const fn_index = ids.astIndex(fn_node);
-            if (fn_index >= tags.len or tags[fn_index] != .fn_decl) return;
-            const fn_data = tree.nodes.items(.data)[fn_index];
-            const body_node = @intFromEnum(fn_data.node_and_node[1]);
-            if (body_node == 0) return;
-            try escapeReturnedVarsInNode(self, state, body_node, current_cfg, tree);
-        }
-
-        pub fn escapeReturnedVarsInNode(
-            self: *_Engine,
-            state: *ProgramState,
-            node: u32,
-            current_cfg: *const Cfg,
-            tree: *const std.zig.Ast,
-        ) EngineError!void {
-            const tags = tree.nodes.items(.tag);
-            const datas = tree.nodes.items(.data);
-
-            if (node == 0 or node >= tags.len) return;
-
-            switch (tags[node]) {
-                .@"return" => {
-                    if (datas[node].opt_node.unwrap()) |ret_expr| {
-                        try markEscapedInExpr(self, state, @intFromEnum(ret_expr), current_cfg);
-                    }
-                },
-                .block, .block_semicolon, .block_two, .block_two_semicolon => {
-                    var statements: []const u32 = &.{};
-                    var scratch_buf: [2]u32 = undefined;
-
-                    switch (tags[node]) {
-                        .block, .block_semicolon => {
-                            const extra_range = datas[node].extra_range;
-                            const start = @intFromEnum(extra_range.start);
-                            const end = @intFromEnum(extra_range.end);
-                            statements = tree.extra_data[start..end];
-                        },
-                        .block_two, .block_two_semicolon => {
-                            const opt_nodes = datas[node].opt_node_and_opt_node;
-                            var count: usize = 0;
-                            if (opt_nodes[0].unwrap()) |n| {
-                                scratch_buf[count] = @intFromEnum(n);
-                                count += 1;
-                            }
-                            if (opt_nodes[1].unwrap()) |n| {
-                                scratch_buf[count] = @intFromEnum(n);
-                                count += 1;
-                            }
-                            statements = scratch_buf[0..count];
-                        },
-                        else => {},
-                    }
-
-                    for (statements) |stmt| {
-                        try escapeReturnedVarsInNode(self, state, stmt, current_cfg, tree);
-                    }
-                },
-                .@"if", .if_simple => {
-                    const full_if = tree.fullIf(@enumFromInt(node)) orelse return;
-                    try escapeReturnedVarsInNode(self, state, @intFromEnum(full_if.ast.then_expr), current_cfg, tree);
-                    if (full_if.ast.else_expr.unwrap()) |else_node| {
-                        try escapeReturnedVarsInNode(self, state, @intFromEnum(else_node), current_cfg, tree);
-                    }
-                },
-                .@"while", .while_simple, .while_cont => {
-                    const full_while = tree.fullWhile(@enumFromInt(node)) orelse return;
-                    try escapeReturnedVarsInNode(self, state, @intFromEnum(full_while.ast.then_expr), current_cfg, tree);
-                    if (full_while.ast.else_expr.unwrap()) |else_node| {
-                        try escapeReturnedVarsInNode(self, state, @intFromEnum(else_node), current_cfg, tree);
-                    }
-                    if (full_while.ast.cont_expr.unwrap()) |cont_node| {
-                        try escapeReturnedVarsInNode(self, state, @intFromEnum(cont_node), current_cfg, tree);
-                    }
-                },
-                .@"for", .for_simple => {
-                    const full_for = tree.fullFor(@enumFromInt(node)) orelse return;
-                    try escapeReturnedVarsInNode(self, state, @intFromEnum(full_for.ast.then_expr), current_cfg, tree);
-                    if (full_for.ast.else_expr.unwrap()) |else_node| {
-                        try escapeReturnedVarsInNode(self, state, @intFromEnum(else_node), current_cfg, tree);
-                    }
-                },
-                .@"switch", .switch_comma => {
-                    const full_switch = tree.switchFull(@enumFromInt(node));
-                    for (full_switch.ast.cases) |case_node| {
-                        const full_case = tree.fullSwitchCase(case_node) orelse continue;
-                        try escapeReturnedVarsInNode(self, state, @intFromEnum(full_case.ast.target_expr), current_cfg, tree);
-                    }
-                },
-                else => {},
-            }
         }
     };
 }

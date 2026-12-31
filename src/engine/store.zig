@@ -324,6 +324,15 @@ pub const Store = struct {
         try self.owners.put(resource_root, container_root);
     }
 
+    pub fn isOwner(self: *const Store, container: VarId) bool {
+        const root = self.canonical(container);
+        var owners = self.owners.valueIterator();
+        while (owners.next()) |owner| {
+            if (owner.* == root) return true;
+        }
+        return false;
+    }
+
     fn removeOwnershipFor(self: *Store, region: VarId) void {
         const root = self.canonical(region);
         _ = self.owners.remove(root);

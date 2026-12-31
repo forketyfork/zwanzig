@@ -456,12 +456,11 @@ pub const AnalysisEngine = struct {
                     if (node.ir_node.tag == .call) {
                         // Track escapes BEFORE inlining, since inlining will skip normal processing
                         if (node.ir_node.ast_node) |ast_node| {
-                            ownership.trackEscapesFromCall(self, &state_copy, ast_node, current_cfg);
-                            try ownership.recordOwnershipFromCall(self, &state_copy, ast_node, current_cfg);
                             // The parameters of an inlined function are variables of their own, so
                             // what it stores through them is not seen here.
-                            if (!resource_calls.isReleaseCall(self, ast_node)) {
-                                try regions.forgetPassedToCalls(self, &state_copy, ast_node, current_cfg);
+                            if (!try resource_calls.isReleaseCall(self, ast_node)) {
+                                try ownership.checkUseAfterFreeInCall(self, &state_copy, ast_node, current_cfg);
+                                try regions.applyCalls(self, &state_copy, ast_node, current_cfg);
                             }
                         }
 
@@ -860,17 +859,19 @@ pub const AnalysisEngine = struct {
                         null;
                     try new_state.setVar(var_id, init_value orelse .unknown);
                     if (init_expr) |init_node| {
-                        if (resource_calls.resolveResourceCall(self, init_node)) |call_info| {
+                        if (try resource_calls.resolveResourceCall(self, init_node)) |call_info| {
                             switch (call_info.kind) {
                                 .alloc => try new_state.trackAllocation(var_id),
                                 .open => try new_state.trackOpen(var_id),
                                 else => {},
                             }
+                        } else if (try resource_calls.declaresArray(self, ast_node)) {
+                            try new_state.trackNonAllocation(var_id);
                         } else if (var_resolution.resolveResourceVar(self, init_node, current_cfg)) |alias_target| {
                             if (alias_target != var_id) {
                                 try new_state.trackAlias(var_id, alias_target);
                             }
-                        } else if (resource_calls.isDefinitelyNonAlloc(self, init_node)) {
+                        } else if (try resource_calls.isDefinitelyNonAlloc(self, init_node)) {
                             try new_state.trackNonAllocation(var_id);
                         }
                         try regions.forgetPointedInto(self, &new_state, init_node, current_cfg);
@@ -909,8 +910,11 @@ pub const AnalysisEngine = struct {
                         try new_state.setVar(var_id, rhs_value orelse if (leaves_on_null) .non_null else .unknown);
                         new_state.dropConstraintsOn(var_id);
                         try self.forgetFieldsOf(&new_state, var_id, current_cfg);
-                        if (ir_node.operand2_node) |rhs_node| {
-                            if (resource_calls.resolveResourceCall(self, rhs_node)) |call_info| {
+                        if (ir_node.operand2_node) |rhs_node| if (var_resolution.isStaticVar(self, lhs_node)) {
+                            // The variable outlives the function and keeps the resource.
+                            try ownership.markEscapedInExpr(self, &new_state, rhs_node, current_cfg);
+                        } else {
+                            if (try resource_calls.resolveResourceCall(self, rhs_node)) |call_info| {
                                 switch (call_info.kind) {
                                     .alloc => try new_state.trackAllocation(var_id),
                                     .open => try new_state.trackOpen(var_id),
@@ -921,12 +925,12 @@ pub const AnalysisEngine = struct {
                                 if (alias_target != var_id and !try regions.isPartOf(self, alias_target, var_id, current_cfg)) {
                                     try new_state.trackAlias(var_id, alias_target);
                                 }
-                            } else if (resource_calls.isDefinitelyNonAlloc(self, rhs_node)) {
+                            } else if (try resource_calls.isDefinitelyNonAlloc(self, rhs_node)) {
                                 try new_state.trackNonAllocation(var_id);
                             }
                             try regions.forgetPointedInto(self, &new_state, rhs_node, current_cfg);
                             try ownership.recordOwnershipFromExpr(self, &new_state, rhs_node, var_id, current_cfg);
-                        }
+                        };
                     } else if (ir_node.operand2_node) |rhs_node| {
                         if (var_resolution.resolveAssignedVarId(self, lhs_node, current_cfg)) |target_var| {
                             // The new value stays unknown, also for a literal: a call between the
@@ -939,7 +943,7 @@ pub const AnalysisEngine = struct {
                         try regions.rebindTarget(self, &new_state, lhs_node, current_cfg);
                         try ownership.markEscapedInExpr(self, &new_state, rhs_node, current_cfg);
                         try ownership.recordOwnershipFromFieldAssign(self, &new_state, lhs_node, rhs_node, current_cfg);
-                        if (resource_calls.resolveResourceCall(self, rhs_node)) |call_info| {
+                        if (try resource_calls.resolveResourceCall(self, rhs_node)) |call_info| {
                             switch (call_info.kind) {
                                 .alloc, .open => {
                                     if (self.source) |src| {
@@ -981,8 +985,6 @@ pub const AnalysisEngine = struct {
                 // but the return value (if captured) would be unknown.
                 if (ir_node.ast_node) |ast_node| {
                     try resource_calls.releaseOrUse(self, &new_state, ast_node, current_cfg);
-                    ownership.trackEscapesFromCall(self, &new_state, ast_node, current_cfg);
-                    try ownership.recordOwnershipFromCall(self, &new_state, ast_node, current_cfg);
 
                     // Check for assertion calls like testing.expect(x != null)
                     // and add non-null constraints for the asserted variables
@@ -1015,7 +1017,7 @@ pub const AnalysisEngine = struct {
                                     try resource_calls.releaseOrUseValue(self, &new_state, ret_expr_idx, current_cfg);
 
                                     // Fast path: expression that is definitely an error value
-                                    if (isDefinitelyErrorExpr(tree, ret_expr_idx)) {
+                                    if (isDefinitelyErrorExpr(tree, ret_expr_idx) or try self.isErrorCapture(ret_expr_idx)) {
                                         new_state.setErrorState(.error_active);
                                     } else if (ret_expr_idx < tags.len and tags[ret_expr_idx] == .identifier) {
                                         if (var_resolution.resolveDeclInfoFromIdentifier(self, ret_expr_idx, current_cfg)) |decl_info| {
@@ -1056,10 +1058,6 @@ pub const AnalysisEngine = struct {
                                         }
                                     }
 
-                                    if (var_resolution.resolveResourceVar(self, ret_expr_idx, current_cfg)) |var_id| {
-                                        try new_state.trackEscapeOwned(var_id);
-                                        new_state.trackEscape(var_id);
-                                    }
                                     try ownership.markEscapedInExpr(self, &new_state, ret_expr_idx, current_cfg);
                                 }
                             }
@@ -1076,7 +1074,6 @@ pub const AnalysisEngine = struct {
             .try_expr, .catch_expr => {
                 if (ir_node.ast_node) |ast_node| {
                     try resource_calls.releaseOrUse(self, &new_state, ast_node, current_cfg);
-                    ownership.trackEscapesInExpr(self, &new_state, ast_node, current_cfg);
 
                     // Check for assertion calls wrapped in try (try testing.expect(...))
                     if (try branch_constraints.extractTryAssertionConstraint(self, ast_node, current_cfg)) |constraint| {
@@ -1089,7 +1086,6 @@ pub const AnalysisEngine = struct {
                     try self.forgetDestructuredTargets(&new_state, ast_node, current_cfg);
                     try compound_assign.applyCompoundAssign(self, &new_state, ast_node, current_cfg);
                     try resource_calls.releaseOrUse(self, &new_state, ast_node, current_cfg);
-                    ownership.trackEscapesInExpr(self, &new_state, ast_node, current_cfg);
                 }
             },
             .branch, .loop_header => {
@@ -1098,9 +1094,6 @@ pub const AnalysisEngine = struct {
                 }
             },
             .fn_exit => {
-                if (current_cfg.fn_ast_node) |fn_node| {
-                    try ownership.escapeReturnedVars(self, &new_state, fn_node, current_cfg);
-                }
                 // Only record leaks at the exit of the top-level function, not inlined functions
                 if (new_state.getInlineDepth() == 0 and !new_state.isErrorPath()) {
                     try new_state.trackLeaks();
@@ -1159,6 +1152,35 @@ pub const AnalysisEngine = struct {
         for (field_vars.of(holder)) |field_var| {
             try state.forgetVar(field_var);
         }
+    }
+
+    /// True for the name of a caught error: `err` of `catch |err|` and of `else |err|`, and `e` of
+    /// `else => |e|` in a `switch (err)`.
+    fn isErrorCapture(self: *AnalysisEngine, expr_node: u32) EngineError!bool {
+        const src = self.source orelse return false;
+        const tree = src.ast() catch return false;
+        const bindings = try src.bindings();
+        const parent_map = try self.getParentMap(tree);
+
+        var current: std.zig.Ast.Node.Index = @enumFromInt(expr_node);
+        while (tree.nodeTag(current) == .identifier) {
+            const decl = bindings.decl(bindings.resolve(@intFromEnum(current)) orelse return false);
+            if (decl.kind != .capture) return false;
+            const node: std.zig.Ast.Node.Index = @enumFromInt(decl.node);
+            switch (tree.nodeTag(node)) {
+                .@"catch", .@"errdefer" => return true,
+                .@"if", .if_simple => return (tree.fullIf(node) orelse return false).error_token == decl.name_token,
+                .@"while", .while_simple, .while_cont => return (tree.fullWhile(node) orelse return false).error_token == decl.name_token,
+                else => {},
+            }
+            if (tree.fullSwitchCase(node) == null) return false;
+            const switch_node: std.zig.Ast.Node.Index = @enumFromInt(parent_map[decl.node]);
+            switch (tree.nodeTag(switch_node)) {
+                .@"switch", .switch_comma => current = tree.switchFull(switch_node).ast.condition,
+                else => return false,
+            }
+        }
+        return false;
     }
 
     const DeclErrorUnionInfo = struct {

@@ -63,6 +63,14 @@ const Collector = struct {
                 next.addressed = true;
                 try self.add(next);
             },
+            // `buf.ptr + offset` points into the same memory.
+            .add, .add_wrap, .sub, .sub_wrap => {
+                const left, const right = expr.data().node_and_node;
+                for ([_]Ast.Node.Index{ left, right }) |operand| {
+                    next.value = expr.at(operand);
+                    try self.add(next);
+                }
+            },
             .@"catch", .@"orelse" => {
                 const value, const other = expr.data().node_and_node;
                 try self.addArms(carried, &.{ value, other });
@@ -81,7 +89,7 @@ const Collector = struct {
             .block, .block_semicolon, .block_two, .block_two_semicolon => try self.addBreaks(carried),
             .@"while", .while_simple, .while_cont, .@"for", .for_simple => try self.addBreaks(carried),
             .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
-                next.value = castOperand(expr) orelse return;
+                next.value = castOperand(expr) orelse fieldOfParent(expr) orelse return;
                 try self.add(next);
             },
             .call, .call_comma, .call_one, .call_one_comma => try self.addCall(carried),
@@ -157,6 +165,16 @@ const Collector = struct {
     }
 };
 
+/// `field_ptr` of `@fieldParentPtr("name", field_ptr)`, which points into the parent.
+fn fieldOfParent(expr: Expr) ?Expr {
+    const tree = expr.file.tree;
+    const name = type_exprs.builtinCallName(tree, expr.node) orelse return null;
+    if (!std.mem.eql(u8, name, "@fieldParentPtr")) return null;
+    var buffer: [2]Ast.Node.Index = undefined;
+    const params = tree.builtinCallParams(&buffer, @enumFromInt(expr.node)) orelse return null;
+    return if (params.len == 2) expr.at(params[1]) else null;
+}
+
 /// The operand of a cast that keeps the value: a pointer cast, or a cast between a number and a
 /// pointer or a handle.
 pub fn castOperand(expr: Expr) ?Expr {
@@ -167,8 +185,8 @@ pub fn castOperand(expr: Expr) ?Expr {
     if (std.mem.eql(u8, name, "@as")) return if (params.len == 2) expr.at(params[1]) else null;
     if (std.mem.eql(u8, name, "@unionInit")) return if (params.len == 3) expr.at(params[2]) else null;
     const casts = [_][]const u8{
-        "@addrSpaceCast", "@alignCast",   "@bitCast",    "@constCast",   "@enumFromInt",
-        "@intCast",       "@intFromEnum", "@intFromPtr", "@ptrCast",     "@ptrFromInt",
+        "@addrSpaceCast", "@alignCast",    "@bitCast",    "@constCast", "@enumFromInt",
+        "@intCast",       "@intFromEnum",  "@intFromPtr", "@ptrCast",   "@ptrFromInt",
         "@truncate",      "@volatileCast",
     };
     for (casts) |cast| {
