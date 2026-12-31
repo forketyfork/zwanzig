@@ -29,4 +29,21 @@ fn continuesLoop(allocator: std.mem.Allocator) !u8 {
     return n;
 }
 
+extern fn cond() bool;
+
+fn loopInHandler(allocator: std.mem.Allocator) !u8 {
+    const p = try allocator.alloc(u8, 4);
+    errdefer allocator.free(p);
+    const n = foo() catch {
+        while (cond()) {
+            if (cond()) break;
+        }
+        allocator.free(p);
+        return 0;
+    };
+    std.mem.doNotOptimizeAway(n);
+    allocator.free(p);
+    return 1;
+}
+
 // EXPECT: none

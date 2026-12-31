@@ -165,8 +165,8 @@ pub const SwallowedErrorChecker = struct {
 
             // The code behind the jump is not a part of the handler.
             if (jumpOf(tree, cfg_node.ir_node.ast_node)) |jump| {
-                // `break :blk err` gives the error to the code around the block.
-                if (readsCapture(tree, ids.astIndex(handler_ast), jump)) return false;
+                // `break :blk error.Other` gives an error to the code around the block.
+                if (namesErrorValue(tree, jump)) return false;
                 goes_on_with_jump = true;
                 continue;
             }
@@ -254,14 +254,10 @@ pub const SwallowedErrorChecker = struct {
         };
     }
 
-    /// True when the code of `node` names the error that `catch |err|` captures for the handler.
-    fn readsCapture(tree: *const std.zig.Ast, handler: u32, node: u32) bool {
-        const handler_start = tree.firstToken(@enumFromInt(handler));
-        if (handler_start < 2 or tree.tokenTag(handler_start - 1) != .pipe) return false;
-        const capture = tree.tokenSlice(handler_start - 2);
+    fn namesErrorValue(tree: *const std.zig.Ast, node: u32) bool {
         var token = tree.firstToken(@enumFromInt(node));
         while (token <= tree.lastToken(@enumFromInt(node))) : (token += 1) {
-            if (tree.tokenTag(token) == .identifier and std.mem.eql(u8, tree.tokenSlice(token), capture)) return true;
+            if (tree.tokenTag(token) == .keyword_error) return true;
         }
         return false;
     }
@@ -608,7 +604,12 @@ test "swallowed_error - no diagnostic for a jump that passes the error on, nor f
         \\            break :blk 0;
         \\        };
         \\    };
-        \\    return (result catch 0) + other + (foo() catch unreachable);
+        \\    const last = other + (foo() catch unreachable);
+        \\    const translated = blk: {
+        \\        break :blk foo() catch break :blk error.Other;
+        \\    };
+        \\    _ = translated catch |err| return err;
+        \\    return (result catch 0) + last;
         \\}
     ;
     var source = Source.init(allocator, "test.zig", code);
@@ -623,5 +624,5 @@ test "swallowed_error - no diagnostic for a jump that passes the error on, nor f
 
     // `result catch 0` drops the error.
     try testing.expectEqual(@as(usize, 1), diagnostics.items.len);
-    try testing.expectEqual(@as(u32, 16), diagnostics.items[0].range.start.line);
+    try testing.expectEqual(@as(u32, 21), diagnostics.items[0].range.start.line);
 }
