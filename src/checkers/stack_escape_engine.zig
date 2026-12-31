@@ -1605,7 +1605,7 @@ pub const StackEscapeEngineChecker = struct {
             if (names.len == 1 and std.mem.eql(u8, names[0], "ptr") and isSequence(arg)) break :blk try originOfExpr(ctx, state, arg.node, depth);
 
             var fields: FieldChain = .{};
-            for (names) |name| fields = fields.child(ctx.field_names.lookup(name)) orelse break;
+            for (names) |name| fields = fields.child(try ctx.field_names.intern(name)) orelse break;
 
             // The result is what a field holds. The origin of a pointer tells where the pointee
             // lives, not what its fields hold, so only a pointee that the caller names has an answer.
@@ -1921,7 +1921,7 @@ pub const StackEscapeEngineChecker = struct {
                 if (source == null and tags[expr_node] == .field_access and callOfFieldRead(ctx, expr_node) != null and !isPointerFree(ctx, expr_node)) {
                     const base_node, const name_token = datas[expr_node].node_and_token;
                     const name = identifierName(tree, name_token);
-                    const field: FieldChain = if (name) |known| .of(ctx.field_names.lookup(known)) else .{};
+                    const field: FieldChain = if (name) |known| .of(try ctx.field_names.intern(known)) else .{};
                     return collectPart(ctx, state, @intFromEnum(base_node), field, place, out);
                 }
                 const is_opaque = ctx.file.expr(expr_node).isPointerFreeRead() or originOfIndirectRead(ctx, state, expr_node) != null;
