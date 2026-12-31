@@ -1226,9 +1226,8 @@ test "TypeContext gives up on a chain of declarations as long as the file" {
     defer content.deinit(allocator);
     try content.appendSlice(allocator, "const Foo = struct { a: u8 = 0 };\nfn read() void {\n    const a0 = Foo{};\n");
     for (0..link_count) |i| try content.print(allocator, "    const a{d} = a{d};\n", .{ i + 1, i });
-    try content.print(allocator, "    _ = a{d};\n}}\n", .{link_count});
-    const code = try allocator.dupeZ(u8, content.items);
-    defer allocator.free(code);
+    try content.print(allocator, "    _ = a{d};\n}}\n\x00", .{link_count});
+    const code = content.items[0 .. content.items.len - 1 :0];
 
     try expectIdentifierTypes(code, "a20000", &.{null});
     try expectIdentifierTypes(code, "a100", &.{"Foo"});
