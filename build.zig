@@ -84,13 +84,19 @@ pub fn build(b: *std.Build) void {
     // Also run fixture tests as part of the main test step
     test_step.dependOn(&run_fixture_tests.step);
 
-    // A program of its own, so that it runs at the same time as the other tests
+    // A program of its own, so that it runs at the same time as the other tests. ReleaseSafe has
+    // the safety checks of a debug build and is fast enough for the many runs.
+    const broken_input_source = b.createModule(.{
+        .root_source_file = b.path("src/lib.zig"),
+        .target = target,
+        .optimize = .ReleaseSafe,
+    });
     const broken_input_module = b.createModule(.{
         .root_source_file = b.path("test/broken_input_tests.zig"),
         .target = target,
-        .optimize = optimize,
+        .optimize = .ReleaseSafe,
     });
-    broken_input_module.addImport("src", public_module);
+    broken_input_module.addImport("src", broken_input_source);
     const run_broken_input_tests = b.addRunArtifact(b.addTest(.{ .root_module = broken_input_module }));
     const broken_input_step = b.step("test-broken-input", "Run the analysis on damaged copies of the fixtures");
     broken_input_step.dependOn(&run_broken_input_tests.step);
