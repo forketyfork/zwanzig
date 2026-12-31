@@ -5,6 +5,7 @@ const Source = @import("../source.zig").Source;
 const Diagnostic = @import("../diagnostic.zig").Diagnostic;
 const RuleError = @import("../rule.zig").RuleError;
 const empty_block = @import("empty_block.zig");
+const handlers = @import("../analysis/handlers.zig");
 
 pub const EmptyErrdeferRule = struct {
     pub const rule: Rule = .{
@@ -23,7 +24,9 @@ pub const EmptyErrdeferRule = struct {
                 const errdefer_body = compat.errdeferData(data[errdefer_node]).body_node;
 
                 const errdefer_body_idx = @intFromEnum(errdefer_body);
-                if (empty_block.isEmptyBlock(tags, data, errdefer_body_idx)) {
+                if (empty_block.isEmptyBlock(tags, data, errdefer_body_idx) and
+                    !handlers.hasComment(tree, tree.nodeMainToken(@enumFromInt(errdefer_node)), errdefer_body))
+                {
                     try empty_block.emitEmptyBlockDiagnostic(
                         src,
                         allocator,
