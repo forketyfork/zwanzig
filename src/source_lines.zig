@@ -87,7 +87,7 @@ pub const SourceLines = struct {
         const content = read_failure.readSource(self.io_context, self.allocator, file_path) catch |err| {
             try read_failure.endIfNotAboutFile(err);
             log.warn(
-                "cannot read {s} again ({s}): its reports have no source line, and their SARIF columns count bytes",
+                "cannot read {s} again ({s}): its reports have no source line, and their SARIF and GitHub columns count bytes",
                 .{ file_path, @errorName(err) },
             );
             try self.remember(file_path, null);

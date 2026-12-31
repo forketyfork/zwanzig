@@ -1,4 +1,4 @@
-// EXPECT: rule=slice-bounds-engine severity=error message=may
+// EXPECT: rule=slice-bounds-engine severity=error confidence=possible message=may
 // Widening merges the two values at the join to an unknown one.
 // CONFIG: {"use_widening": false}
 

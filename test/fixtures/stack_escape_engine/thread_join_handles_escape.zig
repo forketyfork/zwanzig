@@ -131,6 +131,7 @@ fn fixedElementInLoop() void {
 
 // EXPECT: line=10 rule=stack-escape-engine severity=error
 // EXPECT: line=17 rule=stack-escape-engine severity=error
+// EXPECT: line=17 rule=stack-escape-engine severity=error
 // EXPECT: line=24 rule=stack-escape-engine severity=error
 // EXPECT: line=30 rule=stack-escape-engine severity=error
 // EXPECT: line=37 rule=stack-escape-engine severity=error

@@ -38,7 +38,7 @@ const allocator_utils = @import("../analysis/allocator_utils.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
 const control_flow = @import("../analysis/control_flow.zig");
 
-const default_helper_depth: u32 = 3;
+pub const default_helper_depth: u32 = 3;
 
 pub const StackEscapeEngineChecker = struct {
     pub const checker: Checker = .{
@@ -291,10 +291,16 @@ pub const StackEscapeEngineChecker = struct {
                     direct_detach_spawns,
                 ),
                 .try_expr, .catch_expr => {
-                    const call_node = unwrapCallNode(ctx.tree, ast_node) orelse continue;
+                    // A call in the handler of the `catch` has a node of its own.
+                    const operand = if (node.ir_node.tag == .catch_expr)
+                        @intFromEnum(ctx.tree.nodeData(@enumFromInt(ast_node)).node_and_node[0])
+                    else
+                        ast_node;
+                    const call_node = unwrapCallNode(ctx.tree, operand) orelse continue;
                     if (isThreadSpawnCall(ctx, call_node)) {
-                        const has_error_edge = failsWithSpawn(ctx.tree, ast_node, call_node);
-                        try appendSpawnSite(spawn_sites, spawn_seen, call_node, node.index, null, has_error_edge, ctx.allocator);
+                        try appendSpawnSite(spawn_sites, spawn_seen, call_node, node.index, null, true, ctx.allocator);
+                        // The check does not follow a handle that goes into a larger value.
+                        if (try isPartOfValue(ctx, ast_node)) try direct_join_spawns.put(call_node, {});
                     }
                     try handleThreadMethodCall(
                         ctx,
@@ -606,6 +612,19 @@ pub const StackEscapeEngineChecker = struct {
         return tree.firstToken(@enumFromInt(outer)) <= token and token <= tree.lastToken(@enumFromInt(outer));
     }
 
+    /// True for an expression inside another one, such as the `try` in `.{ try spawn(...) }` or in
+    /// `if (c) try spawn(...) else null`, and false for the whole value of a statement.
+    fn isPartOfValue(ctx: *AnalysisContext, expr_node: u32) !bool {
+        const parent_map = try ast_walk.buildParentMap(ctx.allocator, ctx.tree);
+        defer ctx.allocator.free(parent_map);
+        var node = parent_map[expr_node];
+        while (true) : (node = parent_map[node]) switch (ctx.tree.nodeTag(@enumFromInt(node))) {
+            .grouped_expression, .@"try", .@"catch" => {},
+            .simple_var_decl, .local_var_decl, .global_var_decl, .aligned_var_decl, .assign, .@"return" => return false,
+            else => |tag| return !ast_walk.isBlockTag(tag),
+        };
+    }
+
     fn appendSpawnSite(
         spawn_sites: *std.ArrayList(SpawnSite),
         spawn_seen: *std.AutoHashMap(u32, usize),
@@ -698,11 +717,8 @@ pub const StackEscapeEngineChecker = struct {
         const body: u32 = @intFromEnum(tree.nodes.items(.data)[defer_node].node);
         if (isLabeledBlock(tree, body)) return;
 
-        var stmts_buf: [ast_walk.max_block_statements]u32 = undefined;
-        const stmts: []const u32 = if (ast_walk.getBlockStatements(tree, body, &stmts_buf)) |count|
-            stmts_buf[0..count]
-        else
-            &.{body};
+        var buffer: [2]std.zig.Ast.Node.Index = undefined;
+        const stmts: []const u32 = ast_walk.blockStatements(tree, body, &buffer) orelse &.{body};
         for (stmts) |stmt| {
             if (stmt >= tags.len or !call_utils.isCallNode(tags[stmt])) continue;
             const call_node = stmt;

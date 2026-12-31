@@ -6,6 +6,7 @@
 //!                | "// SKIP_FRONTEND: " frontend
 //!     field     := "line=" N | "col=" N | "end_line=" N | "end_col=" N | "rule=" NAME
 //!                | "severity=" ( "hint" | "warning" | "error" )
+//!                | "confidence=" ( "definite" | "possible" )
 //!                | "message=" TEXT
 //!
 //! `rule=` is mandatory, every key occurs at most once, and `message=` is the
@@ -18,6 +19,7 @@ const src = @import("src");
 const compat = src.compat;
 const Diagnostic = src.Diagnostic;
 const Severity = src.Severity;
+const Confidence = src.diagnostic.Confidence;
 
 const expect_prefix = "// EXPECT: ";
 const skip_frontend_prefix = "// SKIP_FRONTEND: ";
@@ -33,6 +35,7 @@ pub const ExpectedDiagnostic = struct {
     /// The column after the last byte of the range.
     end_col: ?usize = null,
     severity: ?Severity = null,
+    confidence: ?Confidence = null,
     /// Substring that the diagnostic message must contain.
     message: ?[]const u8 = null,
 
@@ -52,6 +55,9 @@ pub const ExpectedDiagnostic = struct {
         }
         if (self.severity) |expected_severity| {
             if (actual.severity != expected_severity) return false;
+        }
+        if (self.confidence) |expected_confidence| {
+            if (actual.confidence != expected_confidence) return false;
         }
         if (self.message) |expected_message| {
             if (std.mem.indexOf(u8, actual.message, expected_message) == null) return false;
@@ -180,6 +186,7 @@ fn parseFields(body: []const u8, line_number: usize, failure: *Failure) ParseErr
     var end_line: ?usize = null;
     var end_col: ?usize = null;
     var severity: ?Severity = null;
+    var confidence: ?Confidence = null;
     var message: ?[]const u8 = null;
 
     var rest = body;
@@ -225,8 +232,12 @@ fn parseFields(body: []const u8, line_number: usize, failure: *Failure) ParseErr
             if (severity != null) return fail(failure, line_number, "duplicate key", field);
             severity = parseSeverity(value) orelse
                 return fail(failure, line_number, "severity is one of hint, warning, error", field);
+        } else if (std.mem.eql(u8, key, "confidence")) {
+            if (confidence != null) return fail(failure, line_number, "duplicate key", field);
+            confidence = std.meta.stringToEnum(Confidence, value) orelse
+                return fail(failure, line_number, "confidence is one of definite, possible", field);
         } else {
-            return fail(failure, line_number, "unknown key (known: line, col, end_line, end_col, rule, severity, message)", field);
+            return fail(failure, line_number, "unknown key (known: line, col, end_line, end_col, rule, severity, confidence, message)", field);
         }
     }
 
@@ -237,6 +248,7 @@ fn parseFields(body: []const u8, line_number: usize, failure: *Failure) ParseErr
         .end_line = end_line,
         .end_col = end_col,
         .severity = severity,
+        .confidence = confidence,
         .message = message,
     };
 }
