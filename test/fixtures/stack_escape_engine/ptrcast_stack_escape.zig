@@ -3,7 +3,7 @@ const std = @import("std");
 fn openUrl() !void {
     var buf: [4]u8 = undefined;
     const ptr: *u8 = @ptrCast(&buf);
-    const thread = try std.Thread.spawn(.{}, worker, .{ptr});
+    const thread = try std.Thread.spawn(.{}, worker, .{ ptr });
     thread.detach();
 }
 

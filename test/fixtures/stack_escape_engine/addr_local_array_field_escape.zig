@@ -8,7 +8,7 @@ fn openUrl(allocator: std.mem.Allocator, url: []const u8) !void {
     const owned_url = try allocator.dupe(u8, url);
     var args = Args{ .argv = .{ "open", owned_url } };
     const child = std.process.Child.init(&args.argv, allocator);
-    const thread = try std.Thread.spawn(.{}, openUrlThread, .{child});
+    const thread = try std.Thread.spawn(.{}, openUrlThread, .{ child });
     thread.detach();
 }
 

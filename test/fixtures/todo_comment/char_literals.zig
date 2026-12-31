@@ -4,5 +4,4 @@
 const slashes = [_]u8{ '/', '/' }; // TODO: after slashes
 const double_quote = '"'; // TODO: after a double quote
 const single_quote = '\''; // TODO: after a single quote
-const text = "'";
-const more = "// TODO: in a string";
+const text = "'"; const more = "// TODO: in a string";

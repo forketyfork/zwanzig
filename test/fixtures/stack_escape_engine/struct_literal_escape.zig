@@ -149,6 +149,7 @@ fn loadThroughPointerCapture() *const Pair {
     unreachable;
 }
 
+
 // EXPECT: line=25 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=29 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=33 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value

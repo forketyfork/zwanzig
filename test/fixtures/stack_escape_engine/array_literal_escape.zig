@@ -133,6 +133,7 @@ fn valueOverMutableAddress() *const [1]i8 {
     unreachable;
 }
 
+
 // EXPECT: line=21 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=25 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value
 // EXPECT: line=29 rule=stack-escape-engine severity=error message=Stack-backed value escapes via return value

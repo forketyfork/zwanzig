@@ -31,9 +31,9 @@ pub fn explained(count: *u32) void {
         error.Full, error.Closed => {},
     };
     write() catch // Lost writes are counted by the device.
-        {
-            count.* += 1;
-        };
+    {
+        count.* += 1;
+    };
 }
 
 pub fn comptimeAsserted() void {

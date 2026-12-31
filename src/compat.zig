@@ -54,6 +54,11 @@ pub inline fn isArrayMultTag(tag: std.zig.Ast.Node.Tag) bool {
     return if (@hasField(std.zig.Ast.Node.Tag, "array_mult")) tag == .array_mult else false;
 }
 
+/// `**` is one token in the Zig releases that have the operator for arrays.
+pub inline fn isDoubleAsteriskToken(tag: std.zig.Token.Tag) bool {
+    return if (@hasField(std.zig.Token.Tag, "asterisk_asterisk")) tag == .asterisk_asterisk else false;
+}
+
 pub const ErrdeferData = struct {
     payload_token: ?u32,
     body_node: std.zig.Ast.Node.Index,

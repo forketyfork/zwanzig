@@ -153,3 +153,4 @@ fn stringTupleCapture() *const [1]usize {
     }
     unreachable;
 }
+

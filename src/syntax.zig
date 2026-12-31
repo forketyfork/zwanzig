@@ -127,7 +127,7 @@ fn findTooManyOpenConstructs(allocator: std.mem.Allocator, source: [:0]const u8)
                 open -= level.*;
                 level.* = 0;
             },
-            else => if (canRecurse(tag)) {
+            else => if (canRecurse(tag) or compat.isDoubleAsteriskToken(tag)) {
                 level.* += 1;
                 open += 1;
             },
@@ -147,7 +147,6 @@ fn canRecurse(tag: std.zig.Token.Tag) bool {
         .tilde,
         .ampersand,
         .asterisk,
-        .asterisk_asterisk,
         .question_mark,
         .equal_angle_bracket_right,
         .keyword_anyframe,

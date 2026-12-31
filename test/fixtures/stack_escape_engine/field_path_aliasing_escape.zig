@@ -53,13 +53,13 @@ fn varsSwappedInLoop(n: usize, input: []u8) []u8 {
 fn quotedFieldRead(input: []u8) []u8 {
     var buf: [4]u8 = undefined;
     const h: Holder = .{ .local = buf[0..], .safe = input };
-    return h.local;
+    return h.@"local";
 }
 
 fn quotedFieldWrite(input: []u8) []u8 {
     var buf: [4]u8 = undefined;
     var h: Holder = .{ .local = input, .safe = input };
-    h.local = buf[0..];
+    h.@"local" = buf[0..];
     return h.local;
 }
 

@@ -6,7 +6,7 @@ fn openUrl(allocator: std.mem.Allocator, url: []const u8) !void {
     argv[0] = "open";
     argv[1] = owned_url;
     const child = std.process.Child.init(argv, allocator);
-    const thread = try std.Thread.spawn(.{}, openUrlThread, .{child});
+    const thread = try std.Thread.spawn(.{}, openUrlThread, .{ child });
     thread.detach();
 }
 
