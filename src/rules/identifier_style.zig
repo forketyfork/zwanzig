@@ -16,6 +16,9 @@ const type_exprs = @import("../analysis/type_exprs.zig");
 ///
 /// Names starting with underscore (_) are ignored as they indicate
 /// intentionally ignored/internal identifiers.
+///
+/// Names that the author cannot choose are not checked: the name of an `extern` or
+/// `export` declaration is a linker symbol, and `std` finds some root declarations by name.
 pub const IdentifierStyleRule = struct {
     pub const rule: Rule = .{
         .name = "identifier-style",
@@ -79,7 +82,7 @@ pub const IdentifierStyleRule = struct {
             switch (tag) {
                 .fn_decl => {
                     const proto_node, const body_node = datas[i].node_and_node;
-                    try checkFnProto(src, allocator, diagnostics, tree, @intFromEnum(proto_node), body_node, token_tags, token_starts);
+                    try checkFnProto(src, allocator, diagnostics, tree, @intCast(i), @intFromEnum(proto_node), body_node, token_tags, token_starts);
                 },
                 // Note: standalone fn_proto nodes are function types (e.g., const Fn = fn() void)
                 // not function declarations, so we don't check their naming here
@@ -114,6 +117,7 @@ pub const IdentifierStyleRule = struct {
         allocator: std.mem.Allocator,
         diagnostics: *std.ArrayList(Diagnostic),
         tree: *const std.zig.Ast,
+        decl_idx: u32,
         node_idx: u32,
         body_node: std.zig.Ast.Node.Index,
         token_tags: []const std.zig.Token.Tag,
@@ -134,7 +138,10 @@ pub const IdentifierStyleRule = struct {
         if (proto.name_token) |name_token| {
             if (token_tags[name_token] == .identifier) {
                 const name = tree.tokenSlice(name_token);
-                if (!shouldSkipName(name)) {
+                if (!shouldSkipName(name) and
+                    !isLinkerSymbol(tree, proto.extern_export_inline_token) and
+                    !isStdRootName(tree, decl_idx, name))
+                {
                     // Zig's style guide: a callable whose return type is `type` is TitleCase.
                     // A function returning a namespace may follow the namespace's own
                     // lowercase convention instead, as `std.log.scoped` does.
@@ -178,6 +185,8 @@ pub const IdentifierStyleRule = struct {
 
         const name = tree.tokenSlice(name_token);
         if (shouldSkipName(name)) return;
+        if (isLinkerSymbol(tree, full.extern_export_token)) return;
+        if (isStdRootName(tree, node_idx, name)) return;
 
         const is_const = token_tags[full.ast.mut_token] == .keyword_const;
         const init_idx_opt = if (full.ast.init_node.unwrap()) |init_node|
@@ -864,6 +873,25 @@ pub const IdentifierStyleRule = struct {
             }
         }
         return null;
+    }
+
+    /// True when the declaration is `extern` or `export`, given the token that may say so.
+    /// The same token slot of a function can hold `inline` or `noinline`.
+    fn isLinkerSymbol(tree: *const std.zig.Ast, modifier: ?std.zig.Ast.TokenIndex) bool {
+        return switch (tree.tokenTag(modifier orelse return false)) {
+            .keyword_extern, .keyword_export => true,
+            else => false,
+        };
+    }
+
+    /// True for a root declaration that `std` looks up under a name outside the style.
+    fn isStdRootName(tree: *const std.zig.Ast, decl_idx: u32, name: []const u8) bool {
+        const names = [_][]const u8{ "DllMain", "EfiMain", "WinMain", "WinMainCRTStartup", "std_options_FilePermissions" };
+        for (names) |candidate| {
+            if (!std.mem.eql(u8, name, candidate)) continue;
+            return std.mem.indexOfScalar(std.zig.Ast.Node.Index, tree.rootDecls(), @enumFromInt(decl_idx)) != null;
+        }
+        return false;
     }
 
     fn shouldSkipName(name: []const u8) bool {
