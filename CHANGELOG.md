@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `optional-unwrap` now recognizes an assertion that is called through an alias, such as `const assert = std.debug.assert;` or `const expect = std.testing.expect;`, as a guard. (#290)
+- The engine checkers no longer treat the code after `if (a != null and b != null) return;` as unreachable when `a` is known to be not null, nor the code in and after an `if` on a `bool` that `orelse return` assigned. The same holds for the body of `if (a == null or b == null)`. A problem in such code was not reported before. (#261)
+- `optional-unwrap` now reports an unwrap of `a` after `if (a == null and b == null) return;`, because `a` can still be `null`. (#261)
+- `optional-unwrap` now follows each way in which a condition with `and` and `or` gets its value. It no longer reports `a orelse b.?` after `if (a == null and b == null) return;`, an unwrap after the combinations of two checks are handled one by one, an unwrap after a check of more than two optionals or after `assert(a != null and b != null)`, or an unwrap guarded by an earlier check when a condition on the same optional follows. (#261)
 
 ## [0.21.0] - 2026-12-30
 
