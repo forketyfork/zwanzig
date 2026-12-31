@@ -516,6 +516,97 @@ pub fn grownContainer(call: Expr) ?Expr {
     return if (isAllocator(allocator)) receiver else null;
 }
 
+/// What a method of a standard container does to pointers into its elements.
+pub const Movement = enum {
+    /// The elements can move to other memory, so that every pointer into the old memory is invalid.
+    moves,
+    /// The same, and the method is the one that reserves memory for later calls.
+    reserves,
+};
+
+const Layout = enum { list, deque, queue, multi_list, hash_map, array_hash_map };
+
+fn layoutOf(container: *const Container) ?Layout {
+    const name = container.name;
+    // A segmented list adds a segment and never moves an element.
+    if (std.mem.eql(u8, name, "SegmentedList")) return null;
+    if (std.mem.eql(u8, name, "MultiArrayList")) return .multi_list;
+    if (std.mem.eql(u8, name, "Deque")) return .deque;
+    if (std.mem.startsWith(u8, name, "Priority")) return .queue;
+    if (container.kind == .sequence) return .list;
+    const in_namespace = if (container.namespace) |namespace| std.mem.eql(u8, namespace, "array_hash_map") else false;
+    return if (in_namespace or std.mem.indexOf(u8, name, "ArrayHashMap") != null) .array_hash_map else .hash_map;
+}
+
+const reserving_methods = [_][]const u8{ "ensureTotalCapacity", "ensureTotalCapacityPrecise", "ensureUnusedCapacity", "setCapacity" };
+const moving_list_methods = [_][]const u8{
+    "append", "appendSlice",    "appendUnalignedSlice", "appendNTimes", "insert", "insertSlice",   "replaceRange",
+    "addOne", "addManyAsArray", "addManyAsSlice",       "addManyAt",    "resize", "shrinkAndFree", "print",
+};
+const moving_deque_methods = [_][]const u8{ "pushBack", "pushFront", "pushBackSlice", "pushFrontSlice" };
+const moving_queue_methods = [_][]const u8{ "add", "addSlice", "push", "pushSlice", "shrinkAndFree" };
+const moving_multi_list_methods = [_][]const u8{ "append", "insert", "addOne", "resize", "shrinkAndFree" };
+const moving_map_methods = [_][]const u8{
+    "put", "putNoClobber", "fetchPut", "getOrPut", "getOrPutAdapted", "getOrPutContext", "getOrPutContextAdapted", "getOrPutValue", "rehash", "shrinkAndFree",
+};
+
+/// Whether a method of the container can move the elements, as its documentation in the standard
+/// library says ("invalidates element pointers if additional memory is needed"). Null for a method
+/// that keeps the memory, such as `appendAssumeCapacity`, `orderedRemove` or `pop`, and for one
+/// that releases it (`deinit`, `clearAndFree`, `toOwnedSlice`).
+pub fn movementOf(container: *const Container, method: []const u8) ?Movement {
+    const layout = layoutOf(container) orelse return null;
+    if (contains(&reserving_methods, method)) return .reserves;
+    const methods: []const []const u8 = switch (layout) {
+        .list => &moving_list_methods,
+        .deque => &moving_deque_methods,
+        .queue => &moving_queue_methods,
+        .multi_list => &moving_multi_list_methods,
+        .hash_map, .array_hash_map => &moving_map_methods,
+    };
+    return if (contains(methods, method)) .moves else null;
+}
+
+const list_accessors = [_][]const u8{
+    "addOne",                "addOneAssumeCapacity", "addOneBounded",         "addManyAsArray", "addManyAsArrayAssumeCapacity",
+    "addManyAsArrayBounded", "addManyAsSlice",       "addManyAsSliceBounded", "addManyAt",      "addManyAsSliceAssumeCapacity",
+    "unusedCapacitySlice",   "allocatedSlice",
+};
+const map_accessors = [_][]const u8{
+    "getPtr",        "getKeyPtr", "getEntry",    "getOrPut",      "getOrPutAdapted", "getOrPutContext", "getOrPutAssumeCapacity",
+    "getOrPutValue", "iterator",  "keyIterator", "valueIterator", "getPtrAdapted",
+};
+
+/// Whether the result of the method points to elements of the container, or holds such pointers.
+pub fn pointsToElements(container: *const Container, method: []const u8) bool {
+    return switch (layoutOf(container) orelse return false) {
+        .list => contains(&list_accessors, method),
+        .multi_list => contains(&.{ "items", "slice" }, method),
+        .deque => contains(&.{ "iterator", "frontPtr", "backPtr" }, method),
+        .queue => contains(&.{"iterator"}, method),
+        .hash_map => contains(&map_accessors, method),
+        .array_hash_map => contains(&map_accessors, method) or contains(&.{ "keys", "values" }, method),
+    };
+}
+
+/// Methods that copy the elements of a slice into the container. When the slice is a part of the
+/// container itself, the copy reads memory that the growth has released.
+pub fn copiesSlice(method: []const u8) bool {
+    return contains(&.{ "appendSlice", "appendUnalignedSlice", "insertSlice", "replaceRange", "pushBackSlice", "pushFrontSlice" }, method);
+}
+
+/// Constructors that give a list all the memory that its function plans to use.
+pub fn reservesAtCreation(constructor: []const u8) bool {
+    return contains(&.{ "initCapacity", "initBuffer" }, constructor);
+}
+
+fn contains(names: []const []const u8, name: []const u8) bool {
+    for (names) |candidate| {
+        if (std.mem.eql(u8, name, candidate)) return true;
+    }
+    return false;
+}
+
 const TestFile = struct {
     source: Source,
 

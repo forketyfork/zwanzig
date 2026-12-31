@@ -1,0 +1,705 @@
+//! What each node of the graph does with pointers into standard containers, read from the syntax
+//! tree. A form that is not known here gives no event, so the checker stays silent about it.
+
+const std = @import("std");
+const ast_walk = @import("../../ast_walk.zig");
+const bindings_mod = @import("../../bindings.zig");
+const graph = @import("../../cfg/graph.zig");
+const ids = @import("../../ids.zig");
+const std_models = @import("../../semantic/std_models.zig");
+const type_exprs = @import("../../analysis/type_exprs.zig");
+const types = @import("../../semantic/types.zig");
+const AnalysisEngine = @import("../../engine.zig").AnalysisEngine;
+const Source = @import("../../source.zig").Source;
+
+const Allocator = std.mem.Allocator;
+const Ast = std.zig.Ast;
+const Cfg = graph.Cfg;
+const Expr = types.Expr;
+const File = types.File;
+const Node = Ast.Node;
+const path_ids = AnalysisEngine.var_resolution;
+
+/// A local, a parameter or a capture, by the token of its name, or the slice that a `for` runs over.
+pub const Variable = u32;
+const loop_bit: u32 = 1 << 31;
+
+/// A container by its path, such as `self.list`, with the ids that the engine gives to paths.
+pub const ContainerId = ids.VarId;
+
+pub const ContainerInfo = struct {
+    id: ContainerId,
+    /// The container and what holds it: `self.list` and `self`.
+    places: []const ContainerId,
+    /// An expression that names it, for the message.
+    expression: u32,
+};
+
+pub const PointerSource = union(enum) {
+    /// A new pointer into the container.
+    container: ContainerId,
+    /// A pointer that another variable holds.
+    variable: Variable,
+    /// A pointer that is read through another one, as an iterator or a loop gives it. When that
+    /// one is stale, the read itself is the finding, and the result is not judged again.
+    read_through: Variable,
+};
+
+pub const Binding = struct {
+    variable: Variable,
+    /// Empty when the variable gets a value that is not a pointer into a container.
+    sources: []const PointerSource,
+    when: enum { always, on_true } = .always,
+};
+
+pub const Use = struct {
+    variable: Variable,
+    node: u32,
+    kind: enum { pointer, loop } = .pointer,
+};
+
+pub const Growth = struct {
+    container: ContainerId,
+    call: u32,
+    /// The call is the operand of the `try` or `catch` of its node.
+    fails_on_error_edge: bool,
+};
+
+/// A growing call that copies from the container that it grows.
+pub const OwnSlice = struct { call: u32, argument: u32 };
+
+/// A use in the body of a `defer`, which runs when control leaves its block.
+pub const DeferredUse = struct {
+    use: Use,
+    statement: u32,
+    block: u32,
+    only_on_error: bool,
+
+    /// Whether the body runs between the nodes of `edge`.
+    pub fn runsOn(self: DeferredUse, arena: Allocator, cfg: *const Cfg, src: *Source, parent_map: []const u32, edge: graph.CfgEdge) error{OutOfMemory}!bool {
+        const tree = try src.ast();
+        const from = codeOf(cfg, edge.from) orelse return false;
+        if (!ast_walk.isAncestor(self.block, from, parent_map)) return false;
+        if (tree.firstToken(@enumFromInt(from)) <= tree.lastToken(@enumFromInt(self.statement))) return false;
+        if (self.only_on_error and edge.kind != .try_error) {
+            // `return error.Failed;`
+            if (tree.nodeTag(@enumFromInt(from)) != .@"return") return false;
+            const operand = tree.nodeData(@enumFromInt(from)).opt_node.unwrap() orelse return false;
+            if (tree.nodeTag(operand) != .error_value) return false;
+        }
+
+        // Nodes without code join paths; what follows them tells where control goes.
+        var pending: std.ArrayList(graph.CfgNodeId) = .empty;
+        var seen: std.AutoHashMapUnmanaged(graph.CfgNodeId, void) = .empty;
+        try pending.append(arena, edge.to);
+        while (pending.pop()) |node| {
+            if ((try seen.getOrPut(arena, node)).found_existing) continue;
+            if (node == cfg.exit) return true;
+            if (codeOf(cfg, node)) |code| {
+                if (!ast_walk.isAncestor(self.block, code, parent_map)) return true;
+                continue;
+            }
+            for (cfg.edges.items) |next| {
+                if (next.from == node) try pending.append(arena, next.to);
+            }
+        }
+        return false;
+    }
+
+    fn codeOf(cfg: *const Cfg, node: graph.CfgNodeId) ?u32 {
+        return (cfg.getNode(node) orelse return null).ir_node.ast_node;
+    }
+};
+
+pub const NodeEvents = struct {
+    /// These see the state before the node.
+    uses: []const Use = &.{},
+    own_slices: []const OwnSlice = &.{},
+    /// Places whose address gets out, so that anything can grow the containers in them.
+    unknown: []const ContainerId = &.{},
+    growths: []const Growth = &.{},
+    bindings: []const Binding = &.{},
+    /// Of the header of a `for`: the slices that it reads when it starts, and reads again in each
+    /// round.
+    loop_slices: []const Binding = &.{},
+    loop_uses: []const Use = &.{},
+};
+
+pub const Events = struct {
+    nodes: []const NodeEvents,
+    containers: []const ContainerInfo,
+    variables: []const Variable,
+    deferred: []const DeferredUse,
+
+    pub fn at(self: *const Events, node: graph.CfgNodeId) *const NodeEvents {
+        return &self.nodes[ids.cfgIndex(node)];
+    }
+
+    /// The name of the method that `call` calls.
+    pub fn methodName(_: *const Events, tree: *const Ast, call: u32) []const u8 {
+        var buffer: [1]Node.Index = undefined;
+        const full = tree.fullCall(&buffer, @enumFromInt(call)) orelse unreachable;
+        return tree.tokenSlice(tree.lastToken(full.ast.fn_expr));
+    }
+};
+
+/// The events of a function, or null when no container grows in it.
+pub fn collect(arena: Allocator, file: *const File, cfg: *const Cfg, parent_map: []const u32, fn_node: u32) error{OutOfMemory}!?Events {
+    const lists = try arena.alloc(NodeLists, cfg.nodeCount());
+    @memset(lists, .{});
+    var collector: Collector = .{
+        .arena = arena,
+        .file = file,
+        .tree = file.tree,
+        .cfg = cfg,
+        .parent_map = parent_map,
+        .fn_node = fn_node,
+        .lists = lists,
+    };
+    try collector.findContainers();
+    if (!collector.has_growth) return null;
+    try ast_walk.walk(Collector, file.tree, fn_node, &collector);
+
+    const nodes = try arena.alloc(NodeEvents, lists.len);
+    for (nodes, lists) |*node, list| node.* = .{
+        .uses = list.uses.items,
+        .own_slices = list.own_slices.items,
+        .unknown = list.unknown.items,
+        .growths = list.growths.items,
+        .bindings = list.bindings.items,
+        .loop_slices = list.loop_slices.items,
+        .loop_uses = list.loop_uses.items,
+    };
+    return .{
+        .nodes = nodes,
+        .containers = collector.containers.items,
+        .variables = collector.variables.keys(),
+        .deferred = collector.deferred.items,
+    };
+}
+
+const NodeLists = struct {
+    uses: std.ArrayList(Use) = .empty,
+    own_slices: std.ArrayList(OwnSlice) = .empty,
+    unknown: std.ArrayList(ContainerId) = .empty,
+    growths: std.ArrayList(Growth) = .empty,
+    bindings: std.ArrayList(Binding) = .empty,
+    loop_slices: std.ArrayList(Binding) = .empty,
+    loop_uses: std.ArrayList(Use) = .empty,
+};
+
+const Collector = struct {
+    arena: Allocator,
+    file: *const File,
+    tree: *const Ast,
+    cfg: *const Cfg,
+    parent_map: []const u32,
+    fn_node: u32,
+    lists: []NodeLists,
+    containers: std.ArrayList(ContainerInfo) = .empty,
+    variables: std.array_hash_map.Auto(Variable, void) = .empty,
+    deferred: std.ArrayList(DeferredUse) = .empty,
+    /// Containers whose capacity the function reserves. How much is not known, so their growth
+    /// by any other method counts as covered.
+    reserved: std.AutoHashMapUnmanaged(ContainerId, void) = .empty,
+    has_growth: bool = false,
+    stop: bool = false,
+
+    const Error = error{OutOfMemory};
+
+    // The first pass: which containers there are.
+
+    fn findContainers(self: *Collector) Error!void {
+        var finder: ContainerFinder = .{ .collector = self };
+        try ast_walk.walk(ContainerFinder, self.tree, self.fn_node, &finder);
+    }
+
+    const ContainerFinder = struct {
+        collector: *Collector,
+        stop: bool = false,
+
+        pub fn visit(finder: *ContainerFinder, tree: *const Ast, node: u32, _: Node.Tag) Error!void {
+            const self = finder.collector;
+            var buffer: [1]Node.Index = undefined;
+            if (tree.fullCall(&buffer, @enumFromInt(node))) |_| {
+                if (!self.isOwn(node)) return;
+                const call = self.methodCall(node) orelse return;
+                const movement = std_models.movementOf(call.model, call.method) orelse return;
+                self.has_growth = true;
+                if (movement == .reserves) try self.reserved.put(self.arena, call.id, {});
+            } else if (tree.fullVarDecl(@enumFromInt(node))) |full| {
+                // `var list: List = try .initCapacity(gpa, n);`
+                const init_node = full.ast.init_node.unwrap() orelse return;
+                const constructor = self.calledMethod(self.withoutTry(@intFromEnum(init_node))) orelse return;
+                if (std_models.reservesAtCreation(constructor)) try self.reserved.put(self.arena, ids.varId(full.ast.mut_token + 1), {});
+            }
+        }
+    };
+
+    // The second pass.
+
+    pub fn visit(self: *Collector, tree: *const Ast, node: u32, tag: Node.Tag) Error!void {
+        switch (tag) {
+            .identifier => try self.visitIdentifier(node),
+            .call, .call_comma, .call_one, .call_one_comma => try self.visitCall(node),
+            .address_of => try self.visitAddress(node),
+            .simple_var_decl, .local_var_decl, .aligned_var_decl => {
+                const full = tree.fullVarDecl(@enumFromInt(node)) orelse return;
+                const init_node = full.ast.init_node.unwrap() orelse return;
+                try self.bind(node, full.ast.mut_token + 1, @intFromEnum(init_node), .always);
+            },
+            .assign => {
+                const target, const value = tree.nodeData(@enumFromInt(node)).node_and_node;
+                const variable = self.variableOf(@intFromEnum(target)) orelse return;
+                try self.bind(node, variable, @intFromEnum(value), .always);
+            },
+            .@"if", .if_simple => {
+                const full = tree.fullIf(@enumFromInt(node)) orelse return;
+                const payload = full.payload_token orelse return;
+                try self.bind(node, self.captureName(payload), @intFromEnum(full.ast.cond_expr), .on_true);
+            },
+            .@"while", .while_simple, .while_cont => {
+                const full = tree.fullWhile(@enumFromInt(node)) orelse return;
+                const payload = full.payload_token orelse return;
+                try self.bind(node, self.captureName(payload), @intFromEnum(full.ast.cond_expr), .on_true);
+            },
+            .@"for", .for_simple => try self.visitFor(node),
+            else => {},
+        }
+    }
+
+    fn bind(self: *Collector, statement: u32, variable: Variable, value: u32, when: @FieldType(Binding, "when")) Error!void {
+        const lists = self.listsOf(statement) orelse return;
+        try self.variables.put(self.arena, variable, {});
+        try lists.bindings.append(self.arena, .{ .variable = variable, .sources = try self.sources(value), .when = when });
+    }
+
+    fn visitFor(self: *Collector, node: u32) Error!void {
+        const full = self.tree.fullFor(@enumFromInt(node)) orelse return;
+        const lists = self.listsOf(node) orelse return;
+        var token = full.payload_token;
+        for (full.ast.inputs) |input| {
+            const by_pointer = self.tree.tokenTag(token) == .asterisk;
+            const name = token + @intFromBool(by_pointer);
+            token = name + 2;
+            const found = try self.sources(@intFromEnum(input));
+            if (found.len == 0) continue;
+            // `for (list.items, 0..)`: each input has a slice of its own.
+            const slice: Variable = loop_bit | @intFromEnum(input);
+            try self.variables.put(self.arena, slice, {});
+            try lists.loop_slices.append(self.arena, .{ .variable = slice, .sources = found });
+            try lists.loop_uses.append(self.arena, .{ .variable = slice, .node = @intFromEnum(input), .kind = .loop });
+            if (!by_pointer) continue;
+            try self.variables.put(self.arena, name, {});
+            try lists.bindings.append(self.arena, .{
+                .variable = name,
+                .sources = try self.arena.dupe(PointerSource, &.{.{ .read_through = slice }}),
+                .when = .on_true,
+            });
+        }
+    }
+
+    fn visitCall(self: *Collector, node: u32) Error!void {
+        if (self.methodCall(node)) |call| {
+            const lists = self.listsOf(node) orelse return;
+            const movement = std_models.movementOf(call.model, call.method) orelse return;
+            if (movement == .moves and self.reserved.contains(call.id)) return;
+            const parent = self.parent_map[node];
+            const is_operand = switch (self.tree.nodeTag(@enumFromInt(parent))) {
+                .@"try" => true,
+                .@"catch" => @intFromEnum(self.tree.nodeData(@enumFromInt(parent)).node_and_node[0]) == node,
+                else => false,
+            };
+            try lists.growths.append(self.arena, .{ .container = call.id, .call = node, .fails_on_error_edge = is_operand });
+            if (std_models.copiesSlice(call.method)) try self.findOwnSlice(lists, call, node);
+            return;
+        }
+        // Another function can grow what it gets a mutable pointer to.
+        var buffer: [1]Node.Index = undefined;
+        const full = self.tree.fullCall(&buffer, @enumFromInt(node)) orelse return;
+        const lists = self.listsOf(node) orelse return;
+        const call = self.file.expr(node);
+        const callee = call.callee();
+        const fn_expr = full.ast.fn_expr;
+        if (self.tree.nodeTag(fn_expr) == .field_access) {
+            const receiver = @intFromEnum(self.tree.nodeData(fn_expr).node_and_token[0]);
+            if (self.pathOf(receiver)) |place| {
+                const only_reads = if (callee) |known| known.receiver == null or isReadOnly(known.function, 0) else false;
+                if (!only_reads and !self.isContainer(receiver)) try lists.unknown.append(self.arena, place);
+            }
+        }
+        for (full.ast.params) |argument| {
+            const place = self.pathOf(@intFromEnum(argument)) orelse continue;
+            const declared = self.file.expr(@intFromEnum(argument)).declaredType() orelse continue;
+            const pointer = declared.file.tree.fullPtrType(@enumFromInt(declared.node)) orelse continue;
+            if (pointer.size == .one and pointer.const_token == null) try lists.unknown.append(self.arena, place);
+        }
+    }
+
+    /// Whether the parameter takes its argument by value or as a pointer to `const`.
+    fn isReadOnly(function: Expr, index: usize) bool {
+        var buffer: [1]Node.Index = undefined;
+        const proto = function.file.tree.fullFnProto(&buffer, @enumFromInt(function.node)) orelse return false;
+        if (index >= proto.ast.params.len) return false;
+        const param = proto.ast.params[index];
+        const pointer = function.file.tree.fullPtrType(param) orelse return function.file.tree.nodeTag(param) == .identifier;
+        return pointer.const_token != null;
+    }
+
+    fn findOwnSlice(self: *Collector, lists: *NodeLists, call: MethodCall, node: u32) Error!void {
+        var buffer: [1]Node.Index = undefined;
+        const full = self.tree.fullCall(&buffer, @enumFromInt(node)) orelse return;
+        for (full.ast.params) |argument| {
+            for (try self.sources(@intFromEnum(argument))) |source| {
+                if (source == .container and source.container == call.id)
+                    try lists.own_slices.append(self.arena, .{ .call = node, .argument = @intFromEnum(argument) });
+            }
+        }
+    }
+
+    /// `&place` that is not the initializer of a `const`: the address gets out.
+    fn visitAddress(self: *Collector, node: u32) Error!void {
+        const operand = @intFromEnum(self.tree.nodeData(@enumFromInt(node)).node);
+        if (self.tree.fullVarDecl(@enumFromInt(self.parent_map[node]))) |full| {
+            if (self.file.isConst(full)) return;
+        }
+        const lists = self.listsOf(node) orelse return;
+        if (self.variableOf(operand)) |variable| {
+            // The variable itself can get another value.
+            if (self.variables.contains(variable)) try lists.bindings.append(self.arena, .{ .variable = variable, .sources = &.{} });
+        }
+        if (self.pathOf(operand)) |place| try lists.unknown.append(self.arena, place);
+    }
+
+    fn visitIdentifier(self: *Collector, node: u32) Error!void {
+        const variable = self.variableOf(node) orelse return;
+        if (!self.isUse(node)) return;
+        const use: Use = .{ .variable = variable, .node = node };
+        if (self.enclosingDefer(node)) |statement| {
+            if (!self.isOwn(node)) return;
+            return self.deferred.append(self.arena, .{
+                .use = use,
+                .statement = statement,
+                .block = self.parent_map[statement],
+                .only_on_error = self.tree.nodeTag(@enumFromInt(statement)) == .@"errdefer",
+            });
+        }
+        const lists = self.listsOf(node) orelse return;
+        try lists.uses.append(self.arena, use);
+    }
+
+    /// Whether the code reads or writes the memory that the pointer in `ident` points to, or hands
+    /// the pointer on to code that can. Copying it to a local is not a use yet.
+    fn isUse(self: *Collector, ident: u32) bool {
+        var child = ident;
+        while (true) {
+            const parent = self.parent_map[child];
+            if (parent == 0) return false;
+            const data = self.tree.nodeData(@enumFromInt(parent));
+            switch (self.tree.nodeTag(@enumFromInt(parent))) {
+                .deref, .@"return", .array_init, .array_init_comma, .array_init_dot, .array_init_dot_comma, .array_init_dot_two, .array_init_dot_two_comma => return true,
+                .struct_init, .struct_init_comma, .struct_init_dot, .struct_init_dot_comma, .struct_init_dot_two, .struct_init_dot_two_comma => return true,
+                .grouped_expression, .unwrap_optional, .@"try", .@"orelse", .@"catch", .slice, .slice_open, .slice_sentinel => {},
+                .call, .call_comma, .call_one, .call_one_comma => return true,
+                .field_access => {
+                    const name = self.tree.tokenSlice(data.node_and_token[1]);
+                    for ([_][]const u8{ "len", "found_existing", "index" }) |plain| {
+                        if (std.mem.eql(u8, name, plain)) return false;
+                    }
+                    const gives_pointer = for ([_][]const u8{ "ptr", "key_ptr", "value_ptr" }) |pointer| {
+                        if (std.mem.eql(u8, name, pointer)) break true;
+                    } else false;
+                    if (!gives_pointer) return !self.isUnderAddress(parent);
+                },
+                .array_access => {
+                    if (@intFromEnum(data.node_and_node[0]) != child) return false;
+                    return !self.isUnderAddress(parent);
+                },
+                .assign => {
+                    const target, const value = data.node_and_node;
+                    if (@intFromEnum(value) != child) return false;
+                    // `_ = p;` and a copy to a local
+                    return self.tree.nodeTag(target) != .identifier;
+                },
+                .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                    const name = type_exprs.builtinCallName(self.tree, parent) orelse return false;
+                    for ([_][]const u8{ "@intFromPtr", "@TypeOf", "@sizeOf" }) |harmless| {
+                        if (std.mem.eql(u8, name, harmless)) return false;
+                    }
+                    if (!isCast(name)) return true;
+                },
+                else => return false,
+            }
+            child = parent;
+        }
+    }
+
+    /// `&p.field`, `&p[i]`: only computes an address.
+    fn isUnderAddress(self: *Collector, node: u32) bool {
+        var child = node;
+        while (true) {
+            const parent = self.parent_map[child];
+            switch (self.tree.nodeTag(@enumFromInt(parent))) {
+                .address_of => return true,
+                .field_access, .array_access, .grouped_expression => child = parent,
+                else => return false,
+            }
+        }
+    }
+
+    // Which containers a pointer value points into.
+
+    fn sources(self: *Collector, node: u32) Error![]const PointerSource {
+        var found: std.ArrayList(PointerSource) = .empty;
+        try self.appendSources(node, &found);
+        return found.items;
+    }
+
+    fn appendSources(self: *Collector, node: u32, out: *std.ArrayList(PointerSource)) Error!void {
+        const data = self.tree.nodeData(@enumFromInt(node));
+        switch (self.tree.nodeTag(@enumFromInt(node))) {
+            .grouped_expression, .unwrap_optional => try self.appendSources(@intFromEnum(data.node_and_token[0]), out),
+            .@"try" => try self.appendSources(@intFromEnum(data.node), out),
+            .@"orelse", .@"catch" => {
+                try self.appendSources(@intFromEnum(data.node_and_node[0]), out);
+                try self.appendSources(@intFromEnum(data.node_and_node[1]), out);
+            },
+            .@"if", .if_simple => {
+                const full = self.tree.fullIf(@enumFromInt(node)) orelse return;
+                try self.appendSources(@intFromEnum(full.ast.then_expr), out);
+                if (full.ast.else_expr.unwrap()) |else_expr| try self.appendSources(@intFromEnum(else_expr), out);
+            },
+            .identifier => if (self.variableOf(node)) |variable| try out.append(self.arena, .{ .variable = variable }),
+            .address_of => try self.appendPlace(@intFromEnum(data.node), out),
+            .slice, .slice_open, .slice_sentinel => {
+                const full = self.tree.fullSlice(@enumFromInt(node)) orelse return;
+                try self.appendSequence(@intFromEnum(full.ast.sliced), out);
+            },
+            .field_access => {
+                const base, const name_token = data.node_and_token;
+                const name = self.tree.tokenSlice(name_token);
+                if (std.mem.eql(u8, name, "items")) {
+                    const model = self.modelOf(@intFromEnum(base)) orelse return;
+                    if (model.has_items) try self.appendContainer(@intFromEnum(base), out);
+                    return;
+                }
+                for ([_][]const u8{ "ptr", "key_ptr", "value_ptr" }) |pointer| {
+                    if (std.mem.eql(u8, name, pointer)) return self.appendSources(@intFromEnum(base), out);
+                }
+            },
+            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                if (!isCast(type_exprs.builtinCallName(self.tree, node) orelse return)) return;
+                var buffer: [2]Node.Index = undefined;
+                const params = self.tree.builtinCallParams(&buffer, @enumFromInt(node)) orelse return;
+                if (params.len > 0) try self.appendSources(@intFromEnum(params[params.len - 1]), out);
+            },
+            .call, .call_comma, .call_one, .call_one_comma => {
+                var buffer: [1]Node.Index = undefined;
+                const full = self.tree.fullCall(&buffer, @enumFromInt(node)) orelse return;
+                if (self.tree.nodeTag(full.ast.fn_expr) != .field_access) return;
+                const receiver, const name_token = self.tree.nodeData(full.ast.fn_expr).node_and_token;
+                if (self.methodCall(node)) |call| {
+                    if (std_models.pointsToElements(call.model, call.method)) try self.appendContainer(@intFromEnum(receiver), out);
+                    return;
+                }
+                // `it.next()` of an iterator, `slices.items(.name)` of a multi array list
+                for ([_][]const u8{ "next", "items" }) |method| {
+                    if (!std.mem.eql(u8, self.tree.tokenSlice(name_token), method)) continue;
+                    if (self.variableOf(@intFromEnum(receiver))) |variable| try out.append(self.arena, .{ .read_through = variable });
+                }
+            },
+            else => {},
+        }
+    }
+
+    /// The memory of `place`, whose address is taken.
+    fn appendPlace(self: *Collector, place: u32, out: *std.ArrayList(PointerSource)) Error!void {
+        const data = self.tree.nodeData(@enumFromInt(place));
+        switch (self.tree.nodeTag(@enumFromInt(place))) {
+            .grouped_expression, .unwrap_optional => try self.appendPlace(@intFromEnum(data.node_and_token[0]), out),
+            .deref => try self.appendSources(@intFromEnum(data.node), out),
+            .array_access => try self.appendSequence(@intFromEnum(data.node_and_node[0]), out),
+            .field_access => {
+                const base = @intFromEnum(data.node_and_token[0]);
+                // A field of what a pointer points to, or a part of a value that lies in place.
+                if (self.variableOf(base) != null) return self.appendSources(base, out);
+                const base_type = self.file.expr(base).declaredType() orelse return;
+                if (base_type.shape() == .pointer) try self.appendSources(base, out) else try self.appendPlace(base, out);
+            },
+            else => {},
+        }
+    }
+
+    /// The memory of the elements of `sequence`: a slice points to them, an array holds them.
+    fn appendSequence(self: *Collector, sequence: u32, out: *std.ArrayList(PointerSource)) Error!void {
+        const before = out.items.len;
+        try self.appendSources(sequence, out);
+        if (out.items.len != before) return;
+        const sequence_type = self.file.expr(sequence).declaredType() orelse return;
+        if (sequence_type.isArrayType()) try self.appendPlace(sequence, out);
+    }
+
+    fn appendContainer(self: *Collector, node: u32, out: *std.ArrayList(PointerSource)) Error!void {
+        const id = self.pathOf(node) orelse return;
+        for (self.containers.items) |container| {
+            if (container.id == id) break;
+        } else try self.containers.append(self.arena, .{ .id = id, .places = try self.placesOf(node), .expression = node });
+        try out.append(self.arena, .{ .container = id });
+    }
+
+    // Names and paths.
+
+    const MethodCall = struct { model: *const std_models.Container, id: ContainerId, method: []const u8 };
+
+    /// A call of a method of a standard container whose path is known.
+    fn methodCall(self: *Collector, node: u32) ?MethodCall {
+        var buffer: [1]Node.Index = undefined;
+        const full = self.tree.fullCall(&buffer, @enumFromInt(node)) orelse return null;
+        if (self.tree.nodeTag(full.ast.fn_expr) != .field_access) return null;
+        const receiver, const name_token = self.tree.nodeData(full.ast.fn_expr).node_and_token;
+        const model = self.modelOf(@intFromEnum(receiver)) orelse return null;
+        const id = self.pathOf(@intFromEnum(receiver)) orelse return null;
+        return .{ .model = model, .id = id, .method = self.tree.tokenSlice(name_token) };
+    }
+
+    fn calledMethod(self: *Collector, node: u32) ?[]const u8 {
+        var buffer: [1]Node.Index = undefined;
+        const full = self.tree.fullCall(&buffer, @enumFromInt(node)) orelse return null;
+        return self.tree.tokenSlice(self.tree.lastToken(full.ast.fn_expr));
+    }
+
+    fn modelOf(self: *Collector, node: u32) ?*const std_models.Container {
+        // The type of `const list = &self.list;` is spelled at the place only.
+        if (self.tree.nodeTag(@enumFromInt(node)) == .identifier) {
+            if (self.aliasedPlace(node)) |place| return std_models.containerOf(self.file.expr(place).declaredType() orelse return null);
+        }
+        return std_models.containerOf(self.file.expr(node).declaredType() orelse return null);
+    }
+
+    fn isContainer(self: *Collector, node: u32) bool {
+        return self.modelOf(node) != null;
+    }
+
+    /// The id of a variable or of a field path. A `const` that holds the address of a place is
+    /// another name of it.
+    fn pathOf(self: *Collector, node: u32) ?ContainerId {
+        return self.pathWithin(node, types.max_depth);
+    }
+
+    fn pathWithin(self: *Collector, node: u32, depth: u32) ?ContainerId {
+        if (depth == 0) return null;
+        const data = self.tree.nodeData(@enumFromInt(node));
+        switch (self.tree.nodeTag(@enumFromInt(node))) {
+            .identifier => {
+                const variable = self.variableOf(node) orelse return null;
+                return if (self.aliasedPlace(node)) |place| self.pathWithin(place, depth - 1) else ids.varId(variable);
+            },
+            .grouped_expression, .unwrap_optional => return self.pathWithin(@intFromEnum(data.node_and_token[0]), depth - 1),
+            .deref, .address_of => return self.pathWithin(@intFromEnum(data.node), depth - 1),
+            .field_access => {
+                const base, const name_token = data.node_and_token;
+                const base_id = self.pathWithin(@intFromEnum(base), depth - 1) orelse return null;
+                return path_ids.combineFieldAccessId(base_id, path_ids.hashFieldName(self.tree.tokenSlice(name_token)));
+            },
+            else => return null,
+        }
+    }
+
+    fn placesOf(self: *Collector, node: u32) Error![]const ContainerId {
+        var places: std.ArrayList(ContainerId) = .empty;
+        var current = node;
+        for (0..types.max_depth) |_| {
+            try places.append(self.arena, self.pathOf(current) orelse break);
+            const data = self.tree.nodeData(@enumFromInt(current));
+            current = switch (self.tree.nodeTag(@enumFromInt(current))) {
+                .identifier => self.aliasedPlace(current) orelse break,
+                .grouped_expression, .unwrap_optional, .field_access => @intFromEnum(data.node_and_token[0]),
+                .deref, .address_of => @intFromEnum(data.node),
+                else => break,
+            };
+        }
+        return places.items;
+    }
+
+    /// `place` for a name that is declared as `const name = &place;`.
+    fn aliasedPlace(self: *Collector, ident: u32) ?u32 {
+        const full = self.file.varDeclOf(ident) orelse return null;
+        if (!self.file.isConst(full)) return null;
+        const init_node = full.ast.init_node.unwrap() orelse return null;
+        if (self.tree.nodeTag(init_node) != .address_of) return null;
+        const place = @intFromEnum(self.tree.nodeData(init_node).node);
+        return if (self.pathOfPlainPlace(place)) place else null;
+    }
+
+    /// A name or a chain of fields, not an element.
+    fn pathOfPlainPlace(self: *Collector, place: u32) bool {
+        var current = place;
+        while (true) switch (self.tree.nodeTag(@enumFromInt(current))) {
+            .identifier => return true,
+            .field_access, .grouped_expression => current = @intFromEnum(self.tree.nodeData(@enumFromInt(current)).node_and_token[0]),
+            else => return false,
+        };
+    }
+
+    fn variableOf(self: *Collector, node: u32) ?Variable {
+        if (self.tree.nodeTag(@enumFromInt(node)) != .identifier) return null;
+        const decl = self.file.declOf(node) orelse return null;
+        return switch (decl.kind) {
+            .local_var, .param, .capture, .container_var => decl.name_token,
+            .container_fn => null,
+        };
+    }
+
+    fn captureName(self: *Collector, payload_token: u32) Variable {
+        return payload_token + @intFromBool(self.tree.tokenTag(payload_token) == .asterisk);
+    }
+
+    fn withoutTry(self: *Collector, node: u32) u32 {
+        return switch (self.tree.nodeTag(@enumFromInt(node))) {
+            .@"try" => @intFromEnum(self.tree.nodeData(@enumFromInt(node)).node),
+            .@"catch" => @intFromEnum(self.tree.nodeData(@enumFromInt(node)).node_and_node[0]),
+            else => node,
+        };
+    }
+
+    // Where code runs.
+
+    /// The lists of the graph node that runs the code, or null for the code of a `defer`, of a
+    /// nested function, or for code that never runs.
+    fn listsOf(self: *Collector, node: u32) ?*NodeLists {
+        if (!self.isOwn(node) or self.enclosingDefer(node) != null) return null;
+        const cfg_node = self.cfg.nodeOf(self.tree, self.parent_map, node) orelse return null;
+        return &self.lists[ids.cfgIndex(cfg_node)];
+    }
+
+    /// Whether the function runs the code itself, and not a function that is declared in it.
+    fn isOwn(self: *Collector, node: u32) bool {
+        var current = node;
+        while (current != 0) : (current = self.parent_map[current]) {
+            if (current == self.fn_node) return true;
+            switch (self.tree.nodeTag(@enumFromInt(current))) {
+                .fn_decl, .test_decl => return false,
+                else => {},
+            }
+        }
+        return false;
+    }
+
+    fn enclosingDefer(self: *Collector, node: u32) ?u32 {
+        var current = node;
+        while (current != 0 and current != self.fn_node) : (current = self.parent_map[current]) {
+            switch (self.tree.nodeTag(@enumFromInt(current))) {
+                .@"defer", .@"errdefer" => return current,
+                else => {},
+            }
+        }
+        return null;
+    }
+};
+
+fn isCast(name: []const u8) bool {
+    for ([_][]const u8{ "@as", "@ptrCast", "@alignCast", "@constCast", "@volatileCast" }) |cast| {
+        if (std.mem.eql(u8, name, cast)) return true;
+    }
+    return false;
+}
