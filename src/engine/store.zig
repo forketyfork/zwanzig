@@ -1,5 +1,4 @@
 const std = @import("std");
-const ast_walk = @import("../ast_walk.zig");
 const ids = @import("../ids.zig");
 
 const VarId = ids.VarId;
