@@ -4,6 +4,9 @@ const ids = @import("../ids.zig");
 
 const VarId = ids.VarId;
 
+/// The token of the expression that stores a resource in a field, by the id of the field.
+pub const PartTokens = std.AutoHashMap(VarId, u32);
+
 pub const ResourceState = enum {
     unknown,
     allocated,
@@ -465,7 +468,7 @@ pub const Store = struct {
         const token_tags = tree.tokens.items(.tag);
         var iter = self.resources.iterator();
         while (iter.next()) |entry| {
-            const token = ids.varIndex(entry.key_ptr.*);
+            const token = ids.varToken(entry.key_ptr.*) orelse continue;
             if (token >= token_tags.len or token_tags[token] != .identifier) continue;
             if (std.mem.eql(u8, tree.tokenSlice(token), name)) {
                 try to_remove.append(self.allocator, entry.key_ptr.*);
@@ -683,7 +686,8 @@ pub const Store = struct {
         }
     }
 
-    pub fn recordLeaks(self: *Store, error_path: bool) !void {
+    /// `part_tokens` has the places of the resources that are parts of a variable.
+    pub fn recordLeaks(self: *Store, error_path: bool, part_tokens: *const PartTokens) !void {
         var iter = self.resources.iterator();
         while (iter.next()) |entry| {
             switch (entry.value_ptr.*) {
@@ -699,7 +703,8 @@ pub const Store = struct {
                             if (action.action == .free) continue;
                         }
                     }
-                    try self.recordViolation(entry.key_ptr.*, .resource_leak, ids.varIndex(entry.key_ptr.*));
+                    const token = ids.varToken(entry.key_ptr.*) orelse part_tokens.get(entry.key_ptr.*);
+                    try self.recordViolation(entry.key_ptr.*, .resource_leak, token);
                 },
                 .open => {
                     if (self.deferred.get(entry.key_ptr.*)) |deferred_entry| {
@@ -715,7 +720,8 @@ pub const Store = struct {
                             if (action.action == .close) continue;
                         }
                     }
-                    try self.recordViolation(entry.key_ptr.*, .resource_leak, ids.varIndex(entry.key_ptr.*));
+                    const token = ids.varToken(entry.key_ptr.*) orelse part_tokens.get(entry.key_ptr.*);
+                    try self.recordViolation(entry.key_ptr.*, .resource_leak, token);
                 },
                 else => {},
             }
@@ -1086,7 +1092,9 @@ test "Store records leaks for allocated resources" {
     const region = ids.varId(16);
 
     try store.markAllocated(region);
-    try store.recordLeaks(false);
+    var no_parts = PartTokens.init(std.testing.allocator);
+    defer no_parts.deinit();
+    try store.recordLeaks(false, &no_parts);
 
     try testing.expectEqual(@as(usize, 1), store.violationCount());
     try testing.expectEqual(StoreViolationKind.resource_leak, store.getViolations()[0].kind);
