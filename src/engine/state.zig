@@ -666,7 +666,9 @@ pub const ProgramState = struct {
     /// when code changed an optional unseen. That path is no evidence against a guard.
     fn addGuardsOf(common: *ConstraintManager, state: *const ProgramState) !void {
         for (state.constraints.constraints.items) |constraint| {
-            if (constraint.impliesNonNull()) try common.addConstraint(Constraint.guard(constraint.variables()[0].?));
+            if (!constraint.impliesNonNull()) continue;
+            const var_id = constraint.variables()[0] orelse unreachable;
+            try common.addConstraint(Constraint.guard(var_id));
         }
         var values = state.env.bindings.iterator();
         while (values.next()) |entry| {
