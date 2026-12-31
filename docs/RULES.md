@@ -422,6 +422,45 @@ fn Wrapper(comptime T: type) type {
 }
 ```
 
+### suspicious-expression
+
+Reports code that compiles and is nearly always a typo. The rule compares expressions by their tokens.
+
+**Bad:**
+```zig
+if (a.len == a.len and std.mem.eql(u8, a, b)) {}   // the same operand twice
+if (c != ' ' or c != '\t') {}                      // always true
+if (kind == .file and kind == .dir) {}             // always false
+self.y = self.y;                                   // no effect
+const n = if (wide) a + b else a + b;              // equal branches
+if (x == 1) one() else if (x == 2) two() else if (x == 1) three(); // three() never runs
+while (i >= 0) : (i -= 1) sum += items[i];         // always true for a usize
+```
+
+**Good:**
+```zig
+if (a.len == b.len and std.mem.eql(u8, a, b)) {}
+if (c != ' ' and c != '\t') {}
+self.y = y;
+var i = items.len;
+while (i > 0) {
+    i -= 1;
+    sum += items[i];
+}
+```
+
+What counts:
+
+- **Equal operands** of a comparison, `-`, `-%`, `-|`, `/`, `%`, `^`, and a repeated operand in a chain of `and`, `or`, `&` or `|` (`a and b and a`). `x == x`, `x != x`, `x - x`, `x / x` and `x % x` are reported only when the declared type is known and is not a float or an optional float, because numeric code tests for NaN and makes NaN this way.
+- **Two constants** compared with one value: integer, character, enum and error literals. A float is not judged. Named constants are not judged, because two names can have the same value.
+- **Unsigned values:** the type comes from a declaration that zwanzig can read (a parameter, a field, an annotation), also through an alias, or the compared value is itself the length of a slice or an array. A variable without an annotation, such as `var i = items.len - 1;`, is not known to be unsigned. A value of a generic type `T` is not reported. `assert(x >= 0)` is not reported either: it states the range for the reader. `assert(x < 0)` is.
+
+Not reported:
+
+- An expression with a call, an atomic operation or another effect, or with a read through a `*volatile` pointer. A second evaluation can give another value. Zwanzig takes a pointer whose type it cannot find for one that is not volatile.
+- Operands of `@TypeOf`, which are never evaluated, and two equal number literals.
+- Equal branches with a comment before or in one of them, or after the last one on the same line, equal branches of an `if` with a capture, and two empty blocks.
+
 ### unknown-suppression
 
 Reports a [suppression comment](SUPPRESSIONS.md) that names a rule that zwanzig does not know. Such a name suppresses nothing, so the comment does not do what its author expects: the name has a typing error, the rule was renamed, or the rule is from another zwanzig version. The rule checks `zwanzig-disable-next-line`, `zwanzig-disable` and `zwanzig-enable` comments. A comment without rule names is about all rules and is not checked.
@@ -576,6 +615,8 @@ if (opt) |value| {
 std.debug.assert(opt != null);
 const value = opt.?;  // Safe: assert guarantees non-null
 ```
+
+An alias of the function guards in the same way, wherever the file declares it, such as `const assert = std.debug.assert;` or `const expect = testing.expect;`. A function of the file that is only named `assert` is not a guard.
 
 **Test assertion guard:**
 ```zig
@@ -911,7 +952,7 @@ fn getMembers(tree: *const Ast, node: Node.Index, buf: *[2]Node.Index) ?[]const 
 
 The result of a call points into the frame when the called function returns the argument that does. For a function or method of an analyzed file, also of one that is imported by path, its `return` statements tell which parameters it returns, and in which field of the result. A return on any path counts. A call that only reads the local, such as `return encode(&salt, out);` where `encode` returns a part of `out`, is not reported.
 
-A function whose declared return type holds no pointer, such as `usize`, is not reported for its return value. Locals of a `comptime { }` block and `comptime var` locals have static storage and are not reported either.
+A value whose declared type holds no pointer points nowhere, whatever it was read from: a scalar, an enum, a vector, or a struct, union, array, optional or error union of these. A call of `fn sum(bytes: []const u8) usize` gives such a value, and a function that returns one is not reported for its return value. Locals of a `comptime { }` block and `comptime var` locals have static storage and are not reported either.
 
 The result of an allocating method of an allocator is new memory, so `return allocator.dupe(u8, &buf);` is not reported. `dupe` copies the elements only: `gpa.dupe([]u8, &.{&buf})` still holds a pointer to `buf` and is reported.
 

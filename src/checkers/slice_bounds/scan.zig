@@ -66,9 +66,9 @@ pub fn scanForBoundsViolations(
 
         const outcome = blk: {
             if (findCfgNodeForAst(cfg, site.ast_node, tree)) |cfg_node| {
-                break :blk assessWithCfg(tree, engine, cfg, cfg_node, site);
+                break :blk try assessWithCfg(allocator, tree, engine, cfg, cfg_node, site);
             }
-            break :blk assessWithoutCfg(tree, site);
+            break :blk try assessWithoutCfg(allocator, tree, site);
         };
 
         switch (outcome) {
@@ -102,12 +102,13 @@ fn isInFunctionSubtree(node: u32, fn_index: u32, parent_map: []const u32) bool {
 }
 
 fn assessWithCfg(
+    allocator: std.mem.Allocator,
     tree: *const std.zig.Ast,
     engine: *AnalysisEngine,
     cfg: *const Cfg,
     cfg_node_idx: ids.CfgNodeId,
     site: BoundsSite,
-) BoundsOutcome {
+) std.mem.Allocator.Error!BoundsOutcome {
     const graph = engine.getGraph();
 
     var reached_paths: usize = 0;
@@ -122,7 +123,7 @@ fn assessWithCfg(
         if (exploded_node.point.node_index != cfg_node_idx) continue;
 
         reached_paths += 1;
-        const risk = evaluator.assessBoundsRiskWithState(tree, site, &exploded_node.state, engine, cfg);
+        const risk = try evaluator.assessBoundsRiskWithState(allocator, tree, site, &exploded_node.state, engine, cfg);
         switch (risk) {
             .definitely_oob => {
                 saw_definite_oob = true;
@@ -144,7 +145,7 @@ fn assessWithCfg(
         return .safe;
     }
     if (informative_paths == 0) {
-        return assessWithoutCfg(tree, site);
+        return assessWithoutCfg(allocator, tree, site);
     }
     if (saw_definite_oob and !saw_possible_oob and !saw_safe) {
         return .definitely_oob;
@@ -155,8 +156,8 @@ fn assessWithCfg(
     return .safe;
 }
 
-fn assessWithoutCfg(tree: *const std.zig.Ast, site: BoundsSite) BoundsOutcome {
-    return switch (evaluator.assessBoundsRiskWithoutState(tree, site)) {
+fn assessWithoutCfg(allocator: std.mem.Allocator, tree: *const std.zig.Ast, site: BoundsSite) std.mem.Allocator.Error!BoundsOutcome {
+    return switch (try evaluator.assessBoundsRiskWithoutState(allocator, tree, site)) {
         .definitely_oob => .definitely_oob,
         .possibly_oob => .possibly_oob,
         .unknown, .safe => .safe,
@@ -206,22 +207,15 @@ fn emitDiagnostic(
     site: BoundsSite,
     is_definite: bool,
 ) CheckerError!void {
+    // From the `[` of the index or slice to its `]`.
     const token = tree.nodes.items(.main_token)[site.ast_node];
-    const loc = src.tokenLocation(token) catch return;
+    const range = src.tokensRange(token, tree.lastToken(@enumFromInt(site.ast_node))) catch return;
 
     const message = if (is_definite)
         "Array/slice index is definitely out of bounds"
     else
         "Array/slice index may be out of bounds";
 
-    const diag = try Diagnostic.initAtLocation(
-        allocator,
-        src.getFilePath(),
-        "slice-bounds-engine",
-        .err,
-        message,
-        loc.line,
-        loc.column,
-    );
+    const diag = try Diagnostic.init(allocator, src.getFilePath(), "slice-bounds-engine", .err, message, range);
     try diagnostics.append(allocator, diag);
 }

@@ -1,434 +1,372 @@
 const std = @import("std");
 const assertions = @import("../../assertions.zig");
+const ast_walk = @import("../../ast_walk.zig");
 const call_utils = @import("../../analysis/call_utils.zig");
 const ids = @import("../../ids.zig");
 const Cfg = @import("../../cfg.zig").Cfg;
 const CfgNode = @import("../../cfg.zig").CfgNode;
+const Source = @import("../../source.zig").Source;
 const Constraint = @import("../constraints.zig").Constraint;
+const int_arith = @import("../int_arith.zig");
 
-pub const max_null_facts = 4;
+const Error = std.mem.Allocator.Error;
 
-/// What a condition says about a variable when it has a given value.
-pub const NullFact = struct {
-    var_id: ids.VarId,
-    is_null: bool,
+/// Constraints that hold together.
+pub const Facts = []const Constraint;
+
+/// The ways in which a condition gets a value. `a != null and b != null` is false when `a` is
+/// null, or when `a` is not null and `b` is null: two cases, each with its own facts. A case
+/// without facts stands alone, because it covers every other one.
+pub const Cases = []const Facts;
+
+pub const no_facts: Cases = &.{&.{}};
+
+/// More cases than this become one case without facts. Each case is a state of its own.
+const max_cases = 8;
+
+/// What the cases of a node depend on: nothing but the syntax tree.
+pub const CaseKey = struct {
+    node: u32,
+    truth: bool,
+    question: enum { branch, condition, assertion },
 };
+
+/// What the evaluation of an expression can do to variables.
+const Effect = enum { none, call, assignment };
+
+const EffectFinder = struct {
+    strongest: Effect = .none,
+    stop: bool = false,
+
+    pub fn visit(self: *EffectFinder, tree: *const std.zig.Ast, node: u32, tag: std.zig.Ast.Node.Tag) error{}!void {
+        if (call_utils.isCallNode(tag)) self.strongest = .call;
+        const is_assignment = tag == .assign or tag == .assign_destructure or
+            int_arith.Operation.fromAssignTag(tag) != null;
+        if (is_assignment or tree.fullAsm(@enumFromInt(node)) != null) {
+            self.strongest = .assignment;
+            self.stop = true;
+        }
+    }
+};
+
+fn strongestEffect(tree: *const std.zig.Ast, node: u32) Effect {
+    var finder: EffectFinder = .{};
+    ast_walk.walk(EffectFinder, tree, node, &finder) catch |err| switch (err) {};
+    return finder.strongest;
+}
 
 pub fn mixin(comptime _Engine: type) type {
     return struct {
-        pub fn getAssertionScope(self: *_Engine, current_cfg: *const Cfg) ?*assertions.AssertionScope {
-            const fn_node = current_cfg.fn_ast_node orelse return null;
-            if (self.assertion_scopes.getPtr(fn_node)) |scope| return scope;
+        /// The cases of a branch node on its edge for `truth`: `branch_true` when true,
+        /// `branch_false` when false.
+        pub fn branchCases(self: *_Engine, branch: *const CfgNode, truth: bool, current_cfg: *const Cfg) Error!Cases {
+            const ir_node = branch.ir_node;
+            const operand = ir_node.operand_node orelse return no_facts;
 
-            const src = self.source orelse return null;
-            const tree = src.ast() catch return null;
+            if (ir_node.operand2_node) |compared_value| {
+                return singleFact(self, Constraint.intCompare(ids.varId(operand), .eq, compared_value), truth);
+            }
 
-            var scope = assertions.buildAssertionScope(self.allocator, tree, ids.astIndex(fn_node), false) catch return null;
-            errdefer scope.deinit(self.allocator);
-
-            self.assertion_scopes.put(fn_node, scope) catch {
-                scope.deinit(self.allocator);
-                return null;
+            const src = self.source orelse return no_facts;
+            const tree = try src.ast();
+            const statement = ir_node.ast_node orelse return no_facts;
+            const key: CaseKey = .{ .node = statement, .truth = truth, .question = .branch };
+            if (self.condition_cases.get(key)) |known| return known;
+            const cases = switch (operandTest(tree, statement)) {
+                .boolean => try wholeConditionCases(self, operand, truth, current_cfg),
+                .payload => try payloadCases(self, operand, truth, current_cfg),
+                .other => no_facts,
             };
-
-            return self.assertion_scopes.getPtr(fn_node);
+            try self.condition_cases.put(key, cases);
+            return cases;
         }
 
-        /// Extract a constraint from a branch node's condition.
-        /// Returns null if no constraint can be extracted.
-        pub fn extractBranchConstraint(self: *_Engine, cfg_node: *const CfgNode, current_cfg: *const Cfg) ?Constraint {
-            const ir_node = cfg_node.ir_node;
-            if (ir_node.operand_node) |cond_node| {
-                // First check if the condition is a literal boolean
-                if (_Engine.literals.evaluateLiteral(self, cond_node)) |literal_val| {
-                    if (literal_val.toBool()) |bool_val| {
-                        // Use literalBool for compile-time known conditions to enable
-                        // proper branch pruning (e.g., if (false) should be pruned)
-                        return Constraint.literalBool(bool_val);
-                    }
-                }
+        const OperandTest = enum {
+            /// The operand is true on the `branch_true` edge, and false on the `branch_false` edge.
+            boolean,
+            /// The operand has a payload on the `branch_true` edge: it is an optional that is not
+            /// null, or an error union without an error.
+            payload,
+            /// The edges say nothing that the engine uses, as those of a `switch`.
+            other,
+        };
 
-                // Check if the condition is a null comparison (x == null or x != null)
-                if (extractNullCheckConstraint(self, cond_node, current_cfg)) |null_constraint| {
-                    return null_constraint;
-                }
-
-                // The id of a variable is a token or a node of its declaration. The node of the
-                // condition can have the same number as another variable, so it is no substitute.
-                const var_key = if (self.source != null)
-                    _Engine.var_resolution.resolveVarIdFromExpr(self, cond_node, current_cfg) orelse return null
-                else
-                    ids.varId(cond_node);
-                if (ir_node.operand2_node) |cmp_info| {
-                    return Constraint.intCompare(var_key, .eq, @as(i64, cmp_info));
-                }
-                if (ir_node.ast_node) |ast_node| {
-                    if (hasPayloadCapture(self, ast_node) or isOrelse(self, ast_node)) {
-                        return Constraint.nullCheck(var_key, false);
-                    }
-                }
-                // If we only have a variable and no comparison info, check if it's an optional
-                // being used as a boolean (if (optional_var) ...)
-                if (isOptionalType(self, cond_node, current_cfg)) {
-                    // When optional is used as condition: true branch means non-null
-                    return Constraint.nullCheck(var_key, false);
-                }
-                return Constraint.boolCheck(var_key, true);
-            }
-            return null;
-        }
-
-        /// `x orelse y` takes the true edge when `x` is not null.
-        fn isOrelse(self: *_Engine, ast_node: u32) bool {
-            const src = self.source orelse return false;
-            const tree = src.ast() catch return false;
-            return ast_node < tree.nodes.len and tree.nodes.items(.tag)[ast_node] == .@"orelse";
-        }
-
-        /// Extract multiple constraints from a branch condition.
-        /// This handles compound null checks like `a == null or b == null`.
-        pub fn extractBranchConstraints(
-            self: *_Engine,
-            cfg_node: *const CfgNode,
-            current_cfg: *const Cfg,
-            out_constraints: *[4]?Constraint,
-        ) usize {
-            const ir_node = cfg_node.ir_node;
-            if (ir_node.operand_node) |cond_node| {
-                // Try compound null constraints first (for bool_or/bool_and patterns)
-                const count = extractCompoundNullConstraints(self, cond_node, current_cfg, out_constraints);
-                if (count > 0) {
-                    return count;
-                }
-
-                // Fall back to single constraint
-                if (extractBranchConstraint(self, cfg_node, current_cfg)) |c| {
-                    out_constraints[0] = c;
-                    return 1;
-                }
-            }
-            return 0;
-        }
-
-        /// Extract a null check constraint from a comparison expression.
-        /// Handles patterns like `x == null` and `x != null`.
-        pub fn extractNullCheckConstraint(self: *_Engine, cond_node: u32, current_cfg: *const Cfg) ?Constraint {
-            const src = self.source orelse return null;
-            const tree = src.ast() catch return null;
-            const tags = tree.nodes.items(.tag);
-            const datas = tree.nodes.items(.data);
-
-            if (cond_node >= tags.len) return null;
-
-            const tag = tags[cond_node];
-            if (tag != .equal_equal and tag != .bang_equal) return null;
-
-            // Get both operands of the comparison
-            const lhs = datas[cond_node].node_and_node[0];
-            const rhs = datas[cond_node].node_and_node[1];
-
-            // Check if either operand is `null`
-            const lhs_is_null = _Engine.literals.isNullLiteral(self, @intFromEnum(lhs));
-            const rhs_is_null = _Engine.literals.isNullLiteral(self, @intFromEnum(rhs));
-
-            if (!lhs_is_null and !rhs_is_null) return null;
-
-            // The other operand is the variable being compared
-            const var_node = if (lhs_is_null) @intFromEnum(rhs) else @intFromEnum(lhs);
-            const var_key = _Engine.var_resolution.resolveVarIdFromExpr(self, var_node, current_cfg) orelse ids.varId(var_node);
-
-            // For == null: is_null=true (true branch means var is null)
-            // For != null: is_null=false (true branch means var is non-null)
-            const is_null = (tag == .equal_equal);
-            return Constraint.nullCheck(var_key, is_null);
-        }
-
-        /// Extract multiple null check constraints from compound expressions.
-        /// Handles patterns like:
-        /// - `a == null or b == null` -> on false branch, both a and b are non-null
-        /// - `a != null and b != null` -> on true branch, both a and b are non-null
-        /// Returns constraints for the TRUE branch; caller should negate for false branch.
-        pub fn extractCompoundNullConstraints(
-            self: *_Engine,
-            cond_node: u32,
-            current_cfg: *const Cfg,
-            out_constraints: *[4]?Constraint,
-        ) usize {
-            const src = self.source orelse return 0;
-            const tree = src.ast() catch return 0;
-            const tags = tree.nodes.items(.tag);
-            const datas = tree.nodes.items(.data);
-
-            if (cond_node >= tags.len) return 0;
-
-            const tag = tags[cond_node];
-
-            // Handle bool_or: (a == null or b == null)
-            // On TRUE branch: at least one is null (can't use easily)
-            // On FALSE branch: both are non-null (useful!)
-            // We return the TRUE branch constraint, so for bool_or we return is_null=true for both
-            if (tag == .bool_or) {
-                const lhs = @intFromEnum(datas[cond_node].node_and_node[0]);
-                const rhs = @intFromEnum(datas[cond_node].node_and_node[1]);
-
-                var count: usize = 0;
-                if (extractNullCheckConstraint(self, lhs, current_cfg)) |c| {
-                    out_constraints[count] = c;
-                    count += 1;
-                }
-                if (extractNullCheckConstraint(self, rhs, current_cfg)) |c| {
-                    out_constraints[count] = c;
-                    count += 1;
-                }
-                return count;
-            }
-
-            // Handle bool_and: (a != null and b != null)
-            // On TRUE branch: both are non-null (useful!)
-            // On FALSE branch: at least one is null (can't use easily)
-            if (tag == .bool_and) {
-                const lhs = @intFromEnum(datas[cond_node].node_and_node[0]);
-                const rhs = @intFromEnum(datas[cond_node].node_and_node[1]);
-
-                var count: usize = 0;
-                if (extractNullCheckConstraint(self, lhs, current_cfg)) |c| {
-                    out_constraints[count] = c;
-                    count += 1;
-                }
-                if (extractNullCheckConstraint(self, rhs, current_cfg)) |c| {
-                    out_constraints[count] = c;
-                    count += 1;
-                }
-                return count;
-            }
-
-            // Fall back to single constraint
-            if (extractNullCheckConstraint(self, cond_node, current_cfg)) |c| {
-                out_constraints[0] = c;
-                return 1;
-            }
-
-            return 0;
-        }
-
-        /// Collects what a condition says about null when it evaluates to `truth`: `a != null and
-        /// b != null` says that both are not null when it is true, and nothing when it is false.
-        /// Returns the number of facts written to `out`; facts that do not fit are left out.
-        pub fn collectNullFacts(
-            self: *_Engine,
-            cond_node: u32,
-            truth: bool,
-            current_cfg: *const Cfg,
-            out: *[max_null_facts]NullFact,
-        ) usize {
-            var count: usize = 0;
-            appendNullFacts(self, cond_node, truth, current_cfg, out, &count);
-            return count;
-        }
-
-        fn appendNullFacts(
-            self: *_Engine,
-            cond_node: u32,
-            truth: bool,
-            current_cfg: *const Cfg,
-            out: *[max_null_facts]NullFact,
-            count: *usize,
-        ) void {
-            const src = self.source orelse return;
-            const tree = src.ast() catch return;
-            const tags = tree.nodes.items(.tag);
-            const datas = tree.nodes.items(.data);
-
-            if (cond_node >= tags.len or count.* == out.len) return;
-
-            switch (tags[cond_node]) {
-                .grouped_expression => appendNullFacts(self, @intFromEnum(datas[cond_node].node_and_token[0]), truth, current_cfg, out, count),
-                .bool_not => appendNullFacts(self, @intFromEnum(datas[cond_node].node), !truth, current_cfg, out, count),
-                .bool_and, .bool_or => {
-                    // `and` is true, and `or` is false, only when both operands have that value.
-                    // For the other value only one of them is known to, and not which one.
-                    if ((tags[cond_node] == .bool_and) != truth) return;
-                    const lhs, const rhs = datas[cond_node].node_and_node;
-                    appendNullFacts(self, @intFromEnum(lhs), truth, current_cfg, out, count);
-                    appendNullFacts(self, @intFromEnum(rhs), truth, current_cfg, out, count);
+        fn operandTest(tree: *const std.zig.Ast, statement: u32) OperandTest {
+            return switch (tree.nodes.items(.tag)[statement]) {
+                .@"if", .if_simple => blk: {
+                    const full_if = tree.fullIf(@enumFromInt(statement)) orelse unreachable;
+                    break :blk if (full_if.payload_token != null) .payload else .boolean;
                 },
-                .equal_equal, .bang_equal => {
-                    const lhs, const rhs = datas[cond_node].node_and_node;
-                    const lhs_is_null = _Engine.literals.isNullLiteral(self, @intFromEnum(lhs));
-                    const rhs_is_null = _Engine.literals.isNullLiteral(self, @intFromEnum(rhs));
-                    if (lhs_is_null == rhs_is_null) return;
+                .@"orelse" => .payload,
+                .bool_and, .bool_or => .boolean,
+                else => .other,
+            };
+        }
 
-                    const var_node = @intFromEnum(if (lhs_is_null) rhs else lhs);
-                    const var_id = _Engine.var_resolution.resolveVarIdFromExpr(self, var_node, current_cfg) orelse return;
-                    out[count.*] = .{ .var_id = var_id, .is_null = (tags[cond_node] == .equal_equal) == truth };
-                    count.* += 1;
+        fn payloadCases(self: *_Engine, operand: u32, has_payload: bool, current_cfg: *const Cfg) Error!Cases {
+            const src = self.source orelse return no_facts;
+            const tree = try src.ast();
+            switch (tree.nodes.items(.tag)[operand]) {
+                .grouped_expression => {
+                    return payloadCases(self, @intFromEnum(tree.nodes.items(.data)[operand].node_and_token[0]), has_payload, current_cfg);
+                },
+                // `a orelse b` has a payload when `a` has one, or when `b` does.
+                .@"orelse" => {
+                    const lhs, const rhs = tree.nodes.items(.data)[operand].node_and_node;
+                    const both = try combined(
+                        self,
+                        try afterEvaluating(self, try payloadCases(self, @intFromEnum(lhs), false, current_cfg), @intFromEnum(rhs)),
+                        try payloadCases(self, @intFromEnum(rhs), has_payload, current_cfg),
+                    );
+                    if (!has_payload) return both;
+                    return either(self, try payloadCases(self, @intFromEnum(lhs), true, current_cfg), both);
                 },
                 else => {},
             }
+            const variable = try _Engine.var_resolution.resolveConditionVar(self, operand, current_cfg) orelse return no_facts;
+            return singleFact(self, .{ .null_check = .{
+                .var_id = variable.var_id,
+                .is_null = false,
+                .weak = variable.shares_id,
+            } }, has_payload);
         }
 
-        /// Extract a nullability constraint from an assertion call.
-        /// Handles patterns like:
-        /// - testing.expect(x != null)
-        /// - std.testing.expect(x != null)
-        /// - std.testing.expectEqual(x, null)
-        /// After such a call, we assume the asserted relationship holds.
-        pub fn extractAssertionConstraint(self: *_Engine, call_node: u32, current_cfg: *const Cfg) ?Constraint {
-            const src = self.source orelse return null;
-            const tree = src.ast() catch return null;
-            const tags = tree.nodes.items(.tag);
-            const datas = tree.nodes.items(.data);
-
-            if (call_node >= tags.len) return null;
-
-            // Get the full call information
-            var call_buf: [1]std.zig.Ast.Node.Index = undefined;
-            const full_call = switch (tags[call_node]) {
-                .call, .call_comma, .call_one, .call_one_comma => tree.fullCall(&call_buf, @enumFromInt(call_node)),
-                else => null,
-            } orelse return null;
-
-            const scope = getAssertionScope(self, current_cfg) orelse return null;
-            var assertion_name = assertions.resolveAssertionName(tree, full_call.ast.fn_expr, scope);
-            if (assertion_name == null) {
-                assertion_name = assertions.resolveDebugAssertionName(tree, full_call.ast.fn_expr, scope);
+        /// A condition that is a single literal or a single variable gives a fact as well. As an
+        /// operand of a larger condition these give none.
+        fn wholeConditionCases(self: *_Engine, cond_node: u32, truth: bool, current_cfg: *const Cfg) Error!Cases {
+            if (_Engine.literals.evaluateLiteral(self, cond_node)) |literal| {
+                const value = literal.toBool() orelse return no_facts;
+                return singleFact(self, Constraint.literalBool(value), truth);
             }
-            const resolved_name = assertion_name orelse return null;
-            const assertion_kind = assertions.constraintKindForName(resolved_name) orelse return null;
+            if (try _Engine.var_resolution.resolveConditionVar(self, cond_node, current_cfg)) |variable| {
+                if (variable.shares_id) return no_facts;
+                return singleFact(self, Constraint.boolCheck(variable.var_id, true), truth);
+            }
+            return conditionCases(self, cond_node, truth, current_cfg);
+        }
 
-            // Get the first argument (the condition being asserted)
-            const args = full_call.ast.params;
-            if (args.len == 0) return null;
+        /// The cases in which a boolean expression evaluates to `truth`.
+        pub fn conditionCases(self: *_Engine, cond_node: u32, truth: bool, current_cfg: *const Cfg) Error!Cases {
+            const src = self.source orelse return no_facts;
+            const tree = try src.ast();
+            const tag = tree.nodes.items(.tag)[cond_node];
+            const data = tree.nodes.items(.data)[cond_node];
 
-            switch (assertion_kind) {
+            switch (tag) {
+                .grouped_expression => return conditionCases(self, @intFromEnum(data.node_and_token[0]), truth, current_cfg),
+                .bool_not => return conditionCases(self, @intFromEnum(data.node), !truth, current_cfg),
+                .bool_and, .bool_or => {
+                    const key: CaseKey = .{ .node = cond_node, .truth = truth, .question = .condition };
+                    if (self.condition_cases.get(key)) |known| return known;
+                    const cases = try operatorCases(self, tag, data.node_and_node, truth, current_cfg);
+                    try self.condition_cases.put(key, cases);
+                    return cases;
+                },
+                .equal_equal, .bang_equal => {
+                    const lhs, const rhs = data.node_and_node;
+                    const check = try nullComparison(self, @intFromEnum(lhs), @intFromEnum(rhs), current_cfg) orelse return no_facts;
+                    return singleFact(self, check, (tag == .equal_equal) == truth);
+                },
+                else => return no_facts,
+            }
+        }
+
+        fn operatorCases(
+            self: *_Engine,
+            tag: std.zig.Ast.Node.Tag,
+            operands: struct { std.zig.Ast.Node.Index, std.zig.Ast.Node.Index },
+            truth: bool,
+            current_cfg: *const Cfg,
+        ) Error!Cases {
+            const lhs = @intFromEnum(operands[0]);
+            const rhs = @intFromEnum(operands[1]);
+            // The value of the left operand that ends the evaluation.
+            const deciding = tag == .bool_or;
+            const both = try combined(
+                self,
+                try afterEvaluating(self, try conditionCases(self, lhs, !deciding, current_cfg), rhs),
+                try conditionCases(self, rhs, truth, current_cfg),
+            );
+            if (truth != deciding) return both;
+            return either(self, try conditionCases(self, lhs, deciding, current_cfg), both);
+        }
+
+        /// What is left of the facts of `cases` when `node` is evaluated after them. An assignment
+        /// in it voids them. A call can change a variable, so it leaves only that a variable was
+        /// not null, as a guard that contradicts nothing.
+        fn afterEvaluating(self: *_Engine, cases: Cases, node: u32) Error!Cases {
+            const src = self.source orelse return no_facts;
+            switch (strongestEffect(try src.ast(), node)) {
+                .none => return cases,
+                .assignment => return no_facts,
+                .call => {},
+            }
+            const arena = self.condition_arena.allocator();
+            const result = try arena.alloc(Facts, cases.len);
+            for (cases, result) |facts, *kept| {
+                var guards: std.ArrayList(Constraint) = .empty;
+                for (facts) |fact| {
+                    if (fact != .null_check or fact.null_check.is_null) continue;
+                    var guard = fact;
+                    guard.null_check.weak = true;
+                    try guards.append(arena, guard);
+                }
+                if (guards.items.len == 0) return no_facts;
+                kept.* = guards.items;
+            }
+            return result;
+        }
+
+        /// The cases in which a case of `first` and a case of `second` hold.
+        fn combined(self: *_Engine, first: Cases, second: Cases) Error!Cases {
+            // To leave facts out is right, only less precise.
+            if (first.len * second.len > max_cases) return if (first.len <= second.len) first else second;
+            const arena = self.condition_arena.allocator();
+            const result = try arena.alloc(Facts, first.len * second.len);
+            for (first, 0..) |first_facts, i| {
+                for (second, 0..) |second_facts, j| {
+                    result[i * second.len + j] = try std.mem.concat(arena, Constraint, &.{ first_facts, second_facts });
+                }
+            }
+            return result;
+        }
+
+        /// The cases in which a case of `first` or a case of `second` holds.
+        fn either(self: *_Engine, first: Cases, second: Cases) Error!Cases {
+            if (first.len + second.len > max_cases) return no_facts;
+            for ([_]Cases{ first, second }) |cases| {
+                for (cases) |facts| {
+                    if (facts.len == 0) return no_facts;
+                }
+            }
+            return std.mem.concat(self.condition_arena.allocator(), Facts, &.{ first, second });
+        }
+
+        fn singleFact(self: *_Engine, holds_when_true: Constraint, truth: bool) Error!Cases {
+            const arena = self.condition_arena.allocator();
+            const facts = try arena.dupe(Constraint, &.{if (truth) holds_when_true else holds_when_true.negate()});
+            return arena.dupe(Facts, &.{facts});
+        }
+
+        /// What `lhs == rhs` says when one of them is the literal `null`; null for any other
+        /// comparison.
+        fn nullComparison(self: *_Engine, lhs: u32, rhs: u32, current_cfg: *const Cfg) Error!?Constraint {
+            const lhs_is_null = _Engine.literals.isNullLiteral(self, lhs);
+            if (lhs_is_null == _Engine.literals.isNullLiteral(self, rhs)) return null;
+
+            const var_node = if (lhs_is_null) rhs else lhs;
+            const variable = try _Engine.var_resolution.resolveConditionVar(self, var_node, current_cfg) orelse return null;
+            return .{ .null_check = .{ .var_id = variable.var_id, .is_null = true, .weak = variable.shares_id } };
+        }
+
+        /// The cases of an assertion call that did not fail, such as `std.debug.assert(x != null)`
+        /// or `testing.expectEqual(x, null)`, also with `try` in front. Null for any other node.
+        pub fn assertionCases(self: *_Engine, node: u32, current_cfg: *const Cfg) Error!?Cases {
+            const src = self.source orelse return null;
+            const tree = try src.ast();
+            const tags = tree.nodes.items(.tag);
+            if (node >= tags.len) return null;
+
+            const call_node = if (tags[node] == .@"try") @intFromEnum(tree.nodes.items(.data)[node].node) else node;
+            if (!call_utils.isCallNode(tags[call_node])) return null;
+            const key: CaseKey = .{ .node = call_node, .truth = true, .question = .assertion };
+            if (self.condition_cases.get(key)) |known| return known;
+
+            const cases = try findAssertionCases(self, src, tree, call_node, current_cfg) orelse return null;
+            try self.condition_cases.put(key, cases);
+            return cases;
+        }
+
+        fn findAssertionCases(
+            self: *_Engine,
+            src: *Source,
+            tree: *const std.zig.Ast,
+            call_node: u32,
+            current_cfg: *const Cfg,
+        ) Error!?Cases {
+            var call_buf: [1]std.zig.Ast.Node.Index = undefined;
+            const call = tree.fullCall(&call_buf, @enumFromInt(call_node)) orelse return null;
+            const assertion = try assertions.resolve(src, call.ast.fn_expr, false) orelse return null;
+            const args = call.ast.params;
+            switch (assertion.kind() orelse return null) {
                 .boolean => {
-                    const cond_node = @intFromEnum(args[0]);
-
-                    // Check if the condition is a null check (x != null)
-                    if (cond_node >= tags.len) return null;
-                    const cond_tag = tags[cond_node];
-
-                    if (cond_tag == .bang_equal) {
-                        // x != null pattern - after expect(x != null), x is non-null
-                        const lhs = datas[cond_node].node_and_node[0];
-                        const rhs = datas[cond_node].node_and_node[1];
-
-                        const lhs_is_null = _Engine.literals.isNullLiteral(self, @intFromEnum(lhs));
-                        const rhs_is_null = _Engine.literals.isNullLiteral(self, @intFromEnum(rhs));
-
-                        if (lhs_is_null or rhs_is_null) {
-                            const var_node = if (lhs_is_null) @intFromEnum(rhs) else @intFromEnum(lhs);
-                            const var_key = _Engine.var_resolution.resolveVarIdFromExpr(self, var_node, current_cfg) orelse return null;
-                            // After expect(x != null), x is proven non-null (is_null=false)
-                            return Constraint.nullCheck(var_key, false);
-                        }
-                    } else if (cond_tag == .equal_equal) {
-                        // x == null pattern - after expect(x == null), x is proven null
-                        // This is less common but we handle it for completeness
-                        const lhs = datas[cond_node].node_and_node[0];
-                        const rhs = datas[cond_node].node_and_node[1];
-
-                        const lhs_is_null = _Engine.literals.isNullLiteral(self, @intFromEnum(lhs));
-                        const rhs_is_null = _Engine.literals.isNullLiteral(self, @intFromEnum(rhs));
-
-                        if (lhs_is_null or rhs_is_null) {
-                            const var_node = if (lhs_is_null) @intFromEnum(rhs) else @intFromEnum(lhs);
-                            const var_key = _Engine.var_resolution.resolveVarIdFromExpr(self, var_node, current_cfg) orelse return null;
-                            // After expect(x == null), x is proven null (is_null=true)
-                            return Constraint.nullCheck(var_key, true);
-                        }
-                    }
-
-                    return null;
+                    if (args.len == 0) return null;
+                    return try conditionCases(self, @intFromEnum(args[0]), true, current_cfg);
                 },
                 .equality => {
                     if (args.len < 2) return null;
-                    const lhs_node = @intFromEnum(args[0]);
-                    const rhs_node = @intFromEnum(args[1]);
+                    const lhs = @intFromEnum(args[0]);
+                    const rhs = @intFromEnum(args[1]);
+                    if (try nullComparison(self, lhs, rhs, current_cfg)) |check| return try singleFact(self, check, true);
 
-                    const lhs_is_null = _Engine.literals.isNullLiteral(self, lhs_node);
-                    const rhs_is_null = _Engine.literals.isNullLiteral(self, rhs_node);
-
-                    if (lhs_is_null or rhs_is_null) {
-                        const var_node = if (lhs_is_null) rhs_node else lhs_node;
-                        const var_key = _Engine.var_resolution.resolveVarIdFromExpr(self, var_node, current_cfg) orelse return null;
-                        return Constraint.nullCheck(var_key, true);
-                    }
-
-                    const lhs_is_non_null = _Engine.literals.isNonNullLiteral(self, lhs_node);
-                    const rhs_is_non_null = _Engine.literals.isNonNullLiteral(self, rhs_node);
-
-                    if (lhs_is_non_null or rhs_is_non_null) {
-                        const var_node = if (lhs_is_non_null) rhs_node else lhs_node;
-                        const var_key = _Engine.var_resolution.resolveVarIdFromExpr(self, var_node, current_cfg) orelse return null;
-                        return Constraint.nullCheck(var_key, false);
-                    }
-
-                    return null;
+                    const lhs_is_value = _Engine.literals.isNonNullLiteral(self, lhs);
+                    if (!lhs_is_value and !_Engine.literals.isNonNullLiteral(self, rhs)) return null;
+                    return try payloadCases(self, if (lhs_is_value) rhs else lhs, true, current_cfg);
                 },
             }
         }
 
-        /// Extract a non-null constraint from a try expression wrapping an assertion call.
-        /// Handles patterns like: try testing.expect(x != null)
-        pub fn extractTryAssertionConstraint(self: *_Engine, try_ast_node: u32, current_cfg: *const Cfg) ?Constraint {
-            const src = self.source orelse return null;
-            const tree = src.ast() catch return null;
-            const tags = tree.nodes.items(.tag);
+        /// The cases in which the evaluation of the statement `statement` reaches its operand
+        /// `expr_node`: the right side of `a orelse b` runs only when `a` is null, and the
+        /// branches of an `if` expression depend on its condition. A condition around a `defer`
+        /// does not count, because the body of the `defer` runs later.
+        pub fn operandCases(
+            self: *_Engine,
+            expr_node: u32,
+            statement: u32,
+            parent_map: []const u32,
+            current_cfg: *const Cfg,
+        ) Error!Cases {
+            const src = self.source orelse return no_facts;
+            const tree = try src.ast();
             const datas = tree.nodes.items(.data);
+            if (isDeferred(tree, expr_node, statement, parent_map)) return no_facts;
 
-            if (try_ast_node >= tags.len) return null;
-
-            // Check if the AST node is a try expression
-            if (tags[try_ast_node] != .@"try") return null;
-
-            // Get the operand of the try expression
-            const try_operand = @intFromEnum(datas[try_ast_node].node);
-            if (try_operand >= tags.len) return null;
-
-            // Check if the operand is a call expression
-            const operand_tag = tags[try_operand];
-            if (!call_utils.isCallNode(operand_tag)) {
-                return null;
+            var cases = no_facts;
+            var child = expr_node;
+            while (child != statement) {
+                const parent = parent_map[child];
+                if (parent == 0) break;
+                const step: Cases = switch (tree.nodes.items(.tag)[parent]) {
+                    .bool_and, .bool_or => |tag| blk: {
+                        const lhs, const rhs = datas[parent].node_and_node;
+                        if (@intFromEnum(rhs) != child) break :blk no_facts;
+                        break :blk try conditionCases(self, @intFromEnum(lhs), tag == .bool_and, current_cfg);
+                    },
+                    .@"orelse" => blk: {
+                        const lhs, const rhs = datas[parent].node_and_node;
+                        if (@intFromEnum(rhs) != child) break :blk no_facts;
+                        break :blk try payloadCases(self, @intFromEnum(lhs), false, current_cfg);
+                    },
+                    .@"if", .if_simple => blk: {
+                        const full_if = tree.fullIf(@enumFromInt(parent)) orelse unreachable;
+                        if (@intFromEnum(full_if.ast.cond_expr) == child) break :blk no_facts;
+                        const truth = @intFromEnum(full_if.ast.then_expr) == child;
+                        break :blk switch (operandTest(tree, parent)) {
+                            .payload => try payloadCases(self, @intFromEnum(full_if.ast.cond_expr), truth, current_cfg),
+                            .boolean => try wholeConditionCases(self, @intFromEnum(full_if.ast.cond_expr), truth, current_cfg),
+                            .other => unreachable,
+                        };
+                    },
+                    else => no_facts,
+                };
+                cases = try combined(self, try afterEvaluating(self, step, child), cases);
+                child = parent;
             }
-
-            // Delegate to the regular assertion constraint extraction
-            return extractAssertionConstraint(self, try_operand, current_cfg);
+            return cases;
         }
 
-        /// Check if a condition expression is an optional type.
-        pub fn isOptionalType(self: *_Engine, cond_node: u32, current_cfg: *const Cfg) bool {
-            _ = current_cfg;
-            const src = self.source orelse return false;
-            const tree = src.ast() catch return false;
-            const tags = tree.nodes.items(.tag);
-
-            if (cond_node >= tags.len) return false;
-
-            // If it's an identifier, check if the type context knows it's optional
-            if (tags[cond_node] == .identifier) {
-                if (self.type_context) |type_ctx| {
-                    const main_tokens = tree.nodes.items(.main_token);
-                    const token = main_tokens[cond_node];
-                    const name = tree.tokenSlice(token);
-                    if (type_ctx.getDeclType(name)) |type_info| {
-                        return type_info.kind == .optional;
-                    }
+        /// True when a `defer` or `errdefer` that is `statement`, or inside it, holds the node.
+        fn isDeferred(tree: *const std.zig.Ast, node: u32, statement: u32, parent_map: []const u32) bool {
+            var current = node;
+            while (true) {
+                switch (tree.nodes.items(.tag)[current]) {
+                    .@"defer", .@"errdefer" => return true,
+                    else => {},
                 }
+                if (current == statement or parent_map[current] == 0) return false;
+                current = parent_map[current];
             }
-
-            return false;
-        }
-
-        pub fn hasPayloadCapture(self: *_Engine, ast_node: u32) bool {
-            const src = self.source orelse return false;
-            const tree = src.ast() catch return false;
-            const tags = tree.nodes.items(.tag);
-
-            if (ast_node >= tags.len) return false;
-            if (tags[ast_node] != .@"if" and tags[ast_node] != .if_simple) return false;
-            const full_if = tree.fullIf(@enumFromInt(ast_node)) orelse return false;
-            return full_if.payload_token != null;
         }
     };
 }

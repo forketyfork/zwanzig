@@ -51,6 +51,8 @@ pub const AnalysisResult = struct {
     stats: AnalysisStats,
     /// Set when the file does not parse and is therefore only partly analyzed.
     parse_failure: ?ParseFailure = null,
+    /// Set when the file cannot be read and is therefore not analyzed at all.
+    read_error: ?anyerror = null,
 
     pub fn init() AnalysisResult {
         return .{
@@ -68,11 +70,7 @@ pub const AnalysisResult = struct {
     }
 };
 
-pub const AnalysisLimits = struct {
-    max_worklist_steps: ?usize = null,
-    max_states_per_point: ?u32 = null,
-    use_widening: ?bool = null,
-};
+pub const AnalysisLimits = engine_mod.AnalysisLimits;
 
 /// Context passed to checkers providing access to analyzer-level configuration
 /// and type information.

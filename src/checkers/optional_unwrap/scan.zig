@@ -1,5 +1,4 @@
 const std = @import("std");
-const assertions = @import("../../assertions.zig");
 const ast_walk = @import("../../ast_walk.zig");
 const checker_mod = @import("../../checker.zig");
 const Diagnostic = checker_mod.Diagnostic;
@@ -10,6 +9,7 @@ const guards = @import("guards.zig");
 const diagnostics = @import("diagnostics.zig");
 const engine_mod = @import("../../engine.zig");
 const AnalysisEngine = engine_mod.AnalysisEngine;
+const ProgramState = @import("../../engine/state.zig").ProgramState;
 const cfg_mod = @import("../../cfg.zig");
 const Cfg = cfg_mod.Cfg;
 
@@ -24,8 +24,6 @@ pub fn scanForUnsafeUnwraps(
     fn_node: ids.AstNodeId,
 ) CheckerError!void {
     const tags = tree.nodes.items(.tag);
-    const main_tokens = tree.nodes.items(.main_token);
-    const token_starts = tree.tokens.items(.start);
     const datas = tree.nodes.items(.data);
 
     // Scan only the AST nodes that are part of this function's body
@@ -38,9 +36,7 @@ pub fn scanForUnsafeUnwraps(
     @memset(parent_map, 0);
     ast_walk.fillParentMap(tree, fn_index, parent_map);
 
-    const allow_bare = tags[fn_index] == .test_decl;
-    var assertion_scope = try assertions.buildAssertionScope(allocator, tree, fn_index, allow_bare);
-    defer assertion_scope.deinit(allocator);
+    const in_test = tags[fn_index] == .test_decl;
 
     // Collect all unwrap_optional nodes within this function's body
     var unwraps: std.ArrayList(u32) = .empty;
@@ -54,7 +50,7 @@ pub fn scanForUnsafeUnwraps(
 
         // Skip unwraps inside test assertion calls (expectEqual, expectEqualStrings, etc.)
         // These are intentional - the test will panic if the value is null
-        if (diagnostics.isInsideTestAssertion(tree, ast_node, parent_map, &assertion_scope)) continue;
+        if (try diagnostics.isInsideTestAssertion(src, tree, ast_node, parent_map, in_test)) continue;
 
         // Skip unwraps inside comptime type expressions (@typeInfo, @TypeOf, etc.)
         // These are evaluated at compile time and will produce a compile error, not a runtime panic
@@ -95,14 +91,19 @@ pub fn scanForUnsafeUnwraps(
         const cfg_node_idx = findCfgNodeForAst(cfg, ast_node, tree, parent_map);
         const node_idx = cfg_node_idx orelse {
             // AST node not in CFG (possibly unreachable code) - report conservatively
-            try diagnostics.reportUnsafeUnwrap(src, allocator, diagnostics_list, main_tokens[ast_node], token_starts);
+            try diagnostics.reportUnsafeUnwrap(src, allocator, diagnostics_list, ast_node);
             try reported.put(ast_node, {});
             continue;
         };
 
         // Check if the variable is proven non-null at this point
-        if (!isProvenNonNull(engine, node_idx, unwrapped_node, cfg, cfgNodeHolds(cfg, node_idx, ast_node, tree))) {
-            try diagnostics.reportUnsafeUnwrap(src, allocator, diagnostics_list, main_tokens[ast_node], token_starts);
+        const statement = statementHolding(cfg, node_idx, ast_node, tree);
+        const cases: AnalysisEngine.Cases = if (statement) |stmt|
+            try engine.operandCases(ast_node, stmt, parent_map, cfg)
+        else
+            &.{&.{}};
+        if (!try isProvenNonNull(engine, node_idx, unwrapped_node, cfg, statement != null, cases)) {
+            try diagnostics.reportUnsafeUnwrap(src, allocator, diagnostics_list, ast_node);
             try reported.put(ast_node, {});
         }
     }
@@ -179,73 +180,55 @@ fn findCfgNodeWithTrailingToken(
     return null;
 }
 
-/// True when the unwrap is a part of the statement of the CFG node.
-fn cfgNodeHolds(cfg: *const Cfg, cfg_node_idx: ids.CfgNodeId, unwrap_node: u32, tree: *const std.zig.Ast) bool {
-    const cfg_node = cfg.getNode(cfg_node_idx) orelse return false;
-    const stmt = cfg_node.ir_node.ast_node orelse return false;
+/// The statement of the CFG node, when the unwrap is a part of it.
+fn statementHolding(cfg: *const Cfg, cfg_node_idx: ids.CfgNodeId, unwrap_node: u32, tree: *const std.zig.Ast) ?u32 {
+    const cfg_node = cfg.getNode(cfg_node_idx) orelse return null;
+    const stmt = cfg_node.ir_node.ast_node orelse return null;
     const unwrap_token = tree.nodes.items(.main_token)[unwrap_node];
-    return tree.firstToken(@enumFromInt(stmt)) <= unwrap_token and unwrap_token <= tree.lastToken(@enumFromInt(stmt));
+    const is_inside = tree.firstToken(@enumFromInt(stmt)) <= unwrap_token and unwrap_token <= tree.lastToken(@enumFromInt(stmt));
+    return if (is_inside) stmt else null;
 }
 
 /// `unwrap_in_node` says that the CFG node is the statement that holds the unwrap. The unwrap
 /// then runs before the statement takes effect, as in `x = x.?.next`, so only the states before
 /// the node count. Otherwise the node is the statement before the unwrap, and every state counts.
+/// `cases` are the ways in which the statement gets to the unwrap.
 fn isProvenNonNull(
     engine: *AnalysisEngine,
     cfg_node_idx: ids.CfgNodeId,
     unwrapped_node: u32,
     cfg: *const Cfg,
     unwrap_in_node: bool,
-) bool {
-    // Get all states reaching this CFG node
-    const graph = engine.getGraph();
+    cases: AnalysisEngine.Cases,
+) CheckerError!bool {
+    const var_id = engine.resolveVarIdFromExpr(unwrapped_node, cfg) orelse return false;
 
-    // Find the variable ID for the unwrapped expression using the engine's resolver
-    const var_id = engine.resolveVarIdFromExpr(unwrapped_node, cfg);
-
-    // Track if we found any states at this CFG node
     var found_states = false;
-    var all_paths_safe = true;
-
-    // Check all exploded nodes at this CFG location
-    for (graph.nodes.items) |exploded_node| {
+    for (engine.getGraph().nodes.items) |exploded_node| {
         if (exploded_node.point.node_index != cfg_node_idx) continue;
         if (unwrap_in_node and exploded_node.point.kind != .pre) continue;
-
         found_states = true;
 
-        // Check if this state proves the variable is non-null
-        if (var_id) |vid| {
-            const state = &exploded_node.state;
-
-            // Check environment for non-null value
-            if (state.getVar(vid)) |val| {
-                if (val.isNonNull()) {
-                    continue; // This path is safe
-                }
-                if (!val.isUnknown() and !val.isNull()) {
-                    // Concrete values (ints, bools) are non-null
-                    continue;
-                }
+        for (cases) |facts| {
+            if (facts.len == 0) {
+                if (!holdsNonNull(&exploded_node.state, var_id)) return false;
+                continue;
             }
-
-            // Check constraints for null_check with is_null=false
-            if (state.hasNonNullConstraint(vid)) {
-                continue; // This path is safe
-            }
-
-            // This path has an unguarded unwrap
-            all_paths_safe = false;
-        } else {
-            // Couldn't resolve the variable - be conservative
-            all_paths_safe = false;
+            var state = try exploded_node.state.clone(engine.allocator);
+            defer state.deinit();
+            try state.addConstraints(facts);
+            if (state.isSatisfiable() and !holdsNonNull(&state, var_id)) return false;
         }
     }
 
     // If we found no states at this point, be conservative
-    if (!found_states) {
-        return false;
-    }
+    return found_states;
+}
 
-    return all_paths_safe;
+fn holdsNonNull(state: *const ProgramState, var_id: ids.VarId) bool {
+    if (state.getVar(var_id)) |value| switch (value) {
+        .non_null, .concrete_int, .int_range, .concrete_bool => return true,
+        .unknown, .null_val => {},
+    };
+    return state.hasNonNullConstraint(var_id);
 }

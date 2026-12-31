@@ -385,7 +385,7 @@ pub const ProgramState = struct {
         // Refine the relevant variable's value based on the constraint
         const var_id: ?VarId = switch (constraint) {
             .int_compare => |ic| ic.var_id,
-            .null_check => |nc| nc.var_id,
+            .null_check => |nc| if (nc.weak) null else nc.var_id,
             .bool_check => |bc| bc.var_id,
             .var_compare => |vc| vc.var1_id,
             .literal_bool => null, // No variable to refine for literal bool constraints
@@ -414,6 +414,37 @@ pub const ProgramState = struct {
             try self.setVar(var_id, .unknown);
         }
         self.dropConstraintsOn(var_id);
+    }
+
+    /// Adds what one condition says.
+    pub fn addConstraints(self: *ProgramState, constraints: []const Constraint) !void {
+        for (constraints) |constraint| try self.addConstraint(constraint);
+    }
+
+    /// Adds what one condition says, also when the state contradicts it. The state can be out of
+    /// date, because a call can change a variable through a pointer, so a contradiction does not
+    /// show an infeasible path: it voids what the state knew about the variable.
+    pub fn assumeProven(self: *ProgramState, constraints: []const Constraint) !void {
+        for (constraints) |constraint| {
+            if (!self.constraints.contradicts(constraint, &self.env)) continue;
+            try self.forgetVariablesOf(constraint);
+        }
+        try self.addConstraints(constraints);
+    }
+
+    /// Adds what one condition says in place of everything that the state knew about its variables.
+    pub fn replaceKnowledge(self: *ProgramState, constraints: []const Constraint) !void {
+        for (constraints) |constraint| {
+            const is_weak = constraint == .null_check and constraint.null_check.weak;
+            if (!is_weak) try self.forgetVariablesOf(constraint);
+        }
+        try self.addConstraints(constraints);
+    }
+
+    fn forgetVariablesOf(self: *ProgramState, constraint: Constraint) !void {
+        for (constraint.variables()) |variable| {
+            if (variable) |var_id| try self.forgetVar(var_id);
+        }
     }
 
     /// Check if this state's constraints are satisfiable.
@@ -1287,4 +1318,30 @@ test "ProgramState widen store violations union" {
 
     // Both violations should be present (union)
     try testing.expectEqual(@as(usize, 2), widened.getStoreViolations().len);
+}
+
+test "ProgramState.assumeProven keeps what it agrees with and voids what it contradicts" {
+    const testing = std.testing;
+    var state = ProgramState.init(testing.allocator);
+    defer state.deinit();
+    const known = ids.varId(1);
+    const checked = ids.varId(2);
+    const other = ids.varId(3);
+
+    try state.setVar(known, .{ .concrete_int = 0 });
+    try state.assumeProven(&.{Constraint.nullCheck(known, false)});
+    try testing.expect(state.getVar(known).?.eql(.{ .concrete_int = 0 }));
+    try testing.expect(state.isSatisfiable());
+
+    try state.addConstraint(Constraint.nullCheck(checked, true));
+    try state.addConstraint(Constraint.nullCheck(other, true));
+    try state.assumeProven(&.{Constraint.nullCheck(checked, false)});
+    try testing.expect(state.isSatisfiable());
+    try testing.expect(state.hasNonNullConstraint(checked));
+    try testing.expect(!state.hasNonNullConstraint(other));
+
+    try state.setVar(known, .{ .concrete_int = 5 });
+    try state.assumeProven(&.{ Constraint.intCompare(known, .gt, 6), Constraint.intCompare(known, .lt, 9) });
+    try testing.expect(state.isSatisfiable());
+    try testing.expect(state.getVar(known).?.eql(.{ .int_range = .{ .min = 7, .max = 8 } }));
 }

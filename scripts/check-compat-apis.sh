@@ -6,10 +6,11 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-# pattern|replacement in src/compat.zig
+# pattern|replacement, in src/compat.zig or an API that all the frontends have
 checks=(
     'Ast\.parse\(|compat.parseAst'
     '\.array_mult\b|compat.isArrayMultTag'
+    'std\.meta\.fields\b|std.meta.fieldNames'
 )
 
 status=0

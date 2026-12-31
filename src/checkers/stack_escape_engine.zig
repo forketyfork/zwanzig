@@ -13,7 +13,8 @@ const types = @import("../semantic/types.zig");
 const views = @import("../semantic/views.zig");
 const returned_params = @import("../semantic/returned_params.zig");
 const ReturnedParam = returned_params.ReturnedParam;
-const ComptimeKnown = @import("../semantic/comptime_known.zig").ComptimeKnown;
+const comptime_known = @import("../semantic/comptime_known.zig");
+const ComptimeKnown = comptime_known.ComptimeKnown;
 const identifierName = types.identifierName;
 const storageRoot = types.storageRoot;
 const Cfg = @import("../cfg.zig").Cfg;
@@ -344,10 +345,12 @@ pub const StackEscapeEngineChecker = struct {
         try collectAddressTaken(file, &address_taken);
         var call_results: CallResults = .{ .arena = .init(allocator) };
         defer call_results.deinit();
+        var locals = try comptime_known.LocalAnswers.init(allocator, file);
+        defer locals.deinit(allocator);
 
         for (0..tags.len) |i| {
             if (tags[i] == .fn_decl) {
-                try analyzeFunction(src, allocator, ids.astId(@intCast(i)), diagnostics, context, file, &address_taken, &call_results);
+                try analyzeFunction(src, allocator, ids.astId(@intCast(i)), diagnostics, context, file, &address_taken, &call_results, &locals);
             }
         }
     }
@@ -361,6 +364,7 @@ pub const StackEscapeEngineChecker = struct {
         file: *const types.File,
         address_taken: *const std.AutoHashMap(ids.VarId, void),
         call_results: *CallResults,
+        locals: *comptime_known.LocalAnswers,
     ) CheckerError!void {
         var cfg_handle = (context.getOrBuildCfg(allocator, src, fn_node) catch return) orelse return;
         defer cfg_handle.deinit();
@@ -380,7 +384,7 @@ pub const StackEscapeEngineChecker = struct {
             .allocator = allocator,
             .file = file,
             .fn_node = ids.astIndex(fn_node),
-            .known = .{ .file = file, .fn_node = ids.astIndex(fn_node) },
+            .known = .{ .file = file, .fn_node = ids.astIndex(fn_node), .locals = locals },
             .type_ctx = context.type_context,
             .config = context.config,
             .helper_depth = helper_depth,
@@ -1036,7 +1040,8 @@ pub const StackEscapeEngineChecker = struct {
                 if (name_token >= token_tags.len or token_tags[name_token] != .identifier) return;
                 var value: std.ArrayList(FieldOrigin) = .empty;
                 defer value.deinit(allocator);
-                try collectValue(allocator, ctx, in_state, init_idx, .{}, &value);
+                const declared = if (full.ast.type_node.unwrap()) |type_node| ctx.file.expr(@intFromEnum(type_node)) else null;
+                try collectValue(allocator, ctx, in_state, init_idx, declared, .{}, &value);
                 try out_state.assign(Path.root(ids.varId(name_token)), value.items);
             },
             .assign => {
@@ -1046,8 +1051,13 @@ pub const StackEscapeEngineChecker = struct {
                 const target = try assignTarget(ctx, lhs_node) orelse return;
                 var value: std.ArrayList(FieldOrigin) = .empty;
                 defer value.deinit(allocator);
-                try collectValue(allocator, ctx, in_state, rhs_node, .{}, &value);
-                if (target.strong) {
+                try collectValue(allocator, ctx, in_state, rhs_node, ctx.file.expr(lhs_node).declaredType(), .{}, &value);
+                if (originOfIndirectRead(ctx, in_state, lhs_node)) |held| {
+                    // The old value is what the pointee held there. The state would supply the
+                    // origin of the pointer instead, in which the new value could get lost.
+                    for (value.items) |*part| part.origin = mergeOrigin(part.origin, held);
+                    try out_state.assign(target.path, value.items);
+                } else if (target.strong) {
                     try out_state.assign(target.path, value.items);
                 } else {
                     try out_state.assignWeak(target.path, value.items);
@@ -1177,11 +1187,12 @@ pub const StackEscapeEngineChecker = struct {
 
         const expr_opt = datas[ret_node].opt_node.unwrap() orelse return;
         const expr_node = @intFromEnum(expr_opt);
-        const origin = try originOfExpr(ctx, state, expr_node, ctx.helper_depth);
+        var value: std.ArrayList(FieldOrigin) = .empty;
+        defer value.deinit(allocator);
+        try collectValue(allocator, ctx, state, expr_node, declaredReturnType(ctx), .{}, &value);
+        var origin = Origin.unknown();
+        for (value.items) |part| origin = mergeOrigin(origin, part.origin);
         if (origin.kind != .stack) return;
-        // The origin of a scalar read from a stack-backed value whose type does not resolve is
-        // that of the value; the declared return type tells that no pointer is returned.
-        if (returnsPointerFree(ctx)) return;
 
         const origin_token = origin.token orelse treeMainToken(tree, expr_node);
         const report_key = reportKey(ret_node, origin_token);
@@ -1198,11 +1209,10 @@ pub const StackEscapeEngineChecker = struct {
         );
     }
 
-    fn returnsPointerFree(ctx: *AnalysisContext) bool {
+    fn declaredReturnType(ctx: *AnalysisContext) ?types.Expr {
         var buffer: [1]std.zig.Ast.Node.Index = undefined;
-        const proto = ctx.tree.fullFnProto(&buffer, @enumFromInt(ctx.fn_node)) orelse return false;
-        const return_type = proto.ast.return_type.unwrap() orelse return false;
-        return ctx.file.expr(@intFromEnum(return_type)).payloadType().shape() == .pointer_free;
+        const proto = ctx.tree.fullFnProto(&buffer, @enumFromInt(ctx.fn_node)) orelse return null;
+        return ctx.file.expr(@intFromEnum(proto.ast.return_type.unwrap() orelse return null));
     }
 
     fn emitStackEscapeDiagnostic(
@@ -1230,38 +1240,31 @@ pub const StackEscapeEngineChecker = struct {
         capture_desc: []const u8,
         diagnostics: *std.ArrayList(Diagnostic),
     ) CheckerError!void {
-        const capture_loc = ctx.src.tokenLocation(capture_token) catch |err| {
+        const capture_range = ctx.src.rangeAtToken(capture_token) catch |err| {
             log.warn("failed to map capture location: {}", .{err});
             return;
         };
 
-        var related_range: ?checker_mod.SourceRange = null;
-        var origin_line: usize = 1;
-        var origin_col: usize = 1;
-        const origin_loc = ctx.src.tokenLocation(origin_token) catch |err| {
+        const origin_range = ctx.src.rangeAtToken(origin_token) catch |err| {
             log.warn("failed to map origin location: {}", .{err});
             return;
         };
-        origin_line = origin_loc.line;
-        origin_col = origin_loc.column;
-        related_range = checker_mod.SourceRange.fromSingleLocation(origin_loc);
 
         const message = try std.fmt.allocPrint(
             allocator,
             "Stack-backed value escapes via {s}, origin at {d}:{d}.",
-            .{ capture_desc, origin_line, origin_col },
+            .{ capture_desc, origin_range.start.line, origin_range.start.column },
         );
         defer allocator.free(message);
 
-        const diag = try Diagnostic.initAtLocationWithRelated(
+        const diag = try Diagnostic.initWithRelated(
             allocator,
             ctx.src.getFilePath(),
             "stack-escape-engine",
             .err,
             message,
-            capture_loc.line,
-            capture_loc.column,
-            related_range,
+            capture_range,
+            origin_range,
         );
         try diagnostics.append(allocator, diag);
     }
@@ -1351,6 +1354,7 @@ pub const StackEscapeEngineChecker = struct {
         const datas = tree.nodes.items(.data);
 
         if (expr_node >= tags.len) return Origin.unknown();
+        if (isPointerFree(ctx, expr_node)) return Origin.unknown();
 
         switch (tags[expr_node]) {
             .identifier => return originFromIdentifier(ctx, state, expr_node),
@@ -1391,7 +1395,6 @@ pub const StackEscapeEngineChecker = struct {
                 return originOfStorage(ctx, state, @intFromEnum(slice.ast.sliced), depth);
             },
             .array_access => {
-                if (ctx.file.expr(expr_node).isPointerFreeRead()) return Origin.unknown();
                 const pair = datas[expr_node].node_and_node;
                 return originOfExpr(ctx, state, @intFromEnum(pair[0]), depth);
             },
@@ -1430,6 +1433,22 @@ pub const StackEscapeEngineChecker = struct {
             },
             else => return Origin.unknown(),
         }
+    }
+
+    /// True when the value of `expr_node` is known to hold no pointer, so that it has no origin.
+    fn isPointerFree(ctx: *AnalysisContext, expr_node: u32) bool {
+        const expr = ctx.file.expr(expr_node);
+        if (expr.isPointerFreeRead()) return true;
+        const value_type = expr.valueType() orelse return false;
+        return value_type.shape() == .pointer_free;
+    }
+
+    /// The declared type of the field that `value_node` initializes in a literal of the type
+    /// `literal_type`.
+    fn initializedFieldType(ctx: *AnalysisContext, literal_type: ?types.Expr, value_node: u32) ?types.Expr {
+        const container = (literal_type orelse return null).payloadType().container() orelse return null;
+        const name_token = types.structInitFieldNameToken(ctx.tree, value_node) orelse return null;
+        return container.fieldType(identifierName(ctx.tree, name_token) orelse return null);
     }
 
     /// Origin of the memory that `expr_node` refers to when it is not storage in this frame:
@@ -1579,9 +1598,13 @@ pub const StackEscapeEngineChecker = struct {
         var buf: [2]std.zig.Ast.Node.Index = undefined;
         const struct_init = tree.fullStructInit(&buf, @enumFromInt(expr_node)) orelse return Origin.unknown();
 
+        const literal_type = ctx.file.expr(expr_node).valueType();
         var combined = Origin.unknown();
         var has_any = false;
         for (struct_init.ast.fields) |value_node| {
+            if (initializedFieldType(ctx, literal_type, @intFromEnum(value_node))) |field_type| {
+                if (field_type.shape() == .pointer_free) continue;
+            }
             const origin = try originOfExpr(ctx, state, @intFromEnum(value_node), depth);
             combined = if (!has_any) origin else mergeOrigin(combined, origin);
             has_any = true;
@@ -1672,14 +1695,24 @@ pub const StackEscapeEngineChecker = struct {
             return originOfExpr(ctx, state, arg.node, depth);
         }
 
+        const names = returned.fields.slice();
+        // The body tells that `ptr` is the one of a slice only when it knows the type of the parameter.
+        if (names.len == 1 and std.mem.eql(u8, names[0], "ptr") and isSequence(arg)) return originOfExpr(ctx, state, arg.node, depth);
+
         // The result is what a field holds. The origin of a pointer tells where the pointee
-        // lives, not what its fields hold, so only a value that the caller names has an answer.
-        var holder = if (!returned.is_indirect or is_implicit_address)
+        // lives, not what its fields hold, so only a pointee that the caller names has an answer.
+        // An `anytype` parameter does not tell that it is a pointer, but its argument does.
+        var holder = if (is_implicit_address)
             arg
         else if (arg.tag() == .address_of)
             arg.at(arg.data().node)
-        else
-            return Origin.unknown();
+        else blk: {
+            var chain: FieldChain = .{};
+            for (names) |name| chain = chain.child(ctx.field_names.lookup(name)) orelse break;
+            if (originBehindPointer(ctx, state, arg.node, chain)) |origin| return origin;
+            if (returned.is_indirect or isPointer(ctx, arg)) return Origin.unknown();
+            break :blk arg;
+        };
         // `.{ .buffer = &buf, .seed = &seed }`: only the field that the function returns counts.
         var fields = returned.fields.slice();
         while (fields.len > 0) : (fields = fields[1..]) {
@@ -1696,6 +1729,21 @@ pub const StackEscapeEngineChecker = struct {
         var path = base;
         for (fields) |name| path = childPath(path, ctx.field_names.lookup(name));
         return state.valueAt(path);
+    }
+
+    /// True when the value is a slice, or a pointer to an array.
+    fn isSequence(expr: types.Expr) bool {
+        if (views.viewOf(expr)) |view| return view == .sequence;
+        const declared = expr.declaredType() orelse return false;
+        if (declared.shape() == .slice) return true;
+        return declared.shape() == .pointer and declared.pointeeOrSelf().isArrayType();
+    }
+
+    /// True when the value is a pointer or a slice, by its type or by what initializes it.
+    fn isPointer(ctx: *AnalysisContext, expr: types.Expr) bool {
+        if (expr.isIndirect()) return true;
+        if (expr.tag() == .identifier and declaredIndirection(ctx, expr.node) != .none) return true;
+        return initializerShape(ctx, expr.node) == .indirect;
     }
 
     /// Origin of the pointers in the elements that `gpa.dupe(T, items)` copies. The copy is new
@@ -1739,7 +1787,6 @@ pub const StackEscapeEngineChecker = struct {
     /// Origin of the pointers a field read yields. Reading an array field copies the array,
     /// so the field's own storage is not part of the result; see `originOfStorage`.
     fn originFromFieldAccess(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, depth: u32) std.mem.Allocator.Error!Origin {
-        if (ctx.file.expr(expr_node).isPointerFreeRead()) return Origin.unknown();
         if (originOfIndirectRead(ctx, state, expr_node)) |origin| return origin;
         if (readPath(ctx, expr_node)) |path| return state.valueAt(path);
         const base_node, const name_token = ctx.tree.nodes.items(.data)[expr_node].node_and_token;
@@ -1898,25 +1945,34 @@ pub const StackEscapeEngineChecker = struct {
     }
 
     /// Appends the origins of the value of `expr_node`, placed at `rel`, keeping the struct
-    /// fields of initializers and of tracked paths apart.
+    /// fields of initializers and of tracked paths apart. `result_type` is the type that the place
+    /// of the expression asks for, if that is known; a literal without a type takes it.
     fn collectValue(
         allocator: std.mem.Allocator,
         ctx: *AnalysisContext,
         state: *const OriginState,
         expr_node: u32,
+        result_type: ?types.Expr,
         rel: FieldChain,
         out: *std.ArrayList(FieldOrigin),
     ) !void {
         const tree = ctx.tree;
         const tags = tree.nodes.items(.tag);
         const datas = tree.nodes.items(.data);
+        if (result_type) |type_expr| {
+            // `const n: u32 = read(&local);`: whatever the call returns, `n` is a scalar.
+            if (type_expr.shape() == .pointer_free) {
+                try out.append(allocator, .{ .rel = rel, .origin = Origin.unknown() });
+                return;
+            }
+        }
         if (expr_node >= tags.len) {
             try out.append(allocator, .{ .rel = rel, .origin = Origin.unknown() });
             return;
         }
 
         switch (tags[expr_node]) {
-            .grouped_expression => return collectValue(allocator, ctx, state, @intFromEnum(datas[expr_node].node_and_token[0]), rel, out),
+            .grouped_expression => return collectValue(allocator, ctx, state, @intFromEnum(datas[expr_node].node_and_token[0]), result_type, rel, out),
             .struct_init,
             .struct_init_comma,
             .struct_init_one,
@@ -1930,8 +1986,10 @@ pub const StackEscapeEngineChecker = struct {
                 try out.append(allocator, .{ .rel = rel, .origin = Origin.unknown() });
                 var buf: [2]std.zig.Ast.Node.Index = undefined;
                 const struct_init = tree.fullStructInit(&buf, @enumFromInt(expr_node)) orelse return;
+                const literal_type = ctx.file.expr(expr_node).valueType() orelse result_type;
                 for (struct_init.ast.fields) |value_node| {
                     const value_idx = @intFromEnum(value_node);
+                    const field_type = initializedFieldType(ctx, literal_type, value_idx);
                     const name_token = types.structInitFieldNameToken(tree, value_idx);
                     const field_name = if (name_token) |token| identifierName(tree, token) else null;
                     const name = try ctx.field_names.intern(field_name orelse {
@@ -1939,7 +1997,7 @@ pub const StackEscapeEngineChecker = struct {
                         continue;
                     });
                     if (rel.child(name)) |field_rel| {
-                        try collectValue(allocator, ctx, state, value_idx, field_rel, out);
+                        try collectValue(allocator, ctx, state, value_idx, field_type, field_rel, out);
                     } else {
                         try out.append(allocator, .{ .rel = rel, .origin = try originOfExpr(ctx, state, value_idx, ctx.helper_depth), .weak = true });
                     }
@@ -1966,7 +2024,7 @@ pub const StackEscapeEngineChecker = struct {
                     try out.append(allocator, .{ .rel = field_rel, .origin = entry.value_ptr.*, .weak = weak });
                 }
             },
-            .@"try" => return collectValue(allocator, ctx, state, @intFromEnum(datas[expr_node].node), rel, out),
+            .@"try" => return collectValue(allocator, ctx, state, @intFromEnum(datas[expr_node].node), result_type, rel, out),
             .call, .call_comma, .call_one, .call_one_comma => {
                 const origin = try originOfExpr(ctx, state, expr_node, ctx.helper_depth);
                 const elements = try originOfCopiedElements(ctx, state, expr_node, ctx.helper_depth);
@@ -2400,7 +2458,7 @@ pub const StackEscapeEngineChecker = struct {
 
         var value: std.ArrayList(FieldOrigin) = .empty;
         defer value.deinit(allocator);
-        try collectValue(allocator, ctx, state, rhs_node, .{}, &value);
+        try collectValue(allocator, ctx, state, rhs_node, ctx.file.expr(lhs_node).declaredType(), .{}, &value);
 
         var storage: ?OutlivingStorage = null;
         for (value.items) |part| {
@@ -2408,12 +2466,6 @@ pub const StackEscapeEngineChecker = struct {
             if (storage == null) {
                 storage = outlivingStorage(ctx, lhs_node, max_type_depth) orelse return;
                 if (storage == .global and isInProgramEntry(tree, assign_node)) return;
-                // The origin of a scalar read from a stack-backed slice whose type does not
-                // resolve is that of the slice; the declared type of the target tells that no
-                // pointer is stored.
-                if (ctx.file.expr(lhs_node).declaredType()) |type_node| {
-                    if (type_node.shape() == .pointer_free) return;
-                }
             }
 
             var fields_buf: [max_path_depth][]const u8 = undefined;
@@ -2509,23 +2561,29 @@ pub const StackEscapeEngineChecker = struct {
     /// an `if`, a `switch`, an `orelse` or a labeled block). A field that nothing was stored
     /// into has no known origin.
     fn originOfIndirectRead(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32) ?Origin {
-        const tree = ctx.tree;
-        const tags = tree.nodes.items(.tag);
-        const datas = tree.nodes.items(.data);
+        const datas = ctx.tree.nodes.items(.data);
         const path = readPath(ctx, expr_node) orelse return null;
         if (path.fields.len == 0) return null;
 
         var root = expr_node;
         while (true) {
-            switch (tags[root]) {
-                .identifier => break,
+            switch (ctx.tree.nodes.items(.tag)[root]) {
+                .identifier => return originBehindPointer(ctx, state, root, path.fields),
                 .field_access, .grouped_expression => root = @intFromEnum(datas[root].node_and_token[0]),
                 .array_access => root = @intFromEnum(datas[root].node_and_node[0]),
                 .deref => root = @intFromEnum(datas[root].node),
                 else => return null,
             }
         }
+    }
+
+    /// The same for the field chain `fields` behind the pointer or slice `pointer_node`.
+    fn originBehindPointer(ctx: *AnalysisContext, state: *const OriginState, pointer_node: u32, fields: FieldChain) ?Origin {
+        const tree = ctx.tree;
+        if (tree.nodes.items(.tag)[pointer_node] != .identifier) return pointeeOrigin(ctx, state, pointer_node, fields);
+        const root = pointer_node;
         if (!ctx.file.isLocalOf(root, ctx.fn_node)) return null;
+        const path: Path = .{ .var_id = varOf(ctx, root) orelse return null, .fields = fields };
         const full = ctx.file.varDeclOf(root) orelse return null;
         const init_node: u32 = @intFromEnum(full.ast.init_node.unwrap() orelse return null);
 
@@ -2536,7 +2594,7 @@ pub const StackEscapeEngineChecker = struct {
             .sequence => |sequence| if (sequence.element == .reinterpreted) return null,
         };
 
-        const pointee = pointeeOrigin(ctx, state, init_node, path.fields, max_type_depth);
+        const pointee = pointeeOrigin(ctx, state, init_node, path.fields);
         switch (declaredIndirection(ctx, root)) {
             .pointer => {},
             // `len` and `ptr` are the slice's own fields; only its elements are behind it.
@@ -2568,8 +2626,15 @@ pub const StackEscapeEngineChecker = struct {
     /// when the expression is not built from addresses: `&x`, or an `if`, `switch`, `orelse`,
     /// `catch` or labeled block whose value arms all are. Storage without a tracked path holds
     /// nothing known.
-    fn pointeeOrigin(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, fields: FieldChain, depth: u32) ?Origin {
-        if (depth == 0) return null;
+    fn pointeeOrigin(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, fields: FieldChain) ?Origin {
+        // The depth alone does not bound the work: each arm of a `switch` can name another one.
+        var steps: u32 = 256;
+        return pointeeOriginWithin(ctx, state, expr_node, fields, max_type_depth, &steps);
+    }
+
+    fn pointeeOriginWithin(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32, fields: FieldChain, depth: u32, steps: *u32) ?Origin {
+        if (depth == 0 or steps.* == 0) return null;
+        steps.* -= 1;
         const tree = ctx.tree;
         const tags = tree.nodes.items(.tag);
         const datas = tree.nodes.items(.data);
@@ -2581,18 +2646,38 @@ pub const StackEscapeEngineChecker = struct {
                 if (!state.tracksVar(operand.var_id)) return Origin.unknown();
                 return state.valueAt(operand.concat(fields).path);
             },
-            .grouped_expression => return pointeeOrigin(ctx, state, @intFromEnum(datas[expr_node].node_and_token[0]), fields, depth - 1),
+            .grouped_expression => return pointeeOriginWithin(ctx, state, @intFromEnum(datas[expr_node].node_and_token[0]), fields, depth - 1, steps),
+            .unwrap_optional => return pointeeOriginWithin(ctx, state, @intFromEnum(datas[expr_node].node_and_token[0]), fields, depth - 1, steps),
+            .builtin_call_two, .builtin_call_two_comma => {
+                const name = type_exprs.builtinCallName(tree, expr_node) orelse return null;
+                if (!std.mem.eql(u8, name, "@as")) return null;
+                var buffer: [2]std.zig.Ast.Node.Index = undefined;
+                const params = tree.builtinCallParams(&buffer, @enumFromInt(expr_node)) orelse return null;
+                return if (params.len == 2) pointeeOriginWithin(ctx, state, @intFromEnum(params[1]), fields, depth - 1, steps) else null;
+            },
+            .field_access => {
+                const root = storageRoot(tree, expr_node) orelse return null;
+                if (!ctx.file.isLocalOf(root, ctx.fn_node) or !ctx.file.isConst(ctx.file.varDeclOf(root) orelse return null)) return null;
+                return pointeeOriginWithin(ctx, state, fieldInitializer(ctx, expr_node) orelse return null, fields, depth - 1, steps);
+            },
+            .identifier => {
+                // A `var` may point to something else by now.
+                if (!ctx.file.isLocalOf(expr_node, ctx.fn_node)) return null;
+                const full = ctx.file.varDeclOf(expr_node) orelse return null;
+                if (!ctx.file.isConst(full)) return null;
+                return pointeeOriginWithin(ctx, state, @intFromEnum(full.ast.init_node.unwrap() orelse return null), fields, depth - 1, steps);
+            },
             .@"if", .if_simple => {
                 const full_if = tree.fullIf(@enumFromInt(expr_node)) orelse return null;
                 const else_expr = full_if.ast.else_expr.unwrap() orelse return null;
-                return pointeeOriginOfArms(ctx, state, &.{ @intFromEnum(full_if.ast.then_expr), @intFromEnum(else_expr) }, fields, depth);
+                return pointeeOriginOfArms(ctx, state, &.{ @intFromEnum(full_if.ast.then_expr), @intFromEnum(else_expr) }, fields, depth, steps);
             },
             .@"switch", .switch_comma => {
                 const full_switch = tree.switchFull(@enumFromInt(expr_node));
                 var combined: ?Origin = null;
                 for (full_switch.ast.cases) |case_node| {
                     const full_case = tree.fullSwitchCase(case_node) orelse return null;
-                    const arm = pointeeOriginOfArms(ctx, state, &.{@intFromEnum(full_case.ast.target_expr)}, fields, depth) orelse continue;
+                    const arm = pointeeOriginOfArms(ctx, state, &.{@intFromEnum(full_case.ast.target_expr)}, fields, depth, steps) orelse continue;
                     combined = if (combined) |seen| mergeOrigin(seen, arm) else arm;
                 }
                 return combined;
@@ -2602,7 +2687,7 @@ pub const StackEscapeEngineChecker = struct {
             .@"orelse", .@"catch" => {
                 const handler: u32 = @intFromEnum(datas[expr_node].node_and_node[1]);
                 if (control_flow.neverYieldsValue(tree, handler)) return null;
-                return pointeeOrigin(ctx, state, handler, fields, depth - 1);
+                return pointeeOriginWithin(ctx, state, handler, fields, depth - 1, steps);
             },
             .block, .block_semicolon, .block_two, .block_two_semicolon => {
                 if (!isLabeledBlock(tree, expr_node)) return null;
@@ -2616,7 +2701,7 @@ pub const StackEscapeEngineChecker = struct {
                     if (token < first or token > last) continue;
                     const label_token, const value = datas[i].opt_token_and_opt_node;
                     if (!std.mem.eql(u8, tree.tokenSlice(label_token.unwrap() orelse continue), label)) continue;
-                    const arm = pointeeOrigin(ctx, state, @intFromEnum(value.unwrap() orelse return null), fields, depth - 1) orelse return null;
+                    const arm = pointeeOriginWithin(ctx, state, @intFromEnum(value.unwrap() orelse return null), fields, depth - 1, steps) orelse return null;
                     combined = if (combined) |seen| mergeOrigin(seen, arm) else arm;
                 }
                 return combined;
@@ -2627,11 +2712,11 @@ pub const StackEscapeEngineChecker = struct {
 
     /// The joined `pointeeOrigin` of the arms that yield a value; null when one of them is not
     /// built from addresses, or when none yields a value.
-    fn pointeeOriginOfArms(ctx: *AnalysisContext, state: *const OriginState, arms: []const u32, fields: FieldChain, depth: u32) ?Origin {
+    fn pointeeOriginOfArms(ctx: *AnalysisContext, state: *const OriginState, arms: []const u32, fields: FieldChain, depth: u32, steps: *u32) ?Origin {
         var combined: ?Origin = null;
         for (arms) |arm_node| {
             if (control_flow.neverYieldsValue(ctx.tree, arm_node)) continue;
-            const arm = pointeeOrigin(ctx, state, arm_node, fields, depth - 1) orelse return null;
+            const arm = pointeeOriginWithin(ctx, state, arm_node, fields, depth - 1, steps) orelse return null;
             combined = if (combined) |seen| mergeOrigin(seen, arm) else arm;
         }
         return combined;

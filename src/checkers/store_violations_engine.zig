@@ -88,20 +88,12 @@ pub const StoreViolationsEngineChecker = struct {
         };
 
         const token = violation.call_token orelse ids.varIndex(violation.region);
-        const loc = src.tokenLocation(token) catch |err| {
+        const range = src.rangeAtToken(token) catch |err| {
             log.warn("failed to map store violation location: {}", .{err});
             return;
         };
 
-        const diag = Diagnostic.initAtLocation(
-            allocator,
-            src.getFilePath(),
-            "store-violations-engine",
-            .err,
-            message,
-            loc.line,
-            loc.column,
-        ) catch return;
+        const diag = Diagnostic.init(allocator, src.getFilePath(), "store-violations-engine", .err, message, range) catch return;
 
         diagnostics.append(allocator, diag) catch return;
     }
@@ -228,7 +220,12 @@ test "store_violations_engine reports leak" {
         diagnostics.deinit(allocator);
     }
 
-    try StoreViolationsEngineChecker.checker.checkAst(&source, allocator, &diagnostics, .{ .build_metadata = null, .type_context = &type_ctx });
+    // Widening merges the leaking path with the error path of `try` at the exit of the function.
+    try StoreViolationsEngineChecker.checker.checkAst(&source, allocator, &diagnostics, .{
+        .build_metadata = null,
+        .type_context = &type_ctx,
+        .analysis_limits = .{ .use_widening = false },
+    });
     try testing.expectEqual(@as(usize, 1), diagnostics.items.len);
     try testing.expectEqualStrings("store-violations-engine", diagnostics.items[0].rule_id);
     try testing.expect(std.mem.indexOf(u8, diagnostics.items[0].message, "resource leak") != null);

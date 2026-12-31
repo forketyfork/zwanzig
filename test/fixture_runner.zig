@@ -8,6 +8,7 @@ const checker_mod = src.checker;
 const Checker = checker_mod.Checker;
 const CheckerContext = checker_mod.CheckerContext;
 const TypeContext = checker_mod.TypeContext;
+const AnalysisLimits = checker_mod.AnalysisLimits;
 const config_mod = src.config;
 const expectations_mod = @import("fixture_expectations.zig");
 const ExpectedDiagnostic = expectations_mod.ExpectedDiagnostic;
@@ -48,6 +49,41 @@ fn printDiagnostics(diagnostics: []const Diagnostic) void {
             diag.severity.toString(),
             diag.message,
         });
+    }
+}
+
+/// The offset of a location in `content`, or null when the content has no such location.
+fn offsetOf(content: []const u8, location: src.diagnostic.Location) ?usize {
+    var offset: usize = 0;
+    var line: usize = 1;
+    while (line < location.line) : (line += 1) {
+        offset = (std.mem.indexOfScalarPos(u8, content, offset, '\n') orelse return null) + 1;
+    }
+    const result = offset + location.column - 1;
+    return if (result <= content.len) result else null;
+}
+
+/// Check what every diagnostic range promises: it lies in the file, it is not empty, `end`
+/// is after its last byte, and it covers no whitespace around the syntax that it marks.
+fn verifyRange(content: []const u8, range: src.diagnostic.SourceRange) !void {
+    const start = offsetOf(content, range.start) orelse return error.RangeStartsOutsideTheFile;
+    const end = offsetOf(content, range.end) orelse return error.RangeEndsOutsideTheFile;
+    if (end <= start) return error.EmptyRange;
+    if (std.ascii.isWhitespace(content[start])) return error.RangeStartsWithWhitespace;
+    if (std.ascii.isWhitespace(content[end - 1])) return error.RangeEndsWithWhitespace;
+}
+
+fn verifyRanges(fixture_path: []const u8, content: []const u8, diagnostics: []const Diagnostic) !void {
+    for (diagnostics) |diag| {
+        // A finding about the whole file is the position at its start.
+        if (std.mem.eql(u8, diag.rule_id, "file-as-struct")) {
+            const start: src.diagnostic.Location = .init(1, 1);
+            try std.testing.expectEqual(src.diagnostic.SourceRange.fromSingleLocation(start), diag.range);
+            continue;
+        }
+        errdefer std.debug.print("\n{s}: bad range {any} of [{s}]\n", .{ fixture_path, diag.range, diag.rule_id });
+        try verifyRange(content, diag.range);
+        if (diag.related_range) |related| try verifyRange(content, related);
     }
 }
 
@@ -117,6 +153,7 @@ pub fn runFixture(
 
     try rule.check(&source, allocator, &diagnostics);
 
+    try verifyRanges(fixture_path, fixture_content, diagnostics.items);
     try verifyDiagnostics(allocator, fixture_path, expectations.diagnostics, diagnostics.items);
 }
 
@@ -171,10 +208,12 @@ pub fn runCheckerFixture(
     const context = CheckerContext{
         .build_metadata = null,
         .type_context = &type_ctx,
+        .analysis_limits = if (config_opt) |cfg| (AnalysisLimits{}).withOverrides(cfg) else .{},
         .config = if (config_opt) |*cfg| cfg else null,
     };
     try checker.checkAst(&source, allocator, &diagnostics, context);
 
+    try verifyRanges(fixture_path, fixture_content, diagnostics.items);
     try verifyDiagnostics(allocator, fixture_path, expectations.diagnostics, diagnostics.items);
 }
 
@@ -199,6 +238,9 @@ fn runSubjectFixturesInDir(
 
     var fixture_count: usize = 0;
     var failure_count: usize = 0;
+    // Only an expected end column shows that the rule marks the code and not one character.
+    var expects_findings = false;
+    var expects_an_end = false;
     while (try compat.nextDir(io_context, &dir)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
         fixture_count += 1;
@@ -208,6 +250,15 @@ fn runSubjectFixturesInDir(
 
         const content = try compat.readFileAlloc(io_context, allocator, fixture_path, max_fixture_size);
         defer allocator.free(content);
+
+        {
+            var expectations = try loadExpectations(allocator, fixture_path, content);
+            defer expectations.deinit();
+            for (expectations.diagnostics) |expected| {
+                expects_findings = true;
+                if (expected.end_col != null) expects_an_end = true;
+            }
+        }
 
         const result = switch (subject) {
             .rule => |rule| runFixture(allocator, rule, fixture_path, content),
@@ -222,6 +273,10 @@ fn runSubjectFixturesInDir(
     if (fixture_count == 0) {
         std.debug.print("No fixtures in {s}\n", .{dir_path});
         return error.NoFixtures;
+    }
+    if (expects_findings and !expects_an_end) {
+        std.debug.print("No fixture in {s} says where a range ends; add 'end_col=' to an expectation\n", .{dir_path});
+        return error.NoExpectedRangeEnd;
     }
     if (failure_count != 0) {
         std.debug.print("\n{d} of {d} fixtures failed in {s}\n", .{ failure_count, fixture_count, dir_path });

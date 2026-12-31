@@ -309,9 +309,10 @@ This avoids parsing if no rule needs the AST and avoids redundant parsing when m
 
 ### Parse failures and frontend mismatch
 
-The embedded parser accepts the syntax of one Zig release, so a project written for another release can fail to parse or be analyzed with the wrong assumptions. Two explicit signals make this visible; both go to stderr, so `json` and `sarif` output on stdout stay machine-readable:
+The embedded parser accepts the syntax of one Zig release, so a project written for another release can fail to parse or be analyzed with the wrong assumptions. Explicit signals make this and other incomplete runs visible; they go to stderr, so `json` and `sarif` output on stdout stay machine-readable:
 
-- **Files that do not parse.** `Analyzer.analyzeFileResultWithScratchAllocator` always parses the file (the type information needs the tree anyway) and records the first syntax error as a `ParseFailure` (`src/parse_failure.zig`) in the `AnalysisResult`. `Analyzer.mergeResult` collects them, and rules that need the syntax tree skip the file, while rules that read the text still run on it. The CLI prints the list after the results with `file:line:column` and the parser's message, cut after 20 files with a count of the rest. The text format then prints `No issues found in the files that parse.` instead of `No issues found.` The run exits with 1 when there are diagnostics or a file does not parse (`Analyzer.hasFailures`). The `json` output has a `parse_failures` array, and the SARIF run has an unsuccessful `invocations` entry with a `toolExecutionNotification` of level `error` per file. 
+- **Files that do not parse.** `Analyzer.analyzeFileResultWithScratchAllocator` always parses the file (the type information needs the tree anyway) and records the first syntax error as a `ParseFailure` (`src/parse_failure.zig`) in the `AnalysisResult`. `Analyzer.mergeResult` collects them, and `runChecksOnSource` runs only the rules with `needs_syntax_tree = false` on the file. These read the text or the tokens (`todo`, `dupe-import`, `unknown-suppression`). The recovered tree lacks parts of the file, so any other rule could report what the parser dropped. The CLI prints the list after the results with `file:line:column` and the parser's message, cut after 20 files with a count of the rest. The text format then prints `No issues found in the files that parse.` instead of `No issues found.` The run exits with 1 when there are diagnostics or a file does not parse (`Analyzer.hasFailures`). The `json` output has a `parse_failures` array, and the SARIF run has an unsuccessful `invocations` entry with a `toolExecutionNotification` of level `error` per file.
+- **Files that cannot be read.** One bad file must not lose the results of the others. Every pass reads sources with `readSource` (`src/read_failure.zig`) and adds an error that is about the file to the `ReadFailures` of the `Analyzer`; an error such as the lack of memory still ends the run. File discovery does the same for a path that does not exist and for a directory that it cannot scan. The CLI, `json` and `sarif` report the list next to the parse failures.
 - **Frontend mismatch.** `src/zig_version_check.zig` reads `.minimum_zig_version` from the `build.zig.zon` that governs each discovered file (the one in its directory or the nearest one above it, up to 16 levels; each directory is looked up once), before the analysis starts. A nested project is checked against its own manifest. More than five mismatching manifests are summarized. When the minor version differs from the embedded frontend, one warning per distinct version names both versions and the release archive built with the matching frontend. The root field is found with `std.zig.Tokenizer`, because the std ZON parser has a different API in each supported Zig release.
 
 ## Parallel analysis
@@ -535,9 +536,10 @@ The pass must stay about linear in the size of the analyzed code, in time and in
 - `FileLookup` (`src/analysis/import_resolver.zig`) finds the files that a path or an import string may name with hash lookups: by the path as given, by its normal form, and by the file stem for a package name.
 - `ImportTargets` (`src/analysis/import_resolver.zig`) resolves an expression to the list of files it may refer to, memoized per import string, alias, public member and field-access node. Equal lists share one copy; a set with one bit per file for each answer made the memory grow with files times nodes. Testing the left side of `root.a.b` against every file at each level grew as `files^depth`.
 - `ProjectTypeCache` (`src/analysis/call_resolver.zig`) memoizes the type of each expression, type node, binding and named declaration that `ProjectTypeResolver` resolves. The nearest earlier binding of a name comes from a per-file list sorted by position, so a reference resolves only the bindings it needs instead of every earlier binding with the same name.
+- The references of a file that does not parse are not known. Its declarations are not candidates, and every word in its text counts as a use of each declaration with that name. When it is the root of a package, every file that it imports is public API.
 - A declaration that becomes used goes to a worklist, and its public surface is scanned once for the declarations of its file that it names.
 
-Memoization does not change results: each memoized value depends only on its file and on the node or name it is keyed by. The exception is a declaration that depends on itself, whose type is unknown; see [Resolvers that follow declarations](#resolvers-that-follow-declarations). New lookups in the pass should follow the same rule: resolve once per key, and find files and declarations by key instead of by a loop over all of them.
+Memoization does not change results: each memoized value depends only on its file and on the node or name it is keyed by. The exceptions are a declaration that depends on itself and a chain of more than 256 steps, whose type is unknown; see [Resolvers that follow declarations](#resolvers-that-follow-declarations). New lookups in the pass should follow the same rule: resolve once per key, and find files and declarations by key instead of by a loop over all of them.
 
 The pass keeps the source and the syntax tree of every analyzed file until it ends, because a reference in one file resolves through the declarations of others. Its peak memory is therefore several times the size of the sources (about 6.5 times on a corpus of 6,700 files).
 
@@ -1036,7 +1038,7 @@ A resolver that goes from a name to its declaration, and from there to the names
 
 Every such resolver needs one of these guards:
 
-- `ResolutionStack` (`src/resolution_stack.zig`) holds the questions that are open. A question that is already open, or nested too deeply, has the answer "unknown". `TypeContext`, `ProjectTypeResolver` and the slice bounds evaluator enter each question here. Use it in a new resolver.
+- `ResolutionStack` (`src/resolution_stack.zig`) holds the questions that are open. A question that is already open, or nested too deeply, has the answer "unknown". `TypeContext`, `ProjectTypeResolver` and the slice bounds evaluator enter each question here. Use it in a new resolver. The limit protects the native stack only. A resolver that can ask the same question many times also needs a memo, or its work grows exponentially with the depth.
 - The questions of `src/semantic/` pass the number of steps that are left as an argument (`max_depth`). Their chains are short on purpose, because one question can ask several others at each step.
 
 "Unknown" is the only safe answer at the limit. A resolver must not return a partial answer there.
@@ -1399,6 +1401,23 @@ pub const Constraint = union(enum) {
 
 **Comparison operators:** `eq`, `ne`, `lt`, `le`, `gt`, `ge`.
 
+#### Facts of a condition
+
+`src/engine/analysis/branch_constraints.zig` gives the constraints that hold when a condition is true, or when it is false. Branches, loops and assertions all use it.
+
+A condition can get its value in several ways, and each of them is a case with its own facts. `a != null and b != null` is true in one case, with a fact for each operand. It is false in two: `a` is null, or `a` is not null and `b` is null. An edge of a branch gets one state for each case. A constraint on both operands would be wrong there, and would make reachable code look unreachable. `or` is the reverse of `and`, and `!` swaps the two values. The operands can be nested to any depth.
+
+- An operand that is not a null check gives no fact. A case without facts covers every other case, so the condition then has only that one.
+- A condition with more than 8 cases has one case without facts, because each case is a state of its own.
+- An operand can change what an earlier operand checked, as in `self.cur == null and self.load() and self.cur != null`. After a call, only a check against null that says "not null" stays, as a weak one. After an assignment, no earlier fact stays.
+- The cases depend only on the syntax tree, so the engine computes them once for each condition.
+
+On an edge of a branch, a fact that contradicts the state prunes the path.
+
+An element, a pointee and a payload share the variable id of their container. A null check of such a value is weak: `a[0] != null` counts as a guard, but it does not contradict `a[1] == null`, which gives no fact. Where a path with a weak check and one with a strong check meet, the weak one stays.
+
+A checker asks `AnalysisEngine.operandCases` for the facts that hold where a statement evaluates one of its operands. `b.?` in `a orelse b.?` runs only when `a` is null.
+
 #### ConstraintManager
 
 The `ConstraintManager` tracks active constraints on a path. Operations: `addConstraint`, `removeConstraintsOn`, `isSatisfiable`, `refineValue`, `clone`.
@@ -1429,11 +1448,15 @@ An assignment to a variable also voids what is known about its fields: `box = ot
 
 #### Loop conditions
 
-The condition of a `while` is true on the `branch_true` edge from the loop header into the body. It is false on the `loop_exit` edge, when the header holds the condition as its second operand (see [Loop CFG](#loop-cfg)). On these edges the engine applies what the condition says about `null` (`collectNullFacts`): `a != null and b != null` gives two facts when it is true and none when it is false, `a == null or b == null` the reverse, and `!` swaps the two cases.
+The condition of a `while` is true on the `branch_true` edge from the loop header into the body. It is false on the `loop_exit` edge, when the header holds the condition as its second operand (see [Loop CFG](#loop-cfg)). On these edges the engine applies the facts of the condition (see [Facts of a condition](#facts-of-a-condition)).
 
-A fact replaces what the state knew about the variable, and never prunes the path. The state at the header can be out of date: a call in the body can change a variable through a pointer, and the engine does not follow that. The condition was evaluated last, so it wins.
+A fact replaces what the state knew about the variable, and never prunes the path (`ProgramState.replaceKnowledge`). The state at the header can be out of date, because a call in the body can change a variable through a pointer, and the engine does not follow that. The condition was evaluated last, so it wins.
 
 The engine does not use other loop conditions, such as `i < n`.
+
+#### Assertions
+
+After a call of an assertion function of `std.debug` or `std.testing`, the engine applies the facts of its condition, such as `x != null` after `assert(x != null and y != null)`. `src/assertions.zig` recognizes the function: it follows the callee through the `const` declarations of the file with the name bindings. A fact that contradicts the state voids what the state knew about the variable, and never prunes the path (`ProgramState.assumeProven`): `assert(self.value == null); self.load(); assert(self.value != null);` is a normal sequence, because the call can change the field. A fact that agrees with the state adds to it, so a known value stays known. An assertion that can hold in more than one case proves nothing.
 
 #### ProgramState with constraints
 
