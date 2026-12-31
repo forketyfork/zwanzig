@@ -39,6 +39,8 @@ For any code changes, run both tests and linting:
 
 All new rules/checkers must have test fixtures.
 
+A new config key or rule name also goes into `zwanzig.schema.json`; `src/config_schema_test.zig` fails when the schema and the parser differ.
+
 All code must be formatted with `zig fmt` from Zig 0.15.2, which is the
 project's sole canonical formatter: use `nix develop .#zig015 -c zig fmt src`. The
 default Zig 0.16.0 shell is used to build, test and validate the current embedded
