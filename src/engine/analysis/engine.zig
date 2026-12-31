@@ -786,6 +786,7 @@ pub const AnalysisEngine = struct {
         // Create a new state for the inlined call
         var inline_state = try state.clone(self.allocator);
         inline_state.incrementInlineDepth();
+        try self.forgetParameters(&inline_state, callee_fn_node);
 
         // Push the call site onto the stack
         try inline_state.pushCallSite(.{
@@ -813,6 +814,20 @@ pub const AnalysisEngine = struct {
         self.inlined_call_count += 1;
 
         return .{ .inlined = true, .summary_applied = false };
+    }
+
+    /// The parameters of a call have new values: what an earlier call of the same function left
+    /// behind is not about them.
+    fn forgetParameters(self: *AnalysisEngine, state: *ProgramState, fn_node: AstNodeId) EngineError!void {
+        const tree = (try self.sourceTree()) orelse return;
+        var buffer: [1]std.zig.Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, @enumFromInt(ids.astIndex(fn_node))) orelse return;
+        var params = proto.iterate(tree);
+        while (params.next()) |param| {
+            const param_var = ids.varId(param.name_token orelse continue);
+            state.resetRegion(param_var);
+            try state.forgetVar(param_var);
+        }
     }
 
     /// Handle returning from an inlined function.

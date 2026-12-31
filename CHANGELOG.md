@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `identifier-style` now knows what a call gives when the called function is reached through a constant, such as `pub const TaggedUnion = @import("union.zig").TaggedUnion;`. (#307)
 - `stack-escape-engine` no longer reports the address of a field or an element of a local whose type is not known, such as `const run = b.addSystemCommand(...); return &run.step;`: the local may be a pointer. `&run` itself is still reported, and so is `&x.field` when the type of `x` is known to be a value. (#307)
+- The rules that follow the control flow (`store-violations-engine`, `optional-unwrap`, `divide-by-zero-engine`, `slice-bounds-engine`, `stack-escape-engine`) now run a deferred statement where its block is left: at the end of the block and at each `break`, `continue`, `return` and `try` that leaves it. Before, a `defer` in an inner block or a loop counted only at the end of the function. This removes false reports, and a resource that is released twice this way is now found. (#329)
+- `store-violations-engine` no longer takes a variable that is declared with `try`, or with a `catch` that gives a value, for an error. A resource that is released before `return n;` is no longer reported as a double-free with the release in an `errdefer`, which does not run there. (#372)
+- `store-violations-engine` no longer reports a double-free or a double-close when a function of the same file that releases its parameter is called for two different resources. (#329)
 
 ## [0.22.0] - 2026-12-31
 
