@@ -9,6 +9,7 @@ const std = @import("std");
 const graph = @import("../graph.zig");
 const ids = @import("../../ids.zig");
 const ast_walk = @import("../../ast_walk.zig");
+const compat = @import("../../compat.zig");
 const normalizeName = @import("../../bindings.zig").normalizeName;
 const type_exprs = @import("../../analysis/type_exprs.zig");
 const semantic_types = @import("../../semantic/types.zig");
@@ -48,6 +49,33 @@ pub const JumpTarget = struct {
     },
     /// The node behind the construct, where a `break` goes.
     exit: CfgNodeId,
+    /// How many deferred statements were pending where the construct starts. A jump to the target
+    /// runs the later ones.
+    pending: usize = 0,
+};
+
+/// Where a jump goes, behind the deferred statements that run on the way.
+pub const Exit = struct {
+    to: CfgNodeId,
+    kind: EdgeKind,
+    /// The function returns an error, so the `errdefer` statements run too.
+    with_error: bool = false,
+};
+
+/// A `defer` or an `errdefer` whose block control has not left yet.
+const Deferred = struct {
+    body: u32,
+    only_with_error: bool,
+    /// The first node of each copy of the body, by the exit that it leads to. The jumps to one exit
+    /// share a copy, so a function does not get one for each pair of a `defer` and a `try`.
+    copies: std.ArrayList(struct { exit: Exit, first: CfgNodeId }) = .empty,
+};
+
+/// A block that the compiler runs, while its statements are added.
+const ComptimeBlock = struct {
+    first_node: usize,
+    /// The jumps out of the block, with the number of deferred statements that stay pending.
+    exits: std.ArrayList(struct { exit: Exit, pending: usize }) = .empty,
 };
 
 pub const FlowBuilder = struct {
@@ -59,11 +87,17 @@ pub const FlowBuilder = struct {
     semantics: *const semantic_types.File,
     /// The constructs around the current code, the innermost one last.
     targets: std.ArrayList(JumpTarget) = .empty,
+    /// The deferred statements of the blocks around the current code, in the order of the code.
+    pending: std.ArrayList(Deferred) = .empty,
+    comptime_block: ?*ComptimeBlock = null,
+    in_deferred_body: bool = false,
     /// For each node of the graph, whether an edge goes to it.
     reached: std.ArrayList(bool) = .empty,
 
     pub fn deinit(self: *FlowBuilder) void {
         self.targets.deinit(self.allocator);
+        self.dropPending(0);
+        self.pending.deinit(self.allocator);
         self.reached.deinit(self.allocator);
     }
 
@@ -71,7 +105,9 @@ pub const FlowBuilder = struct {
 
     pub fn add(self: *FlowBuilder, ir_node: IrNode) Error!CfgNodeId {
         try self.reached.append(self.allocator, false);
-        return self.cfg.addNode(ir_node);
+        const node = try self.cfg.addNode(ir_node);
+        self.cfg.nodes.items[ids.cfgIndex(node)].is_deferred = self.in_deferred_body;
+        return node;
     }
 
     /// Adds a node without code, where paths meet.
@@ -144,12 +180,27 @@ pub const FlowBuilder = struct {
                 const call_end = try self.append(operands_end, .call, node);
                 return if (self.semantics.expr(node).isNoReturnCall()) null else call_end;
             },
-            .@"defer" => return try self.append(at, .defer_stmt, node),
-            .@"errdefer" => return try self.append(at, .errdefer_stmt, node),
+            .@"defer" => {
+                const body = @intFromEnum(tree.nodeData(@enumFromInt(node)).node);
+                const end = try self.append(at, .defer_stmt, node);
+                try self.pending.append(self.allocator, .{ .body = body, .only_with_error = false });
+                return end;
+            },
+            .@"errdefer" => {
+                const body = @intFromEnum(compat.errdeferData(tree.nodeData(@enumFromInt(node))).body_node);
+                const end = try self.append(at, .errdefer_stmt, node);
+                try self.pending.append(self.allocator, .{ .body = body, .only_with_error = true });
+                return end;
+            },
             .@"return" => {
                 const operands_end = (try self.operands(node, at)) orelse return null;
                 const ret = try self.append(operands_end, .ret, node);
-                try self.connectAs(ret, self.cfg.exit, .jump);
+                try self.leave(ret, 0, .{ .to = self.cfg.exit, .kind = .jump });
+                // The graph does not know whether the value is an error.
+                const has_errdefer = for (self.pending.items) |deferred| {
+                    if (deferred.only_with_error) break true;
+                } else false;
+                if (has_errdefer) try self.leave(ret, 0, .{ .to = self.cfg.exit, .kind = .errdefer_edge, .with_error = true });
                 return null;
             },
             .@"break" => return self.jump(node, at),
@@ -188,11 +239,83 @@ pub const FlowBuilder = struct {
         return self.behind(exit);
     }
 
-    /// The statements behind one that control does not get past are left out of the graph.
+    /// The statements of a block. The ones behind a statement that control does not get past are
+    /// left out of the graph. At the end, the `defer` statements of the block run.
     fn sequence(self: *FlowBuilder, statements: []const Ast.Node.Index, start: Cursor) Error!?Cursor {
+        const outer = self.pending.items.len;
+        defer self.dropPending(outer);
         var at = start;
         for (statements) |node| at = (try self.statement(@intFromEnum(node), at)) orelse return null;
+
+        var index = self.pending.items.len;
+        while (index > outer) {
+            index -= 1;
+            const deferred = self.pending.items[index];
+            if (!deferred.only_with_error) at = (try self.deferredBody(deferred.body, at)) orelse return null;
+        }
         return at;
+    }
+
+    // Deferred statements.
+
+    fn dropPending(self: *FlowBuilder, count: usize) void {
+        for (self.pending.items[count..]) |*deferred| deferred.copies.deinit(self.allocator);
+        self.pending.shrinkRetainingCapacity(count);
+    }
+
+    /// Connects a jump with its exit. On the way it runs the deferred statements of the blocks that
+    /// it leaves, all but the first `pending` ones.
+    pub fn leave(self: *FlowBuilder, from: Cursor, pending: usize, exit: Exit) Error!void {
+        if (self.comptime_block) |block_state| {
+            if (ids.cfgIndex(exit.to) < block_state.first_node) {
+                return block_state.exits.append(self.allocator, .{ .exit = exit, .pending = pending });
+            }
+        }
+        const copy = (try self.deferredCopy(self.pending.items.len, pending, exit)) orelse return self.connectAs(from, exit.to, exit.kind);
+        // Only the last edge goes back to the loop.
+        try self.connectAs(from, copy, if (exit.kind == .loop_back) .jump else exit.kind);
+    }
+
+    /// The first node of the code that runs the deferred statements from `count` down to `outer`
+    /// and then goes to the exit. Null when there is none to run.
+    fn deferredCopy(self: *FlowBuilder, count: usize, outer: usize, exit: Exit) Error!?CfgNodeId {
+        var index = count;
+        while (index > outer) {
+            index -= 1;
+            const deferred = &self.pending.items[index];
+            if (deferred.only_with_error and !exit.with_error) continue;
+            for (deferred.copies.items) |copy| {
+                if (std.meta.eql(copy.exit, exit)) return copy.first;
+            }
+            const first = try self.addMerge();
+            try deferred.copies.append(self.allocator, .{ .exit = exit, .first = first });
+            if (try self.deferredBody(deferred.body, .{ .node = first })) |end| {
+                if (try self.deferredCopy(index, outer, exit)) |next| {
+                    try self.connect(end, next);
+                } else try self.connectAs(end, exit.to, exit.kind);
+            }
+            return first;
+        }
+        return null;
+    }
+
+    /// The compiler rejects a jump out of the body, so the body does not see the code around it.
+    fn deferredBody(self: *FlowBuilder, body: u32, at: Cursor) Error!?Cursor {
+        const targets = self.targets;
+        const pending = self.pending;
+        const in_deferred_body = self.in_deferred_body;
+        self.targets = .empty;
+        self.pending = .empty;
+        self.in_deferred_body = true;
+        defer {
+            self.targets.deinit(self.allocator);
+            self.dropPending(0);
+            self.pending.deinit(self.allocator);
+            self.targets = targets;
+            self.pending = pending;
+            self.in_deferred_body = in_deferred_body;
+        }
+        return self.statement(body, at);
     }
 
     /// A block that the compiler runs has no run-time states, so the graph has no nodes for its
@@ -200,28 +323,22 @@ pub const FlowBuilder = struct {
     /// `own_node`, or for a block that is a part of an expression a node without code. The latter
     /// is left out when control always goes on behind the block.
     fn comptimeBlock(self: *FlowBuilder, node: u32, at: Cursor, own_node: ?IrNode) Error!?Cursor {
-        const first_node = self.cfg.nodes.items.len;
         const first_edge = self.cfg.edges.items.len;
-        const end = try self.block(node, at);
+        const outer_block = self.comptime_block;
+        var this_block: ComptimeBlock = .{ .first_node = self.cfg.nodes.items.len };
+        defer this_block.exits.deinit(self.allocator);
+        self.comptime_block = &this_block;
+        const result = self.block(node, at);
+        self.comptime_block = outer_block;
+        const end = try result;
 
-        var jumps: std.ArrayList(graph.CfgEdge) = .empty;
-        defer jumps.deinit(self.allocator);
-        for (self.cfg.edges.items[first_edge..]) |edge| {
-            if (ids.cfgIndex(edge.to) < first_node) try jumps.append(self.allocator, edge);
-        }
         self.cfg.edges.shrinkRetainingCapacity(first_edge);
-        self.cfg.truncateNodes(first_node);
-        self.reached.shrinkRetainingCapacity(first_node);
-        for (self.targets.items) |target| switch (target.kind) {
-            .@"switch" => |dispatch| if (dispatch.redispatch) |redispatch| {
-                if (ids.cfgIndex(redispatch) >= first_node) dispatch.redispatch = null;
-            },
-            .block, .loop => {},
-        };
+        self.cfg.truncateNodes(this_block.first_node);
+        self.reached.shrinkRetainingCapacity(this_block.first_node);
 
-        if (own_node == null and end != null and jumps.items.len == 0) return at;
+        if (own_node == null and end != null and this_block.exits.items.len == 0) return at;
         const from = try self.appendNode(at, own_node orelse IrNode.init(.nop));
-        for (jumps.items) |jump_edge| try self.connect(.{ .node = from.node, .kind = jump_edge.kind }, jump_edge.to);
+        for (this_block.exits.items) |jump_out| try self.leave(from, jump_out.pending, jump_out.exit);
         return if (end == null) null else from;
     }
 
@@ -237,6 +354,7 @@ pub const FlowBuilder = struct {
 
     pub fn pushTarget(self: *FlowBuilder, target: JumpTarget) Error!void {
         try self.targets.append(self.allocator, target);
+        self.targets.items[self.targets.items.len - 1].pending = self.pending.items.len;
     }
 
     pub fn popTarget(self: *FlowBuilder) void {
@@ -253,13 +371,13 @@ pub const FlowBuilder = struct {
         // The compiler rejects a jump without a target. The path ends there.
         const target = self.findTarget(self.labelName(opt_label.unwrap())) orelse return null;
         if (tree.nodeTag(@enumFromInt(node)) == .@"break") {
-            try self.connectAs(from, target.exit, .jump);
+            try self.leave(from, target.pending, .{ .to = target.exit, .kind = .jump });
             return null;
         }
         switch (target.kind) {
             .block => {},
-            .loop => |loop| try self.connectAs(from, loop.next, loop.kind),
-            .@"switch" => |dispatch| try dispatch.addContinue(self, from, if (opt_value.unwrap()) |value| @intFromEnum(value) else null),
+            .loop => |loop| try self.leave(from, target.pending, .{ .to = loop.next, .kind = loop.kind }),
+            .@"switch" => |dispatch| try dispatch.addContinue(self, from, target.pending, if (opt_value.unwrap()) |value| @intFromEnum(value) else null),
         }
         return null;
     }

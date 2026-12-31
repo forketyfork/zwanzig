@@ -25,9 +25,7 @@ pub const EdgeKind = enum {
     loop_back,
     /// Loop exit edge (when condition is false)
     loop_exit,
-    /// Defer execution edge (before return/exit)
-    defer_edge,
-    /// Errdefer execution edge (on error path)
+    /// From a `return` to the exit that also runs the `errdefer` statements: taken with an error
     errdefer_edge,
     /// Error path from try expression (propagates to caller)
     try_error,
@@ -71,6 +69,9 @@ pub const CfgNode = struct {
     ir_node: IrNode,
     /// Unique index of this node in the CFG
     index: CfgNodeId,
+    /// The node is in the body of a `defer` or an `errdefer`, where the block is left. The body has
+    /// nodes for each way out of the block, so the same code can have several of them.
+    is_deferred: bool = false,
 };
 
 /// A control-flow graph for a single function.

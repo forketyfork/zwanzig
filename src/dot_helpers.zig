@@ -12,7 +12,6 @@ pub fn edgeStyle(kind: EdgeKind) []const u8 {
         .loop_exit => "color=orange",
         .try_error, .catch_error, .errdefer_edge => "color=red, style=dotted",
         .try_success, .catch_success => "color=green, style=dotted",
-        .defer_edge => "color=purple, style=dashed",
         .jump => "style=bold",
         .normal => "",
     };
