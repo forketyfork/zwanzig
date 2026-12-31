@@ -91,9 +91,12 @@ Detects unused container-level `const`, `var`, and `fn` declarations that aren't
 - Underscore-prefixed names (e.g., `_unused`) are ignored (explicit opt-out)
 - Special names like `main` and `panic` are ignored (entry points)
 - A member access counts as a use when it may name the declaration: `self.helper()` with `const Foo = @This();`, `value.helper()` on a value whose type is not known in a file that is a struct, and a decl literal such as `.fast` for `const fast: Options = ...` in `Options`
+- An access through `anytype`, a `comptime T: type` parameter or any other value whose type is not known counts as a use of each declaration with that name in the containers of the file
 - A field of an enum or a union with the name of a declaration (`enum { red }` beside `const red = 1;`) is not a use
 
 When `unused-decl` is enabled and more than one file is analyzed, zwanzig also runs a project pass over all analyzed files. That pass reports public top-level declarations that are not referenced by any other analyzed file, while ignoring `build.zig`'s `build` entrypoint, package API roots discovered from `root_source_file` in analyzed or workspace `build.zig` files, and alias-style re-exports to avoid library facade noise. Declarations exposed through another used public declaration's type, signature, field, initializer surface, typed receiver method call, or result-location method call are treated as used.
+
+The project pass follows imports, aliases of files (`const windows = os.windows;`), re-exports of any length and conditional imports. An `@import` path is relative to the directory of the importing file. When the receiver of an access is not known, as for `anytype`, a type parameter or a field of a generic type, the access counts as a use of the declarations with that name in every file. The same is true for a literal such as `.init(1)` or `.empty` where the expected type is not known, when the declaration gives an instance of its file. Members of `std`, of a `@cImport` and of slices are known and do not count, but the result of a call of `std` is not known. So the pass does not report an unused declaration when an unknown value has a member with the same name, and it does not see a use through `@field`, nor a function that only `std` calls by its name, such as `format`, or `hash` and `eql` of the context of a hash map.
 
 The project pass reads only the analyzed files. A file that `--exclude` or the `exclude` config key keeps out of the scan does not count as a user, so a public declaration that only excluded files use is reported.
 
@@ -415,6 +418,8 @@ What a name holds comes from the syntax and the declarations, also those of file
 The branches of an `if`, a `switch` or a labeled block and the elements of a tuple need not have one kind, so the kind is known only when each of them has it. A branch that is `void`, `{}`, `null`, `undefined` or never returns does not count. A SCREAMING_SNAKE_CASE constant also mirrors an external convention when one of the branches refers to such a name, or when an ALL-CAPS function computes it, as the port of a C macro does (`const TIOCEXCL = IOCTL.IO('t', 13);`).
 
 A capture can hold a type when it comes from `inline for`, `inline while`, `if`, `switch`, or a loop under `comptime`, outside functions or in a function that returns `type`. When its kind is unknown there, PascalCase is accepted too.
+
+A project that follows another convention chooses the accepted styles of a kind of name in the config file; see [CONFIG.md](CONFIG.md#identifier-style-naming-styles).
 
 **Bad:**
 ```zig
@@ -1007,6 +1012,8 @@ The result of a call points into the frame when the called function returns the 
 A value whose declared type holds no pointer points nowhere, whatever it was read from: a scalar, an enum, a vector, or a struct, union, array, optional or error union of these. A call of `fn sum(bytes: []const u8) usize` gives such a value, and a function that returns one is not reported for its return value. Locals of a `comptime { }` block and `comptime var` locals have static storage and are not reported either.
 
 The result of an allocating method of an allocator is new memory, so `return allocator.dupe(u8, &buf);` is not reported. `dupe` copies the elements only: `gpa.dupe([]u8, &.{&buf})` still holds a pointer to `buf` and is reported.
+
+The address of a local always points into the frame. The address of a field or an element of it (`&x.field`, `&x[0]`) does only when `x` holds the value itself. When nothing tells the type of `x`, as for the result of a function of another package, `x` may be a pointer and nothing is reported.
 
 Memory of an allocator lies where the allocator gets it from. The checker follows this for the allocators and lists of the standard library:
 - memory of a `FixedBufferAllocator` lies in its buffer, also when an `ArenaAllocator` or a struct field is in between: `return arena.allocator().create(Node);` with an arena over `fba.allocator()` is reported when `fba` has a local buffer;

@@ -29,7 +29,7 @@ const IrNode = graph.IrNode;
 const IrTag = graph.IrTag;
 const CfgNodeId = ids.CfgNodeId;
 
-pub const Error = std.mem.Allocator.Error || error{InvalidAst};
+pub const Error = std.mem.Allocator.Error || error{ TokenOutsideOfFile, InvalidAst };
 
 /// The point that control has reached: behind `node`. The next node attaches there with an edge
 /// of `kind`. The functions of the builder return null where control does not get past the code.

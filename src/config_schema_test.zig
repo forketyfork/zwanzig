@@ -72,6 +72,8 @@ test "the schema has the keys, the enum values and the rule names of zwanzig" {
     try expectKeys(escape_model, &config.escape_model_keys);
     try expectEnum(try member(escape_model, "captures_into"), std.meta.fieldNames(config.EscapeCapture));
 
+    try expectEnum(try member(definitions, "namingStyle"), std.meta.fieldNames(config.NamingStyle));
+
     var names: [registry.known_names.len + renamed_rules.renamed.len][]const u8 = undefined;
     @memcpy(names[0..registry.known_names.len], &registry.known_names);
     for (renamed_rules.renamed, registry.known_names.len..) |rule, i| names[i] = rule.old;
@@ -271,12 +273,12 @@ const Verdicts = struct {
 
 /// Values of every JSON type, and the strings that one of the keys takes.
 const probes = [_][]const u8{
-    "true",         "false",               "null",                   "0",                "1",              "-1",         "4294967295",
-    "4294967296",   "9223372036854775808", "1.5",                    "\"\"",             "\"x\"",          "\"todo\"",   "\"error\"",
-    "\"warning\"",  "\"hint\"",            "\"off\"",                "\"alloc\"",        "\"free_owned\"", "\"return\"", "\"Sink\"",
-    "\"std.Sink\"", "\"*T\"",              "\"a(u8)\"",              "\"@\\\"a b\\\"\"", "[]",             "[1]",        "[0]",
-    "[-1]",         "[\"todo\"]",          "[\"x\"]",                "[4294967296]",     "[\"todos\"]",    "[{}]",       "{}",
-    "{\"x\":1}",    "{\"todo\":{}}",       "[\"return-local-ptr\"]",
+    "true",         "false",               "null",                   "0",                "1",                              "-1",                                                  "4294967295",
+    "4294967296",   "9223372036854775808", "1.5",                    "\"\"",             "\"x\"",                          "\"todo\"",                                            "\"error\"",
+    "\"warning\"",  "\"hint\"",            "\"off\"",                "\"alloc\"",        "\"free_owned\"",                 "\"return\"",                                          "\"Sink\"",
+    "\"std.Sink\"", "\"*T\"",              "\"a(u8)\"",              "\"@\\\"a b\\\"\"", "[]",                             "[1]",                                                 "[0]",
+    "[-1]",         "[\"todo\"]",          "[\"x\"]",                "[4294967296]",     "[\"todos\"]",                    "[{}]",                                                "{}",
+    "{\"x\":1}",    "{\"todo\":{}}",       "[\"return-local-ptr\"]", "[\"PascalCase\"]", "[\"snake_case\",\"camelCase\"]", "[\"SCREAMING_SNAKE_CASE\",\"SCREAMING_SNAKE_CASE\"]",
 };
 
 test "the schema and zwanzig accept the same config files" {

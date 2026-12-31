@@ -12,17 +12,27 @@ checks=(
     'Ast\.parse\(|compat.parseAst'
     '\.array_mult\b|compat.isArrayMultTag'
     'std\.meta\.fields\b|std.meta.fieldNames'
+    '^[^\\]*\.dupe[SZ][a-z]*\(|allocSentinel and @memcpy'
 )
 
 status=0
 for check in "${checks[@]}"; do
     pattern="${check%%|*}"
     replacement="${check#*|}"
-    if matches=$(grep -rnE --include='*.zig' "$pattern" src --exclude=compat.zig --exclude-dir=compat); then
-        echo "Use $replacement instead of a version-specific std API:" >&2
-        echo "$matches" >&2
-        status=1
-    fi
+    found=0
+    matches=$(grep -rnE --include='*.zig' "$pattern" src test --exclude=compat.zig --exclude-dir=compat --exclude-dir=fixtures) || found=$?
+    case "$found" in
+        0)
+            echo "Use $replacement instead of a version-specific std API:" >&2
+            echo "$matches" >&2
+            status=1
+            ;;
+        1) ;;
+        *)
+            echo "cannot search for the pattern '$pattern'" >&2
+            exit "$found"
+            ;;
+    esac
 done
 
 # Zig 0.17 has no `**` operator. `zig fmt` puts a space on both sides of it, which a pointer

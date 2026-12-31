@@ -10,6 +10,7 @@ const store_mod = @import("store.zig");
 const VarId = ids.VarId;
 const CfgNodeId = ids.CfgNodeId;
 const ResourceState = store_mod.ResourceState;
+const PartTokens = @import("store.zig").PartTokens;
 const Store = store_mod.Store;
 const StoreViolation = store_mod.StoreViolation;
 
@@ -341,8 +342,8 @@ pub const ProgramState = struct {
     }
 
     /// Track resource leaks in the current state.
-    pub fn trackLeaks(self: *ProgramState) !void {
-        try self.store.recordLeaks();
+    pub fn trackLeaks(self: *ProgramState, part_tokens: *const PartTokens) !void {
+        try self.store.recordLeaks(part_tokens);
         self.invalidateCache();
     }
 
