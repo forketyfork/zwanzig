@@ -178,3 +178,13 @@ fn pointerFieldArgument() []const u8 {
     const holder = .{ .inner = &user };
     return nameOf(holder.inner);
 }
+
+fn literalInBranch(empty: bool) Named {
+    var buf: [8]u8 = undefined;
+    return if (empty) .{ .n = 0, .bytes = "" } else .{ .n = lengthOf(&buf).len, .bytes = "" };
+}
+
+fn literalInArray() [2]Named {
+    var buf: [8]u8 = undefined;
+    return .{ .{ .n = lengthOf(&buf).len, .bytes = "" }, .{ .n = 0, .bytes = "" } };
+}

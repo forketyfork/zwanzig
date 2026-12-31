@@ -183,6 +183,31 @@ fn storedAllocator(context: *Context, gpa: Allocator) void {
     context.gpa = arena.allocator();
 }
 
+fn behindPointer() !*Node {
+    var buf: [64]u8 = undefined;
+    var fba = FixedBufferAllocator.init(&buf);
+    const p = &fba;
+    return p.allocator().create(Node);
+}
+
+fn nodeFrom(fba: *FixedBufferAllocator) !*Node {
+    return fba.allocator().create(Node);
+}
+
+fn pointerArgument() !*Node {
+    var buf: [64]u8 = undefined;
+    var fba = FixedBufferAllocator.init(&buf);
+    return nodeFrom(&fba);
+}
+
+fn secondReferenceToArena() !*Node {
+    var buf: [64]u8 = undefined;
+    var fba = FixedBufferAllocator.init(&buf);
+    var state: std.heap.ArenaAllocator.State = .init;
+    var arena = state.promote(fba.allocator());
+    return arena.allocator().create(Node);
+}
+
 // EXPECT: line=10 rule=stack-escape-engine severity=error
 // EXPECT: line=15 rule=stack-escape-engine severity=error
 // EXPECT: line=22 rule=stack-escape-engine severity=error
@@ -207,3 +232,6 @@ fn storedAllocator(context: *Context, gpa: Allocator) void {
 // EXPECT: line=172 rule=stack-escape-engine severity=error
 // EXPECT: line=178 rule=stack-escape-engine severity=error
 // EXPECT: line=183 rule=stack-escape-engine severity=error
+// EXPECT: line=190 rule=stack-escape-engine severity=error
+// EXPECT: line=200 rule=stack-escape-engine severity=error
+// EXPECT: line=208 rule=stack-escape-engine severity=error

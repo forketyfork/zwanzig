@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `stack-escape-engine` now knows where the memory of a standard allocator or container lies. It reports a returned `FixedBufferAllocator`, arena or `ArrayList.initBuffer` list over a local buffer, memory from such an allocator also through struct fields, reassignments and called functions, memory of `stackFallback`, and an allocator that points to a local arena, as in `return .{ .arena = arena, .gpa = arena.allocator() };`. A local with the name `allocator` is no longer taken for one with heap memory by its name. (#237)
+
 ### Fixed
 
 - `stack-escape-engine` no longer reports a value whose declared type holds no pointer when that type is an enum, a union, a vector or `Self`, or has an optional or error union in it, such as `struct { mode: Mode, limit: ?u32 }`. It also no longer takes a field that a function reads through an `anytype` parameter for the pointer itself: `fn statsOf(p: anytype) Stats { return p.stats; }`. (#250)

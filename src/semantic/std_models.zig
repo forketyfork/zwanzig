@@ -421,3 +421,92 @@ pub fn grownContainer(call: Expr) ?Expr {
     if (container.keeps_allocator and container.has_items) return null;
     return if (isAllocator(allocator)) receiver else null;
 }
+
+const TestFile = struct {
+    source: Source,
+
+    const Source = @import("../source.zig").Source;
+
+    /// The initializer of the variable `name`.
+    fn value(self: *TestFile, name: []const u8) !Expr {
+        const file = try self.source.semantics();
+        for (0..file.bindings.declCount()) |index| {
+            const decl = file.bindings.decl(@enumFromInt(index));
+            if (!std.mem.eql(u8, file.tree.tokenSlice(decl.name_token), name)) continue;
+            const full = file.tree.fullVarDecl(@enumFromInt(decl.node)) orelse continue;
+            return file.expr(@intFromEnum(full.ast.init_node.unwrap() orelse continue));
+        }
+        return error.TestUnexpectedResult;
+    }
+};
+
+const test_code =
+    \\const std = @import("std");
+    \\const heap = std.heap;
+    \\const own = struct { const heap = struct { const FixedBufferAllocator = struct { fn init(b: []u8) u8 { return b[0]; } }; }; };
+    \\const Managed = std.array_list.Managed(u8);
+    \\const List = std.ArrayList(u8);
+    \\fn f(gpa: std.mem.Allocator, buf: []u8, any: anytype) !void {
+    \\    var fba = heap.FixedBufferAllocator.init(buf);
+    \\    var other_fba = own.heap.FixedBufferAllocator.init(buf);
+    \\    var arena = heap.ArenaAllocator.init(gpa);
+    \\    var sfa = heap.stackFallback(64, gpa);
+    \\    const from_arena = arena.allocator();
+    \\    const from_sfa = sfa.get();
+    \\    const from_any = any.allocator();
+    \\    const from_getter = any.get();
+    \\    const memory = from_arena.alloc(u8, 1);
+    \\    const not_memory = any.alloc(u8, 1);
+    \\    const managed = Managed.init(gpa);
+    \\    const reserved = List.initCapacity(gpa, 4);
+    \\    const over_buffer = List.initBuffer(buf);
+    \\    const items = over_buffer.items;
+    \\    const chosen = if (buf.len == 0) gpa else from_arena;
+    \\    const map = std.AutoArrayHashMapUnmanaged(u8, u8).init(gpa, buf, buf);
+    \\}
+;
+
+test "the parts of a result name the operands that it holds" {
+    var file: TestFile = .{ .source = TestFile.Source.init(std.testing.allocator, "test.zig", test_code) };
+    defer file.source.deinit();
+
+    const What = @FieldType(Part, "what");
+    const cases = [_]struct { name: []const u8, whats: []const What }{
+        .{ .name = "fba", .whats = &.{ .value, .value } },
+        .{ .name = "arena", .whats = &.{ .pointer_into_memory, .value, .memory } },
+        .{ .name = "sfa", .whats = &.{.value} },
+        .{ .name = "from_arena", .whats = &.{ .address, .memory } },
+        .{ .name = "from_sfa", .whats = &.{ .address, .address } },
+        .{ .name = "from_any", .whats = &.{.memory} },
+        .{ .name = "memory", .whats = &.{.memory} },
+        .{ .name = "managed", .whats = &.{ .pointer_into_memory, .value, .memory } },
+        .{ .name = "reserved", .whats = &.{.pointer_into_memory} },
+        .{ .name = "over_buffer", .whats = &.{.value} },
+        .{ .name = "map", .whats = &.{.pointer_into_memory} },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("call: {s}\n", .{case.name});
+        const parts = resultParts(try file.value(case.name), null) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(case.whats.len, parts.len);
+        for (case.whats, parts) |what, part| try std.testing.expectEqual(what, part.what);
+    }
+    for ([_][]const u8{ "other_fba", "from_getter", "not_memory" }) |name| {
+        errdefer std.debug.print("call: {s}\n", .{name});
+        try std.testing.expectEqual(null, resultParts(try file.value(name), null));
+    }
+}
+
+test "an allocator is known by the call that gives it, and the items of a list by its type" {
+    var file: TestFile = .{ .source = TestFile.Source.init(std.testing.allocator, "test.zig", test_code) };
+    defer file.source.deinit();
+    for ([_][]const u8{ "from_arena", "from_sfa", "from_any", "chosen" }) |name| {
+        errdefer std.debug.print("allocator: {s}\n", .{name});
+        try std.testing.expect(isAllocator(try file.value(name)));
+    }
+    for ([_][]const u8{ "arena", "from_getter", "memory" }) |name| {
+        errdefer std.debug.print("allocator: {s}\n", .{name});
+        try std.testing.expect(!isAllocator(try file.value(name)));
+    }
+    const element = itemsElementType(try file.value("items"), max_depth) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(types.Shape.pointer_free, element.shape());
+}

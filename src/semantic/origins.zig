@@ -41,6 +41,12 @@ pub const FieldChain = struct {
     len: u8 = 0,
     names: [max_path_depth]u32 = @splat(0),
 
+    pub fn of(name: u32) FieldChain {
+        var out: FieldChain = .{ .len = 1 };
+        out.names[0] = name;
+        return out;
+    }
+
     /// The chain extended by `name`, or null when it is already at `max_path_depth`.
     pub fn child(self: FieldChain, name: u32) ?FieldChain {
         if (self.len == max_path_depth) return null;
@@ -305,7 +311,7 @@ pub const Value = struct {
 
     /// The origin of the memory that the value, an allocator, hands out.
     pub fn allocated(self: *const Value) Origin {
-        return self.state.effective(place.concat((FieldChain{}).child(allocated_field).?).path);
+        return self.state.effective(place.concat(.of(allocated_field)).path);
     }
 
     /// Appends the part `fields` of the value, placed at `rel`.

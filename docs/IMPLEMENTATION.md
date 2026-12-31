@@ -125,6 +125,8 @@ Every rule, every checker and the analysis engine resolve names through `Binding
 
 - `types.zig`: `Expr` is an expression together with the file it is written in. `declaredType()` follows annotations, fields, return types, elements, `try`, `orelse` and `.?`; `container()` and `shape()` say what a type expression denotes; `isStdPath()` recognizes a declaration of the standard library through aliases.
 - `views.zig`: the standard library functions whose result points into an argument, and the shape of that result.
+- `std_models.zig`: what the allocators and containers of the standard library do with their arguments: which argument the result of a call holds, and in which field.
+- `origins.zig`: where the memory lives that the pointers in a value point to, per variable and struct field.
 - `returned_params.zig`: which parameters a function returns, read from its body: the parameter itself or what a field of it holds, and the field of the result that it is in.
 - `comptime_known.zig`: `ComptimeKnown` classifies values and storage from the point of view of one function: `mentionsRuntimeValue()`, `isConstLocal()`, `isComptimeLocal()`.
 - `project.zig`: `Project` is the set of analyzed files. It lets `@import("x.zig")` lead from one file to another.
@@ -136,10 +138,12 @@ Design decisions:
 - **No evaluation.** A type that a generic function computes stays unknown.
 - **Only imports by path are followed**, and only to files that are part of the run. The file behind a module name is set by the build script; a guess by file name could give a wrong type. The project pass of `unused-decl` does accept such a guess, because there a wrong match only hides a report.
 - **A function without a visible body returns nothing known.** Taking the result of every call with `&local` among its arguments for a view of the local was tried: in the standard libraries of Zig 0.15.2, 0.16.0 and 0.17.1 each such report was wrong.
+- **An allocator has two origins.** `arena.allocator()` points to `arena`, but the memory that it hands out lies where the memory of its child allocator does. The second origin is a pseudo-field of the value, so it follows an allocator through assignments, struct fields and calls without special cases. It never stands in for the first one or the reverse: when it is missing, it is unknown.
+- **A name is not a memory.** An expression with the name `allocator` counts as an allocator, but its name does not tell where its memory lies.
 - **Files load on demand.** A file is parsed for the project when an import first reaches it, under a lock of its own, because files are analyzed in parallel. The same source file can then have two `File` values, so containers are compared with `Container.eql`, not by pointer.
 - **A read error is not silent.** The types of the file are unknown to the checks, and the run fails with the error.
 
-What stays in `stack-escape-engine` is the escape analysis: where a value points, not what its type is.
+What stays in `stack-escape-engine` is the escape analysis: how origins flow through a function and which of them leave it.
 
 `TypeContext` and its `TypeInfo` answer older, name-based questions for the other checkers and do not use this layer.
 
