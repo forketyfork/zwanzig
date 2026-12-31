@@ -437,6 +437,7 @@ pub fn mixin(comptime _Engine: type) type {
                 },
             };
             try checkInsertion(self, state, call_node, current_cfg);
+            if (!state.store.hasLiveResource()) return;
 
             var buffer: [1]std.zig.Ast.Node.Index = undefined;
             const full_call = tree.fullCall(&buffer, @enumFromInt(call_node)) orelse return;
@@ -570,7 +571,7 @@ pub fn mixin(comptime _Engine: type) type {
                     if (item.receiver_of_std and state.getRegionState(var_id) == .open) continue;
                     try state.trackOwnership(var_id, container_var);
                 } else if (item.conditional) {
-                    try escapeValue(self, state, item, .always, current_cfg);
+                    try escapeValue(self, state, item, .unless_pending, current_cfg);
                 }
             }
         }

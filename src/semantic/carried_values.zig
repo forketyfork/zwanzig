@@ -107,6 +107,8 @@ const Collector = struct {
             .@"return" => try self.addArms(carried, &.{expr.data().opt_node.unwrap() orelse return}),
             .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
                 next.value = castOperand(expr) orelse fieldOfParent(expr) orelse return;
+                // `@intFromPtr(p)` is a number that leads to `p`, and not a name of `p`.
+                if (pointerCastOperand(expr) == null) next.wrapped = true;
                 try self.add(next);
             },
             .call, .call_comma, .call_one, .call_one_comma => try self.addCall(carried),
@@ -228,6 +230,15 @@ fn fieldOfParent(expr: Expr) ?Expr {
     var buffer: [2]Ast.Node.Index = undefined;
     const params = tree.builtinCallParams(&buffer, @enumFromInt(expr.node)) orelse return null;
     return if (params.len == 2) expr.at(params[1]) else null;
+}
+
+/// The operand of a cast from one pointer type to another, whose result names the same memory.
+pub fn pointerCastOperand(expr: Expr) ?Expr {
+    const name = type_exprs.builtinCallName(expr.file.tree, expr.node) orelse return null;
+    for ([_][]const u8{ "@addrSpaceCast", "@alignCast", "@as", "@constCast", "@ptrCast", "@volatileCast" }) |cast| {
+        if (std.mem.eql(u8, name, cast)) return castOperand(expr);
+    }
+    return null;
 }
 
 /// The operand of a cast that keeps the value: a pointer cast, or a cast between a number and a

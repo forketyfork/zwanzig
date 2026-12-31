@@ -775,6 +775,24 @@ pub const Store = struct {
 
     /// Return the AST node of the lexical scope owning the pending defer-free
     /// for `region`, if any is queued and the scope was recorded.
+    /// It is not known whether the function returns an error here, and with it whether the
+    /// `errdefer` statements run.
+    pub fn forgetErrdeferred(self: *Store) !void {
+        var iter = self.errdeferred.keyIterator();
+        while (iter.next()) |resource| {
+            const state = self.resources.getPtr(resource.*) orelse continue;
+            if (state.* == .allocated or state.* == .open) state.* = .unknown;
+        }
+    }
+
+    pub fn hasLiveResource(self: *const Store) bool {
+        var states = self.resources.valueIterator();
+        while (states.next()) |state| {
+            if (state.* == .allocated or state.* == .open) return true;
+        }
+        return false;
+    }
+
     pub fn hasPendingRelease(self: *const Store, region: VarId) bool {
         return self.deferred.contains(self.canonical(region));
     }

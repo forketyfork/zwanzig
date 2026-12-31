@@ -387,6 +387,47 @@ pub fn constructedType(call: Expr) ?Expr {
     return if (isValueType(type_expr)) type_expr else null;
 }
 
+/// True for a call of a function whose result is always an error, such as
+/// `std.posix.unexpectedErrno(e)` and a function that is declared as `fn fail() error{Parse}`.
+pub fn returnsOnlyErrors(call: Expr) bool {
+    if (call.callReturnType()) |return_type| return isErrorSet(return_type);
+    const callee = call.at(calleeNode(call) orelse return false);
+    const unexpected = [_][]const []const u8{
+        &.{ "posix", "unexpectedErrno" },
+        &.{ "os", "windows", "unexpectedError" },
+        &.{ "os", "windows", "unexpectedStatus" },
+        &.{ "os", "windows", "unexpectedWSAError" },
+    };
+    for (unexpected) |path| {
+        if (callee.isStdPath(path)) return true;
+    }
+    return false;
+}
+
+/// An error set, also through constants that name it. A set that another file declares is known by
+/// the convention that its name ends with "Error".
+fn isErrorSet(type_expr: Expr) bool {
+    var current = type_expr;
+    for (0..max_depth) |_| {
+        switch (current.tag()) {
+            .error_set_decl, .merge_error_sets => return true,
+            .identifier => {
+                if (current.aliasInit()) |target| {
+                    current = target;
+                    continue;
+                }
+                return std.mem.eql(u8, current.file.tree.getNodeSource(@enumFromInt(current.node)), "anyerror");
+            },
+            .field_access => {
+                const name = current.file.tree.tokenSlice(current.data().node_and_token[1]);
+                return std.mem.endsWith(u8, name, "Error");
+            },
+            else => return false,
+        }
+    }
+    return false;
+}
+
 /// The name of the function that `call` calls, without what is before the dot.
 pub fn calledName(call: Expr) ?[]const u8 {
     const callee = call.at(calleeNode(call) orelse return null);

@@ -6,6 +6,7 @@ const allocator_utils = @import("../../analysis/allocator_utils.zig");
 const Config = @import("../../config.zig").Config;
 const Cfg = @import("../../cfg.zig").Cfg;
 const ids = @import("../../ids.zig");
+const carried_values = @import("../../semantic/carried_values.zig");
 const std_handles = @import("../../semantic/std_handles.zig");
 const Expr = @import("../../semantic/types.zig").Expr;
 const var_resolution_mod = @import("var_resolution.zig");
@@ -55,7 +56,11 @@ pub fn mixin(comptime _Engine: type) type {
             const src = self.source orelse return null;
             const tree = src.ast() catch return null;
             const call_info = (try resolveResourceCallFromCall(self, tree, call_node)) orelse return null;
-            const target = call_info.target_expr orelse return null;
+            var target = call_info.target_expr orelse return null;
+            // `close(@intCast(fd))` closes `fd`.
+            while (try exprOf(self, target)) |expr| {
+                target = (carried_values.castOperand(expr) orelse break).node;
+            }
             const var_id = switch (call_info.kind) {
                 .alloc, .open => return null,
                 .free, .free_owned => _Engine.var_resolution.resolveResourceVar(self, target, current_cfg),
@@ -517,16 +522,6 @@ pub fn mixin(comptime _Engine: type) type {
                 },
                 else => return false,
             }
-        }
-
-        /// True for `var buf: [N]u8`, which is memory of the stack frame.
-        pub fn declaresArray(self: *_Engine, var_decl_node: u32) EngineError!bool {
-            const src = self.source orelse return false;
-            const tree = src.ast() catch return false;
-            const full = tree.fullVarDecl(@enumFromInt(var_decl_node)) orelse return false;
-            const type_node = full.ast.type_node.unwrap() orelse return false;
-            const declared = (try exprOf(self, @intFromEnum(type_node))) orelse return false;
-            return declared.isArrayType();
         }
 
         pub fn isDefinitelyNonAllocExpr(self: *_Engine, tree: *const std.zig.Ast, expr_node: u32) EngineError!bool {

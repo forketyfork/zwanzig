@@ -293,6 +293,11 @@ pub const ProgramState = struct {
         self.invalidateCache();
     }
 
+    pub fn forgetErrdeferred(self: *ProgramState) !void {
+        try self.store.forgetErrdeferred();
+        self.invalidateCache();
+    }
+
     pub fn adoptDeferred(self: *ProgramState, other: *const ProgramState) !void {
         try self.store.adoptDeferred(&other.store);
         self.invalidateCache();

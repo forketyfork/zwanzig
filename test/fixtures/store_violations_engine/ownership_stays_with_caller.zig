@@ -76,6 +76,14 @@ fn returnedToNobody(allocator: Allocator) !void {
     _ = split(s);
 }
 
+fn conditionalViewBeforePendingFree(allocator: Allocator, r: anytype) !void {
+    const p = try allocator.alloc(u8, 9);
+    defer allocator.free(p);
+    const line = std.fmt.bufPrint(p, "a", .{}) catch p;
+    r.show(line);
+    allocator.free(p);
+}
+
 // CONFIG: {"use_widening": false}
 // EXPECT: line=28 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=33 rule=store-violations-engine severity=error message=resource leak
@@ -86,3 +94,4 @@ fn returnedToNobody(allocator: Allocator) !void {
 // EXPECT: line=64 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=70 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=75 rule=store-violations-engine severity=error message=resource leak
+// EXPECT: line=84 rule=store-violations-engine severity=error message=double-free

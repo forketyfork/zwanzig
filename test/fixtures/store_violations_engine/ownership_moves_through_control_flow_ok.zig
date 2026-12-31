@@ -103,5 +103,28 @@ fn tagged(b: []u8) Tagged {
     return .{ .bytes = b };
 }
 
+const Slots = struct {
+    ptrs: [8]*u8,
+    slot: [16]u8,
+
+    fn addEach(self: *Slots, b: []u8) void {
+        for (b, 0..) |*x, i| self.ptrs[i] = x;
+    }
+
+    fn pushBytes(self: *Slots, holder: Holder) void {
+        @memcpy(&self.slot, std.mem.asBytes(&holder));
+    }
+};
+
+fn storedElementPointers(allocator: Allocator, slots: *Slots) !void {
+    const b = try allocator.alloc(u8, 8);
+    slots.addEach(b);
+}
+
+fn storedAsBytes(allocator: Allocator, slots: *Slots) !void {
+    const b = try allocator.alloc(u8, 8);
+    slots.pushBytes(.{ .b = b });
+}
+
 // CONFIG: {"use_widening": false}
 // EXPECT: none
