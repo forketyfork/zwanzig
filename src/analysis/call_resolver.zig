@@ -1,6 +1,7 @@
 const std = @import("std");
 const import_resolver = @import("import_resolver.zig");
 const type_exprs = @import("type_exprs.zig");
+const ResolutionStack = @import("../resolution_stack.zig").ResolutionStack;
 const TypeContext = @import("../type_context.zig").TypeContext;
 const TypeInfo = @import("../types.zig").TypeInfo;
 
@@ -217,8 +218,19 @@ pub fn resolveResultLocationType(
 pub const ProjectTypeCache = struct {
     arena: std.heap.ArenaAllocator,
     per_file: []PerFile,
+    /// The questions that the resolvers are answering. One that leads back to itself is
+    /// unknown, and the memo keeps what the questions inside the cycle got from that.
+    open_questions: OpenQuestions = .{},
 
     pub const Error = std.mem.Allocator.Error;
+
+    const OpenQuestions = ResolutionStack(Question, 256);
+
+    const Question = struct {
+        file_index: usize,
+        node: usize,
+        asks_for: enum { type_of_value, denoted_type },
+    };
 
     const Binding = struct {
         /// Byte offset of the name token; bindings are compared by position only.
@@ -298,6 +310,11 @@ pub const ProjectTypeResolver = struct {
     }
 
     fn computeExprType(self: ProjectTypeResolver, node: usize) Error!?ResolvedType {
+        var frame: ProjectTypeCache.OpenQuestions.Frame = undefined;
+        const question: ProjectTypeCache.Question = .{ .file_index = self.file_index, .node = node, .asks_for = .type_of_value };
+        if (!self.cache.open_questions.enter(&frame, question)) return null;
+        defer self.cache.open_questions.leave(&frame);
+
         const tree = self.currentFile().tree;
         const tags = tree.nodes.items(.tag);
 
@@ -351,6 +368,11 @@ pub const ProjectTypeResolver = struct {
     }
 
     fn computeTypeNode(self: ProjectTypeResolver, node: usize) Error!?ResolvedType {
+        var frame: ProjectTypeCache.OpenQuestions.Frame = undefined;
+        const question: ProjectTypeCache.Question = .{ .file_index = self.file_index, .node = node, .asks_for = .denoted_type };
+        if (!self.cache.open_questions.enter(&frame, question)) return null;
+        defer self.cache.open_questions.leave(&frame);
+
         const tree = self.currentFile().tree;
         const tags = tree.nodes.items(.tag);
 
@@ -574,21 +596,13 @@ pub const ProjectTypeResolver = struct {
         return self.resolveInitializerType(init_index);
     }
 
-    fn resolveInitializerType(self: ProjectTypeResolver, node: usize) Error!?ResolvedType {
+    fn resolveInitializerType(self: ProjectTypeResolver, initializer: usize) Error!?ResolvedType {
         const tree = self.currentFile().tree;
         const tags = tree.nodes.items(.tag);
-        if (node >= tags.len) return null;
+        const node = withoutValueWrappers(tree, initializer) orelse return null;
 
         return switch (tags[node]) {
             .call, .call_comma, .call_one, .call_one_comma => self.resolveCallType(@intCast(node)),
-            .@"try",
-            .address_of,
-            .deref,
-            .optional_type,
-            => self.resolveInitializerType(@intFromEnum(tree.nodes.items(.data)[node].node)),
-            .grouped_expression,
-            .unwrap_optional,
-            => self.resolveInitializerType(@intFromEnum(tree.nodes.items(.data)[node].node_and_token[0])),
             .struct_init,
             .struct_init_comma,
             .struct_init_one,
@@ -750,13 +764,8 @@ pub const ProjectTypeResolver = struct {
         if (!std.mem.eql(u8, import_resolver.normalizeIdentifier(tree.tokenSlice(name_token)), field_name)) return null;
 
         const nested_resolver = self.forFile(file_index);
-        if (field.ast.type_expr.unwrap()) |type_node| {
-            return nested_resolver.resolveTypeNode(@intFromEnum(type_node));
-        }
-        if (field.ast.value_expr.unwrap()) |value_node| {
-            return nested_resolver.resolveInitializerType(@intFromEnum(value_node));
-        }
-        return null;
+        // The parser takes a field without a type for a tuple field.
+        return nested_resolver.resolveTypeNode(@intFromEnum(field.ast.type_expr.unwrap() orelse return null));
     }
 };
 
@@ -882,9 +891,12 @@ fn returnTypeInfoFromFn(
 
 /// The method an initializer calls on its result location type, such as
 /// `init` in `const list: List = try .init(allocator);`.
-pub fn implicitResultMethodName(tree: *const std.zig.Ast, node: usize) ?[]const u8 {
+pub fn implicitResultMethodName(tree: *const std.zig.Ast, initializer: usize) ?[]const u8 {
     const tags = tree.nodes.items(.tag);
-    if (node >= tags.len) return null;
+    var node = withoutValueWrappers(tree, initializer) orelse return null;
+    while (tags[node] == .@"catch") {
+        node = withoutValueWrappers(tree, @intFromEnum(tree.nodes.items(.data)[node].node_and_node[0])) orelse return null;
+    }
 
     return switch (tags[node]) {
         .call,
@@ -901,17 +913,24 @@ pub fn implicitResultMethodName(tree: *const std.zig.Ast, node: usize) ?[]const 
             if (token >= tree.tokens.len) return null;
             return import_resolver.normalizeIdentifier(tree.tokenSlice(token));
         },
-        .@"try",
-        .address_of,
-        .deref,
-        .optional_type,
-        => implicitResultMethodName(tree, @intFromEnum(tree.nodes.items(.data)[node].node)),
-        .grouped_expression,
-        .unwrap_optional,
-        => implicitResultMethodName(tree, @intFromEnum(tree.nodes.items(.data)[node].node_and_token[0])),
-        .@"catch" => implicitResultMethodName(tree, @intFromEnum(tree.nodes.items(.data)[node].node_and_node[0])),
         else => null,
     };
+}
+
+/// The expression inside any `try`, `&`, `.*`, `?`, `.?` and parentheses around it. A loop,
+/// because such a chain can be as long as the file.
+fn withoutValueWrappers(tree: *const std.zig.Ast, expr: usize) ?usize {
+    const tags = tree.nodes.items(.tag);
+    const datas = tree.nodes.items(.data);
+    var node = expr;
+    while (node < tags.len) {
+        node = switch (tags[node]) {
+            .@"try", .address_of, .deref, .optional_type => @intFromEnum(datas[node].node),
+            .grouped_expression, .unwrap_optional => @intFromEnum(datas[node].node_and_token[0]),
+            else => return node,
+        };
+    }
+    return null;
 }
 
 fn isRootDeclNode(tree: *const std.zig.Ast, node_index: usize) bool {

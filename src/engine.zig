@@ -10,7 +10,7 @@ pub const dot = @import("engine/dot.zig");
 
 pub const EngineError = base.EngineError;
 pub const default_max_inline_depth = base.default_max_inline_depth;
-pub const default_max_worklist_steps = base.default_max_worklist_steps;
+pub const AnalysisLimits = base.AnalysisLimits;
 
 pub const AbstractValue = value.AbstractValue;
 

@@ -7,12 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Every finding now has the range of the code that it is about, with the end after its last character. Before, many findings had an empty range at their first character, so the text output drew one caret and SARIF marked nothing. A finding that pointed at the `(` or `=` in the middle of a call or statement now starts where that call or statement starts on the same line, so its column can differ; its line does not. A finding about a whole file is an empty range at its start. (#293)
+
 ### Fixed
 
+- The range of an `unreachable-code-engine` finding no longer includes the blank lines after the code. (#293)
+- The text output no longer draws one caret more than the range is long, and its carets stay under the code after tabs and non-ASCII characters. (#294)
+- SARIF columns count Unicode code points, so a finding after a non-ASCII character is marked at the right place. (#294)
 - `optional-unwrap` now recognizes an assertion that is called through an alias, such as `const assert = std.debug.assert;` or `const expect = std.testing.expect;`, as a guard. (#290)
 - The engine checkers no longer treat the code after `if (a != null and b != null) return;` as unreachable when `a` is known to be not null, nor the code in and after an `if` on a `bool` that `orelse return` assigned. The same holds for the body of `if (a == null or b == null)`. A problem in such code was not reported before. (#261)
 - `optional-unwrap` now reports an unwrap of `a` after `if (a == null and b == null) return;`, because `a` can still be `null`. (#261)
 - `optional-unwrap` now follows each way in which a condition with `and` and `or` gets its value. It no longer reports `a orelse b.?` after `if (a == null and b == null) return;`, an unwrap after the combinations of two checks are handled one by one, an unwrap after a check of more than two optionals or after `assert(a != null and b != null)`, or an unwrap guarded by an earlier check when a condition on the same optional follows. (#261)
+- `stack-escape-engine` no longer reports a value whose declared type holds no pointer when that type is an enum, a union, a vector or `Self`, or has an optional or error union in it, such as `struct { mode: Mode, limit: ?u32 }`. It also no longer takes a field that a function reads through an `anytype` parameter for the pointer itself: `fn statsOf(p: anytype) Stats { return p.stats; }`. (#250)
+- `stack-escape-engine` now reports `return rawOf(&buf);` where `rawOf` returns the `ptr` of its parameter or of a slice in it. (#250)
+- Zwanzig no longer crashes on declarations that depend on themselves, in one file or through several. This affected `unused-decl` (`const a: b.T = undefined; const b: a.T = undefined;`) and `slice-bounds-engine` (`const i = i + 1;` used as an index). The type or value of such a declaration is unknown. (#273)
+- `stack-escape-engine` no longer takes very long on local constants that name each other many times. A constant at the end of a chain of more than eight constants is now recognized as known at compile time, so a pointer to it is not reported. (#330)
+- `slice-bounds-engine` no longer takes `x orelse 7` for 7 when `x` is not known. This gave a wrong "definitely out of bounds" for `const i = maybe orelse 7; items[i]`. (#273)
+- `slice-bounds-engine` no longer takes very long on an index that is computed through many constants, each of which names the one before it twice. (#273)
+- `identifier-style` no longer reports names that the author cannot choose: the name of an `extern` or `export` variable, constant or function, and the root declarations that `std` looks up by a name outside the style, such as `DllMain` and `std_options_FilePermissions`. A Zig alias of such a symbol is still checked. (#281)
 
 ## [0.21.0] - 2026-12-30
 

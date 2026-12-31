@@ -1,6 +1,7 @@
 const std = @import("std");
 const Source = @import("source.zig").Source;
 const types_mod = @import("types.zig");
+const ResolutionStack = @import("resolution_stack.zig").ResolutionStack;
 
 pub const TypeInfo = types_mod.TypeInfo;
 pub const DeclInfo = types_mod.DeclInfo;
@@ -23,13 +24,10 @@ pub const TypeContext = struct {
     /// This avoids repeated lookups for the same nodes.
     node_type_cache: std.AutoHashMap(u32, TypeInfo),
 
-    /// Innermost `getLocalVarType` call in progress; its frames live on the call stack.
-    local_resolution: ?*const LocalResolution = null,
+    /// The expressions whose types are being resolved.
+    open_expressions: OpenExpressions = .{},
 
-    const LocalResolution = struct {
-        decl_node: u32,
-        parent: ?*const LocalResolution,
-    };
+    const OpenExpressions = ResolutionStack(u32, 256);
 
     pub fn init(allocator: std.mem.Allocator, source: *Source) TypeContext {
         return .{
@@ -162,6 +160,11 @@ pub const TypeContext = struct {
 
         if (ast_node >= tags.len) return null;
 
+        // An initializer can lead back to the expression, as in `const a = b; const b = a;`.
+        var frame: OpenExpressions.Frame = undefined;
+        if (!self.open_expressions.enter(&frame, ast_node)) return null;
+        defer self.open_expressions.leave(&frame);
+
         const type_info: ?TypeInfo = switch (tags[ast_node]) {
             .call, .call_comma, .call_one, .call_one_comma => self.getCallExpressionType(tree, ast_node, use_known_methods),
             .@"try" => self.getTryExpressionType(tree, ast_node),
@@ -277,7 +280,7 @@ pub const TypeContext = struct {
         const base_type_name = base_type.type_str orelse return null;
 
         const container_node = self.findContainerDeclForType(tree, base_type_name) orelse return null;
-        return self.getContainerFieldType(tree, container_node, field_name, use_known_methods, use_cache);
+        return self.getContainerFieldType(tree, container_node, field_name);
     }
 
     fn findContainerDeclForType(self: *TypeContext, tree: *const std.zig.Ast, type_name: []const u8) ?u32 {
@@ -323,65 +326,21 @@ pub const TypeContext = struct {
         tree: *const std.zig.Ast,
         container_node: u32,
         field_name: []const u8,
-        use_known_methods: bool,
-        use_cache: bool,
     ) ?TypeInfo {
-        const tags = tree.nodes.items(.tag);
         const token_tags = tree.tokens.items(.tag);
 
         var buf: [2]std.zig.Ast.Node.Index = undefined;
         const container = tree.fullContainerDecl(&buf, @enumFromInt(container_node)) orelse return null;
 
         for (container.ast.members) |member| {
-            const member_idx: usize = @intCast(@intFromEnum(member));
-            if (member_idx >= tags.len) continue;
-            switch (tags[member_idx]) {
-                .container_field => {
-                    const field = tree.containerField(member);
-                    if (field.ast.tuple_like) continue;
-                    const name_token = field.ast.main_token;
-                    if (name_token >= token_tags.len or token_tags[name_token] != .identifier) continue;
-                    const name = tree.tokenSlice(name_token);
-                    if (!std.mem.eql(u8, name, field_name)) continue;
-                    if (field.ast.type_expr.unwrap()) |type_node| {
-                        return self.getTypeFromAstNode(@intFromEnum(type_node));
-                    }
-                    if (field.ast.value_expr.unwrap()) |value_node| {
-                        return self.getExpressionTypeInternal(@intFromEnum(value_node), use_known_methods, use_cache);
-                    }
-                },
-                .container_field_init => {
-                    const field = tree.containerFieldInit(member);
-                    if (field.ast.tuple_like) continue;
-                    const name_token = field.ast.main_token;
-                    if (name_token >= token_tags.len or token_tags[name_token] != .identifier) continue;
-                    const name = tree.tokenSlice(name_token);
-                    if (!std.mem.eql(u8, name, field_name)) continue;
-                    if (field.ast.type_expr.unwrap()) |type_node| {
-                        return self.getTypeFromAstNode(@intFromEnum(type_node));
-                    }
-                    if (field.ast.value_expr.unwrap()) |value_node| {
-                        return self.getExpressionTypeInternal(@intFromEnum(value_node), use_known_methods, use_cache);
-                    }
-                },
-                .container_field_align => {
-                    const field = tree.containerFieldAlign(member);
-                    if (field.ast.tuple_like) continue;
-                    const name_token = field.ast.main_token;
-                    if (name_token >= token_tags.len or token_tags[name_token] != .identifier) continue;
-                    const name = tree.tokenSlice(name_token);
-                    if (!std.mem.eql(u8, name, field_name)) continue;
-                    if (field.ast.type_expr.unwrap()) |type_node| {
-                        return self.getTypeFromAstNode(@intFromEnum(type_node));
-                    }
-                    if (field.ast.value_expr.unwrap()) |value_node| {
-                        return self.getExpressionTypeInternal(@intFromEnum(value_node), use_known_methods, use_cache);
-                    }
-                },
-                else => {},
-            }
+            const field = tree.fullContainerField(member) orelse continue;
+            if (field.ast.tuple_like) continue;
+            const name_token = field.ast.main_token;
+            if (name_token >= token_tags.len or token_tags[name_token] != .identifier) continue;
+            if (!std.mem.eql(u8, tree.tokenSlice(name_token), field_name)) continue;
+            // The parser takes a field without a type for a tuple field.
+            return self.getTypeFromAstNode(@intFromEnum(field.ast.type_expr.unwrap() orelse return null));
         }
-
         return null;
     }
 
@@ -528,16 +487,6 @@ pub const TypeContext = struct {
     /// This handles cases like `var pool = MyPool{}` and `const err: anyerror = error.SomeError;`.
     fn getLocalVarType(self: *TypeContext, tree: *const std.zig.Ast, name: []const u8, ident_node: u32) ?TypeInfo {
         const decl_node = self.visibleVarDecl(ident_node) orelse return null;
-
-        // Initializers in one scope can still lead back to the declaration being resolved, as in
-        // the container-level `const a = b; const b = a;`. Such a declaration has no known type.
-        var frame = self.local_resolution;
-        while (frame) |active| : (frame = active.parent) {
-            if (active.decl_node == decl_node) return null;
-        }
-        const resolution: LocalResolution = .{ .decl_node = decl_node, .parent = self.local_resolution };
-        self.local_resolution = &resolution;
-        defer self.local_resolution = resolution.parent;
 
         const tags = tree.nodes.items(.tag);
         const token_tags = tree.tokens.items(.tag);
@@ -1212,4 +1161,18 @@ test "TypeContext stops at initializers that lead back to the same declaration" 
         \\    _ = a;
         \\}
     , "a", &.{ "untyped", "untyped" });
+}
+
+test "TypeContext gives up on a chain of declarations as long as the file" {
+    const allocator = std.testing.allocator;
+    const link_count = 20_000;
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(allocator);
+    try content.appendSlice(allocator, "const Foo = struct { a: u8 = 0 };\nfn read() void {\n    const a0 = Foo{};\n");
+    for (0..link_count) |i| try content.print(allocator, "    const a{d} = a{d};\n", .{ i + 1, i });
+    try content.print(allocator, "    _ = a{d};\n}}\n\x00", .{link_count});
+    const code = content.items[0 .. content.items.len - 1 :0];
+
+    try expectIdentifierTypes(code, "a20000", &.{null});
+    try expectIdentifierTypes(code, "a100", &.{"Foo"});
 }

@@ -68,11 +68,7 @@ pub const AnalysisResult = struct {
     }
 };
 
-pub const AnalysisLimits = struct {
-    max_worklist_steps: ?usize = null,
-    max_states_per_point: ?u32 = null,
-    use_widening: ?bool = null,
-};
+pub const AnalysisLimits = engine_mod.AnalysisLimits;
 
 /// Context passed to checkers providing access to analyzer-level configuration
 /// and type information.

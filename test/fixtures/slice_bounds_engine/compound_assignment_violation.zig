@@ -1,5 +1,5 @@
 // A compound assignment gives the index the computed value.
-// EXPECT: line=10 rule=slice-bounds-engine severity=error message=definitely out of bounds
+// EXPECT: line=10 rule=slice-bounds-engine severity=error end_col=20 message=definitely out of bounds
 // EXPECT: line=17 rule=slice-bounds-engine severity=error message=definitely out of bounds
 // EXPECT: line=24 rule=slice-bounds-engine severity=error message=definitely out of bounds
 // EXPECT: line=33 rule=slice-bounds-engine severity=error message=definitely out of bounds

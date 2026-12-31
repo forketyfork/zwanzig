@@ -402,7 +402,7 @@ pub const DeinitLifecycleRule = struct {
             receiver: []const u8,
             method: []const u8,
         ) RuleError!void {
-            const loc = try self.src.tokenLocation(self.tree.nodes.items(.main_token)[stmt]);
+            const range = try self.src.nodeRangeOnLine(@enumFromInt(stmt), self.tree.nodes.items(.main_token)[stmt]);
             const message = try std.fmt.allocPrint(
                 self.allocator,
                 "'{s}.{s}' is registered in both defer and errdefer within the same scope; this can run cleanup twice on error unwind",
@@ -410,15 +410,7 @@ pub const DeinitLifecycleRule = struct {
             );
             defer self.allocator.free(message);
 
-            const diag = try Diagnostic.initAtLocation(
-                self.allocator,
-                self.src.getFilePath(),
-                rule.name,
-                .warning,
-                message,
-                loc.line,
-                loc.column,
-            );
+            const diag = try Diagnostic.init(self.allocator, self.src.getFilePath(), rule.name, .warning, message, range);
             try self.diagnostics.append(self.allocator, diag);
         }
 
@@ -428,7 +420,7 @@ pub const DeinitLifecycleRule = struct {
             receiver: []const u8,
             method: []const u8,
         ) RuleError!void {
-            const loc = try self.src.tokenLocation(self.tree.nodes.items(.main_token)[stmt]);
+            const range = try self.src.nodeRangeOnLine(@enumFromInt(stmt), self.tree.nodes.items(.main_token)[stmt]);
             const message = try std.fmt.allocPrint(
                 self.allocator,
                 "'{s}.{s}()' appears before a fallible reinitialization while deferred cleanup is active; error unwind may call '{s}.{s}()' twice",
@@ -436,15 +428,7 @@ pub const DeinitLifecycleRule = struct {
             );
             defer self.allocator.free(message);
 
-            const diag = try Diagnostic.initAtLocation(
-                self.allocator,
-                self.src.getFilePath(),
-                rule.name,
-                .hint,
-                message,
-                loc.line,
-                loc.column,
-            );
+            const diag = try Diagnostic.init(self.allocator, self.src.getFilePath(), rule.name, .hint, message, range);
             try self.diagnostics.append(self.allocator, diag);
         }
     };
