@@ -120,9 +120,8 @@ pub const FieldOrigin = struct {
 };
 
 /// Origins per storage path. The origin at a path without an entry is that of its nearest
-/// ancestor with one (see `effective`), so an entry exists only where a field differs from
-/// the struct that holds it. `normalize` restores that invariant, which makes the
-/// representation canonical, so `eql` can compare entries directly.
+/// ancestor with one (see `effective`). An entry of an unknown origin exists only where it hides a
+/// known one; `normalize` drops the others, so that the state stays small.
 pub const OriginState = struct {
     allocator: std.mem.Allocator,
     origins: std.AutoHashMap(Path, Origin),
@@ -213,6 +212,20 @@ pub const OriginState = struct {
         return false;
     }
 
+    /// Appends what the fields and elements of the value at `source` hold, placed below `rel`.
+    pub fn appendFields(self: *const OriginState, source: Path, rel: FieldChain, out: *std.ArrayList(FieldOrigin)) !void {
+        const first = out.items.len;
+        try self.appendValue(source, rel, out);
+        _ = out.orderedRemove(first);
+        var kept = first;
+        for (out.items[first..]) |part| {
+            if (part.weak and part.rel.len == rel.len) continue;
+            out.items[kept] = part;
+            kept += 1;
+        }
+        out.shrinkRetainingCapacity(kept);
+    }
+
     /// Appends the origins of the value at `source`, placed at `rel`.
     pub fn appendValue(self: *const OriginState, source: Path, rel: FieldChain, out: *std.ArrayList(FieldOrigin)) !void {
         try out.append(self.allocator, .{ .rel = rel, .origin = self.effective(source) });
@@ -295,7 +308,9 @@ pub const OriginState = struct {
         while (iter.next()) |entry| {
             const key = entry.key_ptr.*;
             const inherited = if (key.fields.len == 0 or key.fields.isAllocated()) Origin.unknown() else self.effective(key.parent());
-            if (originEqual(entry.value_ptr.*, inherited)) try redundant.append(self.allocator, key);
+            // What is stored behind a pointer is told apart from where the pointer leads, also when
+            // both lie in the same memory; see `storedBehind`.
+            if (originEqual(entry.value_ptr.*, inherited) and inherited.kind == .unknown) try redundant.append(self.allocator, key);
         }
         for (redundant.items) |key| {
             _ = self.origins.remove(key);
@@ -338,6 +353,11 @@ pub const Value = struct {
     /// The origin of the memory that the value, an allocator, hands out.
     pub fn allocated(self: *const Value) Origin {
         return self.state.effective(place.concat(.of(allocated_field)).path);
+    }
+
+    /// Appends what the fields and elements of the value hold, placed below `rel`.
+    pub fn appendFields(self: *const Value, rel: FieldChain, out: *std.ArrayList(FieldOrigin)) !void {
+        try self.state.appendFields(place, rel, out);
     }
 
     /// Appends the part `fields` of the value, placed at `rel`.
@@ -440,8 +460,8 @@ fn mergeRedundantStates(allocator: std.mem.Allocator) !void {
     var right = OriginState.init(allocator);
     defer right.deinit();
     try left.origins.put(Path.root(ids.varId(1)), .{ .kind = .stack, .token = 1 });
-    // Equal to what the merged root supplies, so `normalize` has an entry to drop.
-    try right.origins.put(.{ .var_id = ids.varId(1), .fields = .{ .len = 1 } }, .{ .kind = .stack, .token = 1 });
+    // Not more than what the merged root supplies, so `normalize` has an entry to drop.
+    try right.origins.put(.{ .var_id = ids.varId(2), .fields = .{ .len = 1 } }, .unknown());
     try left.mergeWith(&right);
 }
 
