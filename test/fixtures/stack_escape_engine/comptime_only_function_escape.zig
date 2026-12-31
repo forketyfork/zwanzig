@@ -92,6 +92,21 @@ pub fn runtimePing(n: usize) []const u8 {
     return ping(n);
 }
 
+const first_letters = letters();
+
+fn letters() *const [2]u8 {
+    var buf: [2]u8 = undefined;
+    buf[0] = 1;
+    const final = buf;
+    return &final;
+}
+
+fn inputOfInlineFor() u32 {
+    var sum: u32 = 0;
+    inline for (letters()) |letter| sum += letter;
+    return sum;
+}
+
 // EXPECT: line=8 rule=stack-escape-engine severity=error
 // EXPECT: line=20 rule=stack-escape-engine severity=error
 // EXPECT: line=29 rule=stack-escape-engine severity=error
@@ -101,3 +116,4 @@ pub fn runtimePing(n: usize) []const u8 {
 // EXPECT: line=65 rule=stack-escape-engine severity=error
 // EXPECT: line=81 rule=stack-escape-engine severity=error
 // EXPECT: line=88 rule=stack-escape-engine severity=error
+// EXPECT: line=101 rule=stack-escape-engine severity=error

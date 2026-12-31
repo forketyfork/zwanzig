@@ -56,7 +56,8 @@ const Finder = struct {
     arena: std.mem.Allocator,
     file: *const File,
     functions: std.AutoHashMapUnmanaged(u32, *Function) = .empty,
-    by_name: std.StringHashMapUnmanaged(std.ArrayList(*Function)) = .empty,
+    /// For each name, a function that stands for all functions of the name: it calls them.
+    by_name: std.StringHashMapUnmanaged(*Function) = .empty,
     /// By token; the innermost body or expression that holds it decides.
     runners: []Runner = &.{},
 
@@ -89,7 +90,7 @@ const Finder = struct {
                 // the answer "no" at worst.
                 .field_access => try self.addNamedUse(tree.nodeData(node).node_and_token[1], callees[i]),
                 .enum_literal => try self.addNamedUse(tree.nodeMainToken(node), callees[i]),
-                .builtin_call_two, .builtin_call_two_comma => try self.addFieldBuiltin(node),
+                .builtin_call_two, .builtin_call_two_comma => try self.addFieldBuiltin(node, callees[i]),
                 else => {},
             }
         }
@@ -98,6 +99,10 @@ const Finder = struct {
         var iter = self.functions.valueIterator();
         while (iter.next()) |function| {
             if (function.*.is_called_by_compiler) try compiler.append(self.arena, function.*);
+        }
+        var names = self.by_name.valueIterator();
+        while (names.next()) |named| {
+            if (named.*.is_called_by_compiler) try compiler.append(self.arena, named.*);
         }
         while (compiler.pop()) |caller| for (caller.callees.items) |callee| {
             if (callee.is_called_by_compiler) continue;
@@ -111,6 +116,10 @@ const Finder = struct {
             // Nothing tells how a function runs that nobody calls.
             if (!function.*.is_called_by_compiler) function.*.is_runtime = true;
             if (function.*.is_runtime) try runtime.append(self.arena, function.*);
+        }
+        names = self.by_name.valueIterator();
+        while (names.next()) |named| {
+            if (named.*.is_runtime) try runtime.append(self.arena, named.*);
         }
         while (runtime.pop()) |caller| for (caller.callees.items) |callee| {
             if (callee.is_runtime) continue;
@@ -136,8 +145,12 @@ const Finder = struct {
             // A name with escape sequences cannot be compared, so its uses are not known.
             function.* = .{ .is_runtime = proto.visib_token != null or is_exported or name == null };
             try self.functions.put(self.arena, @intCast(i), function);
-            const named = try self.by_name.getOrPutValue(self.arena, name orelse continue, .empty);
-            try named.value_ptr.append(self.arena, function);
+            const named = try self.by_name.getOrPut(self.arena, name orelse continue);
+            if (!named.found_existing) {
+                named.value_ptr.* = try self.arena.create(Function);
+                named.value_ptr.*.* = .{};
+            }
+            try named.value_ptr.*.callees.append(self.arena, function);
         }
     }
 
@@ -169,11 +182,6 @@ const Finder = struct {
                     if (decl.ast.type_node.unwrap()) |type_node| try self.addRange(&ranges, type_node, .compiler);
                     if (decl.comptime_token == null) continue;
                     if (decl.ast.init_node.unwrap()) |init_node| try self.addRange(&ranges, init_node, .compiler);
-                },
-                .@"for", .for_simple => {
-                    const loop = tree.fullFor(node) orelse continue;
-                    if (loop.inline_token == null) continue;
-                    for (loop.ast.inputs) |input| try self.addRange(&ranges, input, .compiler);
                 },
                 .builtin_call_two, .builtin_call_two_comma => {
                     const name = type_exprs.builtinCallName(tree, @intCast(i)) orelse continue;
@@ -216,20 +224,27 @@ const Finder = struct {
     fn addNamedUse(self: *Finder, name_token: Ast.TokenIndex, is_call: bool) Error!void {
         const name = types.identifierName(self.file.tree, name_token) orelse return;
         const named = self.by_name.get(name) orelse return;
-        for (named.items) |function| try self.addUse(function, name_token, is_call);
+        try self.addUse(named, name_token, is_call);
     }
 
-    /// `@field(Table, "make")` gives the function as a value.
-    fn addFieldBuiltin(self: *Finder, node: Ast.Node.Index) Error!void {
+    /// `@field(Table, "make")` gives the function as a value. A call through a name that is
+    /// computed can run any function.
+    fn addFieldBuiltin(self: *Finder, node: Ast.Node.Index, is_call: bool) Error!void {
         const tree = self.file.tree;
         const name = type_exprs.builtinCallName(tree, @intFromEnum(node)) orelse return;
         if (!std.mem.eql(u8, name, "@field")) return;
         var buffer: [2]Ast.Node.Index = undefined;
         const params = tree.builtinCallParams(&buffer, node) orelse return;
-        if (params.len != 2 or tree.nodeTag(params[1]) != .string_literal) return;
+        if (params.len != 2) return;
+        if (tree.nodeTag(params[1]) != .string_literal) {
+            if (!is_call) return;
+            var iter = self.functions.valueIterator();
+            while (iter.next()) |function| function.*.is_runtime = true;
+            return;
+        }
         const literal = tree.tokenSlice(tree.nodeMainToken(params[1]));
         const named = self.by_name.get(literal[1 .. literal.len - 1]) orelse return;
-        for (named.items) |function| function.is_runtime = true;
+        named.is_runtime = true;
     }
 };
 
