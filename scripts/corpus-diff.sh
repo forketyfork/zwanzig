@@ -52,8 +52,16 @@ build() {
     local source_dir="$1" prefix="$2"
     (cd "$source_dir" && zig build -Doptimize=ReleaseFast --prefix "$prefix" >&2)
 }
-build "$work/base-src" "$work/base"
-build "$repo_root" "$work/head"
+# The builds do not depend on each other. The runs below stay sequential, because the report
+# compares their times.
+build "$work/base-src" "$work/base" &
+base_build=$!
+build "$repo_root" "$work/head" &
+head_build=$!
+build_status=0
+wait "$base_build" || { echo "the build of $base_ref failed" >&2; build_status=1; }
+wait "$head_build" || { echo "the build of the working tree failed" >&2; build_status=1; }
+[ "$build_status" -eq 0 ] || exit 1
 
 # Runs one build on the corpus from an empty directory, so that no
 # `.zwanzig.json` applies, and keeps one sorted line per diagnostic.
