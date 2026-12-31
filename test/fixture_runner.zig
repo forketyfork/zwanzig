@@ -8,6 +8,7 @@ const checker_mod = src.checker;
 const Checker = checker_mod.Checker;
 const CheckerContext = checker_mod.CheckerContext;
 const TypeContext = checker_mod.TypeContext;
+const AnalysisLimits = checker_mod.AnalysisLimits;
 const config_mod = src.config;
 const expectations_mod = @import("fixture_expectations.zig");
 const ExpectedDiagnostic = expectations_mod.ExpectedDiagnostic;
@@ -171,6 +172,7 @@ pub fn runCheckerFixture(
     const context = CheckerContext{
         .build_metadata = null,
         .type_context = &type_ctx,
+        .analysis_limits = if (config_opt) |cfg| (AnalysisLimits{}).withOverrides(cfg) else .{},
         .config = if (config_opt) |*cfg| cfg else null,
     };
     try checker.checkAst(&source, allocator, &diagnostics, context);
