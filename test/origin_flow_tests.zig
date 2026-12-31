@@ -116,7 +116,8 @@ test "the dataflow of stack-escape-engine ends on generated functions" {
         try generator.write(prelude ++ function_start);
         try generator.block(3);
         try generator.write("return a;\n}\n");
-        const code = try allocator.dupeSentinel(u8, generator.code.items, 0);
+        const code = try allocator.allocSentinel(u8, generator.code.items.len, 0);
+        @memcpy(code, generator.code.items);
         errdefer std.debug.print("function {d}:\n{s}\n", .{ index, code });
 
         var source = src.Source.init(allocator, "generated.zig", code);
