@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A very deep expression, such as a chain of 20,000 operators in generated code, no longer crashes the run. Zwanzig reports a file with more than 5,000 levels as one that does not parse, and analyzes the other files. (#295)
+- A build of zwanzig with safety checks no longer panics on some files with syntax errors, such as `fn f(g fn ()) void {}`. (#346)
+
 ## [0.22.0] - 2026-12-31
 
 ### Added
@@ -29,8 +34,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A very deep expression, such as a chain of 20,000 operators in generated code, no longer crashes the run. Zwanzig reports a file with more than 5,000 levels as one that does not parse, and analyzes the other files. (#295)
-- A build of zwanzig with safety checks no longer panics on some files with syntax errors, such as `fn f(g fn ()) void {}`. (#346)
 - The engine rules (`optional-unwrap`, `divide-by-zero-engine`, `slice-bounds-engine`, `store-violations-engine` and others) now follow `break`, `continue` and labels. Before, they took the code after a `break` or a `continue` to run next, so `while (x != null) { if (c) { x = next(); continue; } use(x.?); }` was reported, and a release before a `break` counted as a double free in the next iteration. They also follow a jump inside an expression, such as `const y = x orelse break;`, labeled blocks and switches, `while (true)`, and calls that never return, such as `std.process.exit(1)`. (#262)
 - `optional-unwrap` no longer reports an unwrap in a `comptime` block or in code that control does not reach. (#262)
 - `stack-escape-engine` no longer reports a joined thread when the handler of a failed `spawn` leaves, as in `const t = std.Thread.spawn(...) catch return; t.join();`. (#262, #308)

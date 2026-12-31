@@ -121,4 +121,15 @@ deep_status=0
 expect_in "$work_dir/stdout.txt" "ok.zig"
 expect_in "$work_dir/stderr.txt" "error: 2 file(s) do not parse"
 expect_in "$work_dir/stderr.txt" "the code nests more than 5000 levels deep, which is the limit of zwanzig"
+# Code just below the limit needs almost all of the stack that the analysis has.
+{ printf 'pub const a = 1'; printf ' + 1%.0s' $(seq 4900); printf ';\n'; } > "$work_dir/chain.zig"
+{ printf 'pub const b = '; printf '(%.0s' $(seq 4900); printf '1'; printf ')%.0s' $(seq 4900); printf ';\n'; } > "$work_dir/nested.zig"
+{ printf 'pub fn f(x: S) void {\n    _ = x'; printf '.a()%.0s' $(seq 2400); printf ';\n}\nconst S = struct { fn a(s: S) S { return s; } };\n'; } > "$work_dir/calls.zig"
+deep_status=0
+"$zwanzig" "$work_dir" > "$work_dir/stdout.txt" 2> "$work_dir/stderr.txt" || deep_status=$?
+[ "$deep_status" -eq 1 ] || fail "expected exit status 1 for code just below the limit, got $deep_status"
+expect_in "$work_dir/stdout.txt" "ok.zig"
+if grep -qF "do not parse" "$work_dir/stderr.txt"; then
+    fail "expected code just below the limit to be analyzed"
+fi
 echo "CLI reports code that nests too deeply and analyzes the other files."
