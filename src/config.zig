@@ -109,6 +109,8 @@ pub const RuleSettings = struct {
     rule: []const u8,
     severity: ?Severity = null,
     possible: ?PossibleSeverity = null,
+    /// `swallowed-error`: also report a handler that is one value or one jump.
+    report_defaults: bool = false,
     /// `identifier-style`: the accepted styles.
     naming: NamingOptions = .{},
 
@@ -138,6 +140,7 @@ const rule_keys = [_]struct { rule: []const u8, keys: []const []const u8 }{
     .{ .rule = "identifier-style", .keys = &([_][]const u8{"severity"} ++ std.meta.fieldNames(NamingOptions).*) },
     .{ .rule = "divide-by-zero-engine", .keys = &.{ "severity", "possible" } },
     .{ .rule = "slice-bounds-engine", .keys = &.{ "severity", "possible" } },
+    .{ .rule = "swallowed-error", .keys = &.{ "severity", "report_defaults" } },
 };
 
 pub fn keysOfRule(rule: []const u8) []const []const u8 {
@@ -587,6 +590,10 @@ const Parser = struct {
         }
         if (obj.get("possible") != null) {
             settings.possible = try self.enumTag(PossibleSeverity, obj, path, "possible");
+        }
+        if (obj.get("report_defaults")) |flag| {
+            if (flag != .bool) return self.fail("{f} must be true or false", .{path.in("report_defaults")});
+            settings.report_defaults = flag.bool;
         }
         inline for (comptime std.meta.fieldNames(NamingOptions)) |name| {
             if (obj.get(name)) |styles| {

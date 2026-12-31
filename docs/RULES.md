@@ -844,6 +844,12 @@ A handler that was written on purpose is not reported:
 
 So `catch |err| switch (err) { error.NotFound => {} }` is reported, until the prong or the handler has a comment.
 
+A handler that is one value or one jump states the outcome where the call is, and is not reported either: `catch null`, `catch 0`, `catch ""`, `catch .empty`, `catch continue`, `catch break`. The same holds for a `switch` or an `if` whose every branch is one of these or a failure (`error.Overflow => 255`). A block, an assignment (`error.Bad => failed = true`) and an empty prong are not. To have each default carry a comment, set the option `report_defaults`:
+
+```json
+{ "rules": { "swallowed-error": { "report_defaults": true } } }
+```
+
 **Bad:**
 ```zig
 fn bar() i32 {

@@ -102,6 +102,7 @@ Sample config: [docs/zwanzig.sample.json](zwanzig.sample.json)
 - `severity`: `"error"`, `"warning"` or `"hint"`. It replaces the severity of the findings of the rule, in every output format. `rules` does not turn a rule on or off; `enabled_rules`, `disabled_rules`, `--do` and `--skip` do.
 - `possible`: `"error"`, `"warning"`, `"hint"` or `"off"`, for `divide-by-zero-engine` and `slice-bounds-engine`. These rules tell a *definite* finding, which holds on every path where zwanzig knows the value, from a *possible* one, which holds on some of them or on a value that may be in range. `possible` sets the severity of the possible findings or turns them off.
 
+- `report_defaults`: `true` or `false` (the default), for `swallowed-error`. With `true` the rule also reports a handler that is one value or one jump, such as `catch null` or `catch continue` (see [RULES.md](RULES.md#swallowed-error)).
 - `types`, `functions`, `constants`, `variables`: lists of styles, for `identifier-style` (see [identifier-style naming styles](#identifier-style-naming-styles)).
 
 `severity` can lower a possible finding, but it does not raise it: with `"severity": "error"` a possible finding keeps its own severity unless `possible` says otherwise.
