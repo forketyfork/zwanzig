@@ -526,7 +526,7 @@ pub const Analyzer = struct {
             .github => {
                 const working_dir = try compat.currentPathAlloc(self.getIoContext(), self.allocator);
                 defer self.allocator.free(working_dir);
-                const formatter: GithubFormatter = .{ .allocator = self.allocator, .working_dir = working_dir };
+                const formatter: GithubFormatter = .{ .allocator = self.allocator, .working_dir = working_dir, .lines = &lines };
                 try formatter.write(writer, self.diagnostics.items, self.sortedUnparsedFiles());
             },
         }

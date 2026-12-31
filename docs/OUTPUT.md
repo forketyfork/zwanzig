@@ -10,6 +10,7 @@ A finding has a range: it starts at the first character that it is about, and it
 |---|---|
 | Text, JSON | bytes, as the messages of the Zig compiler do |
 | SARIF | Unicode code points (the run has `"columnKind": "unicodeCodePoints"`) |
+| GitHub annotations | Unicode code points in `col` and `endColumn`, bytes in the message |
 
 The text output marks the range with one caret for each character on its first line. A file that is gone or cannot be read at the time of the output has no source line in the text output, and its SARIF columns count bytes; zwanzig warns about it on stderr.
 
@@ -96,4 +97,11 @@ One [workflow command](https://docs.github.com/en/actions/reference/workflows-an
 - The repository has to be checked out into the workspace itself, which `actions/checkout` does by default. With its `path` input, the annotations do not appear on the files; use [SARIF](#sarif) then.
 - A secondary location is part of the message, as `(related: <line>:<column>)`.
 
-GitHub shows only a limited number of annotations for each step and job, so a project with many findings sees more of them with [SARIF](#sarif). See [CI.md](CI.md) for a workflow.
+### More findings than annotations
+
+GitHub annotates at most 10 errors, 10 warnings and 10 notices of a step, and limits a job too. The runner takes the first of each level in the order of the output:
+
+1. the files that do not parse, as errors;
+2. the findings, by file, line and column.
+
+The message of every other finding is in the log of the step, but it has no annotation. The output then ends with the number of these findings for each level and rule. A project with many findings sees all of them on the pull request with [SARIF](#sarif). See [CI.md](CI.md) for a workflow.

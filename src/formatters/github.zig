@@ -5,43 +5,104 @@
 //! annotation names the right file also when the step has a `working-directory`. A repository
 //! that is checked out into a subdirectory of the workspace keeps that subdirectory in the
 //! path, and GitHub cannot place its annotations on the files.
+//!
+//! `col` and `endColumn` count code points, as in the SARIF output. The location in the
+//! message is the one that the text output prints.
 
 const std = @import("std");
 const diagnostic_mod = @import("../diagnostic.zig");
 const ParseFailure = @import("../parse_failure.zig").ParseFailure;
+const SourceLines = @import("../source_lines.zig").SourceLines;
+const compat = @import("../compat.zig");
 
 const Diagnostic = diagnostic_mod.Diagnostic;
 const Location = diagnostic_mod.Location;
 const Severity = diagnostic_mod.Severity;
 const SourceRange = diagnostic_mod.SourceRange;
 
+/// The runner keeps this many annotations of each level for a step, and shows the message of
+/// every command in the log.
+const annotations_per_level = 10;
+
 pub const GithubFormatter = struct {
     allocator: std.mem.Allocator,
     /// The absolute directory that relative file paths start from.
     working_dir: []const u8,
+    /// The analyzed files.
+    lines: *SourceLines,
 
-    pub const Error = std.mem.Allocator.Error || std.Io.Writer.Error;
-
-    /// Writes nothing when there is no finding and every file parses.
+    /// Writes nothing when there is no finding and every file parses. A file that does not
+    /// parse comes first, so that it is among the errors that GitHub annotates. When there are
+    /// more findings than annotations, the output ends with a count of the rest by rule.
     pub fn write(
         self: GithubFormatter,
         writer: *std.Io.Writer,
         diagnostics: []const Diagnostic,
         parse_failures: []const ParseFailure,
-    ) Error!void {
-        for (diagnostics) |diagnostic| try self.writeDiagnostic(writer, diagnostic);
+    ) !void {
         for (parse_failures) |failure| try self.writeParseFailure(writer, failure);
+        for (diagnostics) |diagnostic| try self.writeDiagnostic(writer, diagnostic);
+        try self.writeSummary(writer, diagnostics, parse_failures.len);
     }
 
-    fn writeDiagnostic(self: GithubFormatter, writer: *std.Io.Writer, diagnostic: Diagnostic) Error!void {
+    /// The findings of one level and rule that got no annotation.
+    const Omitted = struct {
+        severity: Severity,
+        rule_id: []const u8,
+        count: usize,
+
+        /// Errors first, then by the name of the rule.
+        fn lessThan(_: void, a: Omitted, b: Omitted) bool {
+            if (a.severity != b.severity) return @intFromEnum(a.severity) > @intFromEnum(b.severity);
+            return std.mem.lessThan(u8, a.rule_id, b.rule_id);
+        }
+    };
+
+    fn writeSummary(
+        self: GithubFormatter,
+        writer: *std.Io.Writer,
+        diagnostics: []const Diagnostic,
+        parse_failure_count: usize,
+    ) !void {
+        var written = std.EnumArray(Severity, usize).initFill(0);
+        written.set(.err, parse_failure_count);
+        var omitted: std.ArrayList(Omitted) = .empty;
+        defer omitted.deinit(self.allocator);
+
+        for (diagnostics) |diagnostic| {
+            const count = written.getPtr(diagnostic.severity);
+            count.* += 1;
+            if (count.* <= annotations_per_level) continue;
+            for (omitted.items) |*entry| {
+                if (entry.severity == diagnostic.severity and std.mem.eql(u8, entry.rule_id, diagnostic.rule_id)) {
+                    entry.count += 1;
+                    break;
+                }
+            } else try omitted.append(self.allocator, .{ .severity = diagnostic.severity, .rule_id = diagnostic.rule_id, .count = 1 });
+        }
+        if (omitted.items.len == 0) return;
+
+        std.mem.sort(Omitted, omitted.items, {}, Omitted.lessThan);
+        try writer.print(
+            "GitHub annotates the first {d} errors, warnings and notices of a step. The log above has every finding. Without an annotation:\n",
+            .{annotations_per_level},
+        );
+        for (omitted.items) |entry| {
+            try writer.print("  {d} {s}(s) of {s}\n", .{ entry.count, command(entry.severity), entry.rule_id });
+        }
+    }
+
+    fn writeDiagnostic(self: GithubFormatter, writer: *std.Io.Writer, diagnostic: Diagnostic) !void {
         const range = diagnostic.range;
+        const columns = try self.lines.inCodePoints(diagnostic.file_path, range);
         try self.writeProperties(writer, command(diagnostic.severity), diagnostic.file_path, range.start);
         // The runner drops the columns of a range that spans several lines.
         if (range.end.line != range.start.line) {
             try writer.print(",endLine={d}", .{range.end.line});
         } else {
-            try writer.print(",col={d}", .{range.start.column});
-            if (range.end.column > range.start.column) try writer.print(",endColumn={d}", .{range.end.column});
+            try writer.print(",col={d}", .{columns.start.column});
+            // A finding about a position has no end column.
+            if (columns.end.column > columns.start.column) try writer.print(",endColumn={d}", .{columns.end.column});
         }
         try writer.writeAll(",title=");
         try writeEscaped(writer, diagnostic.rule_id, .property);
@@ -55,10 +116,11 @@ pub const GithubFormatter = struct {
         try writer.writeByte('\n');
     }
 
-    fn writeParseFailure(self: GithubFormatter, writer: *std.Io.Writer, failure: ParseFailure) Error!void {
+    fn writeParseFailure(self: GithubFormatter, writer: *std.Io.Writer, failure: ParseFailure) !void {
         const start = Location.init(failure.line, failure.column);
         try self.writeProperties(writer, command(.err), failure.file_path, start);
-        try writer.print(",col={d},title=parse-error::", .{start.column});
+        const columns = try self.lines.inCodePoints(failure.file_path, SourceRange.fromSingleLocation(start));
+        try writer.print(",col={d},title=parse-error::", .{columns.start.column});
         try writeMessageStart(writer, failure.file_path, start);
         try writeEscaped(writer, failure.message, .data);
         try writer.writeByte('\n');
@@ -70,7 +132,7 @@ pub const GithubFormatter = struct {
         name: []const u8,
         file_path: []const u8,
         start: Location,
-    ) Error!void {
+    ) !void {
         const absolute_path = try std.fs.path.resolve(self.allocator, &.{ self.working_dir, file_path });
         defer self.allocator.free(absolute_path);
 
@@ -113,9 +175,24 @@ pub const GithubFormatter = struct {
 };
 
 fn expectOutput(diagnostics: []const Diagnostic, parse_failures: []const ParseFailure, expected: []const u8) !void {
+    var lines = SourceLines.init(std.testing.allocator, compat.defaultContext());
+    defer lines.deinit();
+    // Lines that are long and ASCII, so that a column stays what the test gave.
+    for ([_][]const u8{ "a.zig", "./dir/a,b:c%.zig", "/elsewhere/broken.zig" }) |path| {
+        try lines.add(path, ("x" ** 20 ++ "\n") ** 8);
+    }
+    try expectOutputWith(&lines, diagnostics, parse_failures, expected);
+}
+
+fn expectOutputWith(
+    lines: *SourceLines,
+    diagnostics: []const Diagnostic,
+    parse_failures: []const ParseFailure,
+    expected: []const u8,
+) !void {
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
-    const formatter: GithubFormatter = .{ .allocator = std.testing.allocator, .working_dir = "/work/repo" };
+    const formatter: GithubFormatter = .{ .allocator = std.testing.allocator, .working_dir = "/work/repo", .lines = lines };
     try formatter.write(&output.writer, diagnostics, parse_failures);
     try std.testing.expectEqualStrings(expected, output.written());
 }
@@ -169,4 +246,46 @@ test "GitHub output: an absolute path stays, and a parse failure is an error ann
 
 test "GitHub output: a clean run writes nothing" {
     try expectOutput(&.{}, &.{}, "");
+}
+
+test "GitHub output: columns count code points, and the message keeps bytes" {
+    var lines = SourceLines.init(std.testing.allocator, compat.defaultContext());
+    defer lines.deinit();
+    // `x` is byte column 9 and code point column 8, because `é` is two bytes.
+    try lines.add("a.zig", "\t\"é\"; x\n");
+    const range = SourceRange.init(Location.init(1, 8), Location.init(1, 9));
+    try expectOutputWith(&lines, &.{testDiagnostic(.warning, "a.zig", "m", range)}, &.{},
+        \\::warning file=/work/repo/a.zig,line=1,col=7,endColumn=8,title=demo-rule::a.zig:1:8: [demo-rule] m
+        \\
+    );
+}
+
+test "GitHub output: the findings without an annotation are counted by level and rule" {
+    const point = SourceRange.fromSingleLocation(Location.init(1, 1));
+    var diagnostics: [2 * annotations_per_level + 5]Diagnostic = undefined;
+    for (&diagnostics, 0..) |*diagnostic, i| {
+        diagnostic.* = testDiagnostic(if (i < annotations_per_level + 2) .warning else .err, "a.zig", "m", point);
+        if (i == annotations_per_level + 1) diagnostic.rule_id = "other-rule";
+    }
+    var path = "/elsewhere/broken.zig".*;
+    var message = "expected expression".*;
+
+    var lines = SourceLines.init(std.testing.allocator, compat.defaultContext());
+    defer lines.deinit();
+    try lines.add("a.zig", "x\n");
+    try lines.add(&path, "x\n\n");
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    const formatter: GithubFormatter = .{ .allocator = std.testing.allocator, .working_dir = "/work/repo", .lines = &lines };
+    try formatter.write(&output.writer, &diagnostics, &.{.{ .file_path = &path, .line = 1, .column = 1, .message = &message }});
+
+    // The parse failure is the first command, and it takes one of the error annotations.
+    try std.testing.expectStringStartsWith(output.written(), "::error file=/elsewhere/broken.zig");
+    try std.testing.expectStringEndsWith(output.written(),
+        \\GitHub annotates the first 10 errors, warnings and notices of a step. The log above has every finding. Without an annotation:
+        \\  4 error(s) of demo-rule
+        \\  1 warning(s) of demo-rule
+        \\  1 warning(s) of other-rule
+        \\
+    );
 }
