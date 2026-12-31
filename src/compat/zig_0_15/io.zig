@@ -1,4 +1,5 @@
 const std = @import("std");
+const analysis_stack_size = @import("../../compat.zig").analysis_stack_size;
 
 pub const Context = struct {
     // Keep this non-zero-sized: callers pass the context by pointer to both
@@ -44,6 +45,7 @@ pub const Executor = struct {
             .allocator = allocator,
             .n_jobs = @intCast(thread_count),
             .track_ids = true,
+            .stack_size = analysis_stack_size,
         });
         return .{
             .allocator = allocator,

@@ -574,6 +574,14 @@ pub const Store = struct {
         return self.violations.items;
     }
 
+    /// The released resources get an unknown state.
+    pub fn forgetReleased(self: *Store) void {
+        var states = self.resources.valueIterator();
+        while (states.next()) |state| {
+            if (state.isReleased()) state.* = .unknown;
+        }
+    }
+
     /// It is not known whether the function returns an error here, and with it whether the
     /// `errdefer` statements run. So nothing is known about what they release.
     pub fn forgetErrdeferred(self: *Store) void {

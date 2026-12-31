@@ -1,7 +1,7 @@
 const ids = @import("../../ids.zig");
 const Cfg = @import("../../cfg.zig").Cfg;
 const CfgNode = @import("../../cfg.zig").CfgNode;
-const EdgeKind = @import("../../cfg.zig").EdgeKind;
+const CfgEdge = @import("../../cfg.zig").CfgEdge;
 const ProgramState = @import("../state.zig").ProgramState;
 
 pub fn mixin(comptime _Engine: type) type {
@@ -57,7 +57,7 @@ pub fn mixin(comptime _Engine: type) type {
             }
         }
 
-        pub fn applyPayloadBindings(self: *_Engine, cfg_node: *const CfgNode, edge_kind: EdgeKind, state: *ProgramState, current_cfg: *const Cfg) !void {
+        pub fn applyPayloadBindings(self: *_Engine, cfg_node: *const CfgNode, edge: CfgEdge, state: *ProgramState, current_cfg: *const Cfg) !void {
             const ast_node = cfg_node.ir_node.ast_node orelse return;
             const src = self.source orelse return;
             const tree = src.ast() catch return;
@@ -68,11 +68,11 @@ pub fn mixin(comptime _Engine: type) type {
             switch (tags[ast_node]) {
                 .@"if", .if_simple => {
                     const full_if = tree.fullIf(@enumFromInt(ast_node)) orelse return;
-                    if (edge_kind == .branch_true) {
+                    if (edge.kind == .branch_true) {
                         if (full_if.payload_token) |tok| {
                             try bindPayloadAlias(self, state, tok, @intFromEnum(full_if.ast.cond_expr), current_cfg);
                         }
-                    } else if (edge_kind == .branch_false) {
+                    } else if (edge.kind == .branch_false) {
                         if (full_if.error_token) |tok| {
                             try bindPayloadUnknown(self, state, tok, current_cfg);
                         }
@@ -80,14 +80,18 @@ pub fn mixin(comptime _Engine: type) type {
                 },
                 .@"while", .while_simple, .while_cont => {
                     const full_while = tree.fullWhile(@enumFromInt(ast_node)) orelse return;
-                    if (edge_kind == .branch_true) {
+                    if (edge.kind == .branch_true) {
                         if (full_while.payload_token) |tok| {
                             try bindPayloadAlias(self, state, tok, @intFromEnum(full_while.ast.cond_expr), current_cfg);
                         }
                     }
                 },
+                .@"switch", .switch_comma => {
+                    const case = tree.fullSwitchCase(@enumFromInt(edge.prong orelse return)) orelse return;
+                    if (case.payload_token) |tok| try bindForPayloads(self, state, tok, current_cfg);
+                },
                 .@"for", .for_simple => {
-                    if (edge_kind != .branch_true) return;
+                    if (edge.kind != .branch_true) return;
                     const full_for = tree.fullFor(@enumFromInt(ast_node)) orelse return;
                     try bindForPayloads(self, state, full_for.payload_token, current_cfg);
                 },

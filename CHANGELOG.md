@@ -9,7 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `divide-by-zero-engine` and `slice-bounds-engine` learn from comparisons, bools, enum tags and the prongs of a `switch`, in `if`, `while`, `std.debug.assert` and inside an expression. They now report `if (x == 0) return @mod(10, x);`, `if (s.len == 0) return s[0];`, `while (i <= s.len) : (i += 1) sum += s[i];` and `s[i]` after a scan loop that can stop at the end of `s`. (#267)
 - `optional-unwrap` no longer reports an unwrap in a `test`, or in a function that is declared in one, because the panic is the assertion there. It still reports one where a null check shows that the value is `null`. Helper functions outside of a test are checked as before. (#349)
+
 ### Added
 
 - The `invalidated-pointer` rule reports a pointer or a slice into a standard list or map that is used after a call that can have moved the elements, such as `const p = &list.items[0]; try list.append(gpa, 2); p.* = 1;`. It also reports a loop over `list.items` that appends to the same list, a pointer from `map.getPtr()` or `map.getOrPut()` after a `put()`, and `list.appendSlice(gpa, list.items[a..b])`. The rule is on by default and gives a warning; turn it off with `--skip invalidated-pointer` or `disabled_rules`, or only its possible findings with the key `possible`. (#383)
@@ -18,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A very deep expression, such as a chain of 20,000 operators in generated code, no longer crashes the run. Zwanzig reports a file with more than 12,000 levels as one that does not parse, and analyzes the other files. (#295)
+- The engine checkers no longer report code that a comparison makes unreachable or safe, such as `if (d != 0) return n / d;` with `d` equal to 0, or `x.?` after `assert(x == .tag)`. (#267)
+- `divide-by-zero-engine` and `slice-bounds-engine` report a finding as possible, and not as definite, when some paths have a value that is not known. (#350)
 - The engine checkers no longer keep the known value of a variable that code can change without an assignment to it: a local whose address is given to a function or stored in a pointer, a global after a call, a capture by pointer, the output of `asm`, and an assignment in a labeled block or a `comptime` block. `var x: u8 = 0; init(&x); return 10 / x;` is no longer reported as a division by zero. A branch on such a variable, such as `if (ok)` after `var ok = false; set(&ok);`, is now analyzed. (#266)
 - The release of an owner by a `free_owned` model now closes an open handle that the owner holds. It was reported as "free without tracked allocation". (#408)
 - `sentinel-alloc` reports an allocation only when it sees that a slice without the sentinel receives it, such as a `[]u8` field or a return type `[]u8`. Before, it reported every allocation that it could not prove safe, which was mostly wrong on real code. (#359)

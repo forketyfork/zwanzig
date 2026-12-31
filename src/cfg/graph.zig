@@ -45,6 +45,8 @@ pub const CfgEdge = struct {
     to: CfgNodeId,
     /// Kind of edge
     kind: EdgeKind,
+    /// The case of a `switch` that the edge enters, for an edge from the branch node of the switch.
+    prong: ?u32 = null,
 
     pub fn init(from: CfgNodeId, to: CfgNodeId) CfgEdge {
         return .{
@@ -151,6 +153,11 @@ pub const Cfg = struct {
     pub fn nodeOf(self: *const Cfg, tree: *const std.zig.Ast, parent_map: []const u32, ast_node: u32) ?CfgNodeId {
         var node = ast_node;
         while (node != 0) : (node = parent_map[node]) {
+            // Deferred code without a node of its own never runs: control does not leave the block.
+            if (node != ast_node) switch (tree.nodeTag(@enumFromInt(node))) {
+                .@"defer", .@"errdefer" => return null,
+                else => {},
+            };
             if (self.code_nodes.get(node)) |index| return index;
             // The statement of a block has no node.
             if (ast_walk.isBlockTag(tree.nodeTag(@enumFromInt(parent_map[node])))) return null;
@@ -176,6 +183,10 @@ pub const Cfg = struct {
 
     pub fn addEdgeWithKind(self: *Cfg, from: CfgNodeId, to: CfgNodeId, kind: EdgeKind) !void {
         try self.edges.append(self.allocator, CfgEdge.initWithKind(from, to, kind));
+    }
+
+    pub fn addProngEdge(self: *Cfg, from: CfgNodeId, to: CfgNodeId, prong: u32) !void {
+        try self.edges.append(self.allocator, .{ .from = from, .to = to, .kind = .normal, .prong = prong });
     }
 
     pub fn nodeCount(self: *const Cfg) usize {

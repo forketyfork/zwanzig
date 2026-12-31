@@ -31,10 +31,6 @@ fn foo(opt: ?i32) !void {
         _ = err;
     };
 
-    errdefer |err| {
-        _ = err;
-    };
-
     switch (Value{ .ok = 1 }) {
         .ok => |value_ok| {
             _ = value_ok;

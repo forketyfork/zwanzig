@@ -1,5 +1,6 @@
 const std = @import("std");
-const compat = @import("compat.zig");
+const ParseFailure = @import("parse_failure.zig").ParseFailure;
+const syntax = @import("syntax.zig");
 const diagnostic = @import("diagnostic.zig");
 const types_mod = @import("types.zig");
 const bindings_mod = @import("bindings.zig");
@@ -24,7 +25,7 @@ pub const Source = struct {
     /// The config file of the run, for the options of a rule. Null without one.
     config: ?*const @import("config.zig").Config = null,
 
-    cached_ast: ?std.zig.Ast = null,
+    cached_syntax: ?syntax.Syntax = null,
     cached_location_mapper: ?LocationMapper = null,
     cached_decl_index: ?DeclIndex = null,
     decl_index_load_attempted: bool = false,
@@ -40,7 +41,6 @@ pub const Source = struct {
             .allocator = allocator,
             .file_path = file_path,
             .content = content,
-            .cached_ast = null,
             .cached_location_mapper = null,
             .cached_decl_index = null,
             .decl_index_load_attempted = false,
@@ -48,8 +48,8 @@ pub const Source = struct {
     }
 
     pub fn deinit(self: *Source) void {
-        if (self.cached_ast) |*ast_ptr| {
-            ast_ptr.deinit(self.allocator);
+        if (self.cached_syntax) |*cached| {
+            cached.tree.deinit(self.allocator);
         }
         if (self.cached_location_mapper) |*mapper| {
             mapper.deinit();
@@ -85,11 +85,18 @@ pub const Source = struct {
     }
 
     pub fn ast(self: *Source) !*const std.zig.Ast {
-        if (self.cached_ast == null) {
-            const parsed = try compat.parseAst(self.allocator, self.content);
-            self.cached_ast = parsed;
+        if (self.cached_syntax == null) {
+            self.cached_syntax = try syntax.parse(self.allocator, self.content);
         }
-        return &self.cached_ast.?;
+        return &self.cached_syntax.?.tree;
+    }
+
+    /// Why the file does not have a complete syntax tree, or null when it has one.
+    pub fn parseFailure(self: *Source, allocator: std.mem.Allocator) std.mem.Allocator.Error!?ParseFailure {
+        const tree = try self.ast();
+        const cached = self.cached_syntax orelse unreachable;
+        if (cached.too_deep_at) |token| return try ParseFailure.tooDeep(allocator, self.file_path, tree, token);
+        return ParseFailure.fromTree(allocator, self.file_path, tree);
     }
 
     /// The name bindings of the file: what each identifier refers to. They are built on the
@@ -316,7 +323,7 @@ test "Source tokens caching via AST" {
 
     try testing.expect(tokens1.len == tokens2.len);
     try testing.expect(tokens1.len > 0);
-    try testing.expect(source.cached_ast != null);
+    try testing.expect(source.cached_syntax != null);
 }
 
 test "Source AST caching" {
