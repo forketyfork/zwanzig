@@ -61,6 +61,7 @@ test {
     _ = @import("rules/sentinel_alloc.zig");
     _ = @import("rules/shadowed_variable.zig");
     _ = @import("semantic/comptime_known.zig");
+    _ = @import("semantic/origins.zig");
     _ = @import("semantic/project.zig");
     _ = @import("semantic/returned_params.zig");
     _ = @import("semantic/types.zig");

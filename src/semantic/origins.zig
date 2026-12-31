@@ -1,0 +1,316 @@
+//! Origins: where the memory lives that the pointers in a value point to, kept per variable and
+//! struct field while a dataflow follows the assignments of a function.
+
+const std = @import("std");
+const ids = @import("../ids.zig");
+
+pub const OriginKind = enum {
+    unknown,
+    stack,
+    static,
+    heap,
+};
+
+pub const Origin = struct {
+    kind: OriginKind,
+    token: ?u32,
+
+    pub fn unknown() Origin {
+        return .{ .kind = .unknown, .token = null };
+    }
+};
+
+/// Struct field chains longer than this are folded into their prefix of this length, which
+/// keeps the set of tracked paths finite.
+pub const max_path_depth = 4;
+
+/// Field id of a name that no tracked path contains; a read through it sees only its prefix.
+pub const untracked_field: u32 = std.math.maxInt(u32);
+
+/// Field id that stands for every element of an array, or of the memory a slice or pointer
+/// reaches, so that writing an element leaves the origin of the slice or pointer itself alone.
+pub const element_field: u32 = std.math.maxInt(u32) - 1;
+
+/// A chain of struct field names, each interned in `FieldNames`.
+pub const FieldChain = struct {
+    len: u8 = 0,
+    names: [max_path_depth]u32 = @splat(0),
+
+    /// The chain extended by `name`, or null when it is already at `max_path_depth`.
+    pub fn child(self: FieldChain, name: u32) ?FieldChain {
+        if (self.len == max_path_depth) return null;
+        var out = self;
+        out.names[out.len] = name;
+        out.len += 1;
+        return out;
+    }
+
+    pub fn prefix(self: FieldChain, len: u8) FieldChain {
+        var out: FieldChain = .{ .len = len };
+        @memcpy(out.names[0..len], self.names[0..len]);
+        return out;
+    }
+};
+
+/// A storage location tracked by the dataflow: a variable (`h`) or a field chain under it
+/// (`h.inner.ptr`). For a pointer variable, the fields are those of its pointee.
+pub const Path = struct {
+    var_id: ids.VarId,
+    fields: FieldChain = .{},
+
+    pub fn root(var_id: ids.VarId) Path {
+        return .{ .var_id = var_id };
+    }
+
+    pub fn prefix(self: Path, len: u8) Path {
+        return .{ .var_id = self.var_id, .fields = self.fields.prefix(len) };
+    }
+
+    pub fn parent(self: Path) Path {
+        return self.prefix(self.fields.len - 1);
+    }
+
+    /// True when `self` is `ancestor` or lies under it.
+    pub fn isWithin(self: Path, ancestor: Path) bool {
+        if (self.var_id != ancestor.var_id) return false;
+        if (self.fields.len < ancestor.fields.len) return false;
+        const len = ancestor.fields.len;
+        return std.mem.eql(u32, self.fields.names[0..len], ancestor.fields.names[0..len]);
+    }
+
+    /// `self` extended by `rel`; `clamped` tells that the result was cut at `max_path_depth`.
+    pub fn concat(self: Path, rel: FieldChain) struct { path: Path, clamped: bool } {
+        var out = self;
+        for (rel.names[0..rel.len]) |name| {
+            out.fields = out.fields.child(name) orelse return .{ .path = out, .clamped = true };
+        }
+        return .{ .path = out, .clamped = false };
+    }
+};
+
+/// The origin of one part of a value, at `rel` below the value itself. A value is described
+/// by its own entry (empty `rel`) first, followed by entries for the fields that differ.
+pub const FieldOrigin = struct {
+    rel: FieldChain,
+    origin: Origin,
+    /// Merged into what the path already holds instead of replacing it, because the
+    /// field chain was cut at `max_path_depth`.
+    weak: bool = false,
+};
+
+/// Origins per storage path. The origin at a path without an entry is that of its nearest
+/// ancestor with one (see `effective`), so an entry exists only where a field differs from
+/// the struct that holds it. `normalize` restores that invariant, which makes the
+/// representation canonical, so `eql` can compare entries directly.
+pub const OriginState = struct {
+    allocator: std.mem.Allocator,
+    origins: std.AutoHashMap(Path, Origin),
+
+    pub fn init(allocator: std.mem.Allocator) OriginState {
+        return .{
+            .allocator = allocator,
+            .origins = std.AutoHashMap(Path, Origin).init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *OriginState) void {
+        self.origins.deinit();
+    }
+
+    pub fn clone(self: *const OriginState) !OriginState {
+        return .{ .allocator = self.allocator, .origins = try self.origins.clone() };
+    }
+
+    pub fn eql(self: *const OriginState, other: *const OriginState) bool {
+        if (self.origins.count() != other.origins.count()) return false;
+        var iter = self.origins.iterator();
+        while (iter.next()) |entry| {
+            const other_origin = other.origins.get(entry.key_ptr.*) orelse return false;
+            if (!originEqual(entry.value_ptr.*, other_origin)) return false;
+        }
+        return true;
+    }
+
+    /// The origin of the pointers held directly at `path`, not counting fields with an
+    /// entry of their own.
+    pub fn effective(self: *const OriginState, path: Path) Origin {
+        var len = path.fields.len;
+        while (true) : (len -= 1) {
+            if (self.origins.get(path.prefix(len))) |origin| return origin;
+            if (len == 0) return Origin.unknown();
+        }
+    }
+
+    /// The origin of the whole value at `path`: its own and that of every field under it.
+    pub fn valueAt(self: *const OriginState, path: Path) Origin {
+        var result = self.effective(path);
+        var iter = self.origins.iterator();
+        while (iter.next()) |entry| {
+            if (entry.key_ptr.fields.len > path.fields.len and entry.key_ptr.isWithin(path)) {
+                result = mergeOrigin(result, entry.value_ptr.*);
+            }
+        }
+        return result;
+    }
+
+    pub fn tracksVar(self: *const OriginState, var_id: ids.VarId) bool {
+        var iter = self.origins.keyIterator();
+        while (iter.next()) |key| {
+            if (key.var_id == var_id) return true;
+        }
+        return false;
+    }
+
+    /// Replaces the value at `path` with `value`, dropping what any field under `path` held.
+    pub fn assign(self: *OriginState, path: Path, value: []const FieldOrigin) !void {
+        var to_remove: std.ArrayList(Path) = .empty;
+        defer to_remove.deinit(self.allocator);
+        var iter = self.origins.keyIterator();
+        while (iter.next()) |key| {
+            if (key.isWithin(path)) try to_remove.append(self.allocator, key.*);
+        }
+        for (to_remove.items) |key| {
+            _ = self.origins.remove(key);
+        }
+
+        // Exact parts first: a part cut at `max_path_depth` can land on the path of an exact
+        // one, and must join into it rather than be replaced by it.
+        for ([_]bool{ false, true }) |joining| {
+            for (value) |part| {
+                const target = path.concat(part.rel);
+                if ((part.weak or target.clamped) != joining) continue;
+                const origin = if (joining) mergeOrigin(self.effective(target.path), part.origin) else part.origin;
+                try self.origins.put(target.path, origin);
+            }
+        }
+        try self.normalize();
+    }
+
+    /// Joins `value` into what `path` already holds: the result of an assignment that may
+    /// or may not have written this path.
+    pub fn assignWeak(self: *OriginState, path: Path, value: []const FieldOrigin) !void {
+        var written = try self.clone();
+        defer written.deinit();
+        try written.assign(path, value);
+        try self.mergeWith(&written);
+    }
+
+    /// Pointwise join: every path takes the merge of its effective origin on both sides.
+    pub fn mergeWith(self: *OriginState, other: *const OriginState) !void {
+        var merged = OriginState.init(self.allocator);
+        errdefer merged.deinit();
+
+        inline for (.{ self, other }) |side| {
+            var iter = side.origins.keyIterator();
+            while (iter.next()) |key| {
+                if (merged.origins.contains(key.*)) continue;
+                try merged.origins.put(key.*, mergeOrigin(self.effective(key.*), other.effective(key.*)));
+            }
+        }
+        try merged.normalize();
+
+        self.origins.deinit();
+        self.origins = merged.origins;
+    }
+
+    /// Drops entries that equal what their parent path already supplies.
+    pub fn normalize(self: *OriginState) !void {
+        var redundant: std.ArrayList(Path) = .empty;
+        defer redundant.deinit(self.allocator);
+
+        var iter = self.origins.iterator();
+        while (iter.next()) |entry| {
+            const key = entry.key_ptr.*;
+            const inherited = if (key.fields.len == 0) Origin.unknown() else self.effective(key.parent());
+            if (originEqual(entry.value_ptr.*, inherited)) try redundant.append(self.allocator, key);
+        }
+        for (redundant.items) |key| {
+            _ = self.origins.remove(key);
+        }
+    }
+};
+
+/// Interns struct field names so paths can be compared by integer.
+pub const FieldNames = struct {
+    allocator: std.mem.Allocator,
+    ids: std.StringHashMapUnmanaged(u32) = .empty,
+
+    pub fn deinit(self: *FieldNames) void {
+        self.ids.deinit(self.allocator);
+    }
+
+    pub fn intern(self: *FieldNames, name: []const u8) !u32 {
+        const entry = try self.ids.getOrPut(self.allocator, name);
+        if (!entry.found_existing) entry.value_ptr.* = @intCast(self.ids.count() - 1);
+        return entry.value_ptr.*;
+    }
+
+    /// The id of `name`, or `untracked_field` when no path has used it yet.
+    pub fn lookup(self: *const FieldNames, name: []const u8) u32 {
+        return self.ids.get(name) orelse untracked_field;
+    }
+};
+
+pub fn originEqual(a: Origin, b: Origin) bool {
+    return a.kind == b.kind and a.token == b.token;
+}
+
+/// May-escape merge: keeps any proven stack origin, otherwise preserves known safe origins.
+/// Two origins of one kind keep the earlier token whatever their order, so that a loop which
+/// moves origins between variables cannot alternate their tokens forever.
+pub fn mergeOrigin(a: Origin, b: Origin) Origin {
+    if (a.kind == .stack and b.kind == .stack) return .{ .kind = .stack, .token = earlierToken(a.token, b.token) };
+    if (a.kind == .stack) return a;
+    if (b.kind == .stack) return b;
+    if (a.kind == .unknown) return b;
+    if (b.kind == .unknown) return a;
+    if (a.kind == b.kind) return .{ .kind = a.kind, .token = earlierToken(a.token, b.token) };
+    return Origin.unknown();
+}
+
+fn earlierToken(a: ?u32, b: ?u32) ?u32 {
+    const a_token = a orelse return b;
+    const b_token = b orelse return a;
+    return @min(a_token, b_token);
+}
+
+test "assign joins a part cut at max_path_depth into the exact part on the same path" {
+    var state = OriginState.init(std.testing.allocator);
+    defer state.deinit();
+    const target = Path{ .var_id = ids.varId(1), .fields = .{ .len = 3, .names = .{ 0, 1, 2, 0 } } };
+    // A copy lists the parts of its source in hash-map order, so the deeper part may come first.
+    const value = [_]FieldOrigin{
+        .{ .rel = .{ .len = 2, .names = .{ 3, 4, 0, 0 } }, .origin = .{ .kind = .stack, .token = 7 } },
+        .{ .rel = .{ .len = 1, .names = .{ 3, 0, 0, 0 } }, .origin = .{ .kind = .static, .token = 8 } },
+    };
+    try state.assign(target, &value);
+    const landing = Path{ .var_id = ids.varId(1), .fields = .{ .len = 4, .names = .{ 0, 1, 2, 3 } } };
+    try std.testing.expectEqual(OriginKind.stack, state.effective(landing).kind);
+}
+
+test "mergeOrigin does not depend on the order of its operands" {
+    const pairs = [_][2]Origin{
+        .{ .{ .kind = .stack, .token = 3 }, .{ .kind = .stack, .token = 9 } },
+        .{ .{ .kind = .stack, .token = null }, .{ .kind = .stack, .token = 9 } },
+        .{ .{ .kind = .static, .token = 3 }, .{ .kind = .static, .token = 9 } },
+        .{ .{ .kind = .heap, .token = 3 }, .{ .kind = .heap, .token = 9 } },
+    };
+    for (pairs) |pair| {
+        try std.testing.expect(originEqual(mergeOrigin(pair[0], pair[1]), mergeOrigin(pair[1], pair[0])));
+    }
+}
+
+fn mergeRedundantStates(allocator: std.mem.Allocator) !void {
+    var left = OriginState.init(allocator);
+    defer left.deinit();
+    var right = OriginState.init(allocator);
+    defer right.deinit();
+    try left.origins.put(Path.root(ids.varId(1)), .{ .kind = .stack, .token = 1 });
+    // Equal to what the merged root supplies, so `normalize` has an entry to drop.
+    try right.origins.put(.{ .var_id = ids.varId(1), .fields = .{ .len = 1 } }, .{ .kind = .stack, .token = 1 });
+    try left.mergeWith(&right);
+}
+
+test "mergeWith leaves its state owning a valid map when an allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, mergeRedundantStates, .{});
+}
