@@ -22,6 +22,19 @@ Or to disable specific rules:
 }
 ```
 
+## Editor support
+
+[`zwanzig.schema.json`](../zwanzig.schema.json) is the [JSON Schema](https://json-schema.org) of the config file. An editor that knows JSON Schema completes the keys and rule names and marks an unknown key or rule name and a value of the wrong type or out of range. Two things only zwanzig checks: the form of the `exclude` patterns, and that a number is written as a whole number (`5`, not `5.0`). Name the schema in the config file:
+
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/forketyfork/zwanzig/main/zwanzig.schema.json",
+  "enabled_rules": ["unused-decl"]
+}
+```
+
+The URL above describes the development version. To match a release, use its tag in place of `main`. The schema and the `$schema` key need a release after 0.21.0: an older zwanzig rejects the key as unknown. Zwanzig does not read the schema.
+
 ## Configuration precedence
 
 1. CLI flags (`--do` and `--skip`) always override config file settings
@@ -57,6 +70,7 @@ Widening is on by default. Use `--use-widening` to force it on from the CLI (ove
 
 ## Config file format
 
+- `$schema`: The JSON Schema of the file, for editors (string, see [Editor support](#editor-support))
 - `enabled_rules`: Array of rule names to run (allowlist mode)
 - `disabled_rules`: Array of rule names to skip (blocklist mode)
 - `max_worklist_steps`: Maximum worklist steps per engine run (positive integer)
@@ -88,11 +102,53 @@ Sample config: [docs/zwanzig.sample.json](zwanzig.sample.json)
 - `severity`: `"error"`, `"warning"` or `"hint"`. It replaces the severity of the findings of the rule, in every output format. `rules` does not turn a rule on or off; `enabled_rules`, `disabled_rules`, `--do` and `--skip` do.
 - `possible`: `"error"`, `"warning"`, `"hint"` or `"off"`, for `divide-by-zero-engine` and `slice-bounds-engine`. These rules tell a *definite* finding, which holds on every path where zwanzig knows the value, from a *possible* one, which holds on some of them or on a value that may be in range. `possible` sets the severity of the possible findings or turns them off.
 
+- `report_defaults`: `true` or `false` (the default), for `swallowed-error`. With `true` the rule also reports a handler that is one value or one jump, such as `catch null` or `catch continue` (see [RULES.md](RULES.md#swallowed-error)).
+- `types`, `functions`, `constants`, `variables`: lists of styles, for `identifier-style` (see [identifier-style naming styles](#identifier-style-naming-styles)).
+
 `severity` can lower a possible finding, but it does not raise it: with `"severity": "error"` a possible finding keeps its own severity unless `possible` says otherwise.
 
 The names in `rules` must be current rule names; an old name of a rule is an error. A config file with `rules` and without `enabled_rules` or `disabled_rules` runs all rules, as every config file does.
 
 To adopt a rule without failing CI, give it the severity `warning` and run `zwanzig --fail-on error` (see [USAGE.md](USAGE.md#exit-status)).
+
+## identifier-style naming styles
+
+By default `identifier-style` follows the Zig style guide. Each of these options replaces the accepted styles of one kind of name with a list of `"PascalCase"`, `"camelCase"`, `"snake_case"` and `"SCREAMING_SNAKE_CASE"`. An empty list turns the check of that kind off.
+
+| Option | Default | Covers |
+|---|---|---|
+| `types` | `["PascalCase"]` | types and functions that return a type |
+| `functions` | `["camelCase"]` | functions and other callables |
+| `constants` | `["snake_case"]` | constants |
+| `variables` | `["snake_case"]` | variables, parameters and payloads |
+
+Where the rule cannot tell which kind a name is, it accepts the styles of each kind that the name may be. A parameter, payload or constant that holds a function may follow the `functions` styles or those of its own kind.
+
+Some conventions hold whatever the options say: a namespace may be snake_case or PascalCase, an alias of a type-returning function may be camelCase, and a function that returns a namespace may be camelCase or follow the `functions` styles.
+
+For C or OS bindings, which keep the names of the C headers:
+
+```json
+{
+  "rules": {
+    "identifier-style": {
+      "constants": ["snake_case", "SCREAMING_SNAKE_CASE"],
+      "types": ["PascalCase", "snake_case", "SCREAMING_SNAKE_CASE"],
+      "functions": ["camelCase", "snake_case", "SCREAMING_SNAKE_CASE"]
+    }
+  }
+}
+```
+
+For a project that writes functions in snake_case:
+
+```json
+{
+  "rules": {
+    "identifier-style": { "functions": ["snake_case"] }
+  }
+}
+```
 
 ## Errors in the config file
 

@@ -28,7 +28,7 @@ const IrNode = graph.IrNode;
 const IrTag = graph.IrTag;
 const CfgNodeId = ids.CfgNodeId;
 
-pub const Error = std.mem.Allocator.Error || error{InvalidAst};
+pub const Error = std.mem.Allocator.Error || error{ TokenOutsideOfFile, InvalidAst };
 
 /// The point that control has reached: behind `node`. The next node attaches there with an edge
 /// of `kind`. The functions of the builder return null where control does not get past the code.
@@ -59,6 +59,8 @@ pub const FlowBuilder = struct {
     semantics: *const semantic_types.File,
     /// The constructs around the current code, the innermost one last.
     targets: std.ArrayList(JumpTarget) = .empty,
+    /// How many of them are outside the innermost `catch` handler around the current code.
+    targets_outside_handler: usize = 0,
     /// For each node of the graph, whether an edge goes to it.
     reached: std.ArrayList(bool) = .empty,
 
@@ -165,6 +167,14 @@ pub const FlowBuilder = struct {
             .@"while", .while_simple, .while_cont => return loops.addWhile(self, node, at),
             .@"for", .for_simple => return loops.addFor(self, node, at),
             .block, .block_semicolon, .block_two, .block_two_semicolon => return self.block(node, at),
+            .assign_destructure => {
+                // The targets are evaluated before the value.
+                const full = tree.assignDestructure(@enumFromInt(node));
+                var targets_end = at;
+                for (full.ast.variables) |variable| targets_end = (try self.expression(@intFromEnum(variable), targets_end)) orelse return null;
+                const value_end = (try self.expression(@intFromEnum(full.ast.value_expr), targets_end)) orelse return null;
+                return try self.append(value_end, .expr, node);
+            },
             .bool_and, .bool_or => {
                 const value_end = (try self.expression(node, at)) orelse return null;
                 return try self.append(value_end, .expr, node);
@@ -248,10 +258,16 @@ pub const FlowBuilder = struct {
         const tree = self.tree;
         const opt_label, const opt_value = tree.nodeData(@enumFromInt(node)).opt_token_and_opt_node;
         const operands_end = (try self.operands(node, at)) orelse return null;
-        const from = try self.append(operands_end, .expr, node);
+        const jump_end = try self.append(operands_end, .expr, node);
 
         // The compiler rejects a jump without a target. The path ends there.
-        const target = self.findTarget(self.labelName(opt_label.unwrap())) orelse return null;
+        const target_index = self.findTarget(self.labelName(opt_label.unwrap())) orelse return null;
+        const target = self.targets.items[target_index];
+        // A jump out of a handler ends the handling of the error, as the end of the handler does.
+        const from = if (target_index < self.targets_outside_handler)
+            try self.appendNode(.{ .node = jump_end.node, .kind = .catch_success }, IrNode.init(.nop))
+        else
+            jump_end;
         if (tree.nodeTag(@enumFromInt(node)) == .@"break") {
             try self.connectAs(from, target.exit, .jump);
             return null;
@@ -264,15 +280,15 @@ pub const FlowBuilder = struct {
         return null;
     }
 
-    /// The construct with the label, or the innermost loop for a jump without one.
-    fn findTarget(self: *const FlowBuilder, label: ?[]const u8) ?JumpTarget {
+    /// The index of the construct with the label, or of the innermost loop for a jump without one.
+    fn findTarget(self: *const FlowBuilder, label: ?[]const u8) ?usize {
         var index = self.targets.items.len;
         while (index > 0) {
             index -= 1;
             const target = self.targets.items[index];
             if (label) |name| {
-                if (std.mem.eql(u8, target.label orelse continue, name)) return target;
-            } else if (target.kind == .loop) return target;
+                if (std.mem.eql(u8, target.label orelse continue, name)) return index;
+            } else if (target.kind == .loop) return index;
         }
         return null;
     }
@@ -480,6 +496,23 @@ const TestFlow = struct {
         for (actual.items) |next| std.debug.print("  runs: {s}\n", .{next});
         for (expected) |wanted| std.debug.print("  expected: {s}\n", .{wanted});
         return error.TestExpectedEqual;
+    }
+
+    /// Checks the kinds of all the edges behind `code`, in the order of the graph.
+    fn expectBranchKinds(self: *TestFlow, code: []const u8, expected: []const EdgeKind) !void {
+        const from = (try self.find(code)) orelse return error.NoSuchNode;
+        var actual: std.ArrayList(EdgeKind) = .empty;
+        defer actual.deinit(allocator);
+        for (self.cfg.edges.items) |edge| {
+            if (edge.from == from) try actual.append(allocator, edge.kind);
+        }
+        std.mem.sort(EdgeKind, actual.items, {}, struct {
+            fn lessThan(_: void, a: EdgeKind, b: EdgeKind) bool {
+                return @intFromEnum(a) < @intFromEnum(b);
+            }
+        }.lessThan);
+        for (expected) |kind| try std.testing.expect(std.mem.indexOfScalar(EdgeKind, actual.items, kind) != null);
+        try std.testing.expectEqual(expected.len, actual.items.len);
     }
 
     fn expectAbsent(self: *TestFlow, code: []const u8) !void {
@@ -715,11 +748,13 @@ test "and and or skip the right operand" {
     defer flow.deinit();
     try flow.expectNext("a", &.{ "try b()", "a and try b()" });
     try flow.expectEdgeKind("a", "try b()", .branch_true);
+    try flow.expectBranchKinds("a", &.{ .branch_true, .branch_false });
     try flow.expectNext("a and try b()", &.{ "one()", "two()" });
 
     var other = try TestFlow.init("fn f(a: bool) !void { _ = a or try b(); }");
     defer other.deinit();
     try other.expectEdgeKind("a", "try b()", .branch_false);
+    try other.expectBranchKinds("a", &.{ .branch_false, .branch_true });
 }
 
 test "a continue of a labeled switch enters the prong of its value" {
@@ -915,4 +950,123 @@ test "nodeOf finds the code that evaluates an expression" {
             try std.testing.expectEqualStrings(wanted, actual orelse return error.NoSuchNode);
         } else try std.testing.expectEqual(null, actual);
     }
+}
+
+test "a jump out of a handler ends the handling, and a jump inside it does not" {
+    var flow = try TestFlow.init(
+        \\fn f() void {
+        \\    while (a()) {
+        \\        b() catch {
+        \\            while (c()) { if (d()) break; }
+        \\            continue;
+        \\        };
+        \\    }
+        \\}
+    );
+    defer flow.deinit();
+    try flow.expectBranchKinds("break", &.{.jump});
+    try flow.expectBranchKinds("continue", &.{.catch_success});
+    try flow.expectNext("continue", &.{"a()"});
+}
+
+test "the targets of a destructuring come before the value" {
+    var flow = try TestFlow.init("fn f(items: []u8) !void { var x: u8 = 0; items[a() orelse return], x = .{ try b(), 2 }; }");
+    defer flow.deinit();
+    try flow.expectNext("var x: u8 = 0", &.{"a()"});
+    try flow.expectNext("a()", &.{ "return", "try b()" });
+}
+
+test "a call that never returns ends the statement that it is an operand of" {
+    var flow = try TestFlow.init("fn die() noreturn { unreachable; }\nfn f() void { one(die()); two(); }");
+    defer flow.deinit();
+    try flow.expectNext("entry", &.{"die()"});
+    try flow.expectNext("die()", &.{});
+    try flow.expectAbsent("one(die())");
+}
+
+test "a continue with a value that a named constant can have enters every prong" {
+    var flow = try TestFlow.init(
+        \\fn f(start: State) void {
+        \\    sw: switch (start) {
+        \\        .a => continue :sw .b,
+        \\        State.other => one(),
+        \\        else => two(),
+        \\    }
+        \\}
+    );
+    defer flow.deinit();
+    try flow.expectNext("continue :sw .b", &.{"switch"});
+}
+
+test "a comptime block that continues a labeled switch leaves no edge to a removed node" {
+    var flow = try TestFlow.init(
+        \\fn f(start: State, comptime a: bool) void {
+        \\    sw: switch (start) {
+        \\        .a => {
+        \\            comptime { if (a) continue :sw next(); }
+        \\            continue :sw other();
+        \\        },
+        \\        else => one(),
+        \\    }
+        \\}
+    );
+    defer flow.deinit();
+    for (flow.cfg.edges.items) |edge| {
+        try std.testing.expect(ids.cfgIndex(edge.from) < flow.cfg.nodeCount());
+        try std.testing.expect(ids.cfgIndex(edge.to) < flow.cfg.nodeCount());
+    }
+    try flow.expectNext("continue :sw other()", &.{"switch"});
+}
+
+test "nodeOf takes the statement of a loop body and the right side of an and" {
+    var flow = try TestFlow.init(
+        \\fn f(m: ?u8, k: u8, c: bool) !void {
+        \\    var total: u8 = 0;
+        \\    while (c) total += k + 1 + (m orelse break);
+        \\    _ = c and k + 2 == try g();
+        \\}
+    );
+    defer flow.deinit();
+    const tree = try flow.source.ast();
+    const parent_map = try ast_walk.buildParentMap(TestFlow.allocator, tree);
+    defer TestFlow.allocator.free(parent_map);
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "k + 1", "total += k + 1 + (m orelse break)" },
+        .{ "k + 2", "k + 2 == try g()" },
+    }) |case| {
+        const site: u32 = for (0..tree.nodes.len) |node| {
+            if (std.mem.eql(u8, tree.getNodeSource(@enumFromInt(node)), case[0])) break @intCast(node);
+        } else return error.NoSuchNode;
+        const found = flow.cfg.nodeOf(tree, parent_map, site) orelse return error.NoSuchNode;
+        try std.testing.expectEqual(flow.cfg.nodes.items[ids.cfgIndex(found)].ir_node.tag, .expr);
+        try std.testing.expectEqualStrings(case[1], (try flow.name(flow.cfg.nodes.items[ids.cfgIndex(found)])) orelse return error.NoSuchNode);
+    }
+}
+
+test "the builder reports each failed allocation and leaks nothing" {
+    const code: [:0]const u8 =
+        \\fn die() noreturn { unreachable; }
+        \\fn f(a: ?u8, b: bool, k: enum { x, y, z }, items: []u8) !u8 {
+        \\    const r = outer: while (b) : (try next()) {
+        \\        for (items, 0..) |i, n| { if (i == n) continue :outer; if (b) break :outer 1; } else { defer next(); }
+        \\        const v = sw: switch (k) { .x => continue :sw .y, .y => continue :sw key(), .z => a orelse die() };
+        \\        const w = blk: { errdefer next(); if (b and try g()) break :blk g() catch |e| switch (e) { error.A => 1, else => return e }; break :blk v; };
+        \\        _ = comptime z: { if (b) break :z 1; break :outer 3; };
+        \\        const p, var q: u8 = .{ try g(), a orelse break w };
+        \\        q += p;
+        \\    } else 4;
+        \\    return r;
+        \\}
+    ;
+    const build = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var source = Source.init(allocator, "test.zig", code);
+            defer source.deinit();
+            const root_decls = (try source.ast()).rootDecls();
+            var builder = TestFlow.CfgBuilder.init(allocator);
+            var cfg = (try builder.buildFromFn(&source, ids.astId(@intFromEnum(root_decls[root_decls.len - 1])))) orelse return error.TestUnexpectedResult;
+            cfg.deinit();
+        }
+    }.run;
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, build, .{});
 }
