@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `swallowed-error` no longer reports a handler that keeps the error value, passes on another error, or asserts with `unreachable` or `@panic` that the error does not happen (#321). `empty-catch-engine`, `empty-errdefer` and `empty-defer` accept a block that has a comment, and `swallowed-error` a handler with one (#322). The messages say that a comment inside the handler explains an ignored error.
+- `identifier-style` asks what a name holds instead of guessing from its spelling: captures and parameters that hold a type are PascalCase (#318), a TitleCase field or function no longer makes a constant a "type alias" (#319), an annotated constant such as `const allocator: std.mem.Allocator = ...` is not reported as a type, also in the message of `unused-decl` (#320), and names of functions may be camelCase. An underscore between two digits is accepted in a PascalCase name (`Sha3_256`).
 - Files larger than 10 MB are now analyzed. Before, one such file ended the run with `error: StreamTooLong` and no file name. (#274)
 - On a file that does not parse, only the rules that read its text or tokens report: `todo`, `dupe-import` and `unknown-suppression`. The other rules reported names as unused because the parser had dropped their uses. `unused-decl` now counts every name in such a file as used in the other files too. (#317)
 - The range of an `unreachable-code-engine` finding no longer includes the blank lines after the code. (#293)
