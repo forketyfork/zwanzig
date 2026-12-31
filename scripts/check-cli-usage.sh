@@ -9,7 +9,9 @@
 # - a suppression comment that names a rule that zwanzig does not know gives a diagnostic
 #   in every output format, and text in a string literal is not a suppression comment;
 # - `--exclude` and the `exclude` key of the config file keep files out of a directory
-#   scan, each relative to its own base directory, and an invalid pattern is a usage error.
+#   scan, each relative to its own base directory, and an invalid pattern is a usage error;
+# - "rules" of the config file sets the severity of the findings of a rule, also of the
+#   findings of the project pass, and `--fail-on` says which severities fail the run.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -334,3 +336,50 @@ expect_in stderr.txt "Error: invalid exclude pattern '../src' in \"exclude\" of 
 expect_not_in stdout.txt "Found"
 
 echo "CLI excludes paths from a directory scan and rejects invalid exclude patterns."
+
+severity_dir="$work_dir/severity"
+mkdir "$severity_dir"
+printf 'pub fn divide(a: u32) u32 {\n    // TODO x\n    return a / 0;\n}\n' > "$severity_dir/a.zig"
+printf 'const a = @import("a.zig");\npub fn main() void {\n    _ = a;\n}\npub fn unused() void {}\n' > "$severity_dir/main.zig"
+config="$work_dir/severity.json"
+printf '{ "enabled_rules": ["todo", "unused-decl", "divide-by-zero-engine"], "rules": { "todo": { "severity": "error" }, "unused-decl": { "severity": "hint" } } }\n' > "$config"
+
+run --config severity.json severity
+expect_status 1 "a config with severities"
+expect_in stdout.txt "error: [todo]"
+# `divide` has no user, which the project pass reports.
+expect_in stdout.txt "hint: [unused-decl]"
+expect_not_in stdout.txt "warning: [unused-decl]"
+
+printf '{ "enabled_rules": ["todo", "unused-decl"], "rules": { "todo": { "severity": "warning" } } }\n' > "$config"
+run --config severity.json --fail-on error severity
+expect_status 0 "--fail-on error with warnings only"
+expect_in stdout.txt "warning: [todo]"
+run --config severity.json --fail-on warning severity
+expect_status 1 "--fail-on warning with a warning"
+run --config severity.json --fail-on never severity
+expect_status 1 "--fail-on with an invalid severity"
+expect_in stderr.txt "Error: invalid severity 'never' for --fail-on (use 'error', 'warning', or 'hint')"
+
+printf '{ "enabled_rules": ["divide-by-zero-engine"], "rules": { "divide-by-zero-engine": { "severity": "hint" } } }\n' > "$config"
+run --config severity.json severity
+expect_in stdout.txt "hint: [divide-by-zero-engine] division by zero"
+
+# `d` is zero on one of the two paths, so the finding is a possible one.
+printf 'pub fn warn(flag: bool) u32 {\n    var d: u32 = 2;\n    if (flag) {\n        d = 0;\n    }\n    return 20 / d;\n}\n' > "$severity_dir/a.zig"
+printf '{ "enabled_rules": ["divide-by-zero-engine"], "use_widening": false, "rules": { "divide-by-zero-engine": { "severity": "error" } } }\n' > "$config"
+run --config severity.json severity
+expect_in stdout.txt "warning: [divide-by-zero-engine] possible division by zero"
+printf '{ "enabled_rules": ["divide-by-zero-engine"], "use_widening": false, "rules": { "divide-by-zero-engine": { "possible": "hint" } } }\n' > "$config"
+run --config severity.json severity
+expect_in stdout.txt "hint: [divide-by-zero-engine] possible division by zero"
+printf '{ "enabled_rules": ["divide-by-zero-engine"], "use_widening": false, "rules": { "divide-by-zero-engine": { "possible": "off" } } }\n' > "$config"
+run --config severity.json severity
+expect_status 0 "possible: off"
+expect_in stdout.txt "No issues found."
+
+printf '{ "rules": { "todos": { "severity": "hint" } } }\n' > "$config"
+run --config severity.json severity
+expect_status 1 "rules with an unknown rule"
+expect_in stderr.txt "Error: unknown rule 'todos' in \"rules\" of severity.json; did you mean 'todo'?"
+echo "CLI applies the severities of the config file and --fail-on."

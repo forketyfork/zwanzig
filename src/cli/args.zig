@@ -3,6 +3,8 @@ const analyzer_mod = @import("../analyzer.zig");
 const RuleFilter = @import("../rule_filter.zig").RuleFilter;
 const build_metadata = @import("../build_metadata.zig");
 const name_suggestion = @import("../name_suggestion.zig");
+const config = @import("../config.zig");
+const Severity = @import("../diagnostic.zig").Severity;
 
 const OutputFormat = analyzer_mod.Analyzer.OutputFormat;
 const BuildMetadata = build_metadata.BuildMetadata;
@@ -16,6 +18,8 @@ pub const CliArgs = struct {
     build_metadata: ?BuildMetadata,
     config_path: ?[]const u8,
     output_format: OutputFormat,
+    /// The lowest severity of a finding that fails the run.
+    fail_on: Severity = .hint,
     use_cache: bool,
     max_worklist_steps: ?usize,
     max_states_per_point: ?u32,
@@ -33,6 +37,7 @@ pub const CliError = error{
     OutOfMemory,
     InvalidTargetTriple,
     InvalidOutputFormat,
+    InvalidSeverity,
     InvalidNumericValue,
     UnknownFlag,
 };
@@ -48,6 +53,7 @@ pub const Flag = enum {
     target,
     config,
     format,
+    fail_on,
     max_steps,
     max_states_per_point,
     use_widening,
@@ -69,6 +75,7 @@ pub const Flag = enum {
             .target => "--target",
             .config => "--config",
             .format => "--format",
+            .fail_on => "--fail-on",
             .max_steps => "--max-steps",
             .max_states_per_point => "--max-states-per-point",
             .use_widening => "--use-widening",
@@ -91,6 +98,7 @@ pub const Flag = enum {
             .target,
             .config,
             .format,
+            .fail_on,
             .max_steps,
             .max_states_per_point,
             .threads,
@@ -148,6 +156,7 @@ pub fn infoRequest(args: []const []const u8) ?InfoRequest {
             .target,
             .config,
             .format,
+            .fail_on,
             .max_steps,
             .max_states_per_point,
             .use_widening,
@@ -200,6 +209,7 @@ pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8, diagnos
     var target_triple: ?[]const u8 = null;
     var config_path: ?[]const u8 = null;
     var output_format: OutputFormat = .text;
+    var fail_on: Severity = .hint;
     var use_cache: bool = false;
     var max_worklist_steps: ?usize = null;
     var max_states_per_point: ?u32 = null;
@@ -255,6 +265,7 @@ pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8, diagnos
             .target => target_triple = value,
             .config => config_path = value,
             .format => output_format = outputFormatFromString(value) orelse return CliError.InvalidOutputFormat,
+            .fail_on => fail_on = (std.meta.stringToEnum(config.SeverityName, value) orelse return CliError.InvalidSeverity).severity(),
             .cache => use_cache = true,
             .max_steps => max_worklist_steps = try parsePositive(usize, value),
             .max_states_per_point => max_states_per_point = try parsePositive(u32, value),
@@ -299,6 +310,7 @@ pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8, diagnos
         .build_metadata = build_meta,
         .config_path = config_path,
         .output_format = output_format,
+        .fail_on = fail_on,
         .use_cache = use_cache,
         .max_worklist_steps = max_worklist_steps,
         .max_states_per_point = max_states_per_point,
@@ -324,6 +336,10 @@ pub fn writeParseError(writer: *std.Io.Writer, err: CliError, diagnostic: Diagno
         ),
         CliError.InvalidOutputFormat => try writer.print(
             "Error: invalid output format '{s}' for {s} (use 'text', 'json', 'sarif', or 'github')\n",
+            .{ diagnostic.argument, flag_name },
+        ),
+        CliError.InvalidSeverity => try writer.print(
+            "Error: invalid severity '{s}' for {s} (use 'error', 'warning', or 'hint')\n",
             .{ diagnostic.argument, flag_name },
         ),
         CliError.InvalidNumericValue => try writer.print(
@@ -752,4 +768,17 @@ test "infoRequest: finds --help, -h and --version before '--'" {
     try std.testing.expectEqual(@as(?InfoRequest, .version), infoRequest(&.{ "zwanzig", "--version", "--help" }));
     try std.testing.expectEqual(@as(?InfoRequest, null), infoRequest(&.{ "zwanzig", "src", "--", "--help" }));
     try std.testing.expectEqual(@as(?InfoRequest, null), infoRequest(&.{"zwanzig"}));
+}
+
+test "parseArgs: --fail-on takes a severity" {
+    const allocator = std.testing.allocator;
+    const default = try parseForTest(allocator, &.{ "zwanzig", "a.zig" });
+    defer freeCliArgs(allocator, default);
+    try std.testing.expectEqual(Severity.hint, default.fail_on);
+
+    const result = try parseForTest(allocator, &.{ "zwanzig", "--fail-on", "error", "a.zig" });
+    defer freeCliArgs(allocator, result);
+    try std.testing.expectEqual(Severity.err, result.fail_on);
+
+    try std.testing.expectError(CliError.InvalidSeverity, parseForTest(allocator, &.{ "zwanzig", "--fail-on", "off" }));
 }

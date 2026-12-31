@@ -268,6 +268,7 @@ fn emitDiagnostic(
         },
     };
 
-    const diagnostic = Diagnostic.init(allocator, src.getFilePath(), "divide-by-zero-engine", severity, message, range) catch return;
+    var diagnostic = Diagnostic.init(allocator, src.getFilePath(), "divide-by-zero-engine", severity, message, range) catch return;
+    if (outcome == .possible) diagnostic.confidence = .possible;
     try diagnostics.append(allocator, diagnostic);
 }

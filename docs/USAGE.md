@@ -71,8 +71,10 @@ The `json` output has these paths in a `read_failures` array (`file`, `message`)
 
 | Status | Meaning |
 |---|---|
-| 0 | Every file can be read, every file parses, and no issue is found. |
-| 1 | The run did not end clean: an issue is found, a file cannot be read or does not parse, or the command line or the config is wrong. |
+| 0 | Every file can be read, every file parses, and no issue of the `--fail-on` severity or higher is found. |
+| 1 | The run did not end clean: such an issue is found, a file cannot be read or does not parse, or the command line or the config is wrong. |
+
+`--fail-on <severity>` takes `error`, `warning` or `hint`. The default is `hint`, so every issue fails the run. With `--fail-on error`, warnings and hints are reported and the run passes. A file that cannot be read or does not parse fails the run at every threshold. The severity of a rule can be set in the config file, see [CONFIG.md](CONFIG.md#settings-of-a-rule).
 
 Zwanzig has no separate code per cause: issues and usage errors already share 1, and a CI step fails on any non-zero status. A file that cannot be read or does not parse uses 1 for the same reason, because the run could not check it. To tell the causes apart, read the `json` output: `total` counts issues and `parse_failures` and `read_failures` list the files that the run could not check.
 

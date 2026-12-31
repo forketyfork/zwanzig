@@ -122,6 +122,8 @@ fn writeUsage(writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writer.writeAll("  --target <triple> Specify target triple (e.g., x86_64-linux-gnu)\n");
     try writer.writeAll("  --config <path>   Path to config file (default: .zwanzig.json)\n");
     try writer.writeAll("  --format <format> Output format: 'text', 'json', 'sarif', or 'github' (default: text)\n");
+    try writer.writeAll("  --fail-on <severity> Lowest severity that fails the run: 'error', 'warning', or\n");
+    try writer.writeAll("                    'hint' (default: hint)\n");
     try writer.writeAll("  --max-steps <n>   Max worklist steps per engine run\n");
     try writer.writeAll("  --max-states-per-point <n> Max unique states per CFG point\n");
     try writer.writeAll("  --use-widening    Enable widening for convergence (default: on)\n");
@@ -224,6 +226,10 @@ fn exitOnConfigError(io_context: *compat.Context, config_path: []const u8, err: 
 
 fn exitOnUnknownRule(io_context: *compat.Context, filter: RuleFilter, origin: rule_names.Origin) void {
     const name = rule_names.firstUnknown(&registry.known_names, filter) orelse return;
+    exitWithUnknownRule(io_context, name, origin);
+}
+
+fn exitWithUnknownRule(io_context: *compat.Context, name: []const u8, origin: rule_names.Origin) noreturn {
     var stderr: compat.OutputWriter = undefined;
     stderr.init(io_context, true);
     defer stderr.deinit();
@@ -275,6 +281,9 @@ fn loadMergedConfig(io_context: *compat.Context, allocator: std.mem.Allocator, c
         exitOnConfigError(io_context, config_path, err, diagnostic);
     if (loaded_config) |loaded| {
         checkRuleNames(io_context, loaded.rule_filter, configRuleOrigin(loaded.rule_filter, config_path));
+        if (rule_names.firstNotCurrent(&registry.known_names, loaded.rules)) |name| {
+            exitWithUnknownRule(io_context, name, .{ .rules = config_path });
+        }
     }
 
     return merge_mod.mergeLoadedConfig(allocator, cli_args, loaded_config) catch |err| switch (err) {
@@ -370,10 +379,12 @@ fn configureAnalyzer(analyzer: *Analyzer, cli_args: CliArgs, final_config: Merge
 
     analyzer.setRuleFilter(final_config.rule_filter);
     analyzer.setAnalysisLimits(final_config.analysis_limits);
-    const has_models = final_config.resource_models.len > 0 or final_config.escape_models.len > 0 or final_config.escape_max_depth != null;
-    if (has_models) {
+    const has_settings = final_config.rules.len > 0 or final_config.resource_models.len > 0 or
+        final_config.escape_models.len > 0 or final_config.escape_max_depth != null;
+    if (has_settings) {
         analyzer.setConfig(.{
             .rule_filter = .none,
+            .rules = final_config.rules,
             .resource_models = final_config.resource_models,
             .escape_models = final_config.escape_models,
             .escape_max_depth = final_config.escape_max_depth,
@@ -437,7 +448,7 @@ pub fn runParsed(allocator: std.mem.Allocator, cli_args: CliArgs, io_context: *c
     try analyzer.printResults(cli_args.output_format);
     try reportIncompleteFiles(io_context, &analyzer);
 
-    if (analyzer.hasFailures()) {
+    if (analyzer.hasFailures(cli_args.fail_on)) {
         std.process.exit(1);
     }
 }

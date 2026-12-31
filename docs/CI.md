@@ -9,7 +9,7 @@ There are two ways to see the findings on a pull request. Annotations need no pe
   run: zwanzig --format github src/
 ```
 
-The step fails when zwanzig finds an issue. GitHub annotates only the first 10 errors and 10 warnings of a step; the log has all findings. See [OUTPUT.md](OUTPUT.md#github-actions-annotations).
+The step fails when zwanzig finds an issue. With `--fail-on error`, only an error fails it, and warnings are still annotated. GitHub annotates only the first 10 errors and 10 warnings of a step; the log has all findings. See [OUTPUT.md](OUTPUT.md#github-actions-annotations).
 
 ## Code scanning
 
