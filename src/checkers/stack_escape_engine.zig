@@ -1048,7 +1048,12 @@ pub const StackEscapeEngineChecker = struct {
                 var value: std.ArrayList(FieldOrigin) = .empty;
                 defer value.deinit(allocator);
                 try collectValue(allocator, ctx, in_state, rhs_node, ctx.file.expr(lhs_node).declaredType(), .{}, &value);
-                if (target.strong) {
+                if (originOfIndirectRead(ctx, in_state, lhs_node)) |held| {
+                    // The old value is what the pointee held there. The state would supply the
+                    // origin of the pointer instead, in which the new value could get lost.
+                    for (value.items) |*part| part.origin = mergeOrigin(part.origin, held);
+                    try out_state.assign(target.path, value.items);
+                } else if (target.strong) {
                     try out_state.assign(target.path, value.items);
                 } else {
                     try out_state.assignWeak(target.path, value.items);
@@ -1733,7 +1738,8 @@ pub const StackEscapeEngineChecker = struct {
     fn isSequence(expr: types.Expr) bool {
         if (views.viewOf(expr)) |view| return view == .sequence;
         const declared = expr.declaredType() orelse return false;
-        return declared.shape() == .slice;
+        if (declared.shape() == .slice) return true;
+        return declared.shape() == .pointer and declared.pointeeOrSelf().isArrayType();
     }
 
     /// True when the value is a pointer or a slice, by its type or by what initializes it.
@@ -2637,6 +2643,19 @@ pub const StackEscapeEngineChecker = struct {
                 return state.valueAt(operand.concat(fields).path);
             },
             .grouped_expression => return pointeeOrigin(ctx, state, @intFromEnum(datas[expr_node].node_and_token[0]), fields, depth - 1),
+            .unwrap_optional => return pointeeOrigin(ctx, state, @intFromEnum(datas[expr_node].node_and_token[0]), fields, depth - 1),
+            .builtin_call_two, .builtin_call_two_comma => {
+                const name = type_exprs.builtinCallName(tree, expr_node) orelse return null;
+                if (!std.mem.eql(u8, name, "@as")) return null;
+                var buffer: [2]std.zig.Ast.Node.Index = undefined;
+                const params = tree.builtinCallParams(&buffer, @enumFromInt(expr_node)) orelse return null;
+                return if (params.len == 2) pointeeOrigin(ctx, state, @intFromEnum(params[1]), fields, depth - 1) else null;
+            },
+            .field_access => {
+                const root = storageRoot(tree, expr_node) orelse return null;
+                if (!ctx.file.isLocalOf(root, ctx.fn_node) or !ctx.file.isConst(ctx.file.varDeclOf(root) orelse return null)) return null;
+                return pointeeOrigin(ctx, state, fieldInitializer(ctx, expr_node) orelse return null, fields, depth - 1);
+            },
             .identifier => {
                 // A `var` may point to something else by now.
                 if (!ctx.file.isLocalOf(expr_node, ctx.fn_node)) return null;

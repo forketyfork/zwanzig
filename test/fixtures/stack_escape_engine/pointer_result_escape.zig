@@ -117,6 +117,62 @@ fn manyPointerOfField() [*]u8 {
     return rawItems(&holder);
 }
 
+fn WrappedStorage(comptime borrowed: bool) type {
+    return Storage(borrowed);
+}
+
+fn wrappedGenericType() WrappedStorage(true) {
+    var buf: [8]u8 = undefined;
+    return .{ .bytes = &buf };
+}
+
+fn Data(comptime borrowed: bool) type {
+    if (borrowed) return struct { data: []u8 };
+    return struct { data: usize };
+}
+
+fn fieldOfOneOfTwoTypes() Data(true) {
+    var buf: [8]u8 = undefined;
+    const result: Data(true) = .{ .data = &buf };
+    return result;
+}
+
+fn pointerInFieldOfLocal() []u8 {
+    var buf: [8]u8 = undefined;
+    var holder: Holder = .{ .items = &buf, .n = 0 };
+    const outer = .{ .inner = &holder };
+    return itemsOf(outer.inner);
+}
+
+fn storedThroughPointer() []u8 {
+    var buf: [8]u8 = undefined;
+    var holder: Holder = .{ .items = "", .n = 0 };
+    const p = &holder;
+    p.items = &buf;
+    return p.items;
+}
+
+fn storedThroughCopiedPointer() []u8 {
+    var buf: [8]u8 = undefined;
+    var holder: Holder = .{ .items = "", .n = 0 };
+    const p = &holder;
+    const q = p;
+    q.items = &buf;
+    return itemsOf(q);
+}
+
+fn castPointerArgument() []u8 {
+    var buf: [8]u8 = undefined;
+    var holder: Holder = .{ .items = &buf, .n = 0 };
+    return itemsOf(@as(*Holder, &holder));
+}
+
+fn manyPointerOfArrayPointer() [*]u8 {
+    var buf: [8]u8 = undefined;
+    const bytes: *[8]u8 = &buf;
+    return rawOfAny(bytes);
+}
+
 // EXPECT: line=32 rule=stack-escape-engine severity=error
 // EXPECT: line=37 rule=stack-escape-engine severity=error
 // EXPECT: line=43 rule=stack-escape-engine severity=error
@@ -130,3 +186,10 @@ fn manyPointerOfField() [*]u8 {
 // EXPECT: line=101 rule=stack-escape-engine severity=error
 // EXPECT: line=107 rule=stack-escape-engine severity=error
 // EXPECT: line=117 rule=stack-escape-engine severity=error
+// EXPECT: line=126 rule=stack-escape-engine severity=error
+// EXPECT: line=137 rule=stack-escape-engine severity=error
+// EXPECT: line=144 rule=stack-escape-engine severity=error
+// EXPECT: line=152 rule=stack-escape-engine severity=error
+// EXPECT: line=161 rule=stack-escape-engine severity=error
+// EXPECT: line=167 rule=stack-escape-engine severity=error
+// EXPECT: line=173 rule=stack-escape-engine severity=error
