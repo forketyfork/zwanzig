@@ -287,12 +287,12 @@ const Body = struct {
             .field_access => {
                 const base, const name_token = expr.data().node_and_token;
                 var path = self.paramPath(expr.at(base)) orelse return null;
-                // `self.request.state` reads through a second pointer. The caller knows where
-                // `request` points, not what the memory there holds.
-                if (path.fields.len > 0 and expr.at(base).isIndirect()) return null;
                 const name = types.identifierName(expr.file.tree, name_token) orelse return null;
                 // `ptr` of a slice points where the slice does.
                 if (std.mem.eql(u8, name, "ptr") and isSlice(expr.at(base))) return path;
+                // `self.request.state` reads through a second pointer. The caller knows where
+                // `request` points, not what the memory there holds.
+                if (path.fields.len > 0 and expr.at(base).isIndirect()) return null;
                 return if (path.fields.append(name)) path else null;
             },
             else => return null,
@@ -424,6 +424,7 @@ test "returnedParams: the declared return type decides whether anything can be r
     try expectReturned(code ++ "fn f(p: anytype) !?S { return p.s; }", &.{});
     try expectReturned(code ++ "fn f(p: anytype) Unknown { return p.s; }", &.{"0.s"});
     try expectReturned("fn f(buf: []u8) [*]u8 { return buf.ptr; }", &.{"0"});
+    try expectReturned("const H = struct { items: []u8 };\nfn f(h: *H) [*]u8 { return h.items.ptr; }", &.{"0.items"});
 }
 
 test "returnedParams: calls are followed up to the depth" {
