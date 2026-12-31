@@ -552,12 +552,6 @@ pub const TypeContext = struct {
         return ti.kind == .optional;
     }
 
-    /// Get the return type of the containing function for a return expression.
-    pub fn getContainingFunctionReturnType(self: *TypeContext, fn_ast_node: u32) ?TypeInfo {
-        const decl_index = self.source.declIndex() orelse return null;
-        return decl_index.getFunctionReturnType(fn_ast_node);
-    }
-
     fn extractIdentifier(source: []const u8, start: usize) []const u8 {
         var end = start;
         while (end < source.len and (std.ascii.isAlphanumeric(source[end]) or source[end] == '_')) {
@@ -906,41 +900,6 @@ test "TypeContext isExpressionErrorUnion" {
     try std.testing.expect(call_node != null);
     if (call_node) |cn| {
         try std.testing.expect(ctx.isExpressionErrorUnion(cn));
-    }
-}
-
-test "TypeContext getContainingFunctionReturnType" {
-    const allocator = std.testing.allocator;
-
-    const code: [:0]const u8 =
-        \\fn errorReturningFn() !i32 {
-        \\    return 42;
-        \\}
-    ;
-    var source = Source.init(allocator, "test.zig", code);
-    defer source.deinit();
-
-    var ctx = TypeContext.init(allocator, &source);
-    defer ctx.deinit();
-
-    const tree = source.ast() catch unreachable;
-    const tags = tree.nodes.items(.tag);
-
-    var fn_node: ?u32 = null;
-    for (0..tags.len) |i| {
-        if (tags[i] == .fn_decl) {
-            fn_node = @intCast(i);
-            break;
-        }
-    }
-
-    try std.testing.expect(fn_node != null);
-    if (fn_node) |fn_n| {
-        const ti = ctx.getContainingFunctionReturnType(fn_n);
-        try std.testing.expect(ti != null);
-        if (ti) |t| {
-            try std.testing.expectEqual(TypeInfo.TypeKind.error_union, t.kind);
-        }
     }
 }
 
