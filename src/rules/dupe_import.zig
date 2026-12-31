@@ -13,6 +13,7 @@ pub const DupeImportRule = struct {
     pub const rule: Rule = Rule{
         .name = "dupe-import",
         .default_severity = .warning,
+        .needs_syntax_tree = false,
         .checkFn = check,
     };
 

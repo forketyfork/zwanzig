@@ -304,18 +304,6 @@ pub const ImportTargets = struct {
         try walk.run();
     }
 
-    /// Adds to `reached` every file whose public declarations file `file_index`
-    /// brings into its scope with a `usingnamespace` import, `pub` or not: the
-    /// targets of the import and the files that its first target re-exports.
-    pub fn addUsingnamespaceFiles(self: *ImportTargets, file_index: usize, reached: *FileSet) Error!void {
-        var walk = try ReexportWalk.init(self, reached);
-        defer walk.deinit();
-        for (try self.usingnamespaceImports(file_index)) |site| {
-            try walk.follow(file_index, site.import_path);
-        }
-        try walk.run();
-    }
-
     /// Follows chains of `usingnamespace` imports. Each file is expanded once, so
     /// files that import each other in a cycle end the walk.
     const ReexportWalk = struct {
@@ -974,7 +962,7 @@ fn expectFileSet(expected: []const usize, set: FileSet) !void {
 
 test "re-export walks follow usingnamespace chains and end on a cycle" {
     const allocator = std.testing.allocator;
-    const paths = [_][]const u8{ "a.zig", "b.zig", "c.zig", "d.zig", "e.zig", "user.zig", "f.zig" };
+    const paths = [_][]const u8{ "a.zig", "b.zig", "c.zig", "d.zig", "e.zig", "f.zig" };
     const sources = [_][:0]const u8{
         \\pub const c = @import("c.zig");
         \\const private = @import("f.zig");
@@ -986,7 +974,6 @@ test "re-export walks follow usingnamespace chains and end on a cycle" {
         "pub const value = 1;\n",
         "pub const e = @import(\"e.zig\");\n",
         "pub const value = 2;\n",
-        "usingnamespace @import(\"d.zig\");\n",
         "pub const value = 3;\n",
     };
 
@@ -1001,17 +988,4 @@ test "re-export walks follow usingnamespace chains and end on a cycle" {
     // `a.zig` and `b.zig` re-export each other; the private imports of both stay out.
     try targets.addReexportedFiles(0, &reached);
     try expectFileSet(&.{ 0, 1, 2 }, reached);
-
-    reached.unsetAll();
-    try targets.addUsingnamespaceFiles(5, &reached);
-    try expectFileSet(&.{ 3, 4 }, reached);
-
-    // A private `usingnamespace` counts for the file that writes it.
-    reached.unsetAll();
-    try targets.addUsingnamespaceFiles(1, &reached);
-    try expectFileSet(&.{ 0, 1, 2, 3, 4 }, reached);
-
-    reached.unsetAll();
-    try targets.addUsingnamespaceFiles(2, &reached);
-    try expectFileSet(&.{}, reached);
 }

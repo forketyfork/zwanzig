@@ -201,7 +201,7 @@ pub fn analyze(
     }
 
     for (files.items, 0..) |*file, file_index| {
-        if (api_files.isSet(file_index)) continue;
+        if (api_files.isSet(file_index) or !parses(&file.tree)) continue;
         try collectPublicRootDecls(allocator, &file.tree, file.path, file_index, &decls);
     }
 
@@ -560,6 +560,10 @@ fn makeDeclInfo(
     };
 }
 
+fn parses(tree: *const std.zig.Ast) bool {
+    return tree.errors.len == 0;
+}
+
 fn isPubToken(tree: *const std.zig.Ast, token: ?std.zig.Ast.TokenIndex) bool {
     const tok = token orelse return false;
     return tree.tokenTag(tok) == .keyword_pub;
@@ -625,10 +629,12 @@ fn collectProjectUsedDecls(
         .resolution = resolution,
         .table = &table,
         .marks = &marks,
-        .usingnamespace_files = try FileSet.initEmpty(allocator, files.len),
     };
     defer references.deinit();
-    for (0..files.len) |file_index| try references.scanFile(file_index);
+    for (files, 0..) |*file, file_index| {
+        if (parses(&file.tree)) try references.scanFile(file_index) else try references.scanTokens(&file.tree);
+    }
+    try references.markNamesOfUnknownFiles();
 
     // The public surface of a used declaration uses the declarations it names.
     while (marks.pending.pop()) |decl_index| {
@@ -649,8 +655,7 @@ fn collectProjectUsedDecls(
 /// its work does not grow with the number of declarations or of other files.
 ///
 /// A reference is one of:
-/// - an identifier, for the declarations of its own file, and for those of the
-///   files that its file brings into scope with `usingnamespace`;
+/// - an identifier, for the declarations of its own file;
 /// - a field access `receiver.name`, for the files that the receiver may import
 ///   and for the file whose root struct is the type of the receiver;
 /// - a typed declaration whose initializer calls a method on the result
@@ -660,16 +665,13 @@ const ReferenceScanner = struct {
     resolution: *Resolution,
     table: *const DeclTable,
     marks: *UsedDecls,
-    /// The candidate names that occur as identifiers in the scanned file. Filled
-    /// only for a file that has `usingnamespace` imports.
-    bare_names: std.AutoHashMapUnmanaged(u32, void) = .empty,
-    usingnamespace_files: FileSet,
+    /// The candidate names that a file which does not parse mentions.
+    names_of_unknown_files: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
     const Error = std.mem.Allocator.Error;
 
     fn deinit(self: *ReferenceScanner) void {
-        self.usingnamespace_files.deinit(self.allocator);
-        self.bare_names.deinit(self.allocator);
+        self.names_of_unknown_files.deinit(self.allocator);
     }
 
     fn scanFile(self: *ReferenceScanner, file_index: usize) Error!void {
@@ -685,18 +687,15 @@ const ReferenceScanner = struct {
             .cache = &self.resolution.type_cache,
         };
 
-        const has_usingnamespace = (try self.resolution.import_targets.usingnamespaceImports(file_index)).len != 0;
         const has_decls = self.table.fileHasDecls(file_index);
-        self.bare_names.clearRetainingCapacity();
 
         for (tags, 0..) |tag, node_index| {
             switch (tag) {
                 .identifier => {
-                    if (!has_decls and !has_usingnamespace) continue;
+                    if (!has_decls) continue;
                     const name = normalizeIdentifier(tree.tokenSlice(main_tokens[node_index]));
                     const name_id = self.table.nameId(name) orelse continue;
                     try self.marks.markNamed(file_index, name_id);
-                    if (has_usingnamespace) try self.bare_names.put(self.allocator, name_id, {});
                 },
                 .field_access => {
                     const name = normalizeIdentifier(tree.tokenSlice(datas[node_index].node_and_token[1]));
@@ -727,25 +726,23 @@ const ReferenceScanner = struct {
                 else => {},
             }
         }
-
-        if (has_usingnamespace) try self.markUsingnamespaceReferences(file_index);
     }
 
-    /// An identifier of the file may name any public declaration of a file that
-    /// the file brings into its scope.
-    fn markUsingnamespaceReferences(self: *ReferenceScanner, file_index: usize) Error!void {
-        self.usingnamespace_files.unsetAll();
-        try self.resolution.import_targets.addUsingnamespaceFiles(file_index, &self.usingnamespace_files);
+    /// The syntax tree of a file that does not parse lacks parts of the file, so its
+    /// references are not known. Every name in it may be a use.
+    fn scanTokens(self: *ReferenceScanner, tree: *const std.zig.Ast) Error!void {
+        for (tree.tokens.items(.tag), 0..) |tag, token| {
+            if (tag != .identifier) continue;
+            const name_id = self.table.nameId(normalizeIdentifier(tree.tokenSlice(@intCast(token)))) orelse continue;
+            try self.names_of_unknown_files.put(self.allocator, name_id, {});
+        }
+    }
 
-        var target_indexes = self.usingnamespace_files.iterator(.{});
-        while (target_indexes.next()) |target_index| {
-            if (target_index == file_index) continue;
-            const start = self.table.file_starts[target_index];
-            const end = self.table.file_starts[target_index + 1];
-            for (self.table.decls[start..end], start..) |decl, decl_index| {
-                const name_id = self.table.nameId(decl.normalized_name) orelse unreachable;
-                if (self.bare_names.contains(name_id)) try self.marks.markDecl(@intCast(decl_index));
-            }
+    fn markNamesOfUnknownFiles(self: *ReferenceScanner) Error!void {
+        if (self.names_of_unknown_files.count() == 0) return;
+        for (self.table.decls, 0..) |decl, decl_index| {
+            const name_id = self.table.nameId(decl.normalized_name) orelse unreachable;
+            if (self.names_of_unknown_files.contains(name_id)) try self.marks.markDecl(@intCast(decl_index));
         }
     }
 };
@@ -1251,7 +1248,8 @@ test "project unused declarations analyze a file once when two paths name it" {
     try std.testing.expectEqual(@as(usize, 2), project.diagnostics.items.len);
 }
 
-test "project unused declarations follow usingnamespace imports that form a cycle" {
+test "project unused declarations end on usingnamespace imports that form a cycle" {
+    // No supported Zig release parses `usingnamespace`, so these files may use every name in them.
     const allocator = std.testing.allocator;
     var project = try GeneratedProject.init(allocator);
     defer project.deinit();
@@ -1274,12 +1272,10 @@ test "project unused declarations follow usingnamespace imports that form a cycl
 
     try project.analyzeProject();
 
-    // c.zig sees the declarations of d.zig through a.zig; no file reaches e.zig.
     try std.testing.expect(!project.reports("value"));
     try std.testing.expect(project.reports("other"));
     try std.testing.expect(project.reports("unrelated"));
-    try std.testing.expect(project.reports("read"));
-    try std.testing.expectEqual(@as(usize, 3), project.diagnostics.items.len);
+    try std.testing.expectEqual(@as(usize, 2), project.diagnostics.items.len);
 }
 
 test "project unused declarations go on without a file that cannot be read" {
@@ -1302,4 +1298,32 @@ test "project unused declarations go on without a file that cannot be read" {
     try std.testing.expectEqualStrings(missing, project.read_failures.sorted()[0].path);
     try std.testing.expect(project.reports("unused"));
     try std.testing.expect(!project.reports("used"));
+}
+
+test "project unused declarations: a file that does not parse may use every name in it" {
+    const allocator = std.testing.allocator;
+    var project = try GeneratedProject.init(allocator);
+    defer project.deinit();
+
+    // The parser drops the statement with the only use of `used` and the public declaration.
+    try project.addFile("newer.zig",
+        \\const lib = @import("lib.zig");
+        \\pub fn size() u32 {
+        \\    const s: newer struct { n: u32 } = .{ .n = lib.used() };
+        \\    return s.n;
+        \\}
+        \\
+    );
+    try project.addFile("lib.zig",
+        \\pub const Result = u32;
+        \\pub fn used() Result {
+        \\    return 1;
+        \\}
+        \\pub fn unused() void {}
+        \\
+    );
+    try project.analyzeProject();
+
+    try std.testing.expect(project.reports("unused"));
+    try std.testing.expectEqual(@as(usize, 1), project.diagnostics.items.len);
 }

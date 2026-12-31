@@ -362,7 +362,10 @@ test "discoverFiles: empty paths walks current directory" {
     const io_context = compat.defaultContext();
 
     const paths = [_][]const u8{};
-    const files = try discoverReadable(io_context, allocator, &paths, &.{});
+    // Another process can remove a directory of the project during the walk.
+    var failures: ReadFailures = .{};
+    defer failures.deinit(allocator);
+    const files = try discoverFiles(io_context, allocator, &paths, &.{}, &failures);
     defer freeDiscoveredFiles(allocator, files);
 
     try std.testing.expect(files.len > 0);
@@ -373,7 +376,10 @@ test "discoverFiles: non-zig files filtered" {
     const io_context = compat.defaultContext();
 
     const paths = [_][]const u8{"."};
-    const files = try discoverReadable(io_context, allocator, &paths, &.{});
+    // Another process can remove a directory of the project during the walk.
+    var failures: ReadFailures = .{};
+    defer failures.deinit(allocator);
+    const files = try discoverFiles(io_context, allocator, &paths, &.{}, &failures);
     defer freeDiscoveredFiles(allocator, files);
 
     for (files) |f| {

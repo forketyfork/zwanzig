@@ -455,6 +455,8 @@ pub const Analyzer = struct {
         diagnostics: *std.ArrayList(Diagnostic),
         analysis_stats: *checker_mod.AnalysisStats,
     ) !void {
+        const parses = (try source.ast()).errors.len == 0;
+
         var type_ctx = TypeContext.init(scratch_allocator, source);
         defer type_ctx.deinit();
         log.debug("type context: created for {s}, available={}", .{
@@ -484,7 +486,7 @@ pub const Analyzer = struct {
         var engine_scan_checkers: std.ArrayList(*const checker_mod.Checker) = .empty;
         defer engine_scan_checkers.deinit(scratch_allocator);
         for (self.checker_manager.checkers.items) |chkr| {
-            if (self.isRuleEnabled(chkr.name)) {
+            if (parses and self.isRuleEnabled(chkr.name)) {
                 if (chkr.engine_scan != null) {
                     try engine_scan_checkers.append(scratch_allocator, chkr);
                     continue;
@@ -502,7 +504,7 @@ pub const Analyzer = struct {
 
         // Run adapted rules
         for (self.checker_manager.adapted_rules.items) |rule| {
-            if (self.isRuleEnabled(rule.name)) {
+            if ((parses or !rule.needs_syntax_tree) and self.isRuleEnabled(rule.name)) {
                 log.debug("rule: start {s} ({s})", .{ source.getFilePath(), rule.name });
                 try rule.check(source, scratch_allocator, diagnostics);
                 log.debug("rule: done {s} ({s})", .{ source.getFilePath(), rule.name });
@@ -1117,4 +1119,33 @@ test "a file larger than 10 MB is analyzed" {
     try project.analyze("large.zig", content);
     try std.testing.expectEqual(@as(usize, 0), project.analyzer.read_failures.count());
     try std.testing.expectEqual(@as(usize, 1), project.analyzer.unparsed_files.items.len);
+}
+
+test "only the rules that read the text or the tokens run on a file that does not parse" {
+    const allocator = std.testing.allocator;
+    var project = try ParseFailureProject.init(allocator);
+    defer project.deinit();
+    try @import("cli/registry.zig").registerDefaults(&project.analyzer);
+
+    // The parser drops the only uses of `double` and `count`.
+    try project.analyze("newer.zig",
+        \\// TODO: port
+        \\const a = @import("a.zig");
+        \\const b = @import("a.zig");
+        \\fn double(x: u32) u32 {
+        \\    return x * 2;
+        \\}
+        \\pub fn size(count: u32) u32 {
+        \\    const s: newer struct { n: u32 } = .{ .n = double(count) };
+        \\    return s.n;
+        \\}
+        \\
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), project.analyzer.unparsed_files.items.len);
+    try std.testing.expectEqual(@as(usize, 2), project.analyzer.diagnostics.items.len);
+    for (project.analyzer.diagnostics.items) |diag| {
+        errdefer std.debug.print("reported by {s}\n", .{diag.rule_id});
+        try std.testing.expect(std.mem.eql(u8, diag.rule_id, "todo") or std.mem.eql(u8, diag.rule_id, "dupe-import"));
+    }
 }
