@@ -2,6 +2,17 @@
 
 Use `--format` to choose the output style.
 
+## Positions
+
+A finding has a range: it starts at the first character that it is about, and its end is the column after the last one. Lines and columns start at 1.
+
+| Format | A column counts |
+|---|---|
+| Text, JSON | bytes, as the messages of the Zig compiler do |
+| SARIF | Unicode code points (the run has `"columnKind": "unicodeCodePoints"`) |
+
+The text output marks the range with one caret for each character on its first line.
+
 ## Text (default)
 
 ```bash

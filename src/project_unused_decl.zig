@@ -51,7 +51,7 @@ const DeclInfo = struct {
     node_index: u32,
     name: []const u8,
     normalized_name: []const u8,
-    byte_offset: usize,
+    name_token: std.zig.Ast.TokenIndex,
     kind: DeclKind,
 
     fn deinit(self: *DeclInfo, allocator: std.mem.Allocator) void {
@@ -223,7 +223,7 @@ fn reportUnusedDecls(
 
     for (decls, used) |decl, is_used| {
         if (is_used) continue;
-        const range = try source.byteRangeToSourceRange(decl.byte_offset, decl.byte_offset + decl.name.len);
+        const range = try source.tokenRange(decl.name_token);
 
         if (file.suppressions.isSuppressed(range.start.line, rule_id)) continue;
 
@@ -391,7 +391,6 @@ fn collectPublicRootDecls(
     decls: *std.ArrayList(DeclInfo),
 ) !void {
     const tags = tree.nodes.items(.tag);
-    const token_starts = tree.tokens.items(.start);
 
     for (tree.rootDecls()) |decl_idx| {
         const idx = @intFromEnum(decl_idx);
@@ -399,13 +398,13 @@ fn collectPublicRootDecls(
             .simple_var_decl,
             .aligned_var_decl,
             .global_var_decl,
-            => try extractPublicVarDecl(allocator, tree, @intCast(idx), token_starts, file_index),
+            => try extractPublicVarDecl(allocator, tree, @intCast(idx), file_index),
             .fn_decl,
             .fn_proto,
             .fn_proto_simple,
             .fn_proto_one,
             .fn_proto_multi,
-            => try extractPublicFnDecl(allocator, tree, @intCast(idx), token_starts, file_index),
+            => try extractPublicFnDecl(allocator, tree, @intCast(idx), file_index),
             else => null,
         };
 
@@ -426,7 +425,6 @@ fn extractPublicVarDecl(
     allocator: std.mem.Allocator,
     tree: *const std.zig.Ast,
     node_idx: u32,
-    token_starts: []const u32,
     file_index: usize,
 ) !?DeclInfo {
     const full = tree.fullVarDecl(@enumFromInt(node_idx)) orelse return null;
@@ -445,7 +443,7 @@ fn extractPublicVarDecl(
         file_index,
         node_idx,
         name,
-        token_starts[name_token],
+        name_token,
         classifyVarDecl(tree, full),
     );
 }
@@ -454,7 +452,6 @@ fn extractPublicFnDecl(
     allocator: std.mem.Allocator,
     tree: *const std.zig.Ast,
     node_idx: u32,
-    token_starts: []const u32,
     file_index: usize,
 ) !?DeclInfo {
     const tags = tree.nodes.items(.tag);
@@ -465,14 +462,13 @@ fn extractPublicFnDecl(
         .fn_decl => blk: {
             const data = tree.nodes.items(.data)[node_idx];
             const proto_node = @intFromEnum(data.node_and_node[0]);
-            break :blk extractPublicFnDecl(allocator, tree, proto_node, token_starts, file_index);
+            break :blk extractPublicFnDecl(allocator, tree, proto_node, file_index);
         },
         .fn_proto => extractPublicFnProto(
             allocator,
             tree,
             node_idx,
             tree.fnProto(@enumFromInt(node_idx)),
-            token_starts,
             file_index,
         ),
         .fn_proto_simple => extractPublicFnProto(
@@ -480,7 +476,6 @@ fn extractPublicFnDecl(
             tree,
             node_idx,
             tree.fnProtoSimple(&buffer, @enumFromInt(node_idx)),
-            token_starts,
             file_index,
         ),
         .fn_proto_one => extractPublicFnProto(
@@ -488,7 +483,6 @@ fn extractPublicFnDecl(
             tree,
             node_idx,
             tree.fnProtoOne(&buffer, @enumFromInt(node_idx)),
-            token_starts,
             file_index,
         ),
         .fn_proto_multi => extractPublicFnProto(
@@ -496,7 +490,6 @@ fn extractPublicFnDecl(
             tree,
             node_idx,
             tree.fnProtoMulti(@enumFromInt(node_idx)),
-            token_starts,
             file_index,
         ),
         else => null,
@@ -508,7 +501,6 @@ fn extractPublicFnProto(
     tree: *const std.zig.Ast,
     node_idx: u32,
     proto: std.zig.Ast.full.FnProto,
-    token_starts: []const u32,
     file_index: usize,
 ) !?DeclInfo {
     if (!isPubToken(tree, proto.visib_token)) return null;
@@ -525,7 +517,7 @@ fn extractPublicFnProto(
         file_index,
         node_idx,
         tree.tokenSlice(name_token),
-        token_starts[name_token],
+        name_token,
         .function,
     );
 }
@@ -535,7 +527,7 @@ fn makeDeclInfo(
     file_index: usize,
     node_index: u32,
     name: []const u8,
-    byte_offset: usize,
+    name_token: std.zig.Ast.TokenIndex,
     kind: DeclKind,
 ) !DeclInfo {
     const name_copy = try allocator.dupe(u8, name);
@@ -546,7 +538,7 @@ fn makeDeclInfo(
         .node_index = node_index,
         .name = name_copy,
         .normalized_name = normalized_copy,
-        .byte_offset = byte_offset,
+        .name_token = name_token,
         .kind = kind,
     };
 }
@@ -1112,7 +1104,7 @@ fn testDecl(file_index: usize, name: []const u8) DeclInfo {
         .node_index = 0,
         .name = name,
         .normalized_name = name,
-        .byte_offset = 0,
+        .name_token = 0,
         .kind = .constant,
     };
 }

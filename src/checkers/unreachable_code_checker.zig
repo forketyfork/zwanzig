@@ -372,47 +372,31 @@ pub const UnreachableCodeChecker = struct {
 
     fn getNodeRange(src: *Source, node: u32) !?SourceRange {
         const tree = src.ast() catch return null;
-        const main_tokens = tree.nodes.items(.main_token);
-        const token_starts = tree.tokens.items(.start);
-
-        if (node >= main_tokens.len) return null;
-
-        const first_token = tree.firstToken(@enumFromInt(node));
-        const last_token = tree.lastToken(@enumFromInt(node));
-
-        if (first_token >= token_starts.len or last_token >= token_starts.len) return null;
-
-        const start_byte = token_starts[first_token];
-        const end_byte = token_starts[last_token] + tokenLen(tree, last_token);
-
-        return src.byteRangeToSourceRange(start_byte, end_byte) catch return null;
-    }
-
-    fn tokenLen(tree: *const std.zig.Ast, token: u32) u32 {
-        const token_starts = tree.tokens.items(.start);
-        const token_tags = tree.tokens.items(.tag);
-
-        if (token + 1 < token_starts.len) {
-            return token_starts[token + 1] - token_starts[token];
-        }
-
-        const tag = token_tags[token];
-        return switch (tag) {
-            .identifier => blk: {
-                const start = token_starts[token];
-                var len: u32 = 0;
-                const source = tree.source;
-                while (start + len < source.len) {
-                    const c = source[start + len];
-                    if (!std.ascii.isAlphanumeric(c) and c != '_') break;
-                    len += 1;
-                }
-                break :blk len;
-            },
-            else => 1,
-        };
+        if (node >= tree.nodes.len) return null;
+        return src.nodeRange(@enumFromInt(node)) catch return null;
     }
 };
+
+test "unreachable_code_engine - the range ends at the last byte of the unreachable code" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    var source = Source.init(allocator, "test.zig", "fn f() void {\n    while (false) {}\n\n\n    return;\n}\n");
+    defer source.deinit();
+
+    var diagnostics: std.ArrayList(Diagnostic) = .empty;
+    defer diagnostics.deinit(allocator);
+    defer for (diagnostics.items) |diag| allocator.free(@constCast(diag.message));
+
+    const context = checker_mod.CheckerContext{ .build_metadata = null };
+    try UnreachableCodeChecker.checker.checkAst(&source, allocator, &diagnostics, context);
+
+    try testing.expectEqual(@as(usize, 1), diagnostics.items.len);
+    const range = diagnostics.items[0].range;
+    try testing.expectEqual(@as(usize, 2), range.end.line);
+    // The column after the `}` of the body.
+    try testing.expectEqual(@as(usize, 21), range.end.column);
+}
 
 test "unreachable_code_engine - detects if(false) body" {
     const testing = std.testing;

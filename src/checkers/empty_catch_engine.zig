@@ -59,7 +59,6 @@ pub const EmptyCatchEngineChecker = struct {
         const datas = tree.nodes.items(.data);
         const main_tokens = tree.nodes.items(.main_token);
         const token_tags = tree.tokens.items(.tag);
-        const token_starts = tree.tokens.items(.start);
 
         // Build a list of function body token ranges (start, end)
         const Range = struct { start: u32, end: u32 };
@@ -96,8 +95,7 @@ pub const EmptyCatchEngineChecker = struct {
                 if (!inside_fn) {
                     // Check if the catch has an empty body
                     if (hasEmptyCatchBody(token_tags, catch_token)) {
-                        const catch_start = token_starts[catch_token];
-                        const range = src.byteRangeToSourceRange(catch_start, catch_start + 5) catch |err| {
+                        const range = src.tokenRange(catch_token) catch |err| {
                             log.warn("failed to get source range: {}", .{err});
                             continue;
                         };

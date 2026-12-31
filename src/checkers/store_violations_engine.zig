@@ -88,20 +88,12 @@ pub const StoreViolationsEngineChecker = struct {
         };
 
         const token = violation.call_token orelse ids.varIndex(violation.region);
-        const loc = src.tokenLocation(token) catch |err| {
+        const range = src.tokenRange(token) catch |err| {
             log.warn("failed to map store violation location: {}", .{err});
             return;
         };
 
-        const diag = Diagnostic.initAtLocation(
-            allocator,
-            src.getFilePath(),
-            "store-violations-engine",
-            .err,
-            message,
-            loc.line,
-            loc.column,
-        ) catch return;
+        const diag = Diagnostic.init(allocator, src.getFilePath(), "store-violations-engine", .err, message, range) catch return;
 
         diagnostics.append(allocator, diag) catch return;
     }

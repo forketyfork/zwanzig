@@ -27,7 +27,8 @@ pub const Severity = enum {
     }
 };
 
-/// A location in source code (line and column are 1-based)
+/// A location in source code. Line and column are 1-based, and the column counts bytes, as
+/// in the messages of the Zig compiler. A format that needs another unit converts.
 pub const Location = struct {
     line: usize,
     column: usize,
@@ -37,7 +38,8 @@ pub const Location = struct {
     }
 };
 
-/// A range in source code defined by start and end locations
+/// A range of source code, from `start` up to but not including `end`: `end` is the column
+/// after the last byte. `Source.tokenRange` and `Source.nodeRange` give the ranges of syntax.
 pub const SourceRange = struct {
     start: Location,
     end: Location,
@@ -46,8 +48,10 @@ pub const SourceRange = struct {
         return .{ .start = start, .end = end };
     }
 
+    /// The range of the one byte at `loc`, for a finding that is not about a piece of syntax,
+    /// such as one about a whole file.
     pub fn fromSingleLocation(loc: Location) SourceRange {
-        return .{ .start = loc, .end = loc };
+        return .{ .start = loc, .end = Location.init(loc.line, loc.column + 1) };
     }
 };
 
@@ -110,20 +114,6 @@ pub const Diagnostic = struct {
     ) !Diagnostic {
         const loc = Location.init(line, column);
         return init(allocator, file_path, rule_id, severity, message, SourceRange.fromSingleLocation(loc));
-    }
-
-    pub fn initAtLocationWithRelated(
-        allocator: std.mem.Allocator,
-        file_path: []const u8,
-        rule_id: []const u8,
-        severity: Severity,
-        message: []const u8,
-        line: usize,
-        column: usize,
-        related_range: ?SourceRange,
-    ) !Diagnostic {
-        const loc = Location.init(line, column);
-        return initWithRelated(allocator, file_path, rule_id, severity, message, SourceRange.fromSingleLocation(loc), related_range);
     }
 
     pub fn deinit(self: *Diagnostic, allocator: std.mem.Allocator) void {
@@ -407,7 +397,7 @@ test "SourceRange from single location" {
     try testing.expectEqual(@as(usize, 3), range.start.line);
     try testing.expectEqual(@as(usize, 7), range.start.column);
     try testing.expectEqual(@as(usize, 3), range.end.line);
-    try testing.expectEqual(@as(usize, 7), range.end.column);
+    try testing.expectEqual(@as(usize, 8), range.end.column);
 }
 
 test "Diagnostic formatting" {

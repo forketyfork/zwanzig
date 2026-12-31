@@ -1230,38 +1230,31 @@ pub const StackEscapeEngineChecker = struct {
         capture_desc: []const u8,
         diagnostics: *std.ArrayList(Diagnostic),
     ) CheckerError!void {
-        const capture_loc = ctx.src.tokenLocation(capture_token) catch |err| {
+        const capture_range = ctx.src.tokenRange(capture_token) catch |err| {
             log.warn("failed to map capture location: {}", .{err});
             return;
         };
 
-        var related_range: ?checker_mod.SourceRange = null;
-        var origin_line: usize = 1;
-        var origin_col: usize = 1;
-        const origin_loc = ctx.src.tokenLocation(origin_token) catch |err| {
+        const origin_range = ctx.src.tokenRange(origin_token) catch |err| {
             log.warn("failed to map origin location: {}", .{err});
             return;
         };
-        origin_line = origin_loc.line;
-        origin_col = origin_loc.column;
-        related_range = checker_mod.SourceRange.fromSingleLocation(origin_loc);
 
         const message = try std.fmt.allocPrint(
             allocator,
             "Stack-backed value escapes via {s}, origin at {d}:{d}.",
-            .{ capture_desc, origin_line, origin_col },
+            .{ capture_desc, origin_range.start.line, origin_range.start.column },
         );
         defer allocator.free(message);
 
-        const diag = try Diagnostic.initAtLocationWithRelated(
+        const diag = try Diagnostic.initWithRelated(
             allocator,
             ctx.src.getFilePath(),
             "stack-escape-engine",
             .err,
             message,
-            capture_loc.line,
-            capture_loc.column,
-            related_range,
+            capture_range,
+            origin_range,
         );
         try diagnostics.append(allocator, diag);
     }

@@ -51,6 +51,37 @@ fn printDiagnostics(diagnostics: []const Diagnostic) void {
     }
 }
 
+/// The offset of a location in `content`, or null when the content has no such location.
+fn offsetOf(content: []const u8, location: src.diagnostic.Location) ?usize {
+    var offset: usize = 0;
+    var line: usize = 1;
+    while (line < location.line) : (line += 1) {
+        offset = (std.mem.indexOfScalarPos(u8, content, offset, '\n') orelse return null) + 1;
+    }
+    const result = offset + location.column - 1;
+    return if (result <= content.len) result else null;
+}
+
+/// Check what every diagnostic range promises: it lies in the file, it is not empty, `end`
+/// is after its last byte, and it covers no whitespace around the syntax that it marks.
+fn verifyRange(content: []const u8, range: src.diagnostic.SourceRange) !void {
+    const start = offsetOf(content, range.start) orelse return error.RangeStartsOutsideTheFile;
+    const end = offsetOf(content, range.end) orelse return error.RangeEndsOutsideTheFile;
+    if (end <= start) return error.EmptyRange;
+    if (std.ascii.isWhitespace(content[start])) return error.RangeStartsWithWhitespace;
+    if (std.ascii.isWhitespace(content[end - 1])) return error.RangeEndsWithWhitespace;
+}
+
+fn verifyRanges(fixture_path: []const u8, content: []const u8, diagnostics: []const Diagnostic) !void {
+    for (diagnostics) |diag| {
+        // A finding about the whole file marks its first byte, whatever it is.
+        if (std.mem.eql(u8, diag.rule_id, "file-as-struct")) continue;
+        errdefer std.debug.print("\n{s}: bad range {any} of [{s}]\n", .{ fixture_path, diag.range, diag.rule_id });
+        try verifyRange(content, diag.range);
+        if (diag.related_range) |related| try verifyRange(content, related);
+    }
+}
+
 /// Check that the expected and the actual diagnostics correspond one to one.
 fn verifyDiagnostics(
     allocator: std.mem.Allocator,
@@ -117,6 +148,7 @@ pub fn runFixture(
 
     try rule.check(&source, allocator, &diagnostics);
 
+    try verifyRanges(fixture_path, fixture_content, diagnostics.items);
     try verifyDiagnostics(allocator, fixture_path, expectations.diagnostics, diagnostics.items);
 }
 
@@ -175,6 +207,7 @@ pub fn runCheckerFixture(
     };
     try checker.checkAst(&source, allocator, &diagnostics, context);
 
+    try verifyRanges(fixture_path, fixture_content, diagnostics.items);
     try verifyDiagnostics(allocator, fixture_path, expectations.diagnostics, diagnostics.items);
 }
 

@@ -117,14 +117,30 @@ pub const Source = struct {
         return mapper.byteRangeToSourceRange(start_byte, end_byte);
     }
 
-    pub fn tokenLocation(self: *Source, token_index: u32) !Location {
-        const parsed_ast = try self.ast();
-        const token_starts = parsed_ast.tokens.items(.start);
-        if (token_index >= token_starts.len) {
-            return Location.init(1, 1);
-        }
-        const byte_offset = token_starts[token_index];
-        return self.byteToLocation(byte_offset);
+    /// The range of a token.
+    pub fn tokenRange(self: *Source, token: std.zig.Ast.TokenIndex) !SourceRange {
+        return self.tokensRange(token, token);
+    }
+
+    /// The range from the first token of a node to its last.
+    pub fn nodeRange(self: *Source, node: std.zig.Ast.Node.Index) !SourceRange {
+        const tree = try self.ast();
+        return self.tokensRange(tree.firstToken(node), tree.lastToken(node));
+    }
+
+    /// The range from the first byte of token `first` to the last byte of token `last`.
+    pub fn tokensRange(self: *Source, first: std.zig.Ast.TokenIndex, last: std.zig.Ast.TokenIndex) !SourceRange {
+        const tree = try self.ast();
+        return self.byteRangeToSourceRange(tree.tokens.items(.start)[first], tokenEnd(tree, last));
+    }
+
+    /// The offset after the last byte of a token. The line ending that the token of a
+    /// multiline string line can hold is not a part of it.
+    fn tokenEnd(tree: *const std.zig.Ast, token: std.zig.Ast.TokenIndex) usize {
+        const text = tree.tokenSlice(token);
+        var length = text.len;
+        while (length > 0 and (text[length - 1] == '\n' or text[length - 1] == '\r')) length -= 1;
+        return tree.tokens.items(.start)[token] + length;
     }
 
     // =========================================================================
@@ -365,17 +381,20 @@ test "Source locationMapper caching" {
     try testing.expect(mapper1 == mapper2);
 }
 
-test "Source tokenLocation" {
-    const testing = std.testing;
-    const allocator = testing.allocator;
-
-    const code: [:0]const u8 = "const x = 42;";
-    var source = Source.init(allocator, "test.zig", code);
+test "Source ranges of tokens and nodes end after their last byte" {
+    var source = Source.init(std.testing.allocator, "test.zig", "const name = a +\n    \"é\";\n");
     defer source.deinit();
 
-    const loc = try source.tokenLocation(0);
-    try testing.expectEqual(@as(usize, 1), loc.line);
-    try testing.expectEqual(@as(usize, 1), loc.column);
+    const tree = try source.ast();
+    const name = try source.tokenRange(1);
+    try std.testing.expectEqual(Location.init(1, 7), name.start);
+    try std.testing.expectEqual(Location.init(1, 11), name.end);
+
+    const value = tree.fullVarDecl(tree.rootDecls()[0]).?.ast.init_node.unwrap().?;
+    const sum = try source.nodeRange(value);
+    try std.testing.expectEqual(Location.init(1, 14), sum.start);
+    // The end counts the two bytes of the non-ASCII character.
+    try std.testing.expectEqual(Location.init(2, 9), sum.end);
 }
 
 test "Source byteRangeToSourceRange" {
