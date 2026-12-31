@@ -225,5 +225,61 @@ fn ownerOfStep(step: *std.Build.Step) !usize {
     return buf.len;
 }
 
+const Client = struct {
+    stream: ?std.Io.net.Stream,
+    log: posix.fd_t,
+
+    fn cached(self: *Client, address: std.Io.net.IpAddress) !std.Io.net.Stream {
+        if (self.stream) |stream| return stream;
+        const fd = try posix.socket(2, 1, 0);
+        const stream: std.Io.net.Stream = .{ .socket = .{ .handle = fd, .address = address } };
+        self.stream = stream;
+        return stream;
+    }
+
+    fn current(self: *Client) std.Io.net.Stream {
+        return self.stream.?;
+    }
+
+    fn loggedCurrent(self: *Client) !std.Io.net.Stream {
+        const fd = try posix.open("log", .{}, 0);
+        defer posix.close(fd);
+        const stream = self.current();
+        return stream;
+    }
+};
+
+fn sharedHandles(client: *Client, address: std.Io.net.IpAddress) !void {
+    const a = try client.cached(address);
+    const b = try client.loggedCurrent();
+    std.log.debug("{} {}", .{ a, b });
+}
+
+const Visitor = struct {
+    fn run(_: *const Visitor, alloc: Allocator) !usize {
+        const buf = try alloc.alloc(u8, 4);
+        return buf.len;
+    }
+};
+
+fn arenaForUnknownReceiver(gpa: Allocator, visitors: anytype) !usize {
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const visitor = visitors.get("a") orelse return 0;
+    return visitor.run(state.allocator());
+}
+
+fn task(alloc: Allocator, n: usize) void {
+    const buf = alloc.alloc(u8, n) catch return;
+    buf[0] = 1;
+}
+
+fn arenaForThread(gpa: Allocator) !void {
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const thread = try std.Thread.spawn(.{}, task, .{ state.allocator(), 4 });
+    thread.join();
+}
+
 // CONFIG: {"use_widening": false}
 // EXPECT: none

@@ -5,6 +5,8 @@
 const std = @import("std");
 const allocator_utils = @import("../analysis/allocator_utils.zig");
 const ast_walk = @import("../ast_walk.zig");
+const bindings_mod = @import("../bindings.zig");
+const control_flow = @import("../analysis/control_flow.zig");
 const argument_use = @import("argument_use.zig");
 const carried_values = @import("carried_values.zig");
 const std_handles = @import("std_handles.zig");
@@ -54,15 +56,21 @@ const opening_methods_of_dir = [_][]const u8{ "createDirPathOpen", "makeOpenPath
 pub const ArenaParams = struct {
     /// The name tokens of the parameters.
     tokens: std.AutoHashMapUnmanaged(Ast.TokenIndex, void) = .empty,
+    /// Calls of functions that are not resolved, by the hash of the name and the position of the
+    /// argument. A function of the file with such a name may be the called one.
+    unresolved: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
+    /// An arena that is passed on through more functions than this is not followed to the last one.
+    const max_rounds = 8;
 
     pub fn init(allocator: std.mem.Allocator, file: *const types.File) std.mem.Allocator.Error!ArenaParams {
         var self: ArenaParams = .{};
         errdefer self.deinit(allocator);
         // A function can pass the arena on to the next one, so each round finds one more level.
-        for (0..max_call_depth) |_| {
-            const known = self.tokens.count();
+        for (0..max_rounds) |_| {
+            const known = self.tokens.count() + self.unresolved.count();
             try self.addCalls(allocator, file);
-            if (self.tokens.count() == known) break;
+            if (self.tokens.count() + self.unresolved.count() == known) break;
         }
         return self;
     }
@@ -72,43 +80,82 @@ pub const ArenaParams = struct {
         for (0..tree.nodes.len) |i| {
             var buffer: [1]Ast.Node.Index = undefined;
             const full = tree.fullCall(&buffer, @enumFromInt(i)) orelse continue;
+            const call = file.expr(@intCast(i));
             for (full.ast.params, 0..) |param, index| {
-                switch (tree.nodeTag(param)) {
-                    .identifier, .field_access, .call, .call_comma, .call_one, .call_one_comma => {},
-                    else => continue,
+                if (index > 0) try self.addTaskArguments(allocator, file, full.ast.params[index - 1], param);
+                if (!self.isArenaArgument(file.expr(@intFromEnum(param)))) continue;
+                if (call.callee()) |callee| {
+                    try self.addParameter(allocator, file, callee.function, index + @intFromBool(callee.receiver != null));
+                } else if (!argument_use.isStdValue(call.at(full.ast.fn_expr))) {
+                    const name = std_models.calledName(call) orelse continue;
+                    try self.unresolved.put(allocator, key(name, index), {});
                 }
-                const argument = file.expr(@intFromEnum(param));
-                if (!self.contains(argument) and !isArena(argument)) continue;
-                const callee = file.expr(@intCast(i)).callee() orelse continue;
-                if (!callee.function.file.isSameFile(file)) continue;
-                const position = index + @intFromBool(callee.receiver != null);
-                const token = parameterToken(callee.function, position) orelse continue;
-                try self.tokens.put(allocator, token, {});
             }
         }
     }
 
-    fn parameterToken(function: Expr, position: usize) ?Ast.TokenIndex {
+    /// `std.Thread.spawn(.{}, run, .{ arena, n })` calls `run(arena, n)`.
+    fn addTaskArguments(self: *ArenaParams, allocator: std.mem.Allocator, file: *const types.File, function: Ast.Node.Index, arguments: Ast.Node.Index) std.mem.Allocator.Error!void {
+        const tree = file.tree;
+        if (tree.nodeTag(function) != .identifier) return;
+        var buffer: [2]Ast.Node.Index = undefined;
+        const tuple = tree.fullArrayInit(&buffer, arguments) orelse return;
+        const decl = file.declOf(@intFromEnum(function)) orelse return;
+        if (decl.kind != .container_fn) return;
+        for (tuple.ast.elements, 0..) |element, index| {
+            if (self.isArenaArgument(file.expr(@intFromEnum(element)))) try self.addParameter(allocator, file, file.expr(decl.node), index);
+        }
+    }
+
+    fn isArenaArgument(self: *const ArenaParams, argument: Expr) bool {
+        return switch (argument.tag()) {
+            .identifier, .field_access, .call, .call_comma, .call_one, .call_one_comma => self.contains(argument) or isArena(argument),
+            else => false,
+        };
+    }
+
+    fn addParameter(self: *ArenaParams, allocator: std.mem.Allocator, file: *const types.File, function: Expr, position: usize) std.mem.Allocator.Error!void {
+        if (!function.file.isSameFile(file)) return;
         const tree = function.file.tree;
         var buffer: [1]Ast.Node.Index = undefined;
-        const proto = tree.fullFnProto(&buffer, @enumFromInt(function.node)) orelse return null;
+        const proto = tree.fullFnProto(&buffer, @enumFromInt(function.node)) orelse return;
         var params = proto.iterate(tree);
         var index: usize = 0;
         while (params.next()) |param| : (index += 1) {
-            if (index == position) return param.name_token;
+            if (index == position) return self.tokens.put(allocator, param.name_token orelse return, {});
         }
-        return null;
     }
 
     pub fn deinit(self: *ArenaParams, allocator: std.mem.Allocator) void {
         self.tokens.deinit(allocator);
+        self.unresolved.deinit(allocator);
     }
 
-    /// True when `allocator` is a parameter of a function that a call in the file gives an arena.
+    /// True when `allocator` is a parameter of a function that a call in the file gives, or may
+    /// give, an arena.
     pub fn contains(self: *const ArenaParams, allocator: Expr) bool {
-        if (self.tokens.count() == 0 or allocator.tag() != .identifier) return false;
+        if (allocator.tag() != .identifier) return false;
         const decl = allocator.file.declOf(allocator.node) orelse return false;
-        return decl.kind == .param and self.tokens.contains(decl.name_token);
+        if (decl.kind != .param) return false;
+        if (self.tokens.contains(decl.name_token)) return true;
+        if (self.unresolved.count() == 0) return false;
+
+        const tree = allocator.file.tree;
+        var buffer: [1]Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, @enumFromInt(decl.node)) orelse return false;
+        const name = types.identifierName(tree, proto.name_token orelse return false) orelse return false;
+        var params = proto.iterate(tree);
+        var index: usize = 0;
+        while (params.next()) |param| : (index += 1) {
+            if (param.name_token != decl.name_token) continue;
+            // The call of a method leaves out the receiver.
+            return self.unresolved.contains(key(name, index)) or (index > 0 and self.unresolved.contains(key(name, index - 1)));
+        }
+        return false;
+    }
+
+    fn key(name: []const u8, index: usize) u64 {
+        return std.hash.Wyhash.hash(index, name);
     }
 };
 
@@ -230,7 +277,25 @@ fn releaseOf(allocator: Expr, depth: u32) Release {
                 .other => .each,
             };
         },
-        else => return .unknown,
+        .@"switch", .switch_comma => {
+            var release: ?Release = null;
+            for (tree.switchFull(node).ast.cases) |case_node| {
+                const case = tree.fullSwitchCase(case_node) orelse continue;
+                if (control_flow.neverYieldsValue(tree, @intFromEnum(case.ast.target_expr))) continue;
+                const arm = releaseOf(allocator.at(case.ast.target_expr), depth - 1);
+                release = if (release) |known| known.join(arm) else arm;
+            }
+            return release orelse .unknown;
+        },
+        .block, .block_semicolon, .block_two, .block_two_semicolon => {
+            var results: Results = .{ .function = allocator, .depth = depth - 1, .exit = .@"break" };
+            ast_walk.walk(Results, tree, allocator.node, &results) catch |err| switch (err) {};
+            return results.release orelse .unknown;
+        },
+        else => {
+            const operand = carried_values.pointerCastOperand(allocator) orelse return .unknown;
+            return releaseOf(operand, depth - 1);
+        },
     }
 }
 
@@ -261,12 +326,17 @@ fn releaseOfResult(function: Expr, depth: u32) Release {
 const Results = struct {
     function: Expr,
     depth: u32,
+    /// What gives the value: the `return` of a function, or the `break` of a block.
+    exit: enum { @"return", @"break" } = .@"return",
     release: ?Release = null,
     stop: bool = false,
 
     pub fn visit(self: *Results, tree: *const Ast, node: u32, tag: Ast.Node.Tag) error{}!void {
-        if (tag != .@"return") return;
-        const value = tree.nodeData(@enumFromInt(node)).opt_node.unwrap() orelse return;
+        const data = tree.nodeData(@enumFromInt(node));
+        const value = switch (self.exit) {
+            .@"return" => if (tag == .@"return") data.opt_node.unwrap() else null,
+            .@"break" => if (tag == .@"break") data.opt_token_and_opt_node[1].unwrap() else null,
+        } orelse return;
         const release = releaseOf(self.function.at(value), self.depth);
         self.release = if (self.release) |known| known.join(release) else release;
     }
@@ -366,6 +436,9 @@ const OpeningBody = struct {
     functions: *u32,
     opens: bool = false,
     returns_borrowed: bool = false,
+    /// The variables that the function also stores behind a parameter or in a global.
+    shared: [4]Ast.TokenIndex = undefined,
+    shared_count: usize = 0,
     stop: bool = false,
 
     pub fn visit(self: *OpeningBody, tree: *const Ast, node: u32, tag: Ast.Node.Tag) error{}!void {
@@ -376,9 +449,16 @@ const OpeningBody = struct {
                 const is_system_open = isOneOf(std_models.calledName(expr) orelse "", &opening_calls) and argument_use.isSystemCall(expr);
                 if (is_system_open or opensHandle(expr, self.depth, self.functions)) self.opens = true;
             },
+            .assign => {
+                const target, const value = tree.nodeData(@enumFromInt(node)).node_and_node;
+                if (tree.nodeTag(value) != .identifier or tree.nodeTag(target) != .field_access) return;
+                if (self.shared_count == self.shared.len or !isBorrowed(self.function.at(target), types.max_depth)) return;
+                self.shared[self.shared_count] = (self.function.file.declOf(@intFromEnum(value)) orelse return).name_token;
+                self.shared_count += 1;
+            },
             .@"return" => {
                 const value = tree.nodeData(@enumFromInt(node)).opt_node.unwrap() orelse return;
-                if (isBorrowed(self.function.at(value), types.max_depth)) {
+                if (self.isShared(tree, value) or isBorrowed(self.function.at(value), types.max_depth)) {
                     self.returns_borrowed = true;
                     self.stop = true;
                 }
@@ -386,7 +466,46 @@ const OpeningBody = struct {
             else => {},
         }
     }
+
+    fn isShared(self: *const OpeningBody, tree: *const Ast, value: Ast.Node.Index) bool {
+        if (tree.nodeTag(value) != .identifier) return false;
+        const decl = self.function.file.declOf(@intFromEnum(value)) orelse return false;
+        return std.mem.indexOfScalar(Ast.TokenIndex, self.shared[0..self.shared_count], decl.name_token) != null;
+    }
 };
+
+/// Looks for a `return` that gives a borrowed handle.
+const BorrowedReturns = struct {
+    function: Expr,
+    depth: u32,
+    found: bool = false,
+    stop: bool = false,
+
+    pub fn visit(self: *BorrowedReturns, tree: *const Ast, node: u32, tag: Ast.Node.Tag) error{}!void {
+        if (tag != .@"return") return;
+        const value = tree.nodeData(@enumFromInt(node)).opt_node.unwrap() orelse return;
+        self.found = isBorrowed(self.function.at(value), self.depth);
+        self.stop = self.found;
+    }
+};
+
+/// `self.stream` for the `stream` of `if (self.stream) |stream|`. Null for a caught error and for
+/// the capture of a `for` or a `switch`.
+fn capturedOperand(file: *const types.File, decl: bindings_mod.Decl) ?Ast.Node.Index {
+    const tree = file.tree;
+    const node: Ast.Node.Index = @enumFromInt(decl.node);
+    switch (tree.nodeTag(node)) {
+        .@"if", .if_simple => {
+            const full = tree.fullIf(node) orelse return null;
+            return if (full.error_token == decl.name_token) null else full.ast.cond_expr;
+        },
+        .@"while", .while_simple, .while_cont => {
+            const full = tree.fullWhile(node) orelse return null;
+            return if (full.error_token == decl.name_token) null else full.ast.cond_expr;
+        },
+        else => return null,
+    }
+}
 
 /// True for a value that is read from a parameter, a field behind one, or a variable of a
 /// container.
@@ -410,12 +529,26 @@ fn isBorrowed(value: Expr, depth: u32) bool {
             }
             return false;
         },
+        // The result of a getter.
+        .call, .call_comma, .call_one, .call_one_comma => {
+            const callee = value.callee() orelse return false;
+            const fn_node: Ast.Node.Index = @enumFromInt(callee.function.node);
+            const fn_tree = callee.function.file.tree;
+            if (fn_tree.nodeTag(fn_node) != .fn_decl) return false;
+            var returns: BorrowedReturns = .{ .function = callee.function, .depth = @min(depth - 1, 2) };
+            ast_walk.walk(BorrowedReturns, fn_tree, @intFromEnum(fn_tree.nodeData(fn_node).node_and_node[1]), &returns) catch |err| switch (err) {};
+            return returns.found;
+        },
         .identifier, .field_access, .array_access, .deref => {
             const root = types.storageRoot(tree, value.node) orelse return false;
             const decl = value.file.declOf(root) orelse return false;
             switch (decl.kind) {
                 .param, .container_var => return true,
-                .capture, .container_fn => return false,
+                .container_fn => return false,
+                .capture => {
+                    const captured = capturedOperand(value.file, decl) orelse return false;
+                    return isBorrowed(value.at(captured), depth - 1);
+                },
                 .local_var => {
                     if (value.tag() != .identifier) return false;
                     const variable = value.file.varDeclOf(value.node) orelse return false;

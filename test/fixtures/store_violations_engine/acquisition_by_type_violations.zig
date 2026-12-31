@@ -117,6 +117,26 @@ fn enumWithNameOfErrorSet(gpa: Allocator) !ParseError {
     return ParseError.Unexpected;
 }
 
+fn allocatorFromSwitch(debug: bool) !usize {
+    var state: std.heap.DebugAllocator(.{}) = .init;
+    const allocator = switch (debug) {
+        true => state.allocator(),
+        false => std.heap.smp_allocator,
+    };
+    const buf = try allocator.alloc(u8, 4);
+    return buf.len;
+}
+
+fn allocatorFromBlock(debug: bool) !usize {
+    var state: std.heap.DebugAllocator(.{}) = .init;
+    const allocator = blk: {
+        if (debug) break :blk state.allocator();
+        break :blk @as(Allocator, std.heap.page_allocator);
+    };
+    const buf = try allocator.alloc(u8, 4);
+    return buf.len;
+}
+
 // CONFIG: {"use_widening": false}
 // EXPECT: line=9 rule=store-violations-engine severity=error message=double-free
 // EXPECT: line=15 rule=store-violations-engine severity=error message=use after free
@@ -135,3 +155,5 @@ fn enumWithNameOfErrorSet(gpa: Allocator) !ParseError {
 // EXPECT: line=94 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=102 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=115 rule=store-violations-engine severity=error message=resource leak
+// EXPECT: line=126 rule=store-violations-engine severity=error message=resource leak
+// EXPECT: line=136 rule=store-violations-engine severity=error message=resource leak
