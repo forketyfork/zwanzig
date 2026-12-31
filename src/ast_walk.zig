@@ -459,7 +459,9 @@ pub fn fillParentMap(tree: *const Ast, root: u32, parent_map: []u32) void {
 
 /// The parent map of the whole tree. Every function, test, `comptime` block, container field and variable declaration is a root, so
 /// declarations nested in function bodies and containers are covered, and the members of every
-/// container are linked to it.
+/// container are linked to it. The types and other expressions of a function signature are linked
+/// to its prototype, the alignment of a variable to its declaration, and the argument of a container
+/// (`enum(T)`) to the container.
 pub fn buildParentMap(allocator: std.mem.Allocator, tree: *const Ast) std.mem.Allocator.Error![]u32 {
     const tags = tree.nodes.items(.tag);
     const parent_map = try allocator.alloc(u32, tags.len);
@@ -477,18 +479,43 @@ pub fn buildParentMap(allocator: std.mem.Allocator, tree: *const Ast) std.mem.Al
             .global_var_decl,
             .aligned_var_decl,
             => fillParentMap(tree, @intCast(i), parent_map),
+            .fn_proto, .fn_proto_multi, .fn_proto_one, .fn_proto_simple => fillSignatureParents(tree, @intCast(i), parent_map),
             else => {},
         }
     }
     for (0..tags.len) |i| {
+        if (tree.fullVarDecl(@enumFromInt(i))) |full| {
+            for ([_]Ast.Node.OptionalIndex{ full.ast.align_node, full.ast.addrspace_node, full.ast.section_node }) |part| {
+                const node = part.unwrap() orelse continue;
+                fillParentMapInternal(tree, @intFromEnum(node), @intCast(i), parent_map);
+            }
+            continue;
+        }
         var buffer: [2]Ast.Node.Index = undefined;
         const container = tree.fullContainerDecl(&buffer, @enumFromInt(i)) orelse continue;
+        if (container.ast.arg.unwrap()) |arg| fillParentMapInternal(tree, @intFromEnum(arg), @intCast(i), parent_map);
         for (container.ast.members) |member| {
             const member_node = @intFromEnum(member);
             if (parent_map[member_node] == 0) parent_map[member_node] = @intCast(i);
         }
     }
     return parent_map;
+}
+
+fn fillSignatureParents(tree: *const Ast, proto_node: u32, parent_map: []u32) void {
+    var buffer: [1]Ast.Node.Index = undefined;
+    const proto = tree.fullFnProto(&buffer, @enumFromInt(proto_node)) orelse return;
+    for (proto.ast.params) |param_type| fillParentMapInternal(tree, @intFromEnum(param_type), proto_node, parent_map);
+    for ([_]Ast.Node.OptionalIndex{
+        proto.ast.return_type,
+        proto.ast.align_expr,
+        proto.ast.addrspace_expr,
+        proto.ast.section_expr,
+        proto.ast.callconv_expr,
+    }) |part| {
+        const node = part.unwrap() orelse continue;
+        fillParentMapInternal(tree, @intFromEnum(node), proto_node, parent_map);
+    }
 }
 
 const ParentFiller = struct {
@@ -711,6 +738,35 @@ test "buildParentMap gives every node of a function body a parent" {
         checked += 1;
     }
     try std.testing.expect(checked > 30);
+}
+
+test "buildParentMap links the expressions of a function signature to its prototype" {
+    const allocator = std.testing.allocator;
+    const source: [:0]const u8 =
+        \\fn f(a: u32, b: [@sizeOf(u8)]u8) callconv(cc) @TypeOf(a - a) {
+        \\    return a;
+        \\}
+    ;
+    var tree = try compat.parseAst(allocator, source);
+    defer tree.deinit(allocator);
+    const parent_map = try buildParentMap(allocator, &tree);
+    defer allocator.free(parent_map);
+
+    var checked: usize = 0;
+    for (tree.nodes.items(.tag), 0..) |tag, i| {
+        switch (tag) {
+            .sub => {
+                try std.testing.expect(isInsideTypeOfOperand(&tree, @intCast(i), parent_map));
+                checked += 1;
+            },
+            .array_type, .builtin_call_two => {
+                try std.testing.expect(parent_map[i] != 0);
+                checked += 1;
+            },
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(4, checked);
 }
 
 test "buildParentMap links container members to their container" {
