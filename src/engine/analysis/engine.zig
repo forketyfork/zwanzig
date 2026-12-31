@@ -1038,7 +1038,7 @@ pub const AnalysisEngine = struct {
                                                 const field_access_data = datas[lhs_node].node_and_token;
                                                 const base_node = @intFromEnum(field_access_data[0]);
                                                 if (var_resolution.resolveResourceVar(self, base_node, current_cfg)) |container_var| {
-                                                    try new_state.trackOwnership(field_var, container_var);
+                                                    try new_state.trackOwnership(field_var, container_var, .holds);
                                                     try ownership.escapeOwnedFromFieldBase(self, &new_state, tree, base_node, container_var, field_var);
                                                 }
                                             }

@@ -83,13 +83,29 @@ pub const StoreViolation = struct {
     }
 };
 
+pub const Owner = struct {
+    container: VarId,
+    how: How,
+
+    pub const How = enum {
+        /// The container got the resource as a part of a literal or in a field.
+        holds,
+        /// The container is the result of a call that got the resource, and may have kept it.
+        may_hold,
+    };
+
+    fn eql(self: Owner, other: Owner) bool {
+        return self.container == other.container and self.how == other.how;
+    }
+};
+
 pub const Store = struct {
     resources: std.AutoHashMap(VarId, ResourceState),
     violations: std.ArrayList(StoreViolation),
     aliases: std.AutoHashMap(VarId, VarId),
     deferred: std.AutoHashMap(VarId, DeferredEntry),
     errdeferred: std.AutoHashMap(VarId, ErrdeferAction),
-    owners: std.AutoHashMap(VarId, VarId),
+    owners: std.AutoHashMap(VarId, Owner),
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator) Store {
@@ -99,7 +115,7 @@ pub const Store = struct {
             .aliases = std.AutoHashMap(VarId, VarId).init(allocator),
             .deferred = std.AutoHashMap(VarId, DeferredEntry).init(allocator),
             .errdeferred = std.AutoHashMap(VarId, ErrdeferAction).init(allocator),
-            .owners = std.AutoHashMap(VarId, VarId).init(allocator),
+            .owners = std.AutoHashMap(VarId, Owner).init(allocator),
             .allocator = allocator,
         };
     }
@@ -205,7 +221,7 @@ pub const Store = struct {
         var owners_iter = self.owners.iterator();
         while (owners_iter.next()) |entry| {
             if (other.owners.get(entry.key_ptr.*)) |other_owner| {
-                if (entry.value_ptr.* != other_owner) return false;
+                if (!entry.value_ptr.eql(other_owner)) return false;
             } else {
                 return false;
             }
@@ -286,9 +302,10 @@ pub const Store = struct {
         while (owners_iter.next()) |entry| {
             var hasher = std.hash.Wyhash.init(0);
             const key = ids.varIndex(entry.key_ptr.*);
-            const value = ids.varIndex(entry.value_ptr.*);
+            const value = ids.varIndex(entry.value_ptr.container);
             hasher.update(std.mem.asBytes(&key));
             hasher.update(std.mem.asBytes(&value));
+            hasher.update(std.mem.asBytes(&entry.value_ptr.how));
             owners_hash ^= hasher.final();
         }
 
@@ -320,18 +337,28 @@ pub const Store = struct {
         return self.resources.get(root);
     }
 
-    pub fn recordOwnership(self: *Store, resource: VarId, container: VarId) !void {
+    /// The container holds the resource. Any other value that goes into a container, such as an
+    /// allocator or a borrowed slice, is not owned: a release of the container does not end it.
+    pub fn recordOwnership(self: *Store, resource: VarId, container: VarId, how: Owner.How) !void {
         const resource_root = self.canonical(resource);
+        if (!self.isLive(resource_root)) return;
         const container_root = self.canonical(container);
         if (resource_root == container_root) return;
-        try self.owners.put(resource_root, container_root);
+        try self.owners.put(resource_root, .{ .container = container_root, .how = how });
+    }
+
+    fn isLive(self: *const Store, root: VarId) bool {
+        return switch (self.resources.get(root) orelse return false) {
+            .allocated, .open => true,
+            .unknown, .freed, .closed, .non_allocated => false,
+        };
     }
 
     pub fn isOwner(self: *const Store, container: VarId) bool {
         const root = self.canonical(container);
         var owners = self.owners.valueIterator();
         while (owners.next()) |owner| {
-            if (owner.* == root) return true;
+            if (owner.container == root) return true;
         }
         return false;
     }
@@ -342,7 +369,7 @@ pub const Store = struct {
 
         var iter = self.owners.iterator();
         while (iter.next()) |entry| {
-            if (entry.value_ptr.* == root) {
+            if (entry.value_ptr.container == root) {
                 self.owners.removeByPtr(entry.key_ptr);
             }
         }
@@ -355,7 +382,7 @@ pub const Store = struct {
         defer to_escape.deinit(self.allocator);
         var iter = self.owners.iterator();
         while (iter.next()) |entry| {
-            if (entry.value_ptr.* == container_root and !self.hasPendingRelease(entry.key_ptr.*)) {
+            if (entry.value_ptr.container == container_root and !self.hasPendingRelease(entry.key_ptr.*)) {
                 try to_escape.append(self.allocator, entry.key_ptr.*);
             }
         }
@@ -369,7 +396,7 @@ pub const Store = struct {
 
         var iter = self.owners.iterator();
         while (iter.next()) |entry| {
-            if (entry.value_ptr.* == container_root) {
+            if (entry.value_ptr.container == container_root) {
                 try to_escape.append(self.allocator, entry.key_ptr.*);
             }
         }
@@ -557,9 +584,12 @@ pub const Store = struct {
     fn closeWrapped(self: *Store, handle: VarId) void {
         var iter = self.owners.iterator();
         while (iter.next()) |entry| {
-            if (entry.value_ptr.* != handle) continue;
+            if (entry.value_ptr.container != handle) continue;
             const state = self.resources.getPtr(entry.key_ptr.*) orelse continue;
-            if (state.* == .open) state.* = .closed;
+            if (state.* == .open) state.* = switch (entry.value_ptr.how) {
+                .holds => .closed,
+                .may_hold => .unknown,
+            };
         }
     }
 
@@ -594,19 +624,25 @@ pub const Store = struct {
 
     pub fn markFreeOwned(self: *Store, container: VarId, call_token: ?u32) !void {
         const container_root = self.canonical(container);
-        var owned: std.ArrayList(VarId) = .empty;
-        defer owned.deinit(self.allocator);
+        var held: std.ArrayList(VarId) = .empty;
+        defer held.deinit(self.allocator);
 
         var iter = self.owners.iterator();
         while (iter.next()) |entry| {
-            if (entry.value_ptr.* == container_root) {
-                try owned.append(self.allocator, entry.key_ptr.*);
+            if (entry.value_ptr.container != container_root) continue;
+            switch (entry.value_ptr.how) {
+                .holds => try held.append(self.allocator, entry.key_ptr.*),
+                // The container may have released it.
+                .may_hold => if (self.isLive(entry.key_ptr.*)) try self.markUnknown(entry.key_ptr.*),
             }
         }
 
-        for (owned.items) |resource| {
-            try self.markFreed(resource, call_token);
-        }
+        // The state can have changed since the container got the resource.
+        for (held.items) |resource| switch (self.resources.get(resource) orelse continue) {
+            .allocated => try self.markFreed(resource, call_token),
+            .open => try self.markClosed(resource, call_token),
+            .unknown, .freed, .closed, .non_allocated => {},
+        };
     }
 
     pub fn markDeferredFree(self: *Store, region: VarId, call_token: ?u32, scope_node: ?u32) !void {
@@ -753,7 +789,7 @@ pub const Store = struct {
 
     fn ownerHasDeferred(self: *const Store, action: DeferredAction, region: VarId, error_path: bool) bool {
         const root = self.canonical(region);
-        const owner = self.owners.get(root) orelse return false;
+        const owner = (self.owners.get(root) orelse return false).container;
         if (self.deferred.get(owner)) |entry| {
             if (entry.action == action) return true;
         }
@@ -925,7 +961,7 @@ pub const Store = struct {
             const self_owner = entry.value_ptr.*;
 
             if (other.owners.get(resource)) |other_owner| {
-                if (self_owner == other_owner) {
+                if (self_owner.eql(other_owner)) {
                     try result.owners.put(resource, self_owner);
                 }
             }
@@ -1001,7 +1037,7 @@ pub const Store = struct {
             const resource = entry.key_ptr.*;
             const self_owner = entry.value_ptr.*;
             const other_owner = other.owners.get(resource) orelse return false;
-            if (self_owner != other_owner) return false;
+            if (!self_owner.eql(other_owner)) return false;
         }
 
         for (other.violations.items) |violation| {
@@ -1338,7 +1374,7 @@ test "Store clone copies every component and is independent of the source" {
     try store.markAllocated(c);
     try store.markDeferredFree(c, 3, 7);
     try store.markErrdeferredFree(a, 4, 8);
-    try store.recordOwnership(a, container);
+    try store.recordOwnership(a, container, .holds);
     try store.aliasRegion(alias, a);
 
     var copy = try store.clone(allocator);
@@ -1350,7 +1386,7 @@ test "Store clone copies every component and is independent of the source" {
     try testing.expectEqual(ResourceState.freed, copy.getState(b).?);
     try testing.expectEqual(@as(?u32, 7), copy.pendingDeferredFreeScope(c));
     try testing.expectEqual(@as(usize, 1), copy.errdeferred.count());
-    try testing.expectEqual(container, copy.owners.get(a).?);
+    try testing.expectEqual(container, copy.owners.get(a).?.container);
     try testing.expectEqual(a, copy.aliases.get(alias).?);
 
     try store.markFreed(a, 5);
