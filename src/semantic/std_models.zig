@@ -383,9 +383,10 @@ fn calleeNode(call: Expr) ?Ast.Node.Index {
 pub fn isOwner(value: Expr) bool {
     if (value.isIndirect()) return false;
     if (allocatorOfValue(value)) |allocator| return switch (allocator) {
-        .arena, .other => true,
-        // These free nothing themselves.
-        .fixed_buffer, .buffer_first, .stack_fallback => false,
+        .arena => true,
+        // These free nothing themselves. `DebugAllocator.deinit` looks for leaks, and memory that
+        // is still in use stays valid.
+        .fixed_buffer, .buffer_first, .stack_fallback, .other => false,
     };
     const value_type = value.valueType() orelse return false;
     return containerOf(value_type) != null or isAllocatingWriter(value_type);

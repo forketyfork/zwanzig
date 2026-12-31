@@ -48,12 +48,6 @@ fn listInArena(gpa: Allocator) ![]u8 {
     return list.toOwnedSlice(allocator);
 }
 
-fn debugAllocator() !*Node {
-    var debug: std.heap.DebugAllocator(.{}) = .init;
-    defer _ = debug.deinit();
-    return debug.allocator().create(Node);
-}
-
 fn writtenText(gpa: Allocator) ![]const u8 {
     var out = std.Io.Writer.Allocating.init(gpa);
     defer out.deinit();
@@ -100,16 +94,33 @@ fn freedAtEndOfBlock(gpa: Allocator) ![]const u8 {
     return text;
 }
 
+fn freedOnOneOfTwoPaths(gpa: Allocator, large: bool) ![]const u8 {
+    var text: []const u8 = "";
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    if (large) text = try arena.allocator().dupe(u8, "abc");
+    return text;
+}
+
+fn elementInArena(gpa: Allocator, name: []const u8) ![]const u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var names: std.ArrayList([]const u8) = .empty;
+    try names.append(gpa, try arena.allocator().dupe(u8, name));
+    return names.items[0];
+}
+
 // EXPECT: line=9 rule=stack-escape-engine severity=error
 // EXPECT: line=17 rule=stack-escape-engine severity=error
 // EXPECT: line=24 rule=stack-escape-engine severity=error
 // EXPECT: line=32 rule=stack-escape-engine severity=error
 // EXPECT: line=39 rule=stack-escape-engine severity=error
 // EXPECT: line=48 rule=stack-escape-engine severity=error
-// EXPECT: line=54 rule=stack-escape-engine severity=error
-// EXPECT: line=61 rule=stack-escape-engine severity=error
-// EXPECT: line=70 rule=stack-escape-engine severity=error
-// EXPECT: line=79 rule=stack-escape-engine severity=error
-// EXPECT: line=80 rule=stack-escape-engine severity=error
-// EXPECT: line=90 rule=stack-escape-engine severity=error
-// EXPECT: line=100 rule=stack-escape-engine severity=error
+// EXPECT: line=55 rule=stack-escape-engine severity=error
+// EXPECT: line=64 rule=stack-escape-engine severity=error
+// EXPECT: line=73 rule=stack-escape-engine severity=error
+// EXPECT: line=74 rule=stack-escape-engine severity=error
+// EXPECT: line=84 rule=stack-escape-engine severity=error
+// EXPECT: line=94 rule=stack-escape-engine severity=error
+// EXPECT: line=102 rule=stack-escape-engine severity=error
+// EXPECT: line=110 rule=stack-escape-engine severity=error

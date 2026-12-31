@@ -163,9 +163,30 @@ pub const OriginState = struct {
         if (path.fields.isAllocated()) return self.origins.get(path) orelse Origin.unknown();
         var len = path.fields.len;
         while (true) : (len -= 1) {
-            if (self.origins.get(path.prefix(len))) |origin| return origin;
+            if (self.origins.get(path.prefix(len))) |origin| return inherited(origin, path, len);
             if (len == 0) return Origin.unknown();
         }
+    }
+
+    /// What `path` takes from the entry of its prefix of `len` fields. An element of a list or of
+    /// other memory can point anywhere: the owner of the memory does not own it.
+    fn inherited(origin: Origin, path: Path, len: u8) Origin {
+        var result = origin;
+        if (std.mem.indexOfScalar(u32, path.fields.names[len..path.fields.len], element_field) != null) result.owner = null;
+        return result;
+    }
+
+    /// Appends what `storedBehind` tells, with the fields apart, placed at `rel`.
+    pub fn appendStored(self: *const OriginState, path: Path, outer_len: u8, rel: FieldChain, out: *std.ArrayList(FieldOrigin)) !void {
+        const first = out.items.len;
+        try self.appendValue(path, rel, out);
+        var origin = Origin.unknown();
+        var len = path.fields.len;
+        while (len > outer_len) : (len -= 1) {
+            origin = inherited(self.origins.get(path.prefix(len)) orelse continue, path, len);
+            break;
+        }
+        out.items[first].origin = origin;
     }
 
     /// The origin of what is stored in the memory that a pointer or slice at `path.prefix(outer_len)`
@@ -176,7 +197,7 @@ pub const OriginState = struct {
         var len = path.fields.len;
         while (len > outer_len) : (len -= 1) {
             if (self.origins.get(path.prefix(len))) |stored| {
-                result = stored;
+                result = inherited(stored, path, len);
                 break;
             }
             if (path.fields.isAllocated()) break;
@@ -313,10 +334,10 @@ pub const OriginState = struct {
         var iter = self.origins.iterator();
         while (iter.next()) |entry| {
             const key = entry.key_ptr.*;
-            const inherited = if (key.fields.len == 0 or key.fields.isAllocated()) Origin.unknown() else self.effective(key.parent());
+            const supplied = if (key.fields.len == 0 or key.fields.isAllocated()) Origin.unknown() else self.effective(key.parent());
             // What is stored behind a pointer is told apart from where the pointer leads, also when
             // both lie in the same memory; see `storedBehind`.
-            if (originEqual(entry.value_ptr.*, inherited) and inherited.kind == .unknown) try redundant.append(self.allocator, key);
+            if (originEqual(entry.value_ptr.*, supplied) and supplied.kind == .unknown) try redundant.append(self.allocator, key);
         }
         for (redundant.items) |key| {
             _ = self.origins.remove(key);
@@ -440,6 +461,18 @@ test "assign joins a part cut at max_path_depth into the exact part on the same 
     try state.assign(target, &value);
     const landing = Path{ .var_id = ids.varId(1), .fields = .{ .len = 4, .names = .{ 0, 1, 2, 3 } } };
     try std.testing.expectEqual(OriginKind.stack, state.effective(landing).kind);
+}
+
+test "an element does not take the owner of the memory that it is in" {
+    var state = OriginState.init(std.testing.allocator);
+    defer state.deinit();
+    const list = Path.root(ids.varId(1));
+    try state.assign(list, &.{.{ .rel = .{}, .origin = .{ .kind = .heap, .token = 2, .owner = ids.varId(1) } }});
+    try std.testing.expectEqual(ids.varId(1), state.effective(list).owner.?);
+    const element = list.concat(FieldChain.of(element_field)).path;
+    try std.testing.expectEqual(null, state.effective(element).owner);
+    try state.assignWeak(element, &.{.{ .rel = .{}, .origin = .{ .kind = .heap, .token = 3, .owner = ids.varId(9) } }});
+    try std.testing.expectEqual(ids.varId(9), state.effective(element).owner.?);
 }
 
 test "mergeOrigin is a join: a chain of merges gives one result in any order" {

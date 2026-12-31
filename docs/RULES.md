@@ -1021,7 +1021,7 @@ Memory of an allocator lies where the allocator gets it from. The checker follow
 - `x.allocator()` points to `x`, so an allocator of a local arena must not be returned or stored, not even together with the arena: `return .{ .arena = arena, .gpa = arena.allocator() };` moves the arena and leaves the pointer behind;
 - a list that is made with `initBuffer(&buf)`, or that grew with such an allocator, points to the same memory as the allocator.
 
-Memory that a local arena, `DebugAllocator`, standard container or `Io.Writer.Allocating` owns ends when a `defer` calls `deinit` on the owner. A result or a stored value that points into it is reported, with the place of the `defer`:
+Memory that a local arena, standard container or `Io.Writer.Allocating` owns ends when a `defer` calls `deinit` on the owner. A result, or a value that is stored after the `defer`, is reported when it points into this memory, with the place of the `defer`:
 
 ```zig
 fn describe(gpa: std.mem.Allocator, n: u32) ![]const u8 {
@@ -1031,9 +1031,9 @@ fn describe(gpa: std.mem.Allocator, n: u32) ![]const u8 {
 }
 ```
 
-Copy the value with the allocator of the caller (`gpa.dupe(u8, text)`), take it out of the list (`list.toOwnedSlice(gpa)`), or let the arena move out with it and free it with `errdefer` only. A `deinit` under a condition is not looked at, and neither is an owner that an assignment changes, such as `list = .empty;`.
+Copy the value with the allocator of the caller (`gpa.dupe(u8, text)`), take it out of the list (`list.toOwnedSlice(gpa)`), or let the arena move out with it and free it with `errdefer` only. Not looked at, and so not reported: a `deinit` under a condition or in another branch than the return, an owner that an assignment changes (`list = .empty;`), whose address is taken (`std.mem.swap(List, &list, &other)`) or that a method empties (`moveToUnmanaged`), and `DebugAllocator`, whose `deinit` frees no memory in use. An element of the list or slice can point anywhere, so `return list.items[0];` is not reported for the memory of the list.
 
-A pointer to a local that a function stores in a local container leaves the function with the container, with its `items`, with a result of `toOwnedSlice`, or as an element that is read back.
+A pointer to a local that a function stores in a local container leaves the function with the container, with its `items`, with a result of `toOwnedSlice`, or as an element that is read back with an index (`list.items[0]`) when only one call stores into the container. A container is not followed when a call may remove or replace an element (`pop`, `clearRetainingCapacity`, `getPtr`, `for (list.items) |*item|`, ...).
 
 Memory of an allocator that the function receives outlives the function. For any other allocator, the place of the memory is not known and nothing is reported, whatever the allocator is named.
 

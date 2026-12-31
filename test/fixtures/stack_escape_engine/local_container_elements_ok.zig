@@ -45,3 +45,59 @@ fn scalarOfElement(gpa: Allocator, n: u32) !u32 {
     try list.append(gpa, &x);
     return list.items[0].*;
 }
+
+fn clearedBetween(gpa: Allocator, words: []const []const u8) ![][]const u8 {
+    var header: [4]u8 = undefined;
+    header[0] = 1;
+    var parts: std.ArrayList([]const u8) = .empty;
+    try parts.append(gpa, &header);
+    parts.clearRetainingCapacity();
+    for (words) |word| try parts.append(gpa, word);
+    return parts.toOwnedSlice(gpa);
+}
+
+fn poppedAgain(gpa: Allocator, n: u32) ![]*const u32 {
+    var x = n;
+    x += 1;
+    var stack: std.ArrayList(*const u32) = .empty;
+    try stack.append(gpa, &x);
+    _ = stack.pop();
+    return stack.toOwnedSlice(gpa);
+}
+
+fn ownedAndUsedAgain(gpa: Allocator, word: []const u8) ![][]const u8 {
+    var header: [4]u8 = undefined;
+    header[0] = 1;
+    var parts: std.ArrayList([]const u8) = .empty;
+    try parts.append(gpa, &header);
+    gpa.free(try parts.toOwnedSlice(gpa));
+    try parts.append(gpa, word);
+    return parts.toOwnedSlice(gpa);
+}
+
+fn elementsReplaced(gpa: Allocator) ![][]const u8 {
+    var header: [4]u8 = undefined;
+    header[0] = 1;
+    var parts: std.ArrayList([]const u8) = .empty;
+    try parts.append(gpa, &header);
+    for (parts.items) |*part| part.* = try gpa.dupe(u8, part.*);
+    return parts.toOwnedSlice(gpa);
+}
+
+fn oneElementReplaced(gpa: Allocator) ![][]const u8 {
+    var header: [4]u8 = undefined;
+    header[0] = 1;
+    var parts: std.ArrayList([]const u8) = .empty;
+    try parts.append(gpa, &header);
+    parts.items[0] = try gpa.dupe(u8, parts.items[0]);
+    return parts.toOwnedSlice(gpa);
+}
+
+fn keyReplaced(gpa: Allocator) !std.StringHashMapUnmanaged(u32) {
+    var key: [4]u8 = undefined;
+    key[0] = 1;
+    var map: std.StringHashMapUnmanaged(u32) = .empty;
+    try map.put(gpa, &key, 1);
+    map.getKeyPtr(&key).?.* = try gpa.dupe(u8, &key);
+    return map;
+}
