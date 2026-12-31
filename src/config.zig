@@ -87,11 +87,30 @@ pub const PossibleSeverity = enum {
     off,
 };
 
+/// A naming style that `identifier-style` can accept.
+pub const NamingStyle = enum { PascalCase, camelCase, snake_case, SCREAMING_SNAKE_CASE };
+
+pub const NamingStyles = std.EnumSet(NamingStyle);
+
+/// The styles that `identifier-style` accepts for each kind of name. Null keeps the default of
+/// the Zig style guide, and an empty set means that the kind is not checked.
+pub const NamingOptions = struct {
+    /// Types and functions that return a type.
+    types: ?NamingStyles = null,
+    /// Functions and other callables.
+    functions: ?NamingStyles = null,
+    constants: ?NamingStyles = null,
+    /// Variables, parameters and payloads.
+    variables: ?NamingStyles = null,
+};
+
 /// The object of one rule in "rules".
 pub const RuleSettings = struct {
     rule: []const u8,
     severity: ?Severity = null,
     possible: ?PossibleSeverity = null,
+    /// `identifier-style`: the accepted styles.
+    naming: NamingOptions = .{},
 
     /// The severity of a finding under these settings, or null when they turn it off.
     /// "severity" is about the definite findings; it can lower a possible one, but it does
@@ -116,6 +135,7 @@ pub const RuleSettings = struct {
 /// The keys that the object of each rule in "rules" can have. Every rule has "severity"; a rule
 /// with more keys is listed here.
 const rule_keys = [_]struct { rule: []const u8, keys: []const []const u8 }{
+    .{ .rule = "identifier-style", .keys = &([_][]const u8{"severity"} ++ std.meta.fieldNames(NamingOptions).*) },
     .{ .rule = "divide-by-zero-engine", .keys = &.{ "severity", "possible" } },
     .{ .rule = "slice-bounds-engine", .keys = &.{ "severity", "possible" } },
 };
@@ -568,8 +588,24 @@ const Parser = struct {
         if (obj.get("possible") != null) {
             settings.possible = try self.enumTag(PossibleSeverity, obj, path, "possible");
         }
+        inline for (std.meta.fields(NamingOptions)) |field| {
+            if (obj.get(field.name)) |styles| {
+                @field(settings.naming, field.name) = try self.namingStyles(styles, path.in(field.name));
+            }
+        }
         settings.rule = try self.allocator.dupe(u8, rule);
         return settings;
+    }
+
+    fn namingStyles(self: *Parser, value: std.json.Value, path: KeyPath) ConfigError!NamingStyles {
+        const expected = "{f} must be an array of " ++ comptime quotedTags(NamingStyle);
+        if (value != .array) return self.fail(expected, .{path});
+        var styles: NamingStyles = .{};
+        for (value.array.items) |item| {
+            if (item != .string) return self.fail(expected, .{path});
+            styles.insert(std.meta.stringToEnum(NamingStyle, item.string) orelse return self.fail(expected, .{path}));
+        }
+        return styles;
     }
 
     fn resourceModels(self: *Parser, value: std.json.Value, path: KeyPath) ConfigError![]const ResourceModel {

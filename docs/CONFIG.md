@@ -102,11 +102,50 @@ Sample config: [docs/zwanzig.sample.json](zwanzig.sample.json)
 - `severity`: `"error"`, `"warning"` or `"hint"`. It replaces the severity of the findings of the rule, in every output format. `rules` does not turn a rule on or off; `enabled_rules`, `disabled_rules`, `--do` and `--skip` do.
 - `possible`: `"error"`, `"warning"`, `"hint"` or `"off"`, for `divide-by-zero-engine` and `slice-bounds-engine`. These rules tell a *definite* finding, which holds on every path where zwanzig knows the value, from a *possible* one, which holds on some of them or on a value that may be in range. `possible` sets the severity of the possible findings or turns them off.
 
+- `types`, `functions`, `constants`, `variables`: lists of styles, for `identifier-style` (see [identifier-style naming styles](#identifier-style-naming-styles)).
+
 `severity` can lower a possible finding, but it does not raise it: with `"severity": "error"` a possible finding keeps its own severity unless `possible` says otherwise.
 
 The names in `rules` must be current rule names; an old name of a rule is an error. A config file with `rules` and without `enabled_rules` or `disabled_rules` runs all rules, as every config file does.
 
 To adopt a rule without failing CI, give it the severity `warning` and run `zwanzig --fail-on error` (see [USAGE.md](USAGE.md#exit-status)).
+
+## identifier-style naming styles
+
+By default `identifier-style` follows the Zig style guide. Each of these options replaces the accepted styles of one kind of name with a list of `"PascalCase"`, `"camelCase"`, `"snake_case"` and `"SCREAMING_SNAKE_CASE"`. An empty list turns the check of that kind off.
+
+| Option | Default | Covers |
+|---|---|---|
+| `types` | `["PascalCase"]` | types and functions that return a type |
+| `functions` | `["camelCase"]` | functions and other callables |
+| `constants` | `["snake_case"]` | constants |
+| `variables` | `["snake_case"]` | variables, parameters and payloads |
+
+Where the rule cannot tell which kind a name is, it accepts the styles of each kind that the name may be. A parameter, payload or constant that holds a function may follow the `functions` styles or those of its own kind.
+
+For C or OS bindings, which keep the names of the C headers:
+
+```json
+{
+  "rules": {
+    "identifier-style": {
+      "constants": ["snake_case", "SCREAMING_SNAKE_CASE"],
+      "types": ["PascalCase", "snake_case", "SCREAMING_SNAKE_CASE"],
+      "functions": ["camelCase", "snake_case", "SCREAMING_SNAKE_CASE"]
+    }
+  }
+}
+```
+
+For a project that writes functions in snake_case:
+
+```json
+{
+  "rules": {
+    "identifier-style": { "functions": ["snake_case"] }
+  }
+}
+```
 
 ## Errors in the config file
 

@@ -60,7 +60,7 @@
           "$ref": "#/definitions/ruleSettings"
         },
         "identifier-style": {
-          "$ref": "#/definitions/ruleSettings"
+          "$ref": "#/definitions/identifierStyleSettings"
         },
         "optional-unwrap": {
           "$ref": "#/definitions/ruleSettings"
@@ -221,6 +221,68 @@
             "warning",
             "hint",
             "off"
+          ]
+        }
+      }
+    },
+    "namingStyle": {
+      "enum": [
+        "PascalCase",
+        "camelCase",
+        "snake_case",
+        "SCREAMING_SNAKE_CASE"
+      ]
+    },
+    "identifierStyleSettings": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "severity": {
+          "description": "The severity of the findings of the rule.",
+          "enum": [
+            "error",
+            "warning",
+            "hint"
+          ]
+        },
+        "types": {
+          "description": "The styles of types and of functions that return a type. An empty list turns the check of the kind off.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/namingStyle"
+          },
+          "default": [
+            "PascalCase"
+          ]
+        },
+        "functions": {
+          "description": "The styles of functions and other callables. An empty list turns the check of the kind off.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/namingStyle"
+          },
+          "default": [
+            "camelCase"
+          ]
+        },
+        "constants": {
+          "description": "The styles of constants. An empty list turns the check of the kind off.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/namingStyle"
+          },
+          "default": [
+            "snake_case"
+          ]
+        },
+        "variables": {
+          "description": "The styles of variables, parameters and payloads. An empty list turns the check of the kind off.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/namingStyle"
+          },
+          "default": [
+            "snake_case"
           ]
         }
       }
