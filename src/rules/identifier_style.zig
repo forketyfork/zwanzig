@@ -62,7 +62,7 @@ pub const IdentifierStyleRule = struct {
                 .any
             else
                 .{ .pascal = true, .snake = true },
-            .function => .{ .camel = true, .snake = true },
+            .function, .value_or_function => .{ .camel = true, .snake = true },
             // A function that returns a namespace may follow the namespace's lowercase style.
             .type_function => .{ .pascal = true, .camel = true },
             .value => .{ .snake = true, .camel = is_called },
@@ -292,7 +292,7 @@ pub const IdentifierStyleRule = struct {
             .type_function => .{ "type-returning function", .pascal_case },
             .function => .{ "function", .camel_case },
             .namespace => .{ "namespace", .snake_case },
-            .value, .type_or_value, .unknown => .{ what, .snake_case },
+            .value, .value_or_function, .type_or_value, .unknown => .{ what, .snake_case },
         };
         try emitDiagnostic(src, allocator, diagnostics, name_token, name, kind_name, expected);
     }
@@ -317,12 +317,28 @@ pub const IdentifierStyleRule = struct {
         return std.mem.eql(u8, tree.tokenSlice(tree.nodeData(init_node).node_and_token[1]), name);
     }
 
-    /// True for a reference to an ALL-CAPS declaration, such as `posix.ENOENT`.
+    /// True for a value that comes from an ALL-CAPS declaration, such as `posix.ENOENT`: a
+    /// reference to it, also as one of the branches of an `if` or a `switch`, or a call of it.
     fn isExternalConventionAlias(tree: *const std.zig.Ast, node: std.zig.Ast.Node.Index) bool {
         return switch (tree.nodeTag(node)) {
             .identifier => isScreamingSnakeCase(tree.tokenSlice(tree.nodeMainToken(node))),
             .field_access => isScreamingSnakeCase(tree.tokenSlice(tree.nodeData(node).node_and_token[1])),
             .unwrap_optional, .grouped_expression => isExternalConventionAlias(tree, tree.nodeData(node).node_and_token[0]),
+            .@"if", .if_simple => blk: {
+                const full = tree.fullIf(node) orelse break :blk false;
+                if (isExternalConventionAlias(tree, full.ast.then_expr)) break :blk true;
+                break :blk isExternalConventionAlias(tree, full.ast.else_expr.unwrap() orelse break :blk false);
+            },
+            .@"switch", .switch_comma => for (tree.switchFull(node).ast.cases) |case_node| {
+                const case = tree.fullSwitchCase(case_node) orelse continue;
+                if (isExternalConventionAlias(tree, case.ast.target_expr)) break true;
+            } else false,
+            // A C macro that computes the value, such as `IOCTL.IOR('T', 1, c_int)`.
+            .call, .call_comma, .call_one, .call_one_comma => blk: {
+                var buffer: [1]std.zig.Ast.Node.Index = undefined;
+                const call = tree.fullCall(&buffer, node) orelse break :blk false;
+                break :blk isExternalConventionAlias(tree, call.ast.fn_expr);
+            },
             else => false,
         };
     }
@@ -561,7 +577,7 @@ pub const IdentifierStyleRule = struct {
             .type => .{ what, .pascal_case },
             .type_function => .{ "type-returning function", .pascal_case },
             .function => .{ what, .camel_case },
-            .namespace, .value, .type_or_value, .unknown => .{ what, .snake_case },
+            .namespace, .value, .value_or_function, .type_or_value, .unknown => .{ what, .snake_case },
         };
         try emitDiagnostic(src, allocator, diagnostics, token, name, kind_name, expected);
     }
