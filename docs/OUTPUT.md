@@ -65,3 +65,23 @@ zwanzig --format sarif src/
 [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html) format, supported by GitHub code scanning, VS Code's SARIF extension, and SonarQube.
 
 Secondary locations are emitted as `relatedLocations` when available.
+
+## GitHub Actions annotations
+
+```bash
+zwanzig --format github src/
+```
+
+One [workflow command](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands) for each finding, which GitHub shows as an annotation:
+
+```
+::warning file=/home/runner/work/repo/repo/src/main.zig,line=10,col=5,title=empty-catch-engine::src/main.zig:10:5: [empty-catch-engine] Empty catch block detected
+```
+
+- The severities `error`, `warning` and `hint` become `error`, `warning` and `notice`.
+- A file that does not parse gets an `error` annotation with the title `parse-error`.
+- A run without findings writes nothing.
+- The `file` property is an absolute path, which the runner makes relative to the repository. The annotations name the right files also when the step has a `working-directory`.
+- A secondary location is part of the message, as `(related: <line>:<column>)`.
+
+GitHub shows only a limited number of annotations for each step and job, so a project with many findings sees more of them with [SARIF](#sarif). See [CI.md](CI.md) for a workflow.

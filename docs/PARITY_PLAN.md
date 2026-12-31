@@ -6,8 +6,7 @@ This document outlines features to implement in zwanzig to expand its rule cover
 
 1. [New Rules](#new-rules)
 2. [Per-Rule Configuration](#per-rule-configuration)
-3. [GitHub Output Format](#github-output-format)
-4. [JSON Schema for Configuration](#json-schema-for-configuration)
+3. [JSON Schema for Configuration](#json-schema-for-configuration)
 
 ---
 
@@ -1573,80 +1572,6 @@ Every rule supports these common configuration options:
 
 ---
 
-## GitHub Output Format
-
-Add `--format github` (or `--format gh`) for GitHub Actions workflow command output.
-
-### Output Format
-
-GitHub Actions interprets lines starting with `::` as workflow commands:
-
-```
-::warning file=src/main.zig,line=10,col=5,title=empty-catch::Empty catch block detected
-::error file=src/utils.zig,line=23,col=1,title=homeless-try::try used outside error-returning function
-```
-
-### Format Specification
-
-```
-::<severity> file=<path>,line=<line>,col=<column>,title=<rule>::<message>
-```
-
-- `severity`: `notice`, `warning`, or `error`
-- `file`: Relative file path
-- `line`: 1-based line number
-- `col`: 1-based column number
-- `title`: Rule name (displayed as annotation title)
-- `message`: Diagnostic message (after `::`)
-
-### Severity Mapping
-
-| Zwanzig Severity | GitHub Severity |
-|------------------|-----------------|
-| `hint`           | `notice`        |
-| `warning`        | `warning`       |
-| `error`          | `error`         |
-
-### Implementation Tasks
-
-1. **Create formatter** (`src/formatters/github.zig`):
-   ```zig
-   pub fn format(diagnostics: []const Diagnostic, writer: anytype) !void {
-       for (diagnostics) |diag| {
-           const severity = switch (diag.severity) {
-               .hint => "notice",
-               .warning => "warning",
-               .@"error" => "error",
-           };
-           try writer.print("::{s} file={s},line={d},col={d},title={s}::{s}\n", .{
-               severity,
-               diag.file_path,
-               diag.line,
-               diag.column,
-               diag.rule,
-               diag.message,
-           });
-       }
-   }
-   ```
-
-2. **Register in CLI** (`src/cli/args.zig`):
-   - Add `github` and `gh` as valid format options
-   - Map to github formatter
-
-3. **Document** in `docs/OUTPUT.md`:
-   - Add GitHub format section
-   - Show example workflow usage
-
-### Example Workflow Usage
-
-```yaml
-- name: Run zwanzig
-  run: zwanzig --format github src/
-```
-
----
-
 ## JSON Schema for Configuration
 
 Create `zwanzig.schema.json` for IDE autocompletion and validation.
@@ -2065,24 +1990,23 @@ Place at repository root: `zwanzig.schema.json`
 
 ### Phase 3: Infrastructure
 16. Per-rule configuration support (severity, exclude_tests, exclude_files)
-17. GitHub output format
-18. JSON Schema for config validation
+17. JSON Schema for config validation
 
 ### Phase 4: Medium Complexity Rules
-19. `unsafe-undefined` - Undefined usage detection
-20. `homeless-try` - Try in non-error context
-21. `duplicate-case` - Duplicate switch cases
-22. `avoid-as` - Unnecessary @as usage
-23. `no-magic-numbers` - Magic number detection
-24. `no-commented-code` - Commented-out code detection
-25. `no-deprecated` - Deprecated usage detection
-26. `explicit-error-sets` - Inferred error union detection
-27. `no-hidden-allocations` - Hidden allocation detection
+18. `unsafe-undefined` - Undefined usage detection
+19. `homeless-try` - Try in non-error context
+20. `duplicate-case` - Duplicate switch cases
+21. `avoid-as` - Unnecessary @as usage
+22. `no-magic-numbers` - Magic number detection
+23. `no-commented-code` - Commented-out code detection
+24. `no-deprecated` - Deprecated usage detection
+25. `explicit-error-sets` - Inferred error union detection
+26. `no-hidden-allocations` - Hidden allocation detection
 
 ### Phase 5: High Complexity Rules
-28. `must-return-ref` - Capacity-type copy detection
-29. `useless-error-return` - Unused error return detection
-30. `returned-stack-reference` - Stack pointer escape detection
+27. `must-return-ref` - Capacity-type copy detection
+28. `useless-error-return` - Unused error return detection
+29. `returned-stack-reference` - Stack pointer escape detection
 
 ---
 
@@ -2092,9 +2016,8 @@ Place at repository root: `zwanzig.schema.json`
 |----------|-------|
 | New Rules | 27 |
 | Config Extensions | 1 (per-rule options with common fields) |
-| Output Formats | 1 (GitHub) |
 | Tooling | 1 (JSON Schema) |
-| **Total Tasks** | **30** |
+| **Total Tasks** | **29** |
 
 ### Rules by Category
 

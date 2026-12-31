@@ -49,6 +49,7 @@ test {
     _ = @import("engine/value.zig");
     _ = @import("file_discovery.zig");
     _ = @import("formatters/console.zig");
+    _ = @import("formatters/github.zig");
     _ = @import("formatters/sarif.zig");
     _ = @import("ir.zig");
     _ = @import("name_suggestion.zig");

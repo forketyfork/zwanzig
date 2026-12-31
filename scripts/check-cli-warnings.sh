@@ -3,7 +3,7 @@
 # contains a file that does not parse, with stderr redirected to a file. Checks that
 # the frontend-mismatch warning and the list of unparsed files reach the file, that a
 # clean result does not claim that the unparsed file has no issues, that the run fails,
-# and that the json and sarif outputs carry the parse failure. A project that parses
+# and that the json, sarif and github outputs carry the parse failure. A project that parses
 # completely must still exit with 0.
 set -euo pipefail
 
@@ -68,6 +68,13 @@ sarif_status=0
 expect_in "$work_dir/stdout.sarif" '"executionSuccessful": false'
 expect_in "$work_dir/stdout.sarif" '"toolExecutionNotifications"'
 expect_in "$work_dir/stdout.sarif" 'broken.zig'
+
+github_status=0
+(cd "$work_dir" && "$zwanzig" --format github . > stdout.github 2> stderr.github.txt) || github_status=$?
+[ "$github_status" -eq 1 ] || fail "github: expected exit status 1, got $github_status"
+# A runner resolves relative paths against the repository, so the annotation needs the
+# absolute path of a file that is named relative to the current directory.
+expect_in "$work_dir/stdout.github" "::error file=$(cd "$work_dir" && pwd -P)/broken.zig,line=1,col=11,title=parse-error::"
 
 rm "$work_dir/broken.zig"
 clean_status=0

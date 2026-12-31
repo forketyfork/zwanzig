@@ -20,6 +20,7 @@ const CacheKey = cache_mod.CacheKey;
 const cached_artifacts_mod = @import("cached_artifacts.zig");
 const CachedArtifacts = cached_artifacts_mod.CachedArtifacts;
 const ConsoleFormatter = @import("formatters/console.zig").ConsoleFormatter;
+const GithubFormatter = @import("formatters/github.zig").GithubFormatter;
 const SarifFormatter = @import("formatters/sarif.zig").SarifFormatter;
 const log = std.log.scoped(.analyzer);
 const diagnostic_mod = @import("diagnostic.zig");
@@ -505,6 +506,7 @@ pub const Analyzer = struct {
         text,
         json,
         sarif,
+        github,
     };
 
     pub fn printResults(self: *Analyzer, format: OutputFormat) !void {
@@ -529,6 +531,12 @@ pub const Analyzer = struct {
                 );
                 formatter.parse_failures = self.sortedUnparsedFiles();
                 try formatter.write(writer);
+            },
+            .github => {
+                const working_dir = try compat.currentPathAlloc(self.getIoContext(), self.allocator);
+                defer self.allocator.free(working_dir);
+                const formatter: GithubFormatter = .{ .allocator = self.allocator, .working_dir = working_dir };
+                try formatter.write(writer, self.diagnostics.items, self.sortedUnparsedFiles());
             },
         }
         try stdout.flush();
