@@ -24,6 +24,7 @@ const UnreachableCodeChecker = @import("../checkers/unreachable_code_checker.zig
 const StoreViolationsEngineChecker = @import("../checkers/store_violations_engine.zig").StoreViolationsEngineChecker;
 const StackEscapeEngineChecker = @import("../checkers/stack_escape_engine.zig").StackEscapeEngineChecker;
 const DivideByZeroEngineChecker = @import("../checkers/divide_by_zero_engine.zig").DivideByZeroEngineChecker;
+const InvalidatedPointerChecker = @import("../checkers/invalidated_pointer.zig").InvalidatedPointerChecker;
 const SliceBoundsEngineChecker = @import("../checkers/slice_bounds_engine.zig").SliceBoundsEngineChecker;
 
 const Analyzer = analyzer_mod.Analyzer;
@@ -55,6 +56,7 @@ const checkers = [_]*const Checker{
     &StackEscapeEngineChecker.checker,
     &DivideByZeroEngineChecker.checker,
     &SliceBoundsEngineChecker.checker,
+    &InvalidatedPointerChecker.checker,
 };
 
 /// The names that `--do`, `--skip`, `enabled_rules` and `disabled_rules` accept, in

@@ -5,6 +5,7 @@ const types_mod = @import("types.zig");
 const bindings_mod = @import("bindings.zig");
 const semantic_types = @import("semantic/types.zig");
 const ArenaParams = @import("semantic/acquisitions.zig").ArenaParams;
+const unseen_writes = @import("semantic/unseen_writes.zig");
 const Project = @import("semantic/project.zig").Project;
 const log = std.log.scoped(.source);
 
@@ -30,6 +31,7 @@ pub const Source = struct {
     cached_bindings: ?Bindings = null,
     cached_semantics: ?semantic_types.File = null,
     cached_arena_params: ?ArenaParams = null,
+    cached_address_taken: ?unseen_writes.AddressTaken = null,
     /// The files that are analyzed together with this one; its imports resolve among them.
     project: ?*Project = null,
 
@@ -56,6 +58,9 @@ pub const Source = struct {
             decl_index.deinit();
         }
         if (self.cached_arena_params) |*cached| {
+            cached.deinit(self.allocator);
+        }
+        if (self.cached_address_taken) |*cached| {
             cached.deinit(self.allocator);
         }
         if (self.cached_semantics) |*cached| {
@@ -95,6 +100,15 @@ pub const Source = struct {
             self.cached_bindings = try Bindings.init(self.allocator, tree);
         }
         return &self.cached_bindings.?;
+    }
+
+    /// The variables of the file that code can change through a pointer; see
+    /// `semantic/unseen_writes.zig`. Shared like the bindings.
+    pub fn addressTaken(self: *Source) std.mem.Allocator.Error!*const unseen_writes.AddressTaken {
+        if (self.cached_address_taken == null) {
+            self.cached_address_taken = try .init(self.allocator, try self.semantics());
+        }
+        return &self.cached_address_taken.?;
     }
 
     /// The declared types of the file; see `semantic/types.zig`. Like the bindings, they are

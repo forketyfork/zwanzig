@@ -391,6 +391,25 @@ pub fn mixin(comptime _Engine: type) type {
             };
         }
 
+        /// The optional whose payload an assignment to `target_node` changes: `x` for `x.? = v`. Null
+        /// for any other target, also for the pointee of a payload, and for `list[i].?`: the other
+        /// elements have the same id and do not change.
+        pub fn resolveAssignedPayloadHolder(self: *_Engine, target_node: u32, current_cfg: *const Cfg) ?ids.VarId {
+            const src = self.source orelse return null;
+            const tree = src.ast() catch return null;
+            const datas = tree.nodes.items(.data);
+            if (target_node >= tree.nodes.len) return null;
+            return switch (tree.nodes.items(.tag)[target_node]) {
+                .grouped_expression => resolveAssignedPayloadHolder(self, @intFromEnum(datas[target_node].node_and_token[0]), current_cfg),
+                .unwrap_optional => {
+                    const optional = @intFromEnum(datas[target_node].node_and_token[0]);
+                    const variable = resolveConditionVar(self, optional, current_cfg) catch return null;
+                    return if (variable == null or variable.?.shares_id) null else variable.?.var_id;
+                },
+                else => null,
+            };
+        }
+
         /// Hash a field name to a u32 using FNV-1a.
         pub fn hashFieldName(name: []const u8) u32 {
             const fnv_offset: u32 = 2166136261;

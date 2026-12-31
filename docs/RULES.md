@@ -1165,3 +1165,63 @@ Limitations:
 - Handles basic `+`/`-` arithmetic in index expressions only
 - An index that changes through a compound assignment, such as `idx += 1`, is computed for a local integer variable with a known value. A compound assignment that a loop repeats gives an index that the checker does not know
 - Loop-derived index ranges may be too imprecise to report in all cases
+
+### invalidated-pointer
+
+Reports a pointer or slice into a standard container that is used after a call that can have moved the elements. A list or a map that needs more memory copies its elements and releases the old memory, so every older pointer into it is invalid. Tests rarely show this, because most calls do not move anything.
+
+**Bad:**
+```zig
+const p = &list.items[0];
+try list.append(gpa, 2);
+p.* = 1; // `append` can have released this memory
+
+for (list.items) |x| {
+    if (x > 9) try list.append(gpa, x / 10); // the loop goes on over the old elements
+}
+
+const first = try map.getOrPut(gpa, "a");
+const second = try map.getOrPut(gpa, "b");
+first.value_ptr.* = 1; // the second call can have moved the first value
+
+try list.appendSlice(gpa, list.items[0..2]); // copies from its own old memory
+```
+
+**Good:**
+```zig
+try list.append(gpa, 2);
+list.items[0] = 1; // read `items` again after the growth
+
+const p = &list.items[0];
+list.appendAssumeCapacity(2); // never moves the elements
+p.* = 1;
+
+var i: usize = 0;
+while (i < list.items.len) : (i += 1) {
+    const x = list.items[i];
+    if (x > 9) try list.append(gpa, x / 10);
+}
+```
+
+What it follows:
+
+- **Containers:** the lists, deques, priority queues, hash maps, array hash maps and multi array lists of `std`, whose type zwanzig finds in a declaration. A `SegmentedList` never moves its elements.
+- **Pointers in a local or a capture:** `&list.items[i]`, `list.items`, a slice of it, a field or an array element inside an element, the results of `addOne`, `getPtr`, `getEntry`, `getOrPut`, `keys`, `values` and the iterators, and copies of these. An element that is read by value (`const node = list.items[i];`) is a copy for every type. A pointer in it leads elsewhere and stays valid.
+- **Growing calls:** the methods whose documentation in `std` says that they invalidate pointers when more memory is needed. A call that fails moves nothing, so an `errdefer` or a `catch` of that call may use the pointer.
+
+A finding is *definite* when the container has grown on every path to the use, and *possible* when it has on some of them, or when the variable can point elsewhere (`const p = if (c) &list.items[0] else other;`). Both are warnings. The config key [`possible`](CONFIG.md#settings-of-a-rule) sets the severity of the possible findings or turns them off.
+
+Not reported:
+
+- A read of what the variable itself holds, such as the `len` of a slice or the `found_existing` of a `getOrPut` result.
+- A pointer after a method that keeps the memory: `orderedRemove`, `swapRemove`, `pop`, `insertAssumeCapacity` and the like. It stays valid, but it can show another element. `HashMap.remove` moves nothing.
+- A pointer after `deinit`, `clearAndFree` or `toOwnedSlice`. This is a use after free and not a matter of growth.
+- Growth in a function that also reserves capacity for the container (`ensureUnusedCapacity`, `initCapacity`, ...), reads its `capacity`, or empties it with `clearRetainingCapacity`. The rule does not know how much memory there is. A reserving call itself counts as growth.
+- A pointer after the name of the container got another value (`const old = self.list.items; self.list = .empty;`), or after `move()`. The old memory no longer depends on that name.
+- A container whose address goes to another function after the growth, or that is a part of something whose address does.
+- A variable whose own address is taken, or that is assigned in a `defer`.
+
+Known limits:
+
+- Growth inside a called function is not seen, such as `self.add(x)` where `add` appends to `self.list`.
+- A container is recognized by a type that is written down: `var list: std.ArrayList(u32) = .empty;`, but not `var list = std.ArrayList(u32).empty;`.
