@@ -103,6 +103,17 @@ fn calledName(fn_expr: Expr) ?[]const u8 {
     };
 }
 
+/// True for a method of the standard library whose result keeps a pointer to the receiver, such as
+/// `arena.allocator()` or `dir.iterate()`.
+pub fn returnsView(call: Expr) bool {
+    var buffer: [1]Ast.Node.Index = undefined;
+    const full = call.file.tree.fullCall(&buffer, @enumFromInt(call.node)) orelse return false;
+    const fn_expr = call.at(full.ast.fn_expr);
+    if (fn_expr.tag() != .field_access or !isStdValue(fn_expr)) return false;
+    const name = calledName(fn_expr) orelse return false;
+    return startsWithAny(name, &.{ "allocator", "io", "iterat", "keyIterator", "reader", "threadSafeAllocator", "valueIterator", "walk", "writer" });
+}
+
 /// True when the call gives a plain number or truth value that a function of the analyzed files
 /// computes, or the result of a standard library function that keeps none of its arguments.
 pub fn returnsNoArgument(call: Expr) bool {
@@ -379,11 +390,13 @@ fn isCopyBuiltin(expr: Expr) bool {
     return false;
 }
 
+const Source = @import("../source.zig").Source;
+
 fn expectKeeps(comptime params: []const u8, comptime body: []const u8, expected: bool) !void {
     const code = "const std = @import(\"std\");\nconst H = struct { items: []u8, n: usize, fn put(h: *H, b: []u8) void { h.items = b; } " ++
         "fn look(_: *H, b: []u8) usize { return b.len; } };\nvar global: []u8 = undefined;\n" ++
         "fn f(" ++ params ++ ") !void {\n" ++ body ++ "\n}\nfn g(x: anytype, h: *H) void {\n    f(x, h);\n}\n";
-    var source = @import("../source.zig").Source.init(std.testing.allocator, "test.zig", code);
+    var source = Source.init(std.testing.allocator, "test.zig", code);
     defer source.deinit();
     const file = try source.semantics();
     const function = (types.Container{ .file = file, .node = 0 }).function("f") orelse return error.TestUnexpectedResult;
@@ -428,7 +441,7 @@ test "values of the standard library" {
         \\}
         \\
     ;
-    var source = @import("../source.zig").Source.init(std.testing.allocator, "test.zig", code);
+    var source = Source.init(std.testing.allocator, "test.zig", code);
     defer source.deinit();
     const file = try source.semantics();
     const tree = file.tree;

@@ -402,6 +402,14 @@ pub const ProgramState = struct {
             .literal_bool => null, // No variable to refine for literal bool constraints
         };
 
+        // `dir.openDir(...) catch null` opened nothing where the value is null.
+        if (constraint == .null_check and constraint.null_check.is_null) {
+            if (self.store.getState(constraint.null_check.var_id)) |resource_state| switch (resource_state) {
+                .allocated, .open => try self.store.markUnknown(constraint.null_check.var_id),
+                .unknown, .freed, .closed, .non_allocated => {},
+            };
+        }
+
         if (var_id) |vid| {
             if (self.env.get(vid)) |current_val| {
                 if (ConstraintManager.refineValue(current_val, constraint)) |refined| {

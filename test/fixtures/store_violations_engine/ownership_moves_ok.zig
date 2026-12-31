@@ -191,6 +191,29 @@ fn movedPointerArithmetic(self: *Reverse, new_capacity: usize) !void {
 
 const Reverse = struct { data: []u8, allocator: Allocator };
 
+const Server = struct { arena: Allocator };
+
+fn returnedView(allocator: Allocator) !Server {
+    const arena = try allocator.create(std.heap.ArenaAllocator);
+    errdefer allocator.destroy(arena);
+    arena.* = std.heap.ArenaAllocator.init(allocator);
+    return .{ .arena = arena.allocator() };
+}
+
+fn optionalDirectory(io: std.Io) void {
+    var dir_opt = std.Io.Dir.cwd().openDir(io, "a", .{}) catch null;
+    if (dir_opt) |*dir| {
+        defer dir.close(io);
+    }
+}
+
+fn optionalComparedWithNull(allocator: Allocator) u8 {
+    const buf: ?[]u8 = allocator.alloc(u8, 4) catch null;
+    if (buf == null) return 0;
+    allocator.free(buf.?);
+    return 1;
+}
+
 fn caughtError(allocator: Allocator, r: *std.Io.Reader) ![]u8 {
     const buf = try allocator.alloc(u8, 4);
     errdefer allocator.free(buf);

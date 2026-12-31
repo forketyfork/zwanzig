@@ -156,11 +156,13 @@ const Collector = struct {
             }
             return;
         }
-        if (argument_use.returnsNoArgument(call)) return;
+        const is_view = argument_use.returnsView(call);
+        if (!is_view and argument_use.returnsNoArgument(call)) return;
         if (call.at(full.ast.fn_expr).tag() == .field_access) {
             const receiver = call.at(full.ast.fn_expr).data().node_and_token[0];
             try self.addParts(carried, &.{receiver});
         }
+        if (is_view) return;
         try self.addParts(carried, full.ast.params);
     }
 };
