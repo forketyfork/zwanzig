@@ -1,13 +1,15 @@
-//! Parses a source file for the analysis, with a limit on how deeply its code nests.
+//! Parses a source file for the analysis. A tree that comes from here is safe to walk.
 //!
-//! The parser of Zig and most of the analysis walk the code with recursion. The depth of the
-//! syntax tree is therefore the depth of the native stack, and a file without a limit could
-//! overflow it, which ends the run without any result. The parser reads a chain such as
-//! `a + b + c` in a loop but gives a tree as deep as the chain is long, so the source does not
-//! have to look nested.
+//! After a syntax error, the parser of Zig gives a tree in which parts of the code are missing,
+//! and also parts that `std.zig.Ast` relies on, such as the return type of a function. The code
+//! of a file with an error is therefore not in the tree: it has the tokens and no nodes.
 //!
-//! A file above the limit gets a tree with its tokens and without nodes, and counts as a file
-//! that does not parse. `compat.analysis_stack_size` is the stack that the limit needs.
+//! The parser and most of the analysis walk the code with recursion. The depth of the syntax
+//! tree is therefore the depth of the native stack, and a file without a limit could overflow
+//! it, which ends the run without any result. The parser reads a chain such as `a + b + c` in a
+//! loop but gives a tree as deep as the chain is long, so the source does not have to look
+//! nested. A file above the limit counts as one that does not parse.
+//! `compat.analysis_stack_size` is the stack that the limit needs.
 
 const std = @import("std");
 const ast_walk = @import("ast_walk.zig");
@@ -24,11 +26,11 @@ const max_open_constructs = 2 * max_depth;
 
 pub const Syntax = struct {
     tree: Ast,
-    /// The place where the code nests too deeply. The tree then has one error and no nodes.
+    /// The place where the code nests too deeply. The error in the tree is only a mark then.
     too_deep_at: ?Ast.TokenIndex = null,
 };
 
-/// The caller frees the tree with `allocator`.
+/// The caller frees the tree with `allocator`. A tree with errors has no nodes below the root.
 pub fn parse(allocator: std.mem.Allocator, source: [:0]const u8) Error!Syntax {
     if (try findTooManyOpenConstructs(allocator, source)) |token| {
         var tokens: Ast.TokenList = .empty;
@@ -39,25 +41,33 @@ pub fn parse(allocator: std.mem.Allocator, source: [:0]const u8) Error!Syntax {
             try tokens.append(allocator, .{ .tag = next.tag, .start = @intCast(next.loc.start) });
             if (next.tag == .eof) break;
         }
-        return treeWithoutNodes(allocator, source, tokens.toOwnedSlice(), token);
+        const errors = try allocator.dupe(Ast.Error, &.{tooDeepError(token)});
+        errdefer allocator.free(errors);
+        return .{ .tree = try treeWithoutNodes(allocator, source, tokens.slice(), errors), .too_deep_at = token };
     }
 
     var tree = try compat.parseAst(allocator, source);
-    const too_deep_at = findTooDeepNode(allocator, &tree) catch |err| {
-        tree.deinit(allocator);
-        return err;
-    } orelse return .{ .tree = tree };
+    errdefer tree.deinit(allocator);
+    const too_deep_at = if (tree.errors.len == 0)
+        try findTooDeepNode(allocator, &tree) orelse return .{ .tree = tree }
+    else
+        null;
 
+    const errors = try allocator.dupe(Ast.Error, if (too_deep_at) |token| &.{tooDeepError(token)} else tree.errors);
+    errdefer allocator.free(errors);
+    const stripped = try treeWithoutNodes(allocator, source, tree.tokens, errors);
     allocator.free(tree.errors);
     allocator.free(tree.extra_data);
     tree.nodes.deinit(allocator);
-    return treeWithoutNodes(allocator, source, tree.tokens, too_deep_at);
+    return .{ .tree = stripped, .too_deep_at = too_deep_at };
 }
 
-/// Takes ownership of `tokens`.
-fn treeWithoutNodes(allocator: std.mem.Allocator, source: [:0]const u8, tokens: Ast.TokenList.Slice, token: Ast.TokenIndex) Error!Syntax {
-    var owned_tokens = tokens;
-    errdefer owned_tokens.deinit(allocator);
+fn tooDeepError(token: Ast.TokenIndex) Ast.Error {
+    return .{ .tag = .expected_expr, .token = token };
+}
+
+/// The result owns `tokens` and `errors`; on an error, the caller still does.
+fn treeWithoutNodes(allocator: std.mem.Allocator, source: [:0]const u8, tokens: Ast.TokenList.Slice, errors: []const Ast.Error) Error!Ast {
     var nodes: Ast.NodeList = .empty;
     errdefer nodes.deinit(allocator);
     try nodes.append(allocator, .{
@@ -65,17 +75,13 @@ fn treeWithoutNodes(allocator: std.mem.Allocator, source: [:0]const u8, tokens: 
         .main_token = 0,
         .data = .{ .extra_range = .{ .start = @enumFromInt(0), .end = @enumFromInt(0) } },
     });
-    const errors = try allocator.dupe(Ast.Error, &.{.{ .tag = .expected_expr, .token = token }});
     return .{
-        .tree = .{
-            .source = source,
-            .tokens = tokens,
-            .nodes = nodes.toOwnedSlice(),
-            .extra_data = &.{},
-            .mode = .zig,
-            .errors = errors,
-        },
-        .too_deep_at = token,
+        .source = source,
+        .tokens = tokens,
+        .nodes = nodes.toOwnedSlice(),
+        .extra_data = &.{},
+        .mode = .zig,
+        .errors = errors,
     };
 }
 
@@ -312,4 +318,26 @@ test "many statements and declarations are not deep" {
     try std.testing.expect(!try isTooDeep("fn f() void {\n", "if (!a) { b(-1); } else if (b) { return; }\nwhile (&a) {}\n", 6000, "}"));
     try std.testing.expect(!try isTooDeep("const x = .{", " .{ -1, try b, *u8 },", 6000, "};"));
     try std.testing.expect(!try isTooDeep("const x = switch (a) {", " .b => -1,", 6000, "};"));
+}
+
+test "a file with a syntax error has its tokens and its error, and no nodes" {
+    const allocator = std.testing.allocator;
+    var syntax = try parse(allocator, "fn f(g fn ()) void {}\nconst a = 1;\n");
+    defer syntax.tree.deinit(allocator);
+    try std.testing.expectEqual(null, syntax.too_deep_at);
+    try std.testing.expect(syntax.tree.errors.len > 0);
+    try std.testing.expectEqual(@as(usize, 1), syntax.tree.nodes.len);
+    try std.testing.expectEqual(@as(usize, 0), syntax.tree.rootDecls().len);
+    try std.testing.expectEqualStrings("const", syntax.tree.tokenSlice(11));
+}
+
+fn parseWithFailingAllocator(allocator: std.mem.Allocator, source: [:0]const u8) !void {
+    var syntax = try parse(allocator, source);
+    syntax.tree.deinit(allocator);
+}
+
+test "parsing frees everything when the memory ends" {
+    for ([_][:0]const u8{ "const a = 1;", "const a = ;" }) |source| {
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, parseWithFailingAllocator, .{source});
+    }
 }

@@ -207,22 +207,15 @@ fn emitDiagnostic(
     site: BoundsSite,
     is_definite: bool,
 ) CheckerError!void {
+    // From the `[` of the index or slice to its `]`.
     const token = tree.nodes.items(.main_token)[site.ast_node];
-    const loc = src.tokenLocation(token) catch return;
+    const range = src.tokensRange(token, tree.lastToken(@enumFromInt(site.ast_node))) catch return;
 
     const message = if (is_definite)
         "Array/slice index is definitely out of bounds"
     else
         "Array/slice index may be out of bounds";
 
-    const diag = try Diagnostic.initAtLocation(
-        allocator,
-        src.getFilePath(),
-        "slice-bounds-engine",
-        .err,
-        message,
-        loc.line,
-        loc.column,
-    );
+    const diag = try Diagnostic.init(allocator, src.getFilePath(), "slice-bounds-engine", .err, message, range);
     try diagnostics.append(allocator, diag);
 }

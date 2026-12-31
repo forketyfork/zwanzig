@@ -99,7 +99,8 @@ pub const Project = struct {
         return if (code == 0) null else @errorFromInt(code);
     }
 
-    fn fileAt(self: *Project, index: usize) ?*const types.File {
+    /// The file with its bindings, or null when it does not parse or cannot be read.
+    pub fn fileAt(self: *Project, index: usize) ?*const types.File {
         return self.load(index) catch |err| {
             _ = self.failure.cmpxchgStrong(0, @intFromError(err), .release, .monotonic);
             return null;
@@ -163,6 +164,13 @@ pub const Location = struct {
     pub fn importedFile(self: Location, import_path: []const u8) ?*const types.File {
         const index = self.project.lookup.resolvePathImport(self.project.paths[self.index], import_path) orelse return null;
         return self.project.fileAt(index);
+    }
+
+    /// The analyzed files that a package named `name` can have as its root. The build script sets
+    /// the root, so this is a guess by the name of the file. It is good for the question which
+    /// files an import may use, and not for the type of a value.
+    pub fn packageFiles(self: Location, name: []const u8) import_resolver.FileList {
+        return self.project.lookup.filesWithPackageName(name);
     }
 
     pub fn eql(self: Location, other: Location) bool {

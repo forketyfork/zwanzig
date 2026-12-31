@@ -84,6 +84,18 @@ pub fn build(b: *std.Build) void {
     // Also run fixture tests as part of the main test step
     test_step.dependOn(&run_fixture_tests.step);
 
+    // A program of its own, so that it runs at the same time as the other tests
+    const broken_input_module = b.createModule(.{
+        .root_source_file = b.path("test/broken_input_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    broken_input_module.addImport("src", public_module);
+    const run_broken_input_tests = b.addRunArtifact(b.addTest(.{ .root_module = broken_input_module }));
+    const broken_input_step = b.step("test-broken-input", "Run the analysis on damaged copies of the fixtures");
+    broken_input_step.dependOn(&run_broken_input_tests.step);
+    test_step.dependOn(&run_broken_input_tests.step);
+
     // Check fixtures compile (validates that all fixtures are valid Zig code)
     const check_fixtures_step = b.step("check-fixtures", "Verify all test fixtures compile");
     addFixtureChecks(b, check_fixtures_step, target, optimize);

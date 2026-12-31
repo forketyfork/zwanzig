@@ -21,6 +21,7 @@ const cached_artifacts_mod = @import("cached_artifacts.zig");
 const CachedArtifacts = cached_artifacts_mod.CachedArtifacts;
 const ConsoleFormatter = @import("formatters/console.zig").ConsoleFormatter;
 const SarifFormatter = @import("formatters/sarif.zig").SarifFormatter;
+const SourceLines = @import("source_lines.zig").SourceLines;
 const log = std.log.scoped(.analyzer);
 const diagnostic_mod = @import("diagnostic.zig");
 const suppression = @import("suppression.zig");
@@ -245,9 +246,12 @@ pub const Analyzer = struct {
         return self.isRuleEnabled("unused-decl");
     }
 
+    /// `files` are those of `setProjectFiles`, when that was called.
     pub fn analyzeProjectUnusedDecls(self: *Analyzer, files: []const []const u8) !void {
         if (!self.shouldRunProjectUnusedDecls()) return;
-        try project_unused_decl.analyze(self.getIoContext(), self.allocator, files, &self.diagnostics, &self.read_failures);
+        if (self.project == null) try self.setProjectFiles(files);
+        // zwanzig-disable-next-line: optional-unwrap
+        try project_unused_decl.analyze(self.allocator, &self.project.?, &self.diagnostics, &self.read_failures);
         std.mem.sort(Diagnostic, self.diagnostics.items, {}, Diagnostic.lessThan);
     }
 
@@ -306,7 +310,16 @@ pub const Analyzer = struct {
             return unread;
         };
         defer scratch_allocator.free(content.ptr[0 .. content.len + 1]);
+        return self.analyzeContent(file_path, content, scratch_allocator);
+    }
 
+    /// Analyzes `content` as the file `file_path`, which is not read.
+    pub fn analyzeContent(
+        self: *Analyzer,
+        file_path: []const u8,
+        content: [:0]const u8,
+        scratch_allocator: std.mem.Allocator,
+    ) !AnalysisResult {
         var source = Source.init(scratch_allocator, file_path, content);
         defer source.deinit();
         if (self.project) |*project| source.project = project;
@@ -510,10 +523,13 @@ pub const Analyzer = struct {
         defer stdout.deinit();
         const writer = stdout.writer();
 
+        var lines = SourceLines.init(self.allocator, self.getIoContext());
+        defer lines.deinit();
+
         switch (format) {
             .json => try self.printJsonResults(writer),
             .text => {
-                var formatter = ConsoleFormatter.init(self.allocator, self.getIoContext());
+                var formatter = ConsoleFormatter.init(&lines);
                 formatter.unparsed_file_count = self.unparsed_files.items.len;
                 formatter.unread_path_count = self.read_failures.count();
                 try formatter.write(writer, self.diagnostics.items);
@@ -524,6 +540,7 @@ pub const Analyzer = struct {
                     &self.checker_manager,
                     self.tool_version,
                     self.diagnostics.items,
+                    &lines,
                 );
                 formatter.parse_failures = self.sortedUnparsedFiles();
                 formatter.read_failures = self.read_failures.sorted();
@@ -765,7 +782,10 @@ test "Analyzer text output format" {
 
     var buffer: [512]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
-    var formatter = ConsoleFormatter.init(allocator, analyzer.getIoContext());
+    var lines = SourceLines.init(allocator, analyzer.getIoContext());
+    defer lines.deinit();
+    try lines.add("test.zig", "const demo = 1;\n");
+    var formatter = ConsoleFormatter.init(&lines);
     try formatter.write(&writer, analyzer.diagnostics.items);
 
     const output = writer.buffered();
@@ -806,7 +826,11 @@ test "Analyzer SARIF output format" {
 
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
-    var formatter = SarifFormatter.init(allocator, &analyzer.checker_manager, analyzer.tool_version, analyzer.diagnostics.items);
+    var lines = SourceLines.init(allocator, analyzer.getIoContext());
+    defer lines.deinit();
+    try lines.add("test1.zig", "const demo = 1;\n");
+    try lines.add("test2.zig", "\nconst demo = 1;\n");
+    var formatter = SarifFormatter.init(allocator, &analyzer.checker_manager, analyzer.tool_version, analyzer.diagnostics.items, &lines);
     try formatter.write(&output.writer);
 
     const result = output.written();
@@ -974,20 +998,22 @@ test "unparsed files are listed in path order" {
 test "text output does not claim that unparsed files have no issues" {
     const allocator = std.testing.allocator;
     var buffer: [128]u8 = undefined;
+    var lines = SourceLines.init(allocator, compat.defaultContext());
+    defer lines.deinit();
 
     var clean_writer: std.Io.Writer = .fixed(&buffer);
-    var clean = ConsoleFormatter.init(allocator, compat.defaultContext());
+    var clean = ConsoleFormatter.init(&lines);
     try clean.write(&clean_writer, &.{});
     try std.testing.expectEqualStrings("No issues found.\n", clean_writer.buffered());
 
     var partial_writer: std.Io.Writer = .fixed(&buffer);
-    var partial = ConsoleFormatter.init(allocator, compat.defaultContext());
+    var partial = ConsoleFormatter.init(&lines);
     partial.unparsed_file_count = 1;
     try partial.write(&partial_writer, &.{});
     try std.testing.expectEqualStrings("No issues found in the files that parse.\n", partial_writer.buffered());
 
     var unread_writer: std.Io.Writer = .fixed(&buffer);
-    var unread = ConsoleFormatter.init(allocator, compat.defaultContext());
+    var unread = ConsoleFormatter.init(&lines);
     unread.unread_path_count = 1;
     try unread.write(&unread_writer, &.{});
     try std.testing.expectEqualStrings("No issues found in the files that could be read.\n", unread_writer.buffered());

@@ -78,6 +78,20 @@ pub fn errdeferData(node_data: std.zig.Ast.Node.Data) ErrdeferData {
 /// system gives memory only to the part of the stack that is used.
 pub const analysis_stack_size = 256 * 1024 * 1024;
 
+/// Runs `function` on a thread with `analysis_stack_size`. The main thread analyzes files too, and
+/// its stack has the size that the system gives it.
+pub fn runOnAnalysisStack(comptime function: anytype, args: anytype) !void {
+    const Runner = struct {
+        fn run(result: *anyerror!void, function_args: @TypeOf(args)) void {
+            result.* = @call(.auto, function, function_args);
+        }
+    };
+    var result: anyerror!void = {};
+    const thread = try std.Thread.spawn(.{ .stack_size = analysis_stack_size }, Runner.run, .{ &result, args });
+    thread.join();
+    return result;
+}
+
 pub const Context = io.Context;
 pub const Executor = io.Executor;
 pub const Mutex = io.Mutex;
