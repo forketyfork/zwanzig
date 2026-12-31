@@ -1,4 +1,4 @@
-// EXPECT: rule=slice-bounds-engine severity=error message=definitely
+// EXPECT: rule=slice-bounds-engine severity=error confidence=definite message=definitely
 const std = @import("std");
 
 fn testOutOfBounds() void {

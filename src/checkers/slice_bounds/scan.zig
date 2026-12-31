@@ -216,6 +216,7 @@ fn emitDiagnostic(
     else
         "Array/slice index may be out of bounds";
 
-    const diag = try Diagnostic.init(allocator, src.getFilePath(), "slice-bounds-engine", .err, message, range);
+    var diag = try Diagnostic.init(allocator, src.getFilePath(), "slice-bounds-engine", .err, message, range);
+    if (!is_definite) diag.confidence = .possible;
     try diagnostics.append(allocator, diag);
 }

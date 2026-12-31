@@ -86,6 +86,8 @@ zig build lint
 
 ### GitHub Actions (SARIF)
 
+For annotations on a pull request without code scanning, run `zwanzig --format github src/` instead (see [docs/CI.md](docs/CI.md)).
+
 Download a pinned release binary before running Zwanzig. The example selects the Zig 0.15.2 frontend; set `ZWANZIG_ZIG_FRONTEND` to `0.16.0` or `0.17.1` for newer Zig projects. The Linux runner is x86_64, so it uses the Linux x86_64 archive:
 
 ```yaml
@@ -151,6 +153,7 @@ AST/token rules:
 - unreachable-code: code after unconditional terminators or fully terminating branches
 - empty-defer: empty `defer {}` blocks
 - empty-errdefer: empty `errdefer {}` blocks
+- errdefer-without-error: `errdefer` in a function that cannot return an error
 - shadowed-variable: name reuse across scopes
 - sentinel-alloc: sentinel-terminated allocations losing sentinel type
 - identifier-style: naming conventions for types/functions/values
