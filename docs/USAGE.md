@@ -55,14 +55,26 @@ error: 1 file(s) do not parse; rules that need the syntax tree skipped them:
 
 A file that does not parse fails the run (see "Exit status" below); the version warning does not. The `json` and `sarif` formats stay on stdout, and the parse failures are part of them: `json` has a `parse_failures` array (`file`, `line`, `column`, `message`), and `sarif` reports an unsuccessful invocation (`runs[].invocations[].executionSuccessful: false`) with one `toolExecutionNotifications` entry of level `error` per file. The stderr messages are printed in every format.
 
+### Files that cannot be read
+
+A file or directory that cannot be read, because it does not exist, its permissions do not allow it, or it is larger than the 4 GiB that the Zig parser takes, does not stop the run. Zwanzig analyzes the other files, names the path on stderr and fails the run:
+
+```text
+No issues found in the files that could be read.
+error: 1 path(s) cannot be read and are not analyzed:
+  src/closed.zig: access denied
+```
+
+The `json` output has these paths in a `read_failures` array (`file`, `message`), and `sarif` has one `toolExecutionNotifications` entry with the id `read-error` for each. Zwanzig does not see what such a file uses, so `unused-decl` can report a public declaration that only this file uses.
+
 ### Exit status
 
 | Status | Meaning |
 |---|---|
-| 0 | Every file parses and no issue is found. |
-| 1 | The run did not end clean: an issue is found, a file does not parse, or the command line, the config or the file discovery failed. |
+| 0 | Every file can be read, every file parses, and no issue is found. |
+| 1 | The run did not end clean: an issue is found, a file cannot be read or does not parse, or the command line or the config is wrong. |
 
-Zwanzig has no separate code per cause: issues and usage errors already share 1, and a CI step fails on any non-zero status. A file that does not parse uses 1 for the same reason, because the run could not check it. To tell the causes apart, read the `json` output: `total` counts issues and `parse_failures` lists the files that do not parse.
+Zwanzig has no separate code per cause: issues and usage errors already share 1, and a CI step fails on any non-zero status. A file that cannot be read or does not parse uses 1 for the same reason, because the run could not check it. To tell the causes apart, read the `json` output: `total` counts issues and `parse_failures` and `read_failures` list the files that the run could not check.
 
 ### Files and directories
 

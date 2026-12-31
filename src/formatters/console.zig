@@ -1,6 +1,7 @@
 const std = @import("std");
 const compat = @import("../compat.zig");
 const Diagnostic = @import("../rule.zig").Diagnostic;
+const readSource = @import("../read_failure.zig").readSource;
 
 pub const ConsoleFormatter = struct {
     allocator: std.mem.Allocator,
@@ -8,6 +9,8 @@ pub const ConsoleFormatter = struct {
     file_cache: std.StringHashMap([]const u8),
     /// Files that do not parse. A clean run must not claim that they have no issues.
     unparsed_file_count: usize = 0,
+    /// Files and directories that could not be read, for the same reason.
+    unread_path_count: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, io_context: *compat.Context) ConsoleFormatter {
         return .{
@@ -29,10 +32,15 @@ pub const ConsoleFormatter = struct {
         defer self.deinit();
 
         if (diagnostics.len == 0) {
-            try writer.writeAll(if (self.unparsed_file_count == 0)
-                "No issues found.\n"
+            try writer.writeAll(if (self.unread_path_count > 0)
+                if (self.unparsed_file_count > 0)
+                    "No issues found in the files that could be read and parsed.\n"
+                else
+                    "No issues found in the files that could be read.\n"
+            else if (self.unparsed_file_count > 0)
+                "No issues found in the files that parse.\n"
             else
-                "No issues found in the files that parse.\n");
+                "No issues found.\n");
             return;
         }
 
@@ -84,8 +92,7 @@ pub const ConsoleFormatter = struct {
             return cached;
         }
 
-        const max_size = 10 * 1024 * 1024;
-        const loaded_with_sentinel = compat.readFileAlloc(self.io_context, self.allocator, file_path, max_size) catch return null;
+        const loaded_with_sentinel = readSource(self.io_context, self.allocator, file_path) catch return null;
         const loaded = loaded_with_sentinel[0..loaded_with_sentinel.len];
 
         self.file_cache.put(file_path, loaded) catch {

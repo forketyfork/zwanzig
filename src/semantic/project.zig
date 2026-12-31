@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const compat = @import("../compat.zig");
+const read_failure = @import("../read_failure.zig");
 const import_resolver = @import("../analysis/import_resolver.zig");
 const bindings_mod = @import("../bindings.zig");
 const types = @import("types.zig");
@@ -18,12 +19,10 @@ pub const Project = struct {
     paths: []const []const u8,
     lookup: import_resolver.FileLookup,
     entries: []Entry,
-    /// The first error of a read as an integer; 0 while there is none.
+    /// The first error that is not about a file, as an integer; 0 while there is none.
     failure: std.atomic.Value(ErrorInt) = .init(0),
 
     const ErrorInt = @TypeOf(@intFromError(error.OutOfMemory));
-
-    const max_file_size = 10 * 1024 * 1024;
 
     const Entry = struct {
         mutex: compat.Mutex = compat.initMutex(),
@@ -31,8 +30,9 @@ pub const Project = struct {
 
         const State = union(enum) {
             unread,
-            /// The file does not parse, or could not be read.
+            /// The file does not parse.
             unavailable,
+            unreadable: anyerror,
             parsed: *Parsed,
         };
     };
@@ -61,7 +61,7 @@ pub const Project = struct {
 
     pub fn deinit(self: *Project) void {
         for (self.entries) |*entry| switch (entry.state) {
-            .unread, .unavailable => {},
+            .unread, .unavailable, .unreadable => {},
             .parsed => |parsed| {
                 parsed.file.deinit(self.allocator);
                 parsed.bindings.deinit();
@@ -80,8 +80,17 @@ pub const Project = struct {
         return .{ .project = self, .index = @intCast(index) };
     }
 
-    /// The first error that kept a file from being read. The types that the file declares were
-    /// unknown to the checks, so the caller must not present the run as complete.
+    /// Adds the files that could not be read. The types that such a file declares were unknown
+    /// to the checks of the files that import it. Call it when no other thread uses the project.
+    pub fn addReadFailures(self: *const Project, allocator: std.mem.Allocator, failures: *read_failure.ReadFailures) std.mem.Allocator.Error!void {
+        for (self.entries, self.paths) |entry, path| switch (entry.state) {
+            .unreadable => |cause| try failures.add(allocator, path, cause),
+            .unread, .unavailable, .parsed => {},
+        };
+    }
+
+    /// The first error that kept a file from being loaded and is not about the file, such as the
+    /// lack of memory. The caller must not present the run as complete.
     pub fn firstFailure(self: *const Project) ?anyerror {
         const code = self.failure.load(.acquire);
         return if (code == 0) null else @errorFromInt(code);
@@ -101,18 +110,23 @@ pub const Project = struct {
 
         switch (entry.state) {
             .unread => {},
-            .unavailable => return null,
+            .unavailable, .unreadable => return null,
             .parsed => |parsed| return &parsed.file,
         }
         entry.state = .unavailable;
-        const parsed = try self.parse(index) orelse return null;
+        const content = read_failure.readSource(self.io_context, self.allocator, self.paths[index]) catch |err| {
+            if (!read_failure.isAboutFile(err)) return err;
+            entry.state = .{ .unreadable = err };
+            return null;
+        };
+        const parsed = try self.parse(index, content) orelse return null;
         entry.state = .{ .parsed = parsed };
         return &parsed.file;
     }
 
-    fn parse(self: *Project, index: usize) !?*Parsed {
+    /// Takes ownership of `content`.
+    fn parse(self: *Project, index: usize, content: [:0]const u8) !?*Parsed {
         const allocator = self.allocator;
-        const content = try compat.readFileAlloc(self.io_context, allocator, self.paths[index], max_file_size);
         errdefer allocator.free(content);
 
         var tree = try compat.parseAst(allocator, content);
@@ -180,5 +194,12 @@ test "a file that cannot be read is reported and leaves its types unknown" {
 
     const main = project.locate(paths[0]) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(null, main.importedFile("absent.zig"));
-    try std.testing.expectEqual(error.FileNotFound, project.firstFailure().?);
+    try std.testing.expectEqual(null, project.firstFailure());
+
+    var failures: read_failure.ReadFailures = .{};
+    defer failures.deinit(std.testing.allocator);
+    try project.addReadFailures(std.testing.allocator, &failures);
+    try std.testing.expectEqual(@as(usize, 1), failures.count());
+    try std.testing.expectEqualStrings(paths[1], failures.sorted()[0].path);
+    try std.testing.expectEqual(error.FileNotFound, failures.sorted()[0].cause);
 }

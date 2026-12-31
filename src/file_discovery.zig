@@ -1,16 +1,14 @@
 const std = @import("std");
 const compat = @import("compat.zig");
 const path_exclude = @import("path_exclude.zig");
+const read_failure = @import("read_failure.zig");
+const ReadFailures = read_failure.ReadFailures;
 const ExcludeSet = path_exclude.ExcludeSet;
 const Pattern = path_exclude.Pattern;
 const log = std.log.scoped(.file_discovery);
 
 pub const FileDiscoveryError = error{
     OutOfMemory,
-    AccessDenied,
-    InvalidUtf8,
-    NotDir,
-    FileNotFound,
     CurrentDirectoryUnavailable,
 };
 
@@ -155,12 +153,14 @@ const RootFilter = struct {
 
 /// Collects the `.zig` files of `paths`: a file is taken as it is, a directory is walked.
 /// The walk skips the directories in `ignored_dirs` and the entries that a pattern of
-/// `exclude_sets` matches. Without paths, the current directory is walked.
+/// `exclude_sets` matches. Without paths, the current directory is walked. A path that cannot be read, named
+/// or found in the walk, is added to `failures`, and the others are still collected.
 pub fn discoverFiles(
     io_context: *compat.Context,
     allocator: std.mem.Allocator,
     paths: []const []const u8,
     exclude_sets: []const ExcludeSet,
+    failures: *ReadFailures,
 ) FileDiscoveryError![]const []const u8 {
     var files: std.ArrayList([]const u8) = .empty;
     errdefer {
@@ -172,20 +172,18 @@ pub fn discoverFiles(
 
     if (paths.len == 0) {
         log.debug("discover: walking current directory", .{});
-        try walkDirectory(io_context, allocator, &files, ".", exclude_sets);
+        try walkDirectory(io_context, allocator, &files, ".", exclude_sets, failures);
     } else {
         for (paths) |path| {
             log.debug("discover: input path {s}", .{path});
-            const stat = compat.stat(io_context, path) catch |err| switch (err) {
-                error.FileNotFound => return FileDiscoveryError.FileNotFound,
-                error.AccessDenied => return FileDiscoveryError.AccessDenied,
-                error.NotDir => return FileDiscoveryError.NotDir,
-                else => return FileDiscoveryError.AccessDenied,
+            const stat = compat.stat(io_context, path) catch |err| {
+                try failures.add(allocator, path, err);
+                continue;
             };
 
             if (stat == .directory) {
                 log.debug("discover: walking directory {s}", .{path});
-                try walkDirectory(io_context, allocator, &files, path, exclude_sets);
+                try walkDirectory(io_context, allocator, &files, path, exclude_sets, failures);
             } else if (isZigFile(path)) {
                 log.debug("discover: adding file {s}", .{path});
                 const owned = try allocator.dupe(u8, path);
@@ -203,10 +201,11 @@ fn walkDirectory(
     files: *std.ArrayList([]const u8),
     base_path: []const u8,
     exclude_sets: []const ExcludeSet,
+    failures: *ReadFailures,
 ) FileDiscoveryError!void {
     const filter = try RootFilter.init(io_context, allocator, base_path, exclude_sets);
     defer filter.deinit(allocator);
-    try walkDirectoryRecursive(io_context, allocator, files, base_path, null, filter);
+    try walkDirectoryRecursive(io_context, allocator, files, base_path, null, filter, failures);
 }
 
 fn walkDirectoryRecursive(
@@ -216,26 +215,23 @@ fn walkDirectoryRecursive(
     base_path: []const u8,
     relative_path: ?[]const u8,
     filter: RootFilter,
+    failures: *ReadFailures,
 ) FileDiscoveryError!void {
-    const open_path = if (relative_path) |rel|
-        std.fmt.allocPrint(allocator, "{s}/{s}", .{ base_path, rel }) catch return FileDiscoveryError.OutOfMemory
-    else
-        null;
-    defer if (open_path) |p| allocator.free(p);
-
-    const dir_to_open = open_path orelse base_path;
+    const dir_to_open = if (relative_path) |rel| try joinToBase(allocator, base_path, rel) else try allocator.dupe(u8, base_path);
+    defer allocator.free(dir_to_open);
     log.debug("walk: open dir {s}", .{dir_to_open});
 
-    var dir = compat.openDir(io_context, dir_to_open, true) catch |err| switch (err) {
-        error.AccessDenied => return FileDiscoveryError.AccessDenied,
-        error.FileNotFound => return FileDiscoveryError.FileNotFound,
-        error.NotDir => return FileDiscoveryError.NotDir,
-        else => return FileDiscoveryError.AccessDenied,
+    var dir = compat.openDir(io_context, dir_to_open, true) catch |err| {
+        try failures.add(allocator, dir_to_open, err);
+        return;
     };
     defer compat.closeDir(io_context, &dir);
 
     while (true) {
-        const e = (compat.nextDir(io_context, &dir) catch return FileDiscoveryError.AccessDenied) orelse break;
+        const e = (compat.nextDir(io_context, &dir) catch |err| {
+            try failures.add(allocator, dir_to_open, err);
+            return;
+        }) orelse break;
         const is_directory = e.kind == .directory;
         if (!is_directory and !(e.kind == .file and isZigFile(e.name))) continue;
         if (is_directory and shouldIgnoreDir(e.name)) {
@@ -256,18 +252,21 @@ fn walkDirectoryRecursive(
 
         if (is_directory) {
             log.debug("walk: enter dir {s}", .{entry_relative});
-            try walkDirectoryRecursive(io_context, allocator, files, base_path, entry_relative, filter);
+            try walkDirectoryRecursive(io_context, allocator, files, base_path, entry_relative, filter, failures);
             continue;
         }
 
-        const file_path = if (std.mem.eql(u8, base_path, "."))
-            try allocator.dupe(u8, entry_relative)
-        else
-            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ base_path, entry_relative });
+        const file_path = try joinToBase(allocator, base_path, entry_relative);
         errdefer allocator.free(file_path);
         log.debug("walk: found file {s}", .{file_path});
         try files.append(allocator, file_path);
     }
+}
+
+/// The path of an entry below the walk root, as the reports show it: without a leading `./`.
+fn joinToBase(allocator: std.mem.Allocator, base_path: []const u8, relative_path: []const u8) std.mem.Allocator.Error![]u8 {
+    if (std.mem.eql(u8, base_path, ".")) return allocator.dupe(u8, relative_path);
+    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ base_path, relative_path });
 }
 
 fn shouldIgnoreDir(name: []const u8) bool {
@@ -288,6 +287,21 @@ pub fn freeDiscoveredFiles(allocator: std.mem.Allocator, files: []const []const 
         allocator.free(file);
     }
     allocator.free(files);
+}
+
+/// `discoverFiles` for a test where every path can be read.
+fn discoverReadable(
+    io_context: *compat.Context,
+    allocator: std.mem.Allocator,
+    paths: []const []const u8,
+    exclude_sets: []const ExcludeSet,
+) ![]const []const u8 {
+    var failures: ReadFailures = .{};
+    defer failures.deinit(allocator);
+    const files = try discoverFiles(io_context, allocator, paths, exclude_sets, &failures);
+    errdefer freeDiscoveredFiles(allocator, files);
+    try std.testing.expectEqual(@as(usize, 0), failures.count());
+    return files;
 }
 
 test "isZigFile" {
@@ -316,7 +330,7 @@ test "discoverFiles: explicit files" {
     const io_context = compat.defaultContext();
 
     const paths = [_][]const u8{"src/main.zig"};
-    const files = try discoverFiles(io_context, allocator, &paths, &.{});
+    const files = try discoverReadable(io_context, allocator, &paths, &.{});
     defer freeDiscoveredFiles(allocator, files);
 
     try std.testing.expectEqual(@as(usize, 1), files.len);
@@ -328,7 +342,7 @@ test "discoverFiles: walks directory" {
     const io_context = compat.defaultContext();
 
     const paths = [_][]const u8{"src"};
-    const files = try discoverFiles(io_context, allocator, &paths, &.{});
+    const files = try discoverReadable(io_context, allocator, &paths, &.{});
     defer freeDiscoveredFiles(allocator, files);
 
     try std.testing.expect(files.len > 0);
@@ -348,7 +362,7 @@ test "discoverFiles: empty paths walks current directory" {
     const io_context = compat.defaultContext();
 
     const paths = [_][]const u8{};
-    const files = try discoverFiles(io_context, allocator, &paths, &.{});
+    const files = try discoverReadable(io_context, allocator, &paths, &.{});
     defer freeDiscoveredFiles(allocator, files);
 
     try std.testing.expect(files.len > 0);
@@ -359,7 +373,7 @@ test "discoverFiles: non-zig files filtered" {
     const io_context = compat.defaultContext();
 
     const paths = [_][]const u8{"."};
-    const files = try discoverFiles(io_context, allocator, &paths, &.{});
+    const files = try discoverReadable(io_context, allocator, &paths, &.{});
     defer freeDiscoveredFiles(allocator, files);
 
     for (files) |f| {
@@ -415,7 +429,7 @@ const TestTree = struct {
         for (pattern_texts, &patterns) |text, *pattern| pattern.* = try Pattern.parse(text);
         const exclude_sets = [_]ExcludeSet{.{ .base_dir = base_dir, .patterns = &patterns }};
 
-        const files = try discoverFiles(compat.defaultContext(), allocator, &.{start}, &exclude_sets);
+        const files = try discoverReadable(compat.defaultContext(), allocator, &.{start}, &exclude_sets);
         defer freeDiscoveredFiles(allocator, files);
 
         var actual: std.ArrayList([]const u8) = .empty;
@@ -626,7 +640,7 @@ test "discoverFiles: patterns of several sets apply together, each from its base
         .{ .base_dir = src_dir, .patterns = &src_patterns },
     };
 
-    const files = try discoverFiles(compat.defaultContext(), allocator, &.{tree.dir.path()}, &exclude_sets);
+    const files = try discoverReadable(compat.defaultContext(), allocator, &.{tree.dir.path()}, &exclude_sets);
     defer freeDiscoveredFiles(allocator, files);
 
     var names: std.ArrayList([]const u8) = .empty;
@@ -652,7 +666,7 @@ test "discoverFiles: paths and base directory relative to the current directory"
     const patterns = [_]Pattern{ try Pattern.parse("cli/args.zig"), try Pattern.parse("compat") };
     const exclude_sets = [_]ExcludeSet{.{ .base_dir = "./src", .patterns = &patterns }};
 
-    const files = try discoverFiles(compat.defaultContext(), allocator, &.{ "src/cli", "src/compat" }, &exclude_sets);
+    const files = try discoverReadable(compat.defaultContext(), allocator, &.{ "src/cli", "src/compat" }, &exclude_sets);
     defer freeDiscoveredFiles(allocator, files);
 
     var found_run = false;
@@ -664,4 +678,20 @@ test "discoverFiles: paths and base directory relative to the current directory"
     }
     try std.testing.expect(found_run);
     try std.testing.expect(found_compat_io);
+}
+
+test "discoverFiles: a path that cannot be read does not hide the others" {
+    const allocator = std.testing.allocator;
+    var failures: ReadFailures = .{};
+    defer failures.deinit(allocator);
+    const paths = [_][]const u8{ "src/no-such-directory", "src/main.zig", "src/missing.zig" };
+    const files = try discoverFiles(compat.defaultContext(), allocator, &paths, &.{}, &failures);
+    defer freeDiscoveredFiles(allocator, files);
+
+    try std.testing.expectEqual(@as(usize, 1), files.len);
+    try std.testing.expectEqualStrings("src/main.zig", files[0]);
+    const unread = failures.sorted();
+    try std.testing.expectEqual(@as(usize, 2), unread.len);
+    try std.testing.expectEqualStrings("src/missing.zig", unread[0].path);
+    try std.testing.expectEqualStrings("src/no-such-directory", unread[1].path);
 }

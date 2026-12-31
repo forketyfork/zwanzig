@@ -1,0 +1,129 @@
+//! Reading of source files, and the files that cannot be read.
+//!
+//! One file must not end the run: a file can vanish after the scan of its directory, or be
+//! closed to the user. The run analyzes the other files, names the ones that it could not
+//! read, and fails, because it could not check everything that it was asked to check.
+
+const std = @import("std");
+const compat = @import("compat.zig");
+const sarif_uri = @import("sarif_uri.zig");
+
+/// The parser of Zig stores a position in the source as a `u32`.
+const max_source_size = std.math.maxInt(u32);
+
+/// Reads a source file. The caller frees `content.len + 1` bytes: the sentinel counts.
+pub fn readSource(io_context: *compat.Context, allocator: std.mem.Allocator, path: []const u8) ![:0]u8 {
+    return compat.readFileAlloc(io_context, allocator, path, max_source_size);
+}
+
+/// False for an error that says nothing about the file, such as the lack of memory. Such an
+/// error ends the run.
+pub fn isAboutFile(err: anyerror) bool {
+    return switch (err) {
+        error.OutOfMemory, error.Canceled => false,
+        else => true,
+    };
+}
+
+pub const ReadFailure = struct {
+    /// A file, or a directory that could not be scanned.
+    path: []u8,
+    cause: anyerror,
+
+    pub fn message(self: ReadFailure) []const u8 {
+        return switch (self.cause) {
+            error.FileNotFound => "no such file or directory",
+            error.AccessDenied, error.PermissionDenied => "access denied",
+            error.StreamTooLong, error.FileTooBig => "larger than 4 GiB, which is the limit of the Zig parser",
+            else => |err| @errorName(err),
+        };
+    }
+
+    pub fn writeJsonValue(self: ReadFailure, jw: *std.json.Stringify) !void {
+        try jw.beginObject();
+        try jw.objectField("file");
+        try jw.write(self.path);
+        try jw.objectField("message");
+        try jw.write(self.message());
+        try jw.endObject();
+    }
+
+    /// A SARIF `toolExecutionNotification` (SARIF 2.1.0, 3.58) of level `error`.
+    pub fn writeSarifNotification(self: ReadFailure, jw: *std.json.Stringify) !void {
+        try jw.beginObject();
+        try jw.objectField("level");
+        try jw.write("error");
+        try jw.objectField("message");
+        try jw.beginObject();
+        try jw.objectField("text");
+        try jw.print("\"cannot read the file: {s}\"", .{self.message()});
+        try jw.endObject();
+        try jw.objectField("descriptor");
+        try jw.beginObject();
+        try jw.objectField("id");
+        try jw.write("read-error");
+        try jw.endObject();
+        try jw.objectField("locations");
+        try jw.beginArray();
+        try jw.beginObject();
+        try jw.objectField("physicalLocation");
+        try jw.beginObject();
+        try jw.objectField("artifactLocation");
+        try sarif_uri.writeArtifactLocation(jw, self.path);
+        try jw.endObject(); // physicalLocation
+        try jw.endObject(); // location
+        try jw.endArray(); // locations
+        try jw.endObject();
+    }
+
+    fn lessThan(_: void, a: ReadFailure, b: ReadFailure) bool {
+        return std.mem.lessThan(u8, a.path, b.path);
+    }
+};
+
+/// The paths that could not be read, each once: several passes read the same file.
+pub const ReadFailures = struct {
+    items: std.ArrayList(ReadFailure) = .empty,
+
+    pub fn deinit(self: *ReadFailures, allocator: std.mem.Allocator) void {
+        for (self.items.items) |failure| allocator.free(failure.path);
+        self.items.deinit(allocator);
+        self.* = undefined;
+    }
+
+    pub fn add(self: *ReadFailures, allocator: std.mem.Allocator, path: []const u8, cause: anyerror) std.mem.Allocator.Error!void {
+        std.debug.assert(isAboutFile(cause));
+        for (self.items.items) |known| {
+            if (std.mem.eql(u8, known.path, path)) return;
+        }
+        const owned_path = try allocator.dupe(u8, path);
+        errdefer allocator.free(owned_path);
+        try self.items.append(allocator, .{ .path = owned_path, .cause = cause });
+    }
+
+    pub fn count(self: ReadFailures) usize {
+        return self.items.items.len;
+    }
+
+    /// The failures in path order. The files are read in parallel, so the order of collection
+    /// is not stable.
+    pub fn sorted(self: *ReadFailures) []const ReadFailure {
+        std.mem.sort(ReadFailure, self.items.items, {}, ReadFailure.lessThan);
+        return self.items.items;
+    }
+};
+
+test "a path is listed once, in path order" {
+    const allocator = std.testing.allocator;
+    var failures: ReadFailures = .{};
+    defer failures.deinit(allocator);
+    try failures.add(allocator, "b.zig", error.FileNotFound);
+    try failures.add(allocator, "a.zig", error.StreamTooLong);
+    try failures.add(allocator, "b.zig", error.AccessDenied);
+
+    const sorted = failures.sorted();
+    try std.testing.expectEqual(@as(usize, 2), sorted.len);
+    try std.testing.expectEqualStrings("a.zig", sorted[0].path);
+    try std.testing.expect(std.mem.indexOf(u8, sorted[0].message(), "4 GiB") != null);
+    try std.testing.expectEqualStrings("no such file or directory", sorted[1].message());
+}

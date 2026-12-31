@@ -4,6 +4,7 @@ const ast_walk = @import("ast_walk.zig");
 const call_resolver = @import("analysis/call_resolver.zig");
 const Diagnostic = @import("diagnostic.zig").Diagnostic;
 const import_resolver = @import("analysis/import_resolver.zig");
+const read_failure = @import("read_failure.zig");
 const Source = @import("source.zig").Source;
 const suppression = @import("suppression.zig");
 
@@ -95,10 +96,9 @@ fn markExternalBuildRootSourceFiles(
 ) !void {
     if (lookup.findFile(build_path) != null) return;
 
-    const max_size = 10 * 1024 * 1024;
     // Sentinel needed for std.zig.Ast.parse; free accounts for sentinel byte below.
     // zwanzig-disable-next-line: sentinel-alloc
-    const content = compat.readFileAlloc(io_context, allocator, build_path, max_size) catch return;
+    const content = read_failure.readSource(io_context, allocator, build_path) catch return;
     defer allocator.free(content.ptr[0 .. content.len + 1]);
 
     var tree = try compat.parseAst(allocator, content);
@@ -133,17 +133,22 @@ fn markBuildRootSourceFiles(
     }
 }
 
+/// A file that cannot be read is added to `read_failures` and is not a part of the project: a
+/// use in it is not seen.
 pub fn analyze(
     io_context: *compat.Context,
     allocator: std.mem.Allocator,
     file_paths: []const []const u8,
     diagnostics: *std.ArrayList(Diagnostic),
+    read_failures: *read_failure.ReadFailures,
 ) !void {
     if (file_paths.len < 2) return;
 
     const unique_paths = try import_resolver.uniquePaths(allocator, file_paths);
     defer allocator.free(unique_paths);
 
+    var read_paths: std.ArrayList([]const u8) = .empty;
+    defer read_paths.deinit(allocator);
     var files: std.ArrayList(FileInfo) = .empty;
     defer {
         for (files.items) |*file| file.deinit(allocator);
@@ -151,10 +156,13 @@ pub fn analyze(
     }
 
     for (unique_paths) |path| {
-        const max_size = 10 * 1024 * 1024;
         // Sentinel needed for std.zig.Ast.parse; free accounts for sentinel byte below.
         // zwanzig-disable-next-line: sentinel-alloc
-        const content = try compat.readFileAlloc(io_context, allocator, path, max_size);
+        const content = read_failure.readSource(io_context, allocator, path) catch |err| {
+            if (!read_failure.isAboutFile(err)) return err;
+            try read_failures.add(allocator, path, err);
+            continue;
+        };
         errdefer allocator.free(content.ptr[0 .. content.len + 1]);
 
         var tree = try compat.parseAst(allocator, content);
@@ -163,6 +171,7 @@ pub fn analyze(
         var suppressions = try suppression.parseSuppressions(allocator, content);
         errdefer suppressions.deinit();
 
+        try read_paths.append(allocator, path);
         try files.append(allocator, .{
             .path = path,
             .content = content,
@@ -176,7 +185,7 @@ pub fn analyze(
     const resolver_files = try makeResolverFiles(allocator, files.items);
     defer allocator.free(resolver_files);
 
-    var lookup = try import_resolver.FileLookup.init(allocator, unique_paths);
+    var lookup = try import_resolver.FileLookup.init(allocator, read_paths.items);
     defer lookup.deinit();
 
     var resolution = try Resolution.init(allocator, resolver_files, &lookup);
@@ -998,6 +1007,7 @@ const GeneratedProject = struct {
     dir: compat.TestDir,
     paths: std.ArrayList([]const u8) = .empty,
     diagnostics: std.ArrayList(Diagnostic) = .empty,
+    read_failures: read_failure.ReadFailures = .{},
 
     fn init(allocator: std.mem.Allocator) !GeneratedProject {
         return .{
@@ -1010,6 +1020,7 @@ const GeneratedProject = struct {
     fn deinit(self: *GeneratedProject) void {
         for (self.diagnostics.items) |*diag| diag.deinit(self.allocator);
         self.diagnostics.deinit(self.allocator);
+        self.read_failures.deinit(self.allocator);
         for (self.paths.items) |path| self.allocator.free(path);
         self.paths.deinit(self.allocator);
         self.dir.cleanup();
@@ -1024,7 +1035,7 @@ const GeneratedProject = struct {
     }
 
     fn analyzeProject(self: *GeneratedProject) !void {
-        try analyze(&self.io_context, self.allocator, self.paths.items, &self.diagnostics);
+        try analyze(&self.io_context, self.allocator, self.paths.items, &self.diagnostics, &self.read_failures);
     }
 
     fn reports(self: *const GeneratedProject, decl_name: []const u8) bool {
@@ -1269,4 +1280,26 @@ test "project unused declarations follow usingnamespace imports that form a cycl
     try std.testing.expect(project.reports("unrelated"));
     try std.testing.expect(project.reports("read"));
     try std.testing.expectEqual(@as(usize, 3), project.diagnostics.items.len);
+}
+
+test "project unused declarations go on without a file that cannot be read" {
+    const allocator = std.testing.allocator;
+    var project = try GeneratedProject.init(allocator);
+    defer project.deinit();
+
+    try project.addFile("a.zig", "pub fn unused() void {}\n");
+    const missing = try std.fmt.allocPrint(allocator, "{s}/missing.zig", .{project.dir.path()});
+    {
+        errdefer allocator.free(missing);
+        try project.paths.append(allocator, missing);
+    }
+    // The imports of a file after the missing one still resolve to the right files.
+    try project.addFile("b.zig", "const c = @import(\"c.zig\");\nfn read() void {\n    c.used();\n}\n");
+    try project.addFile("c.zig", "pub fn used() void {}\n");
+    try project.analyzeProject();
+
+    try std.testing.expectEqual(@as(usize, 1), project.read_failures.count());
+    try std.testing.expectEqualStrings(missing, project.read_failures.sorted()[0].path);
+    try std.testing.expect(project.reports("unused"));
+    try std.testing.expect(!project.reports("used"));
 }
