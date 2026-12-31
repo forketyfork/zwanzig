@@ -9,7 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `rules` in the config file sets the severity of a rule, for example `"rules": { "todo": { "severity": "error" } }`. For `divide-by-zero-engine` and `slice-bounds-engine`, `possible` sets the severity of the findings that hold on some paths only, or turns them off. (#285)
+- `--fail-on <severity>` sets the lowest severity of a finding that fails the run. With `--fail-on error`, warnings and hints are reported and zwanzig exits with status 0. (#285)
+
+- `--format github` writes GitHub Actions workflow commands, so that a workflow shows the findings as annotations on a pull request without code scanning. (#284)
+- The `errdefer-without-error` rule reports an `errdefer` in a function whose return type cannot hold an error, such as `?[]u8` or `void`. It never runs, so its cleanup does not happen. The rule is on by default and gives a warning; turn it off with `--skip errdefer-without-error` or `disabled_rules`. (#342)
 - The `suspicious-expression` rule reports code that compiles and is nearly always a typo: the same expression on both sides of an operator (`a.len == a.len`), `x != 1 or x != 2`, an assignment of a value to itself, an `if` with two equal branches, a condition that repeats an earlier one of the same `else if` chain, and `x >= 0` or `x < 0` for an unsigned value, as in `while (i >= 0) : (i -= 1)`. The rule is on by default and gives a warning; turn it off with `--skip suspicious-expression` or `disabled_rules`. (#328)
+
 ### Changed
 
 - A path that does not exist or cannot be read no longer stops the run. Zwanzig analyzes the other files, names the path and the cause on stderr, and exits with 1. The `json` output has the new array `read_failures`, and `sarif` reports a notification with the id `read-error`. (#274)

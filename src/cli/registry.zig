@@ -9,6 +9,7 @@ const UnusedDeclRule = @import("../rules/unused_decl.zig").UnusedDeclRule;
 const UnreachableCodeRule = @import("../rules/unreachable_code.zig").UnreachableCodeRule;
 const EmptyDeferRule = @import("../rules/empty_defer.zig").EmptyDeferRule;
 const EmptyErrdeferRule = @import("../rules/empty_errdefer.zig").EmptyErrdeferRule;
+const ErrdeferWithoutErrorRule = @import("../rules/errdefer_without_error.zig").ErrdeferWithoutErrorRule;
 const ShadowedVariableRule = @import("../rules/shadowed_variable.zig").ShadowedVariableRule;
 const IdentifierStyleRule = @import("../rules/identifier_style.zig").IdentifierStyleRule;
 const SentinelAllocRule = @import("../rules/sentinel_alloc.zig").SentinelAllocRule;
@@ -35,6 +36,7 @@ const rules = [_]*const Rule{
     &UnreachableCodeRule.rule,
     &EmptyDeferRule.rule,
     &EmptyErrdeferRule.rule,
+    &ErrdeferWithoutErrorRule.rule,
     &ShadowedVariableRule.rule,
     &IdentifierStyleRule.rule,
     &SentinelAllocRule.rule,

@@ -603,6 +603,40 @@ pub const Expr = struct {
 
     // Questions about type expressions.
 
+    /// True when no value of the type is or contains an error that a `return` of it would hand
+    /// on: a scalar, a pointer, an array, a container, and an optional of one of these. False for
+    /// an error set and an error union, and for a type that is not known.
+    pub fn cannotHoldError(self: Expr) bool {
+        var current = self;
+        for (0..max_depth) |_| {
+            switch (current.tag()) {
+                .optional_type => {
+                    current = current.at(current.data().node);
+                    continue;
+                },
+                .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => return true,
+                .array_type, .array_type_sentinel => return true,
+                .grouped_expression => {
+                    current = current.at(current.data().node_and_token[0]);
+                    continue;
+                },
+                .builtin_call_two, .builtin_call_two_comma => {
+                    const name = type_exprs.builtinCallName(current.file.tree, current.node) orelse return false;
+                    if (std.mem.eql(u8, name, "@Vector")) return true;
+                },
+                .identifier => {
+                    const name = current.file.tree.tokenSlice(current.file.tree.nodeMainToken(@enumFromInt(current.node)));
+                    if (std.mem.eql(u8, name, "anyerror")) return false;
+                    if (isScalarTypeName(name)) return true;
+                },
+                else => {},
+            }
+            if (current.container() != null) return true;
+            current = current.aliasTargetAt(max_depth) orelse return false;
+        }
+        return false;
+    }
+
     /// The name of the primitive type that a type expression denotes, such as `u32`, also
     /// through aliases (`const Id = u32;`). Null for any other type and for one that is not known.
     pub fn primitiveTypeName(self: Expr) ?[]const u8 {

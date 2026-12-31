@@ -18,6 +18,11 @@ pub const Severity = enum {
         };
     }
 
+    /// Whether this severity is `threshold` or a more severe one.
+    pub fn atLeast(self: Severity, threshold: Severity) bool {
+        return @intFromEnum(self) >= @intFromEnum(threshold);
+    }
+
     pub fn toSarifLevel(self: Severity) []const u8 {
         return switch (self) {
             .hint => "note",
@@ -25,6 +30,15 @@ pub const Severity = enum {
             .err => "error",
         };
     }
+};
+
+/// How sure a rule is of a finding. A rule that tells the two apart lets the config file set
+/// the severity of its possible findings on their own.
+pub const Confidence = enum {
+    /// The problem happens on every path that reaches the finding, or is in the code as such.
+    definite,
+    /// The problem can happen on a path, or the rule saw nothing that prevents it.
+    possible,
 };
 
 /// A location in source code. Line and column are 1-based, and the column counts bytes, as
@@ -64,6 +78,7 @@ pub const Diagnostic = struct {
     message: []const u8,
     range: SourceRange,
     related_range: ?SourceRange = null,
+    confidence: Confidence = .definite,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -132,6 +147,7 @@ pub const Diagnostic = struct {
             .message = try allocator.dupe(u8, self.message),
             .range = self.range,
             .related_range = self.related_range,
+            .confidence = self.confidence,
         };
     }
 
