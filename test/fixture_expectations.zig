@@ -4,7 +4,7 @@
 //!
 //!     directive := "// EXPECT: " ( "none" | field ( " "+ field )* )
 //!                | "// SKIP_FRONTEND: " frontend
-//!     field     := "line=" N | "col=" N | "rule=" NAME
+//!     field     := "line=" N | "col=" N | "end_line=" N | "end_col=" N | "rule=" NAME
 //!                | "severity=" ( "hint" | "warning" | "error" )
 //!                | "message=" TEXT
 //!
@@ -29,6 +29,9 @@ pub const ExpectedDiagnostic = struct {
     rule: []const u8,
     line: ?usize = null,
     col: ?usize = null,
+    end_line: ?usize = null,
+    /// The column after the last byte of the range.
+    end_col: ?usize = null,
     severity: ?Severity = null,
     /// Substring that the diagnostic message must contain.
     message: ?[]const u8 = null,
@@ -40,6 +43,12 @@ pub const ExpectedDiagnostic = struct {
         }
         if (self.col) |expected_col| {
             if (actual.range.start.column != expected_col) return false;
+        }
+        if (self.end_line) |expected_line| {
+            if (actual.range.end.line != expected_line) return false;
+        }
+        if (self.end_col) |expected_col| {
+            if (actual.range.end.column != expected_col) return false;
         }
         if (self.severity) |expected_severity| {
             if (actual.severity != expected_severity) return false;
@@ -168,6 +177,8 @@ fn parseFields(body: []const u8, line_number: usize, failure: *Failure) ParseErr
     var rule: ?[]const u8 = null;
     var line: ?usize = null;
     var col: ?usize = null;
+    var end_line: ?usize = null;
+    var end_col: ?usize = null;
     var severity: ?Severity = null;
     var message: ?[]const u8 = null;
 
@@ -200,6 +211,12 @@ fn parseFields(body: []const u8, line_number: usize, failure: *Failure) ParseErr
         } else if (std.mem.eql(u8, key, "col")) {
             if (col != null) return fail(failure, line_number, "duplicate key", field);
             col = try parsePosition(value, field, line_number, failure);
+        } else if (std.mem.eql(u8, key, "end_line")) {
+            if (end_line != null) return fail(failure, line_number, "duplicate key", field);
+            end_line = try parsePosition(value, field, line_number, failure);
+        } else if (std.mem.eql(u8, key, "end_col")) {
+            if (end_col != null) return fail(failure, line_number, "duplicate key", field);
+            end_col = try parsePosition(value, field, line_number, failure);
         } else if (std.mem.eql(u8, key, "rule")) {
             if (rule != null) return fail(failure, line_number, "duplicate key", field);
             if (!isRuleName(value)) return fail(failure, line_number, "a rule name consists of lowercase letters, digits and '-'", field);
@@ -209,7 +226,7 @@ fn parseFields(body: []const u8, line_number: usize, failure: *Failure) ParseErr
             severity = parseSeverity(value) orelse
                 return fail(failure, line_number, "severity is one of hint, warning, error", field);
         } else {
-            return fail(failure, line_number, "unknown key (known: line, col, rule, severity, message)", field);
+            return fail(failure, line_number, "unknown key (known: line, col, end_line, end_col, rule, severity, message)", field);
         }
     }
 
@@ -217,6 +234,8 @@ fn parseFields(body: []const u8, line_number: usize, failure: *Failure) ParseErr
         .rule = rule orelse return fail(failure, line_number, "missing 'rule='", body),
         .line = line,
         .col = col,
+        .end_line = end_line,
+        .end_col = end_col,
         .severity = severity,
         .message = message,
     };

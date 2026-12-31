@@ -87,19 +87,8 @@ pub const UnreachableCodeRule = struct {
         for (statements) |stmt| {
             if (found_terminator) {
                 const main_tokens = tree.nodes.items(.main_token);
-                const token_starts = tree.tokens.items(.start);
-                const main_token = main_tokens[stmt];
-                const byte_offset = token_starts[main_token];
-                const loc = try src.byteToLocation(byte_offset);
-                const diag = try Diagnostic.initAtLocation(
-                    allocator,
-                    src.getFilePath(),
-                    rule.name,
-                    .warning,
-                    "unreachable code detected",
-                    loc.line,
-                    loc.column,
-                );
+                const range = try src.nodeRangeOnLine(@enumFromInt(stmt), main_tokens[stmt]);
+                const diag = try Diagnostic.init(allocator, src.getFilePath(), rule.name, .warning, "unreachable code detected", range);
                 try diagnostics.append(allocator, diag);
             }
 

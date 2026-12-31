@@ -1,4 +1,4 @@
-// EXPECT: line=9 rule=deinit-lifecycle severity=warning message=both defer and errdefer
+// EXPECT: line=9 rule=deinit-lifecycle severity=warning end_col=28 message=both defer and errdefer
 const Obj = struct {
     fn deinit(_: *Obj) void {}
 };

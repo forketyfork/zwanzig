@@ -56,6 +56,16 @@ fn useInHolderOfAddress(allocator: Allocator, node: *Node) void {
     std.mem.doNotOptimizeAway(&node.name);
 }
 
+fn leakWithFieldNamedPtr(allocator: Allocator) !u8 {
+    const box: *Box = try allocator.create(Box);
+    const p = box.ptr;
+    return p.*;
+}
+
+const Box = struct {
+    ptr: *u8,
+};
+
 // CONFIG: {"use_widening": false}
 // EXPECT: line=14 rule=store-violations-engine severity=error message=double-free
 // EXPECT: line=20 rule=store-violations-engine severity=error message=double-free
@@ -66,3 +76,4 @@ fn useInHolderOfAddress(allocator: Allocator, node: *Node) void {
 // EXPECT: line=46 rule=store-violations-engine severity=error message=double-free
 // EXPECT: line=51 rule=store-violations-engine severity=error message=double-free
 // EXPECT: line=56 rule=store-violations-engine severity=error message=use after free
+// EXPECT: line=60 rule=store-violations-engine severity=error message=resource leak

@@ -35,18 +35,7 @@ pub fn emitEmptyBlockDiagnostic(
     message: []const u8,
 ) RuleError!void {
     const main_tokens = tree.nodes.items(.main_token);
-    const token_starts = tree.tokens.items(.start);
-    const main_token = main_tokens[node_idx];
-    const byte_offset = token_starts[main_token];
-    const loc = try src.byteToLocation(byte_offset);
-    const diag = try Diagnostic.initAtLocation(
-        allocator,
-        src.getFilePath(),
-        rule_name,
-        .warning,
-        message,
-        loc.line,
-        loc.column,
-    );
+    const range = try src.tokenRange(main_tokens[node_idx]);
+    const diag = try Diagnostic.init(allocator, src.getFilePath(), rule_name, .warning, message, range);
     try diagnostics.append(allocator, diag);
 }

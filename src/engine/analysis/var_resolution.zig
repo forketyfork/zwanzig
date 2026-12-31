@@ -77,17 +77,21 @@ pub fn mixin(comptime _Engine: type) type {
                     }
                 }
 
+                /// The next declaration of `i` in a loop makes `list[i]` and `list[i].name` parts of
+                /// another element.
+                fn addIndex(collector: *@This(), walked_tree: *const std.zig.Ast, node: u32, held_var: ids.VarId) error{OutOfMemory}!void {
+                    if (walked_tree.nodeTag(@enumFromInt(node)) != .array_access) return;
+                    const index = walked_tree.nodeData(@enumFromInt(node)).node_and_node[1];
+                    const index_var = fixedIndexVar(collector.engine, @intFromEnum(index)) orelse return;
+                    try collector.field_vars.add(collector.engine.allocator, index_var, held_var);
+                }
+
                 fn addHeld(collector: *@This(), walked_tree: *const std.zig.Ast, node: u32, held: ?ids.VarId) error{OutOfMemory}!void {
                     const held_var = held orelse return;
-                    if (walked_tree.nodeTag(@enumFromInt(node)) == .array_access) {
-                        // The next declaration of `i` in a loop makes `list[i]` another element.
-                        const index = walked_tree.nodeData(@enumFromInt(node)).node_and_node[1];
-                        if (fixedIndexVar(collector.engine, @intFromEnum(index))) |index_var| {
-                            try collector.field_vars.add(collector.engine.allocator, index_var, held_var);
-                        }
-                    }
+                    try collector.addIndex(walked_tree, node, held_var);
                     var holder_node = innerExpr(walked_tree, node);
                     while (holder_node) |holder| : (holder_node = innerExpr(walked_tree, holder)) {
+                        try collector.addIndex(walked_tree, holder, held_var);
                         const holder_var = resolveResourceVar(collector.engine, holder, collector.cfg) orelse continue;
                         if (holder_var == held_var) continue;
                         try collector.field_vars.add(collector.engine.allocator, holder_var, held_var);
