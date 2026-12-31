@@ -5,6 +5,7 @@ const ids = @import("../../ids.zig");
 const Cfg = @import("../../cfg.zig").Cfg;
 const CfgNode = @import("../../cfg.zig").CfgNode;
 const Constraint = @import("../constraints.zig").Constraint;
+const EngineError = @import("../base.zig").EngineError;
 
 pub const max_null_facts = 4;
 
@@ -16,24 +17,6 @@ pub const NullFact = struct {
 
 pub fn mixin(comptime _Engine: type) type {
     return struct {
-        pub fn getAssertionScope(self: *_Engine, current_cfg: *const Cfg) ?*assertions.AssertionScope {
-            const fn_node = current_cfg.fn_ast_node orelse return null;
-            if (self.assertion_scopes.getPtr(fn_node)) |scope| return scope;
-
-            const src = self.source orelse return null;
-            const tree = src.ast() catch return null;
-
-            var scope = assertions.buildAssertionScope(self.allocator, tree, ids.astIndex(fn_node), false) catch return null;
-            errdefer scope.deinit(self.allocator);
-
-            self.assertion_scopes.put(fn_node, scope) catch {
-                scope.deinit(self.allocator);
-                return null;
-            };
-
-            return self.assertion_scopes.getPtr(fn_node);
-        }
-
         /// Extract a constraint from a branch node's condition.
         /// Returns null if no constraint can be extracted.
         pub fn extractBranchConstraint(self: *_Engine, cfg_node: *const CfgNode, current_cfg: *const Cfg) ?Constraint {
@@ -264,7 +247,7 @@ pub fn mixin(comptime _Engine: type) type {
         /// - std.testing.expect(x != null)
         /// - std.testing.expectEqual(x, null)
         /// After such a call, we assume the asserted relationship holds.
-        pub fn extractAssertionConstraint(self: *_Engine, call_node: u32, current_cfg: *const Cfg) ?Constraint {
+        pub fn extractAssertionConstraint(self: *_Engine, call_node: u32, current_cfg: *const Cfg) EngineError!?Constraint {
             const src = self.source orelse return null;
             const tree = src.ast() catch return null;
             const tags = tree.nodes.items(.tag);
@@ -279,13 +262,8 @@ pub fn mixin(comptime _Engine: type) type {
                 else => null,
             } orelse return null;
 
-            const scope = getAssertionScope(self, current_cfg) orelse return null;
-            var assertion_name = assertions.resolveAssertionName(tree, full_call.ast.fn_expr, scope);
-            if (assertion_name == null) {
-                assertion_name = assertions.resolveDebugAssertionName(tree, full_call.ast.fn_expr, scope);
-            }
-            const resolved_name = assertion_name orelse return null;
-            const assertion_kind = assertions.constraintKindForName(resolved_name) orelse return null;
+            const assertion = try assertions.resolve(src, full_call.ast.fn_expr, false) orelse return null;
+            const assertion_kind = assertion.kind() orelse return null;
 
             // Get the first argument (the condition being asserted)
             const args = full_call.ast.params;
@@ -362,7 +340,7 @@ pub fn mixin(comptime _Engine: type) type {
 
         /// Extract a non-null constraint from a try expression wrapping an assertion call.
         /// Handles patterns like: try testing.expect(x != null)
-        pub fn extractTryAssertionConstraint(self: *_Engine, try_ast_node: u32, current_cfg: *const Cfg) ?Constraint {
+        pub fn extractTryAssertionConstraint(self: *_Engine, try_ast_node: u32, current_cfg: *const Cfg) EngineError!?Constraint {
             const src = self.source orelse return null;
             const tree = src.ast() catch return null;
             const tags = tree.nodes.items(.tag);

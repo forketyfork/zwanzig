@@ -15,7 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Files larger than 10 MB are now analyzed. Before, one such file ended the run with `error: StreamTooLong` and no file name. (#274)
 - On a file that does not parse, only the rules that read its text or tokens report: `todo`, `dupe-import` and `unknown-suppression`. The other rules reported names as unused because the parser had dropped their uses. `unused-decl` now counts every name in such a file as used, so the file causes no reports in other files. (#317)
+- `optional-unwrap` now recognizes an assertion that is called through an alias, such as `const assert = std.debug.assert;` or `const expect = std.testing.expect;`, as a guard. (#290)
+- `stack-escape-engine` no longer reports a value whose declared type holds no pointer when that type is an enum, a union, a vector or `Self`, or has an optional or error union in it, such as `struct { mode: Mode, limit: ?u32 }`. It also no longer takes a field that a function reads through an `anytype` parameter for the pointer itself: `fn statsOf(p: anytype) Stats { return p.stats; }`. (#250)
+- `stack-escape-engine` now reports `return rawOf(&buf);` where `rawOf` returns the `ptr` of its parameter or of a slice in it. (#250)
 - Zwanzig no longer crashes on declarations that depend on themselves, in one file or through several. This affected `unused-decl` (`const a: b.T = undefined; const b: a.T = undefined;`) and `slice-bounds-engine` (`const i = i + 1;` used as an index). The type or value of such a declaration is unknown. (#273)
+- `slice-bounds-engine` no longer takes `x orelse 7` for 7 when `x` is not known. This gave a wrong "definitely out of bounds" for `const i = maybe orelse 7; items[i]`. (#273)
 - `slice-bounds-engine` no longer takes very long on an index that is computed through many constants, each of which names the one before it twice. (#273)
 - `identifier-style` no longer reports names that the author cannot choose: the name of an `extern` or `export` variable, constant or function, and the root declarations that `std` looks up by a name outside the style, such as `DllMain` and `std_options_FilePermissions`. A Zig alias of such a symbol is still checked. (#281)
 

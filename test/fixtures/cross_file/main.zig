@@ -35,3 +35,8 @@ pub fn viewFromHelper() []u8 {
     var buf: library.Buffer = undefined;
     return library.head(&buf);
 }
+
+pub fn scalarsFromHelper() @TypeOf(library.settingsOf(undefined)) {
+    var owner: struct { settings: library.Settings } = undefined;
+    return library.settingsOf(&owner);
+}
