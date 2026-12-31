@@ -11,6 +11,7 @@ const bindings_mod = @import("../bindings.zig");
 const control_flow = @import("../analysis/control_flow.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
 const views = @import("views.zig");
+const std_models = @import("std_models.zig");
 const project_mod = @import("project.zig");
 
 const Ast = std.zig.Ast;
@@ -26,8 +27,19 @@ pub const File = struct {
     bindings: *const Bindings,
     /// The `comptime` expressions and blocks of the file.
     comptime_ranges: []const TokenRange,
+    /// How the statements of the file change each declaration, by its index in `bindings`.
+    changes: []const Changes,
     /// Null when the file is analyzed on its own: then its imports have no known declarations.
     location: ?project_mod.Location,
+
+    pub const Changes = packed struct {
+        /// An assignment gives the variable another value.
+        replaced: bool = false,
+        /// An assignment writes a field or an element of it.
+        partly_written: bool = false,
+        /// Its address is taken with `&`, so a pointer may write it.
+        address_taken: bool = false,
+    };
 
     const TokenRange = struct { first: Ast.TokenIndex, last: Ast.TokenIndex };
 
@@ -44,16 +56,55 @@ pub const File = struct {
             const node: Ast.Node.Index = @enumFromInt(i);
             try ranges.append(allocator, .{ .first = tree.firstToken(node), .last = tree.lastToken(node) });
         }
+        const changes = try allocator.alloc(Changes, bindings.declCount());
+        errdefer allocator.free(changes);
+        @memset(changes, .{});
+        recordChanges(tree, bindings, changes);
         return .{
             .tree = tree,
             .bindings = bindings,
             .comptime_ranges = try ranges.toOwnedSlice(allocator),
+            .changes = changes,
             .location = location,
         };
     }
 
     pub fn deinit(self: *File, allocator: std.mem.Allocator) void {
         allocator.free(self.comptime_ranges);
+        allocator.free(self.changes);
+    }
+
+    fn recordChanges(tree: *const Ast, bindings: *const Bindings, changes: []Changes) void {
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            const node: Ast.Node.Index = @enumFromInt(i);
+            switch (tag) {
+                .assign => recordWrite(tree, bindings, changes, tree.nodeData(node).node_and_node[0]),
+                .assign_destructure => for (tree.assignDestructure(node).ast.variables) |target| {
+                    recordWrite(tree, bindings, changes, target);
+                },
+                .address_of => {
+                    const root = storageRoot(tree, @intFromEnum(tree.nodeData(node).node)) orelse continue;
+                    const id = bindings.resolve(root) orelse continue;
+                    changes[@intFromEnum(id)].address_taken = true;
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn recordWrite(tree: *const Ast, bindings: *const Bindings, changes: []Changes, target: Ast.Node.Index) void {
+        const root = storageRoot(tree, @intFromEnum(target)) orelse return;
+        const id = bindings.resolve(root) orelse return;
+        if (root == @intFromEnum(target)) {
+            changes[@intFromEnum(id)].replaced = true;
+        } else {
+            changes[@intFromEnum(id)].partly_written = true;
+        }
+    }
+
+    /// How the file changes the declaration that an identifier refers to.
+    pub fn changesOf(self: *const File, ident_node: u32) ?Changes {
+        return self.changes[@intFromEnum(self.bindings.resolve(ident_node) orelse return null)];
     }
 
     /// True when both are the same source file. A file that is reached again through the imports
@@ -369,7 +420,7 @@ pub const Expr = struct {
                 const ptr = pointer_type.file.tree.fullPtrType(@enumFromInt(pointer_type.node)) orelse return null;
                 return if (ptr.size == .one) pointer_type.at(ptr.ast.child_type) else null;
             },
-            .call, .call_comma, .call_one, .call_one_comma => return self.callReturnTypeAt(depth),
+            .call, .call_comma, .call_one, .call_one_comma => return self.callReturnTypeAt(depth) orelse std_models.constructedType(self),
             .@"orelse" => {
                 const operand, const default = self.data().node_and_node;
                 const optional = self.at(operand).declaredTypeAt(depth - 1) orelse return null;
@@ -605,7 +656,7 @@ pub const Expr = struct {
     /// True when a read of the expression copies only scalars, however many pointers the
     /// container it is read from holds.
     pub fn isPointerFreeRead(self: Expr) bool {
-        if (views.isPointerFreeRead(self)) return true;
+        if (views.isPointerFreeRead(self) or std_models.isCount(self)) return true;
         if (self.tag() == .field_access) {
             const base_node, const name_token = self.data().node_and_token;
             if (std.mem.eql(u8, self.file.tree.tokenSlice(name_token), "len")) {
@@ -649,6 +700,40 @@ pub const Expr = struct {
     }
 
     // Questions about type expressions.
+
+    /// True when no value of the type is or contains an error that a `return` of it would hand
+    /// on: a scalar, a pointer, an array, a container, and an optional of one of these. False for
+    /// an error set and an error union, and for a type that is not known.
+    pub fn cannotHoldError(self: Expr) bool {
+        var current = self;
+        for (0..max_depth) |_| {
+            switch (current.tag()) {
+                .optional_type => {
+                    current = current.at(current.data().node);
+                    continue;
+                },
+                .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => return true,
+                .array_type, .array_type_sentinel => return true,
+                .grouped_expression => {
+                    current = current.at(current.data().node_and_token[0]);
+                    continue;
+                },
+                .builtin_call_two, .builtin_call_two_comma => {
+                    const name = type_exprs.builtinCallName(current.file.tree, current.node) orelse return false;
+                    if (std.mem.eql(u8, name, "@Vector")) return true;
+                },
+                .identifier => {
+                    const name = current.file.tree.tokenSlice(current.file.tree.nodeMainToken(@enumFromInt(current.node)));
+                    if (std.mem.eql(u8, name, "anyerror")) return false;
+                    if (isScalarTypeName(name)) return true;
+                },
+                else => {},
+            }
+            if (current.container() != null) return true;
+            current = current.aliasTargetAt(max_depth) orelse return false;
+        }
+        return false;
+    }
 
     /// The name of the primitive type that a type expression denotes, such as `u32`, also
     /// through aliases (`const Id = u32;`). Null for any other type and for one that is not known.
@@ -1081,15 +1166,19 @@ pub const Expr = struct {
     /// The function that a type instantiates, such as `std.ArrayList` for `std.ArrayList(u8)`,
     /// also through an alias of the type.
     pub fn genericFunction(self: Expr) ?Expr {
+        const instance = self.genericCall() orelse return null;
+        var buffer: [1]Ast.Node.Index = undefined;
+        const call = instance.file.tree.fullCall(&buffer, @enumFromInt(instance.node)) orelse return null;
+        return instance.at(call.ast.fn_expr);
+    }
+
+    /// The call that gives a type, such as `std.ArrayList(u8)`, also through an alias of the type.
+    pub fn genericCall(self: Expr) ?Expr {
         var current = self;
         for (0..max_depth) |_| {
             switch (current.tag()) {
                 .identifier, .field_access => current = current.aliasTargetAt(max_depth) orelse return null,
-                .call, .call_comma, .call_one, .call_one_comma => {
-                    var buffer: [1]Ast.Node.Index = undefined;
-                    const call = current.file.tree.fullCall(&buffer, @enumFromInt(current.node)) orelse return null;
-                    return current.at(call.ast.fn_expr);
-                },
+                .call, .call_comma, .call_one, .call_one_comma => return current,
                 else => return null,
             }
         }
