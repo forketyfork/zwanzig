@@ -14,8 +14,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `optional-unwrap` no longer reports an unwrap of `@typeInfo` data, such as `@typeInfo(T).@"union".tag_type.?`, also through constants and captures, of a `comptime` parameter or a field of one, and an unwrap in a function that returns `type`. The outcome of these is fixed when the program is compiled. (#311)
-### Fixed
-
 - `identifier-style` now knows what a call gives when the called function is reached through a constant, such as `pub const TaggedUnion = @import("union.zig").TaggedUnion;`. (#307)
 - `stack-escape-engine` no longer reports the address of a field or an element of a local whose type is not known, such as `const run = b.addSystemCommand(...); return &run.step;`: the local may be a pointer. `&run` itself is still reported, and so is `&x.field` when the type of `x` is known to be a value. (#307)
 

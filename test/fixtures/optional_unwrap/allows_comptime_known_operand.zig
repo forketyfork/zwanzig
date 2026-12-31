@@ -52,3 +52,13 @@ pub fn tagSize(comptime T: type) usize {
         else => return 0,
     }
 }
+
+pub fn eachByIndex(comptime f: anytype) usize {
+    const params = @typeInfo(@TypeOf(f)).@"fn".params;
+    var n: usize = 0;
+    inline for (0..params.len) |i| {
+        const P = params[i].type.?;
+        n += @sizeOf(P);
+    }
+    return n;
+}

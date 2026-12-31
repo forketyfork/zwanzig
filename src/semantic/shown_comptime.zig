@@ -96,7 +96,7 @@ pub const ShownComptime = struct {
             .field_access => {
                 const base, const name_token = data.node_and_token;
                 if (self.typeInfo(@intFromEnum(base), rest) != .data) return .no;
-                return if (holdsTypes(tree.tokenSlice(name_token))) .type else .data;
+                return if (holdsTypes(types.identifierName(tree, name_token) orelse return .no)) .type else .data;
             },
             .array_access => {
                 const base, const element = data.node_and_node;
@@ -135,13 +135,13 @@ pub const ShownComptime = struct {
     /// The fields of `std.builtin.Type` that hold a type, an optional type or a list of types, in
     /// the names of all supported releases.
     fn holdsTypes(field: []const u8) bool {
-        for ([_][]const u8{ "child", "type", "tag_type", "return_type", "backing_integer", "error_set", "payload", "field_types", "param_types" }) |name| {
+        for ([_][]const u8{ "child", "type", "tag_type", "return_type", "backing_integer", "error_set", "payload", "field_types", "param_types", "sampled_image", "runtime_array", "sampled", "storage" }) |name| {
             if (std.mem.eql(u8, field, name)) return true;
         }
         return false;
     }
 
-    /// A number, a `comptime` parameter or variable, or the capture of an `inline for`.
+    /// A number, a `comptime` parameter or variable, or the index in an `inline for`.
     fn isFixedIndex(self: ShownComptime, node: u32, steps: u32) bool {
         if (steps == 0) return false;
         const tree = self.file.tree;
@@ -149,7 +149,11 @@ pub const ShownComptime = struct {
             .number_literal => return true,
             .identifier => {
                 const decl = self.file.declOf(node) orelse return false;
-                if (decl.kind == .capture) return self.inlineForInput(decl) != null;
+                if (decl.kind == .capture) {
+                    // The elements of anything but a range can be run-time values.
+                    const input = self.inlineForInput(decl) orelse return false;
+                    return tree.nodeTag(@enumFromInt(input)) == .for_range;
+                }
                 if (self.file.varDeclOf(node)) |full| {
                     if (full.comptime_token != null) return true;
                 }

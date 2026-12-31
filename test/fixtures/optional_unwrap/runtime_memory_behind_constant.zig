@@ -82,6 +82,24 @@ fn escapedName() u8 {
     return v;
 }
 
+fn quotedField(comptime T: type) u32 {
+    var n: u32 = 0;
+    inline for (@typeInfo(T).@"struct".fields) |field| {
+        const v = field.@"type".instance.?;
+        n += v;
+    }
+    return n;
+}
+
+fn runtimeElementAsIndex(comptime T: type, i: usize) usize {
+    var n: usize = 0;
+    inline for (.{ i, 0 }) |k| {
+        const v = @typeInfo(T).@"struct".field_attrs[k].@"align".?;
+        n += v;
+    }
+    return n;
+}
+
 // EXPECT: line=53 rule=optional-unwrap severity=warning message=forced optional unwrap
 // EXPECT: line=12 rule=optional-unwrap severity=warning message=forced optional unwrap
 // EXPECT: line=17 rule=optional-unwrap severity=warning message=forced optional unwrap
@@ -95,3 +113,5 @@ fn escapedName() u8 {
 // EXPECT: line=70 rule=optional-unwrap severity=warning message=forced optional unwrap
 // EXPECT: line=75 rule=optional-unwrap severity=warning message=forced optional unwrap
 // EXPECT: line=81 rule=optional-unwrap severity=warning message=forced optional unwrap
+// EXPECT: line=88 rule=optional-unwrap severity=warning message=forced optional unwrap
+// EXPECT: line=97 rule=optional-unwrap severity=warning message=forced optional unwrap
