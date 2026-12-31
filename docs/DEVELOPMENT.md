@@ -42,7 +42,9 @@ A fixture is a Zig file in `test/fixtures/<rule>/` that states, in comments, the
 diagnostics its rule must report on it. `test/fixture_tests.zig` runs every
 fixture of a directory against the rule or checker of that directory and
 reports all the failing fixtures of the set, not only the first one. Run them
-alone with `zig build test-fixtures`.
+alone with `zig build test-fixtures`. `zig build test-broken-input` runs the analysis on damaged copies of
+all fixtures: cut at each token, and without each token. A copy that still parses goes through every
+rule; the others go through the parser and the rules that read text or tokens.
 
 Every fixture must say what it expects, one directive per line, on a line of
 its own:

@@ -1,5 +1,8 @@
-//! Runs the whole analysis on code that does not parse. An editor or a merge leaves such files
-//! behind, and a crash on one of them loses the results of all others.
+//! Runs the analysis on damaged code. An editor or a merge leaves such files behind, and a crash on
+//! one of them loses the results of all others.
+//!
+//! Most copies do not parse, so they test the parser and the rules that read text or tokens. The
+//! copies that still parse go through every rule with code that nobody would write.
 
 const std = @import("std");
 const src = @import("src");

@@ -9,8 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A very deep expression, such as a chain of 20,000 operators in generated code, no longer crashes the run. Zwanzig reports a file with more than 5,000 levels as one that does not parse, and analyzes the other files. (#295)
-- A build of zwanzig with safety checks no longer panics on some files with syntax errors, such as `fn f(g fn ()) void {}`. (#346)
+- A very deep expression, such as a chain of 20,000 operators in generated code, no longer crashes the run. Zwanzig reports a file with more than 12,000 levels as one that does not parse, and analyzes the other files. (#295)
 
 ## [0.22.0] - 2026-12-31
 

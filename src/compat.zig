@@ -59,6 +59,20 @@ pub inline fn isDoubleAsteriskToken(tag: std.zig.Token.Tag) bool {
     return if (@hasField(std.zig.Token.Tag, "asterisk_asterisk")) tag == .asterisk_asterisk else false;
 }
 
+pub const AsmNodes = struct {
+    template: std.zig.Ast.Node.Index,
+    items: []const std.zig.Ast.Node.Index,
+};
+
+/// The nodes of an `asm` with the list of clobbers that Zig 0.15 still parses, or null for any other
+/// node.
+pub fn legacyAsmNodes(tree: *const std.zig.Ast, node: std.zig.Ast.Node.Index) ?AsmNodes {
+    if (!@hasField(std.zig.Ast.Node.Tag, "asm_legacy")) return null;
+    if (tree.nodeTag(node) != .asm_legacy) return null;
+    const full = tree.asmLegacy(node);
+    return .{ .template = full.ast.template, .items = full.ast.items };
+}
+
 pub const ErrdeferData = struct {
     payload_token: ?u32,
     body_node: std.zig.Ast.Node.Index,
@@ -79,9 +93,11 @@ pub fn errdeferData(node_data: std.zig.Ast.Node.Data) ErrdeferData {
 }
 
 /// The stack of every thread that analyzes files. The analysis recurses on the syntax tree, and
-/// `syntax.max_depth` limits its depth. A debug build needs up to about 16 KiB for a level. The
-/// system gives memory only to the part of the stack that is used.
-pub const analysis_stack_size = 256 * 1024 * 1024;
+/// `syntax.max_depth` limits its depth.
+///
+/// Most systems give memory only to the part of the stack that is used. Windows reserves memory for
+/// all of it, for each thread, so the stack there is only as large as a release build needs.
+pub const analysis_stack_size = if (builtin.os.tag == .windows) 64 * 1024 * 1024 else 512 * 1024 * 1024;
 
 /// Runs `function` on a thread with `analysis_stack_size`. The main thread analyzes files too, and
 /// its stack has the size that the system gives it.

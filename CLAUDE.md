@@ -88,7 +88,7 @@ This project uses GitHub both as a code host, CI and issue tracker. Use the mana
 
 ### Key Types
 - **`Source`** (`src/source.zig`): Lazy-parsed source with cached AST. Call `ast()` or `tokens()` to parse on demand; subsequent calls return cached result. Also provides type information via `hasTypeInfo()`, `findDeclType()`, etc.
-- **`syntax.parse`** (`src/syntax.zig`): Parses a source file for the analysis; `Source.ast()` uses it. A file with a syntax error, or with code that nests too deeply, gets a tree with tokens and without nodes, so plain recursion on a tree is safe. `zig build test-broken-input` runs all rules on damaged copies of the fixtures.
+- **`syntax.parse`** (`src/syntax.zig`): Parses a source file for the analysis; `Source.ast()` uses it. A file with a syntax error, or with code that nests too deeply, gets a tree with tokens and without nodes, so plain recursion on a tree is safe.
 - **`Rule`** (`src/rule.zig`): Interface with `name` and `checkFn`. Rules implement `check(source, allocator, diagnostics)`.
 - **`Checker`** (`src/checker.zig`): Engine-based interface with `checkAstFn`. Checkers use CFG and analysis engine for sophisticated analysis. Checkers receive a `CheckerContext` with optional `TypeContext` for type-aware analysis.
 - **`Analyzer`** (`src/analyzer.zig`): Orchestrates file reading, rule/checker execution, result collection.

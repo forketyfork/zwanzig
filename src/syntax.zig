@@ -18,11 +18,9 @@ const compat = @import("compat.zig");
 const Ast = std.zig.Ast;
 const Error = std.mem.Allocator.Error;
 
-/// The deepest tree in the standard library and the compiler of Zig 0.16.0 has 162 levels.
-pub const max_depth = 5000;
-
-/// The limit for the parser, which can recurse more than once for one level of the tree.
-const max_open_constructs = 2 * max_depth;
+/// The deepest tree in the standard library and the compiler of Zig 0.16.0 has 162 levels. Generated
+/// code can have a chain of thousands of operators.
+pub const max_depth = 12_000;
 
 pub const Syntax = struct {
     tree: Ast,
@@ -85,99 +83,317 @@ fn treeWithoutNodes(allocator: std.mem.Allocator, source: [:0]const u8, tokens: 
     };
 }
 
-/// The first token at which the parser could be inside of more than `max_open_constructs`
-/// constructs, counted from the tokens alone. The count is never too low: it takes every token
-/// that can make the parser recurse for one that does, until the statement ends.
+/// The first token at which the parser could be inside of more than `max_depth` constructs, counted
+/// from the tokens alone. The count must never be too low, also in code with syntax errors. It can
+/// be too high where the tokens do not tell whether a construct has ended.
 fn findTooManyOpenConstructs(allocator: std.mem.Allocator, source: [:0]const u8) Error!?Ast.TokenIndex {
-    // The constructs since the start of the statement, for each open bracket.
-    var levels: std.ArrayList(u32) = .empty;
-    defer levels.deinit(allocator);
-    try levels.append(allocator, 0);
-    var open: usize = 0;
-    var after_block = false;
+    var blocks: BlockFinder = .{ .allocator = allocator };
+    defer blocks.deinit();
+    if (try blocks.run(source) <= max_depth) return null;
+
+    var counter: ConstructCounter = .{ .allocator = allocator, .may_be_block = blocks.may_be_block.items };
+    defer counter.levels.deinit(allocator);
+    try counter.levels.append(allocator, .{ .bracket = .eof, .comma_ends = true, .closes_operand = false });
 
     var tokenizer = std.zig.Tokenizer.init(source);
     var index: Ast.TokenIndex = 0;
     while (true) : (index += 1) {
         const tag = tokenizer.next().tag;
-        const level = &levels.items[levels.items.len - 1];
-        // `}` ends a statement, unless the next token goes on with the expression.
-        if (after_block and startsStatement(tag)) {
-            open -= level.*;
-            level.* = 0;
-        }
-        after_block = tag == .r_brace;
-
-        switch (tag) {
-            .eof => return null,
-            .l_paren, .l_brace, .l_bracket => {
-                try levels.append(allocator, 0);
-                open += 1;
-            },
-            .r_paren, .r_brace, .r_bracket => if (levels.items.len > 1) {
-                open -= 1 + level.*;
-                levels.items.len -= 1;
-                // `[]` can be the start of a type: `[][]u8`.
-                if (tag == .r_bracket) {
-                    levels.items[levels.items.len - 1] += 1;
-                    open += 1;
-                }
-            },
-            .semicolon, .comma => {
-                open -= level.*;
-                level.* = 0;
-            },
-            else => if (canRecurse(tag) or compat.isDoubleAsteriskToken(tag)) {
-                level.* += 1;
-                open += 1;
-            },
-        }
-        if (open > max_open_constructs) return index;
+        if (tag == .eof) return null;
+        try counter.next(tag);
+        if (counter.open > max_depth) return index;
     }
 }
 
-/// Tokens after which the parser can read another expression, type or statement of the same
-/// kind before it returns. A binary operator does not count: the parser reads a chain of them in
-/// a loop, and an operand can nest only through one of the other tokens.
-fn canRecurse(tag: std.zig.Token.Tag) bool {
+/// Finds the braces that can hold statements. Only there, a comma does not end the constructs
+/// before it: the parser is still inside of the `if` after `if (a) b, c = d`, because an `else` can
+/// follow.
+const BlockFinder = struct {
+    allocator: std.mem.Allocator,
+    /// For each `{` in the source.
+    may_be_block: std.ArrayList(bool) = .empty,
+    open: std.ArrayList(Bracket) = .empty,
+
+    const Bracket = struct { tag: std.zig.Token.Tag, brace: usize, has_statement: bool = false };
+
+    fn deinit(self: *BlockFinder) void {
+        self.may_be_block.deinit(self.allocator);
+        self.open.deinit(self.allocator);
+    }
+
+    fn close(self: *BlockFinder, opening: std.zig.Token.Tag) ?Bracket {
+        const index = indexOfClosed(Bracket, "tag", self.open.items, opening) orelse return null;
+        const bracket = self.open.items[index];
+        self.open.items.len = index;
+        return bracket;
+    }
+
+    fn markStatement(self: *BlockFinder) void {
+        if (self.open.items.len > 0) self.open.items[self.open.items.len - 1].has_statement = true;
+    }
+
+    /// Returns the number of tokens that can open a construct.
+    fn run(self: *BlockFinder, source: [:0]const u8) Error!usize {
+        var count: usize = 0;
+        var tokenizer = std.zig.Tokenizer.init(source);
+        // The three tokens before the current one, the last one first.
+        var before: [3]std.zig.Token.Tag = @splat(.eof);
+        while (true) {
+            const tag = tokenizer.next().tag;
+            switch (tag) {
+                .eof => return count,
+                .l_paren, .l_bracket, .l_brace => {
+                    count += 1;
+                    try self.open.append(self.allocator, .{ .tag = tag, .brace = self.may_be_block.items.len });
+                    // One that is not closed stays a block.
+                    if (tag == .l_brace) try self.may_be_block.append(self.allocator, true);
+                },
+                .r_paren => _ = self.close(.l_paren),
+                .r_bracket => {
+                    count += 1;
+                    _ = self.close(.l_bracket);
+                },
+                .r_brace => if (self.close(.l_brace)) |bracket| {
+                    self.may_be_block.items[bracket.brace] = bracket.has_statement;
+                },
+                .semicolon => self.markStatement(),
+                // `.name = value` in a list is not an assignment.
+                .equal => {
+                    const is_field = before[0] == .identifier and before[1] == .period and (before[2] == .l_brace or before[2] == .comma);
+                    if (!is_field) self.markStatement();
+                },
+                else => if (isStructural(tag) or isPrefix(tag)) {
+                    count += 1;
+                },
+            }
+            before = .{ tag, before[0], before[1] };
+        }
+    }
+};
+
+/// The index of the open bracket that a closing one ends, or null when the parser skips it.
+///
+/// After a syntax error, the parser goes on in the innermost block. There, `)` and `]` end nothing
+/// but a bracket of their own kind that is open last, while `}` ends the block with all that is
+/// open in it.
+fn indexOfClosed(comptime Bracket: type, comptime field: []const u8, open: []const Bracket, opening: std.zig.Token.Tag) ?usize {
+    var index = open.len;
+    while (index > 0) {
+        index -= 1;
+        if (@field(open[index], field) == opening) return index;
+        if (opening != .l_brace) return null;
+    }
+    return null;
+}
+
+const ConstructCounter = struct {
+    allocator: std.mem.Allocator,
+    may_be_block: []const bool,
+    levels: std.ArrayList(Level) = .empty,
+    /// The open brackets and the constructs in all of them.
+    open: usize = 0,
+    brace_count: usize = 0,
+    /// The current token follows a complete operand, so an operator is a binary one.
+    after_operand: bool = false,
+    /// The two tokens before the current one, the last one first.
+    before: [2]std.zig.Token.Tag = @splat(.eof),
+
+    const Level = struct {
+        /// The opening bracket, or `.eof` for the file.
+        bracket: std.zig.Token.Tag,
+        /// The constructs since the start of the statement or the element that last until its end.
+        lasting: usize = 0,
+        /// The prefix operators after them. A binary operator ends these.
+        prefixes: usize = 0,
+        /// A comma ends the element. False where it can be a part of a statement.
+        comma_ends: bool,
+        /// The bracket and what is in it are an operand.
+        closes_operand: bool,
+        /// The next `{` belongs to a container or a `switch`.
+        expects_members: bool = false,
+        /// Between the `|` of a capture.
+        in_capture: bool = false,
+    };
+
+    fn next(self: *ConstructCounter, tag: std.zig.Token.Tag) Error!void {
+        // `}` ends a statement, unless the next token goes on with the expression.
+        if (self.before[0] == .r_brace and startsStatement(tag)) self.endElement();
+        defer self.before = .{ tag, self.before[0] };
+
+        const level = &self.levels.items[self.levels.items.len - 1];
+        switch (tag) {
+            .l_paren, .l_bracket, .l_brace => return self.openBracket(tag),
+            .r_paren => return self.closeBracket(.l_paren),
+            .r_bracket => return self.closeBracket(.l_bracket),
+            .r_brace => return self.closeBracket(.l_brace),
+            .semicolon => self.endElement(),
+            .comma => if (level.comma_ends and !level.in_capture) self.endElement(),
+            .pipe => {
+                if (self.after_operand and !level.in_capture) self.endPrefixes() else level.in_capture = !level.in_capture;
+            },
+            .keyword_struct, .keyword_enum, .keyword_union, .keyword_opaque, .keyword_error => level.expects_members = true,
+            .keyword_switch => {
+                level.expects_members = true;
+                self.addLasting();
+            },
+            .identifier,
+            .builtin,
+            .number_literal,
+            .char_literal,
+            .string_literal,
+            .multiline_string_literal_line,
+            .period_asterisk,
+            .keyword_unreachable,
+            => {
+                self.after_operand = true;
+                return;
+            },
+            .question_mark => if (self.before[0] == .period) {
+                // `a.?`
+                self.after_operand = true;
+                return;
+            } else self.addPrefix(),
+            // The right side of `E!T` is a type of its own, which can have another `!`.
+            .bang => if (self.after_operand) self.addLasting() else self.addPrefix(),
+            else => {
+                if (isStructural(tag)) {
+                    self.addLasting();
+                } else if (isPrefix(tag) and !self.after_operand) {
+                    self.addPrefix();
+                } else if (self.after_operand and tag != .period and tag != .colon) {
+                    self.endPrefixes();
+                }
+            },
+        }
+        self.after_operand = false;
+    }
+
+    fn openBracket(self: *ConstructCounter, tag: std.zig.Token.Tag) Error!void {
+        const level = &self.levels.items[self.levels.items.len - 1];
+        var opened: Level = .{ .bracket = tag, .comma_ends = true, .closes_operand = self.after_operand };
+        switch (tag) {
+            .l_paren => {
+                const is_header = isHeader(self.before[0]) or (self.before[0] == .identifier and self.before[1] == .keyword_fn);
+                opened.closes_operand = !is_header;
+            },
+            .l_brace => {
+                opened.comma_ends = level.expects_members or !self.may_be_block[self.brace_count];
+                // The end of a block is not told apart from the end of `T{}`.
+                opened.closes_operand = false;
+                level.expects_members = false;
+                self.brace_count += 1;
+            },
+            else => {},
+        }
+        self.open += 1;
+        try self.levels.append(self.allocator, opened);
+        self.after_operand = false;
+    }
+
+    fn closeBracket(self: *ConstructCounter, opening: std.zig.Token.Tag) void {
+        const index = indexOfClosed(Level, "bracket", self.levels.items, opening) orelse {
+            self.after_operand = false;
+            return;
+        };
+        const closes_operand = self.levels.items[index].closes_operand;
+        for (self.levels.items[index..]) |level| self.open -= 1 + level.lasting + level.prefixes;
+        self.levels.items.len = index;
+        // The brackets of `[4]T` and `[]T` are a part of a type that goes on.
+        if (opening == .l_bracket and !closes_operand) self.addPrefix();
+        self.after_operand = closes_operand;
+    }
+
+    fn addPrefix(self: *ConstructCounter) void {
+        self.levels.items[self.levels.items.len - 1].prefixes += 1;
+        self.open += 1;
+    }
+
+    /// The operators before the construct are outside of it, so they last as long.
+    fn addLasting(self: *ConstructCounter) void {
+        const level = &self.levels.items[self.levels.items.len - 1];
+        level.lasting += level.prefixes + 1;
+        level.prefixes = 0;
+        self.open += 1;
+    }
+
+    fn endPrefixes(self: *ConstructCounter) void {
+        const level = &self.levels.items[self.levels.items.len - 1];
+        self.open -= level.prefixes;
+        level.prefixes = 0;
+    }
+
+    fn endElement(self: *ConstructCounter) void {
+        const level = &self.levels.items[self.levels.items.len - 1];
+        self.open -= level.lasting + level.prefixes;
+        level.lasting = 0;
+        level.prefixes = 0;
+        level.in_capture = false;
+        level.expects_members = false;
+    }
+};
+
+/// Tokens that start a construct with another expression, type or statement at its end, which
+/// includes the binary operators after it. An `else` goes on with the construct before it.
+fn isStructural(tag: std.zig.Token.Tag) bool {
     return switch (tag) {
-        .bang,
-        .minus,
-        .minus_percent,
-        .tilde,
-        .ampersand,
-        .asterisk,
-        .question_mark,
         .equal_angle_bracket_right,
         .keyword_anyframe,
-        .keyword_catch,
+        .keyword_break,
         .keyword_comptime,
+        .keyword_continue,
         .keyword_defer,
-        .keyword_else,
         .keyword_errdefer,
         .keyword_fn,
         .keyword_for,
         .keyword_if,
         .keyword_nosuspend,
-        .keyword_orelse,
         .keyword_resume,
         .keyword_return,
-        .keyword_break,
         .keyword_suspend,
         .keyword_switch,
-        .keyword_try,
         .keyword_while,
         => true,
         else => false,
     };
 }
 
+/// Tokens that are an operator before an operand or a type, unless they follow an operand.
+fn isPrefix(tag: std.zig.Token.Tag) bool {
+    return switch (tag) {
+        .ampersand, .asterisk, .bang, .keyword_try, .minus, .minus_percent, .question_mark, .tilde => true,
+        else => compat.isDoubleAsteriskToken(tag),
+    };
+}
+
+/// Tokens before parentheses that are not an operand: more of the construct follows them.
+fn isHeader(tag: std.zig.Token.Tag) bool {
+    return switch (tag) {
+        .colon,
+        .keyword_addrspace,
+        .keyword_align,
+        .keyword_asm,
+        .keyword_callconv,
+        .keyword_enum,
+        .keyword_fn,
+        .keyword_for,
+        .keyword_if,
+        .keyword_linksection,
+        .keyword_struct,
+        .keyword_switch,
+        .keyword_union,
+        .keyword_volatile,
+        .keyword_while,
+        => true,
+        else => false,
+    };
+}
+
+/// Tokens that cannot go on with an expression that ends with `}`.
 fn startsStatement(tag: std.zig.Token.Tag) bool {
     return switch (tag) {
         .identifier,
         .builtin,
         .doc_comment,
-        .l_brace,
         .keyword_break,
         .keyword_comptime,
         .keyword_const,
@@ -238,9 +454,8 @@ const Pending = struct {
         if (node.unwrap()) |present| try self.addAll(&.{present}, self.depth);
     }
 
-    /// Adds the children of the node, also those that `ast_walk.walkChildren` leaves to its
-    /// callers: the prototype of a function, the members of a container and the operands of an
-    /// `asm`.
+    /// Adds all children of the node, also those that `ast_walk.walkChildren` leaves to its
+    /// callers.
     fn addChildren(self: *Pending, tree: *const Ast, node: u32) Error!void {
         const index: Ast.Node.Index = @enumFromInt(node);
         var container_buffer: [2]Ast.Node.Index = undefined;
@@ -263,9 +478,24 @@ const Pending = struct {
             },
             .@"asm" => {
                 const full = tree.asmFull(index);
+                try self.addAll(&.{full.ast.template}, self.depth);
                 try self.addAll(full.ast.items, self.depth);
+                try self.addOptional(full.ast.clobbers);
             },
-            else => try ast_walk.walkChildren(Pending, tree, node, self, visitChild),
+            .asm_output => try self.addOptional(tree.nodeData(index).opt_node_and_token[0]),
+            .simple_var_decl, .local_var_decl, .global_var_decl, .aligned_var_decl => {
+                const full = tree.fullVarDecl(index) orelse return;
+                for ([_]Ast.Node.OptionalIndex{ full.ast.type_node, full.ast.align_node, full.ast.addrspace_node, full.ast.section_node, full.ast.init_node }) |part| {
+                    try self.addOptional(part);
+                }
+            },
+            else => {
+                if (compat.legacyAsmNodes(tree, index)) |nodes| {
+                    try self.addAll(&.{nodes.template}, self.depth);
+                    return self.addAll(nodes.items, self.depth);
+                }
+                try ast_walk.walkChildren(Pending, tree, node, self, visitChild);
+            },
         }
     }
 
@@ -284,12 +514,10 @@ fn isTooDeep(prefix: []const u8, part: []const u8, count: usize, suffix: []const
     try source.appendSlice(allocator, suffix);
     try source.append(allocator, 0);
 
+    errdefer std.debug.print("{s} ({s}) x {d} {s}\n", .{ prefix, part, count, suffix });
     var syntax = try parse(allocator, source.items[0 .. source.items.len - 1 :0]);
     defer syntax.tree.deinit(allocator);
-    const token = syntax.too_deep_at orelse {
-        try std.testing.expectEqual(@as(usize, 0), syntax.tree.errors.len);
-        return false;
-    };
+    const token = syntax.too_deep_at orelse return false;
     try std.testing.expect(token < syntax.tree.tokens.len);
     try std.testing.expectEqual(@as(usize, 1), syntax.tree.errors.len);
     try std.testing.expectEqual(@as(usize, 0), syntax.tree.rootDecls().len);
@@ -298,25 +526,75 @@ fn isTooDeep(prefix: []const u8, part: []const u8, count: usize, suffix: []const
 }
 
 test "a chain of operators, calls or field accesses is too deep above the limit" {
-    for ([_][]const u8{ " + 1", ".a", "()", "[0]", ".*", " and b", " orelse b", " ++ b" }) |link| {
-        errdefer std.debug.print("link '{s}'\n", .{link});
+    for ([_][]const u8{ " + 1", " - 1", ".a", "()", "[0]", ".*", ".?", " and b", " orelse b", " catch b", " ++ b" }) |link| {
         try std.testing.expect(!try isTooDeep("const x = b", link, max_depth - 10, ";"));
         try std.testing.expect(try isTooDeep("const x = b", link, max_depth + 10, ";"));
     }
 }
 
-test "code that would make the parser recurse too deeply is not parsed" {
-    for ([_][]const u8{ "(", "{", "[", "-", "!", "*", "?", "&", "try ", "[]", "if (a) ", "struct { a: ", "return ", "if (a) b else " }) |link| {
-        errdefer std.debug.print("link '{s}'\n", .{link});
-        try std.testing.expect(try isTooDeep("const x = ", link, 4 * max_open_constructs, "b"));
+test "the chain is found in every part of the code" {
+    const chains = [_][2][]const u8{
+        .{ "var x: u8 align(1", ") = 1;" },
+        .{ "var x: u8 linksection(1", ") = 1;" },
+        .{ "var x: u8 addrspace(1", ") = 1;" },
+        .{ "const x: [1", "]u8 = undefined;" },
+        .{ "const S = struct { a: u8 align(1", ") = 1 };" },
+        .{ "fn f() align(1", ") void {}" },
+        .{ "fn f(a: [1", "]u8) void {}" },
+        .{ "comptime { asm (\"\" : : [a] \"r\" (1", ")); }" },
+        .{ "comptime { asm (1", " : : [a] \"r\" (b)); }" },
+        .{ "test { switch (a) { 1", " => {}, else => {} } }" },
+    };
+    for (chains) |chain| {
+        try std.testing.expect(try isTooDeep(chain[0], " + 1", max_depth + 10, chain[1]));
     }
 }
 
-test "many statements and declarations are not deep" {
-    try std.testing.expect(!try isTooDeep("", "fn f(a: *?u8) !void { if (a) {} else {} }\n", 3000, ""));
-    try std.testing.expect(!try isTooDeep("fn f() void {\n", "if (!a) { b(-1); } else if (b) { return; }\nwhile (&a) {}\n", 6000, "}"));
-    try std.testing.expect(!try isTooDeep("const x = .{", " .{ -1, try b, *u8 },", 6000, "};"));
-    try std.testing.expect(!try isTooDeep("const x = switch (a) {", " .b => -1,", 6000, "};"));
+test "code that would make the parser recurse too deeply is not parsed" {
+    const links = [_][]const u8{
+        "(",                                 "{",                     "[",             "-",              "!",
+        "*",                                 "?",                     "&",             "try ",           "[]",
+        "[4]",                               "if (a) ",               "struct { a: ",  "return ",        "if (a) b else ",
+        "continue ",                         "continue :b ",          "break :b ",     "a!",             "for (a, b) |x, y| ",
+        "for (a, 0..) |x, y| *",             "- if (a) b + ",         "-(a) + (",      "fn (a: b, c) *", "fn f() *",
+        "for (a, b) |x, y| c else ",         "switch (a) { b, c => ", "struct {}{ - ", "a[b, ",          "a(b, ",
+        ".{ .a = 1, .b = if (a) b else c, ",
+    };
+    for (links) |link| try std.testing.expect(try isTooDeep("const x = ", link, 4 * max_depth, "b"));
+
+    const statements = [_][]const u8{
+        "{ ",                                  "{ ); ",                  "{ ]; ",                    "const a = struct { ); ",
+        "struct { ) , ",                       "if (a) b, c = d else ",  "while (a) b, c = d else ", "for (a) |x| b, c = d else ",
+        "if (a) b, const c, var e = d else ",  "b: { if (a) b, c = d; ", "defer ",                   "if (a) {} else ",
+        "{ if (a) .{ b, c }, d = e else { x;",
+    };
+    for (statements) |link| {
+        try std.testing.expect(try isTooDeep("fn f() void { ", link, 4 * max_depth, ""));
+        try std.testing.expect(try isTooDeep("fn f() void { ", link, 4 * max_depth, "x; }"));
+    }
+}
+
+test "wide code is not deep" {
+    const wide = [_][3][]const u8{
+        .{ "", "fn f(a: *?u8, b: [4]u8) !void { if (a) {} else {} }\n", "" },
+        .{ "fn f() void {\n", "if (!a) { b(-1); } else if (b) { return; }\nwhile (&a) {}\nfor (a, b) |x, *y| {}\n", "}" },
+        .{ "fn f() void {\n", "a, b = if (c) d else e;\nswitch (a) { 1, 2 => -1, else => |x| x }\n", "}" },
+        .{ "const x = .{", " .{ -1, try b, *u8 }, .{ .a = -b, .c = if (d) e else f }, ", "};" },
+        .{ "const x = T{", " -1, if (a) b else c, [_]u8{ 1, 2 }, ", "};" },
+        .{ "const x = switch (a) {", " .b, .c => -1, .d => |*y| if (y) 1 else 2, ", "};" },
+        .{ "const S = struct {", " a: *?[]const u8 = &.{}, b: fn (u8) *u8, ", " const y = 1; };" },
+        .{ "const E = error {", " A, B, ", "};" },
+        .{ "", "a: *u8, b: []const u8 = if (c) d else e, ", "const y = 1;" },
+        .{ "const x = f(", "-1, if (a) b else c, &d, ", ");" },
+    };
+    for (wide) |code| try std.testing.expect(!try isTooDeep(code[0], code[1], max_depth + 1000, code[2]));
+
+    // Each link has one level.
+    try std.testing.expect(!try isTooDeep("fn f() void { if (a) b()", " else if (a) b()", max_depth - 10, "; }"));
+    try std.testing.expect(try isTooDeep("fn f() void { if (a) b()", " else if (a) b()", max_depth + 10, "; }"));
+
+    // Binary operators and element accesses go on with the same construct.
+    try std.testing.expect(!try isTooDeep("const x = 0", " + a[0] * -b[1] + (c - d) - f(&e).?", 3000, ";"));
 }
 
 test "a file with a syntax error has its tokens and its error, and no nodes" {

@@ -337,7 +337,8 @@ pub const Analyzer = struct {
         return self.analyzeContent(file_path, content, scratch_allocator);
     }
 
-    /// Analyzes `content` as the file `file_path`, which is not read.
+    /// Analyzes `content` as the file `file_path`, which is not read. Deeply nested code needs the
+    /// stack that `compat.runOnAnalysisStack` gives.
     pub fn analyzeContent(
         self: *Analyzer,
         file_path: []const u8,
