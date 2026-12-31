@@ -539,9 +539,8 @@ pub const AnalysisEngine = struct {
                                 // Continue on normal path
                             },
                             .catch_error => {
-                                // Entering catch block - error is being handled. A `catch` in an
-                                // `errdefer` does not handle the error that the function returns.
-                                if (!succ_state.isErrorPath()) succ_state.setErrorState(.error_handled);
+                                // Entering catch block - error is being handled
+                                if (!keepsReturnedError(cfg_node, &succ_state)) succ_state.setErrorState(.error_handled);
                                 if (cfg_node) |node| {
                                     if (node.ir_node.ast_node) |ast_node| {
                                         try resource_calls.forgetFailedCloses(self, &succ_state, ast_node, current_cfg);
@@ -550,7 +549,7 @@ pub const AnalysisEngine = struct {
                             },
                             .catch_success => {
                                 // Exiting catch block - return to normal
-                                if (!succ_state.isErrorPath()) succ_state.setErrorState(.normal);
+                                if (!keepsReturnedError(cfg_node, &succ_state)) succ_state.setErrorState(.normal);
                             },
                             .errdefer_edge => {
                                 // Errdefer only executes on error path
@@ -841,6 +840,11 @@ pub const AnalysisEngine = struct {
         }
 
         try self.graph.addEdge(exploded_node_index, result.index);
+    }
+
+    /// A `catch` in a `defer` or an `errdefer` does not handle the error that the function returns.
+    fn keepsReturnedError(node: ?*const CfgNode, state: *const ProgramState) bool {
+        return state.isErrorPath() and node != null and node.?.is_deferred;
     }
 
     fn hasErrdeferEdge(cfg: *const Cfg, node_index: CfgNodeId) bool {
