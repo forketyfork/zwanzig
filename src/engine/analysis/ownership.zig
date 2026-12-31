@@ -4,6 +4,8 @@ const ast_walk = @import("../../ast_walk.zig");
 const Cfg = @import("../../cfg.zig").Cfg;
 const ProgramState = @import("../state.zig").ProgramState;
 const EngineError = @import("../base.zig").EngineError;
+const std_handles = @import("../../semantic/std_handles.zig");
+const var_resolution_mod = @import("var_resolution.zig");
 
 pub fn mixin(comptime _Engine: type) type {
     return struct {
@@ -60,14 +62,28 @@ pub fn mixin(comptime _Engine: type) type {
                     try checkUseAfterFreeInExpr(self, state, @intFromEnum(slice.ast.sliced), current_cfg);
                 },
                 .array_access => {
+                    try checkUseOfPart(self, state, expr_node, current_cfg);
                     const pair = datas[expr_node].node_and_node;
                     try checkUseAfterFreeInExpr(self, state, @intFromEnum(pair[0]), current_cfg);
                 },
                 .field_access => {
+                    try checkUseOfPart(self, state, expr_node, current_cfg);
                     const data = datas[expr_node].node_and_token;
                     try checkUseAfterFreeInExpr(self, state, @intFromEnum(data[0]), current_cfg);
                 },
-                .address_of, .deref, .@"try" => {
+                .address_of => {
+                    // The address of a variable that held freed memory is taken to give it a new
+                    // value; the memory that the variable itself is in must still be valid.
+                    const target = @intFromEnum(datas[expr_node].node);
+                    const target_var = _Engine.var_resolution.resolveResourceVar(self, target, current_cfg);
+                    const is_freed = if (target_var) |var_id| state.getRegionState(var_id) == .freed else false;
+                    if (!is_freed) return checkUseAfterFreeInExpr(self, state, target, current_cfg);
+                    if (var_resolution_mod.innerExpr(tree, target)) |holder| {
+                        try checkUseAfterFreeInExpr(self, state, holder, current_cfg);
+                    }
+                },
+                .deref, .@"try" => {
+                    if (tags[expr_node] == .deref) try checkUseOfPart(self, state, expr_node, current_cfg);
                     const child = datas[expr_node].node;
                     try checkUseAfterFreeInExpr(self, state, @intFromEnum(child), current_cfg);
                 },
@@ -81,6 +97,17 @@ pub fn mixin(comptime _Engine: type) type {
                 },
                 else => {},
             }
+        }
+
+        /// Checks an element, a pointee or a field that was released on its own.
+        fn checkUseOfPart(self: *_Engine, state: *ProgramState, expr_node: u32, current_cfg: *const Cfg) EngineError!void {
+            const var_id = _Engine.var_resolution.resolveResourceVar(self, expr_node, current_cfg) orelse return;
+            if (state.getRegionState(var_id) == .closed) {
+                // The number of a closed descriptor may still be a key: `map.remove(self.fd)`.
+                const value = _Engine.resource_calls.exprOf(self, expr_node) orelse return;
+                if (std_handles.isDescriptor(value)) return;
+            }
+            try state.trackUse(var_id, resolveCallToken(self, expr_node));
         }
 
         pub fn markEscapedInExpr(self: *_Engine, state: *ProgramState, expr_node: u32, current_cfg: *const Cfg) EngineError!void {
@@ -99,7 +126,7 @@ pub fn mixin(comptime _Engine: type) type {
                         try state.trackEscapeOwned(var_id);
                         state.trackEscape(var_id);
                         const token = main_tokens[expr_node];
-                        if (ids.varIndex(var_id) == token and token < token_tags.len and token_tags[token] == .identifier) {
+                        if (ids.varToken(var_id) == token and token < token_tags.len and token_tags[token] == .identifier) {
                             const name = tree.tokenSlice(token);
                             try state.trackEscapeByName(tree, name);
                         }
@@ -466,12 +493,11 @@ pub fn mixin(comptime _Engine: type) type {
             if (full_call.ast.params.len < 2) return;
 
             const first_arg_node = @intFromEnum(full_call.ast.params[0]);
-            const first_arg_var = _Engine.var_resolution.resolveVarIdFromExpr(self, first_arg_node, current_cfg) orelse return;
+            const first_arg_var = _Engine.var_resolution.resolveResourceVar(self, first_arg_node, current_cfg) orelse return;
 
             const first_arg_is_ptr = blk: {
                 if (self.type_context) |type_ctx| {
-                    const token = ids.varIndex(first_arg_var);
-                    if (token < token_tags.len and token_tags[token] == .identifier) {
+                    if (ids.varToken(first_arg_var)) |token| {
                         const name = tree.tokenSlice(token);
                         if (type_ctx.getDeclType(name)) |type_info| {
                             if (type_info.kind == .pointer) break :blk true;
@@ -502,7 +528,7 @@ pub fn mixin(comptime _Engine: type) type {
 
             for (full_call.ast.params[1..]) |param| {
                 const param_node = @intFromEnum(param);
-                if (_Engine.var_resolution.resolveVarIdFromExpr(self, param_node, current_cfg)) |param_var| {
+                if (_Engine.var_resolution.resolveResourceVar(self, param_node, current_cfg)) |param_var| {
                     if (state.getRegionState(param_var)) |rs| {
                         if (rs == .allocated or rs == .open) {
                             if (first_arg_is_ptr or callee_is_init_fn) {
@@ -633,19 +659,19 @@ pub fn mixin(comptime _Engine: type) type {
                     .container_field, .container_field_init, .container_field_align => {
                         const full_field = tree.fullContainerField(@enumFromInt(field_idx)) orelse continue;
                         if (full_field.ast.value_expr.unwrap()) |value_expr| {
-                            if (_Engine.var_resolution.resolveVarIdFromExpr(self, @intFromEnum(value_expr), current_cfg)) |var_id| {
+                            if (_Engine.var_resolution.resolveResourceVar(self, @intFromEnum(value_expr), current_cfg)) |var_id| {
                                 try state.trackOwnership(var_id, container_var);
                             }
                         } else if (full_field.ast.tuple_like) {
                             if (full_field.ast.type_expr.unwrap()) |value_expr| {
-                                if (_Engine.var_resolution.resolveVarIdFromExpr(self, @intFromEnum(value_expr), current_cfg)) |var_id| {
+                                if (_Engine.var_resolution.resolveResourceVar(self, @intFromEnum(value_expr), current_cfg)) |var_id| {
                                     try state.trackOwnership(var_id, container_var);
                                 }
                             }
                         }
                     },
                     else => {
-                        if (_Engine.var_resolution.resolveVarIdFromExpr(self, field_idx, current_cfg)) |var_id| {
+                        if (_Engine.var_resolution.resolveResourceVar(self, field_idx, current_cfg)) |var_id| {
                             try state.trackOwnership(var_id, container_var);
                         }
                     },
@@ -675,8 +701,7 @@ pub fn mixin(comptime _Engine: type) type {
             }
 
             if (self.type_context) |type_ctx| {
-                const token = ids.varIndex(container_var);
-                if (token < token_tags.len and token_tags[token] == .identifier) {
+                if (ids.varToken(container_var)) |token| {
                     const var_name = tree.tokenSlice(token);
                     if (type_ctx.getDeclType(var_name)) |type_info| {
                         if (type_info.kind == .pointer) {
@@ -719,8 +744,8 @@ pub fn mixin(comptime _Engine: type) type {
 
             const field_access_data = datas[lhs_node].node_and_token;
             const base_node = @intFromEnum(field_access_data[0]);
-            const container_var = _Engine.var_resolution.resolveVarIdFromExpr(self, base_node, current_cfg) orelse return;
-            const resource_var = _Engine.var_resolution.resolveVarIdFromExpr(self, rhs_node, current_cfg) orelse return;
+            const container_var = _Engine.var_resolution.resolveResourceVar(self, base_node, current_cfg) orelse return;
+            const resource_var = _Engine.var_resolution.resolveResourceVar(self, rhs_node, current_cfg) orelse return;
             try state.trackOwnership(resource_var, container_var);
             try _Engine.ownership.escapeOwnedFromFieldBase(self, state, tree, base_node, container_var, resource_var);
         }

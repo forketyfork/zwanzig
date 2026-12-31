@@ -91,9 +91,12 @@ Detects unused container-level `const`, `var`, and `fn` declarations that aren't
 - Underscore-prefixed names (e.g., `_unused`) are ignored (explicit opt-out)
 - Special names like `main` and `panic` are ignored (entry points)
 - A member access counts as a use when it may name the declaration: `self.helper()` with `const Foo = @This();`, `value.helper()` on a value whose type is not known in a file that is a struct, and a decl literal such as `.fast` for `const fast: Options = ...` in `Options`
+- An access through `anytype`, a `comptime T: type` parameter or any other value whose type is not known counts as a use of each declaration with that name in the containers of the file
 - A field of an enum or a union with the name of a declaration (`enum { red }` beside `const red = 1;`) is not a use
 
 When `unused-decl` is enabled and more than one file is analyzed, zwanzig also runs a project pass over all analyzed files. That pass reports public top-level declarations that are not referenced by any other analyzed file, while ignoring `build.zig`'s `build` entrypoint, package API roots discovered from `root_source_file` in analyzed or workspace `build.zig` files, and alias-style re-exports to avoid library facade noise. Declarations exposed through another used public declaration's type, signature, field, initializer surface, typed receiver method call, or result-location method call are treated as used.
+
+The project pass follows imports, aliases of files (`const windows = os.windows;`), re-exports of any length and conditional imports. An `@import` path is relative to the directory of the importing file. When the receiver of an access is not known, as for `anytype`, a type parameter or a field of a generic type, the access counts as a use of the declarations with that name in every file. The same is true for a literal such as `.init(1)` or `.empty` where the expected type is not known, when the declaration gives an instance of its file. Members of `std`, of a `@cImport` and of slices are known and do not count, but the result of a call of `std` is not known. So the pass does not report an unused declaration when an unknown value has a member with the same name, and it does not see a use through `@field`, nor a function that only `std` calls by its name, such as `format`, or `hash` and `eql` of the context of a hash map.
 
 The project pass reads only the analyzed files. A file that `--exclude` or the `exclude` config key keeps out of the scan does not count as a user, so a public declaration that only excluded files use is reported.
 
@@ -183,7 +186,7 @@ fn bar(x: i32) void {
 
 ### empty-defer
 
-Flags empty `defer {}` blocks.
+Flags empty `defer {}` blocks. A block with a comment is not empty: the comment says why there is nothing to do.
 
 **Bad:**
 ```zig
@@ -202,7 +205,7 @@ fn foo() !void {
 
 ### empty-errdefer
 
-Flags empty `errdefer {}` blocks.
+Flags empty `errdefer {}` blocks. A block with a comment is not empty: the comment says why there is nothing to do.
 
 **Bad:**
 ```zig
@@ -309,33 +312,35 @@ fn readFileNoSentinel(allocator: std.mem.Allocator, file: std.fs.File) ![]u8 {
 }
 ```
 
-Detected functions:
-- `dupeZ` - always creates null-terminated copy
-- `allocSentinel` - always creates sentinel-terminated allocation
-- `allocPrintSentinel` - always creates sentinel-terminated string
-- `allocWithOptions` with non-null sentinel parameter
-- `readToEndAllocOptions` with non-null sentinel parameter
+Allocations that the rule checks:
+- `dupeZ` and `allocSentinel`
+- `allocPrintSentinel`
+- `allocWithOptions` and `readToEndAllocOptions` with a number or a character, or a constant that is one, as the sentinel
 
-The rule reports at the allocation, and only when it sees where the sentinel is lost. The allocation goes into:
+The rule reports the allocation when a slice without the sentinel certainly owns it:
 
-- a variable, struct field, union field, array element, `@as` target or return type that is a slice without a sentinel, also through an alias or an optional;
-- a container of such slices, such as a `std.ArrayList([]u8)`, with a method that keeps it (`append`, `put`, `push`, ...);
-- a `[]T` parameter of a function in the same file that frees or stores what it gets (a function that only fills its parameter does not count);
-- peer type resolution with a slice without a sentinel, as in `a.dupeZ(u8, x) catch fallback`;
-- `free` of a sub-slice, such as `free(s[0..n])`.
-
-A local without a type annotation keeps the sentinel type of its value, so the rule follows the uses of the local:
+- The result of the call goes directly into a variable, field, element, `@as` target or return type that is such a slice, or into a `std` container of such slices with a method like `append` or `put`. An alias and an optional of the type count too.
+- The result has the type of another branch that is such a slice, as in `a.dupeZ(u8, x) catch fallback` with `fallback: []u8`.
+- A local keeps the sentinel, but the function returns its value as such a slice, or stores it in a field, an element or a container of such slices and does not free the local.
+- A copy of the local with a type such as `[]u8` is freed.
+- The allocation is an argument of a function in the same file that frees its parameter of a type such as `[]u8`.
 
 ```zig
-const path_z = try allocator.dupeZ(u8, path);   // not reported: freed and passed as [:0]u8
+const path_z = try allocator.dupeZ(u8, path);   // not reported: the local frees it
 defer allocator.free(path_z);
-try openC(path_z);
+const view: []const u8 = path_z;
 
-const content = try allocator.dupeZ(u8, "hi");  // reported: returned from a function that returns []u8
+const content = try allocator.dupeZ(u8, "hi");  // reported: the caller gets a []u8
 return content;
 ```
 
-When the rule does not know the type of the destination, it reports nothing. For example, it does not report an argument of a function of another file or of an unknown type, or a value whose type depends on a `comptime` parameter.
+Everything else is not reported, also when the sentinel is lost there:
+
+- The allocator must be a value of the declared type `std.mem.Allocator`, or `std.testing.allocator` or an allocator of `std.heap`. An allocator from a call, such as `gpa.allocator()`, is not known. Memory of an arena does not need the sentinel, so an allocator with `arena` in its name is skipped.
+- A use of the local that the rule does not know ends the search, such as `s.ptr`, `&s`, a cast, or an argument of a function of another file or of a function that does more with it than read it.
+- The type of another branch counts only when the condition of the `if` or `switch` is read from a parameter or a `var`. Another condition can be known at compile time, and then the branches do not share a type.
+- Freeing a part, such as `free(s[0..n])`, is not reported.
+- A local with an explicit type such as `[:0]u8` is not followed.
 
 Without a config file and without `--do`/`--skip`, the rule is skipped.
 
@@ -417,6 +422,8 @@ What a name holds comes from the syntax and the declarations, also those of file
 The branches of an `if`, a `switch` or a labeled block and the elements of a tuple need not have one kind, so the kind is known only when each of them has it. A branch that is `void`, `{}`, `null`, `undefined` or never returns does not count. A SCREAMING_SNAKE_CASE constant also mirrors an external convention when one of the branches refers to such a name, or when an ALL-CAPS function computes it, as the port of a C macro does (`const TIOCEXCL = IOCTL.IO('t', 13);`).
 
 A capture can hold a type when it comes from `inline for`, `inline while`, `if`, `switch`, or a loop under `comptime`, outside functions or in a function that returns `type`. When its kind is unknown there, PascalCase is accepted too.
+
+A project that follows another convention chooses the accepted styles of a kind of name in the config file; see [CONFIG.md](CONFIG.md#identifier-style-naming-styles).
 
 **Bad:**
 ```zig
@@ -806,7 +813,7 @@ Limitations:
 
 ### empty-catch-engine
 
-Detects empty `catch {}` blocks.
+Detects empty `catch {}` blocks. A comment between `catch` and the end of the block says why the error is ignored, and such a block is not reported. A comment above or behind the statement does not count.
 
 **Bad:**
 ```zig
@@ -821,6 +828,12 @@ const file = std.fs.cwd().openFile("test.txt", .{}) catch |err| {
 };
 ```
 
+```zig
+wakeup.notify() catch {
+    // The reader polls again after a second, so a lost wakeup is harmless.
+};
+```
+
 ### swallowed-error
 
 Detects catch blocks that ignore errors without rethrowing or logging. An error is "swallowed" when the handler:
@@ -828,7 +841,21 @@ Detects catch blocks that ignore errors without rethrowing or logging. An error 
 - Has a non-empty body (not just `catch {}`)
 - Doesn't rethrow the error
 - Doesn't call any functions (potential logging)
-- Simply continues execution
+- Simply continues execution, also with a `break` or a `continue`
+
+A handler that was written on purpose is not reported:
+
+- It has a comment, between `catch` and the end of the handler, that says why. A comment above or behind the statement does not count.
+- It reads the captured error as a value: stores it (`out.* = err;`), puts it in a struct (`.{ .failed = err }`), yields it, or passes it on, also through the capture of a `switch` prong (`else => |e| e`). A `switch (err)` or a comparison only chooses what to do, and `_ = err;` drops the error.
+- On every path it returns, yields another error (`catch error.InvalidAddress`) or asserts that it is not reached (`catch |err| switch (err) { error.WriteFailed => unreachable }`). A handler with a `break` or a `continue` that leaves it goes on in the function and does not count.
+
+So `catch |err| switch (err) { error.NotFound => {} }` is reported, until the prong or the handler has a comment.
+
+A handler that is one value or one jump states the outcome where the call is, and is not reported either: `catch null`, `catch 0`, `catch ""`, `catch .empty`, `catch continue`, `catch break`. The same holds for a `switch` or an `if` whose every branch is one of these or a failure (`error.Overflow => 255`). A block, an assignment (`error.Bad => failed = true`) and an empty prong are not. To have each default carry a comment, set the option `report_defaults`:
+
+```json
+{ "rules": { "swallowed-error": { "report_defaults": true } } }
+```
 
 **Bad:**
 ```zig
@@ -866,7 +893,11 @@ Detects allocator/resource misuse: double-free, free-without-alloc, close-withou
 
 **Error-path leak policy:** Leak checks run only on normal return paths. When a function returns an error (detected by literal error values or type-based analysis), leak reports are suppressed. This avoids false positives in code that cleans up via `errdefer`.
 
-**Tracking scope:** The rule only tracks resources created by known alloc/open APIs (including built-in models for common std allocator and file/posix patterns). Closing a value that was not opened by a tracked API is reported as "close without tracked open". This includes manually constructed handles (for example, `std.fs.File{ .handle = fd }`) or values provided by external code, unless you model ownership with `resource_models`.
+**Tracking scope:** The rule only tracks resources created by known alloc/open APIs (including built-in models for common std allocator and file/posix patterns). Closing a handle that is built from literals only (for example, `std.fs.File{ .handle = 0 }`) is reported as "close without tracked open". A handle that wraps another value, as in `std.fs.File{ .handle = fd }`, or that comes from other code is not known to be open or closed, and closing it once is not reported.
+
+**What counts as a close:** `file.close()` and `file.close(io)` on a tracked resource or on a value whose declared type is a handle of the standard library (`std.Io.File`, `std.Io.Dir`, `std.fs.File`, `std.posix.fd_t` and similar); the functions of the standard library that close their first argument, such as `std.posix.close(fd)` and `std.Io.File.close(file, io)`, also through an alias; and a method named `close` that gets a tracked resource as an argument, as in `loop.close(file)`. Closing the raw handle (`posix.close(file.handle)`) closes the resource that holds it. A close counts wherever it is always evaluated, also inside another expression, as in `if (linux.close(fd) != 0)` or `posix.errno(linux.close(fd))`. The condition of an `if` that is used as a value is not followed yet. When a close fails and its `catch` handler runs, the state of the handle is unknown. A method named `close` of any other type says nothing about resources.
+
+**Parts of a resource:** An element (`list[0]`), a pointee (`p.*`) and a field (`node.name`) are resources of their own, so freeing the elements and then the slice is correct. A slice of a slice (`list[0..n]`) and `list.ptr` name the same memory as `list`. An element is told apart by a literal index, a parameter or a local `const`; with any other index it is not known which element it is. A part has no known state after its holder gets another value, and after a call that gets the holder. A pointer into an allocation (`const first = &buf[0];`) is not followed, so a leak of that allocation is not reported.
 
 **Diagnostics per path:** When multiple control-flow paths violate the rule, multiple diagnostics can be emitted for the same source line.
 
@@ -985,6 +1016,14 @@ The result of a call points into the frame when the called function returns the 
 A value whose declared type holds no pointer points nowhere, whatever it was read from: a scalar, an enum, a vector, or a struct, union, array, optional or error union of these. A call of `fn sum(bytes: []const u8) usize` gives such a value, and a function that returns one is not reported for its return value. Locals of a `comptime { }` block and `comptime var` locals have static storage and are not reported either.
 
 The result of an allocating method of an allocator is new memory, so `return allocator.dupe(u8, &buf);` is not reported. `dupe` copies the elements only: `gpa.dupe([]u8, &.{&buf})` still holds a pointer to `buf` and is reported.
+
+Memory of an allocator lies where the allocator gets it from. The checker follows this for the allocators and lists of the standard library:
+- memory of a `FixedBufferAllocator` lies in its buffer, also when an `ArenaAllocator` or a struct field is in between: `return arena.allocator().create(Node);` with an arena over `fba.allocator()` is reported when `fba` has a local buffer;
+- memory of `stackFallback` may lie in the frame, because small allocations come from its own buffer;
+- `x.allocator()` points to `x`, so an allocator of a local arena must not be returned or stored, not even together with the arena: `return .{ .arena = arena, .gpa = arena.allocator() };` moves the arena and leaves the pointer behind;
+- a list that is made with `initBuffer(&buf)`, or that grew with such an allocator, points to the same memory as the allocator.
+
+Memory of an allocator that the function receives outlives the function. For any other allocator, the place of the memory is not known and nothing is reported, whatever the allocator is named.
 
 The checker includes the former rule `return-local-ptr`. That name is still accepted in this release: `--do` and `enabled_rules` select `stack-escape-engine` for it, a suppression comment that has it suppresses `stack-escape-engine`, and in `--skip` and `disabled_rules` it has no effect. Zwanzig prints a warning when a flag or the config file has it.
 

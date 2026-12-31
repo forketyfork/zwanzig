@@ -7,8 +7,10 @@ const RuleError = @import("../rule.zig").RuleError;
 const ast_walk = @import("../ast_walk.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
 const control_flow = @import("../analysis/control_flow.zig");
+const bindings_mod = @import("../bindings.zig");
 const types = @import("../semantic/types.zig");
-const DeclId = @import("../bindings.zig").DeclId;
+
+const DeclId = bindings_mod.DeclId;
 
 /// Detects sentinel-terminated allocations that lose their sentinel.
 ///
@@ -17,17 +19,9 @@ const DeclId = @import("../bindings.zig").DeclId;
 /// sentinel. A slice type without it (e.g., `[]u8`) loses the last byte, and freeing such a
 /// slice is an allocation size mismatch.
 ///
-/// These calls create sentinel-terminated allocations:
-/// - `readToEndAllocOptions` with a non-null sentinel argument
-/// - `allocWithOptions` with a non-null sentinel argument
-/// - `allocSentinel`, `dupeZ`, `allocPrintSentinel`
-///
-/// The rule reports an allocation only when it sees where the sentinel is lost: a variable,
-/// field, element, parameter or return type that is a slice without a sentinel, a container
-/// of such slices, peer type resolution with such a slice, or `free` of a sub-slice. A
-/// function that takes a `[]T` often only fills it, so a parameter counts only when the
-/// function, declared in the same file, frees or stores what it gets. The rule says nothing
-/// about a destination whose type it does not know.
+/// The rule reports an allocation only when a slice without the sentinel is certainly the one
+/// that owns it. A use, a type or an allocator that it does not know ends the search without
+/// a report.
 pub const SentinelAllocRule = struct {
     pub const rule: Rule = .{
         .name = "sentinel-alloc",
@@ -46,14 +40,15 @@ pub const SentinelAllocRule = struct {
         const file = try src.semantics();
         const tree = file.tree;
 
-        const parents = try ast_walk.buildParentMap(allocator, tree);
-        defer allocator.free(parents);
-        const flow: Flow = .{ .file = file, .parents = parents };
+        var flow: ?Flow = null;
+        defer if (flow) |*built| built.deinit();
 
         for (0..tree.nodes.len) |i| {
             const node: u32 = @intCast(i);
             const kind = sentinelCall(tree, node) orelse continue;
-            if (!flow.losesSentinel(node, false, 0)) continue;
+            if (flow == null) flow = try Flow.init(allocator, file);
+            const built = if (flow) |*value| value else unreachable;
+            if (!built.usesKnownAllocator(node, kind) or !try built.losesSentinel(node)) continue;
 
             const message = switch (kind) {
                 .read_to_end_alloc_options => "readToEndAllocOptions with non-null sentinel allocates len+1 bytes; if stored as []u8, freeing will cause size mismatch",
@@ -63,14 +58,16 @@ pub const SentinelAllocRule = struct {
                 .alloc_print_sentinel => "allocPrintSentinel allocates len+1 bytes; if stored as []u8, freeing will cause size mismatch",
             };
 
-            const callee = tree.nodeData(@enumFromInt(node));
-            const range = try src.nodeRangeOnLine(@enumFromInt(node), tree.nodeMainToken(callee.node_and_extra[0]));
+            var buffer: [1]Ast.Node.Index = undefined;
+            const call = tree.fullCall(&buffer, @enumFromInt(node)) orelse continue;
+            const range = try src.nodeRangeOnLine(@enumFromInt(node), tree.nodeMainToken(call.ast.fn_expr));
             const diag = try Diagnostic.init(allocator, src.getFilePath(), rule.name, .warning, message, range);
             try diagnostics.append(allocator, diag);
         }
     }
 
-    /// The kind of sentinel allocation that `node` calls, or null when it is none.
+    /// The kind of sentinel allocation that `node` calls, or null when it is none or its
+    /// sentinel can be null.
     fn sentinelCall(tree: *const Ast, node: u32) ?SentinelCallKind {
         var buffer: [1]Ast.Node.Index = undefined;
         const call = tree.fullCall(&buffer, @enumFromInt(node)) orelse return null;
@@ -83,17 +80,10 @@ pub const SentinelAllocRule = struct {
             .{ "dupeZ", .dupe_z },
             .{ "allocPrintSentinel", .alloc_print_sentinel },
         };
-        const kind = for (names) |entry| {
-            if (std.mem.eql(u8, method, entry[0])) break entry[1];
-        } else return null;
-
-        const sentinel_index: usize = switch (kind) {
-            .read_to_end_alloc_options => 4,
-            .alloc_with_options => 3,
-            .alloc_sentinel, .dupe_z, .alloc_print_sentinel => return kind,
-        };
-        if (call.ast.params.len <= sentinel_index) return null;
-        return if (isNullLiteral(tree, call.ast.params[sentinel_index])) null else kind;
+        for (names) |entry| {
+            if (std.mem.eql(u8, method, entry[0])) return entry[1];
+        }
+        return null;
     }
 
     fn methodName(tree: *const Ast, callee: Ast.Node.Index) ?[]const u8 {
@@ -101,190 +91,633 @@ pub const SentinelAllocRule = struct {
         return types.identifierName(tree, tree.nodeData(callee).node_and_token[1]);
     }
 
-    fn isNullLiteral(tree: *const Ast, node: Ast.Node.Index) bool {
-        if (tree.nodeTag(node) != .identifier) return false;
-        return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "null");
-    }
-
-    /// Where the value of an allocation goes.
+    /// Where the value of an allocation goes. Every table is built once for the file, so that
+    /// the work for one allocation is linear in the uses of the locals that hold it.
     const Flow = struct {
+        allocator: std.mem.Allocator,
         file: *const types.File,
-        parents: []const u32,
-        /// The value is a parameter of a function that the allocation is passed to. Returning
-        /// it hands it back to the caller, which owns it.
-        in_callee: bool = false,
+        parents: []u32,
+        /// The identifiers that refer to declaration `d` are
+        /// `use_nodes[use_starts[d]..use_starts[d + 1]]`.
+        use_starts: []u32,
+        use_nodes: []u32,
+        /// By the name token of a declaration.
+        decls: std.AutoHashMapUnmanaged(Ast.TokenIndex, DeclId) = .empty,
+        /// By the labeled block that a `break` with a value leaves.
+        breaks: std.AutoHashMapUnmanaged(u32, Breaks) = .empty,
+        /// Answers of `isPlainValue`, by node.
+        plain_values: std.AutoHashMapUnmanaged(u32, bool) = .empty,
+        /// Answers of `parameterFate`.
+        parameters: std.AutoHashMapUnmanaged(DeclId, Fate) = .empty,
+        /// The locals that hold the allocation at hand, each once for each mode.
+        holders: std.AutoArrayHashMapUnmanaged(Holder, void) = .empty,
 
-        /// Bounds the chain of locals and parameters that hold the value.
-        const max_alias_depth = types.max_depth;
-
-        /// Container methods that keep the slice they receive.
-        const storing_methods = [_][]const u8{
-            "append",
-            "appendAssumeCapacity",
-            "put",
-            "putNoClobber",
-            "putAssumeCapacity",
-            "putAssumeCapacityNoClobber",
-            "push",
-            "prepend",
-            "insert",
-            "add",
+        const Breaks = struct {
+            values: std.ArrayList(u32) = .empty,
+            /// A `break` depends on a condition that can be known at compile time, so its value
+            /// may not take part in the type of the block.
+            may_be_comptime_choice: bool = false,
         };
 
-        /// Allocator methods whose result is a slice without a sentinel.
-        const plain_allocations = [_][]const u8{ "alloc", "alignedAlloc", "dupe", "realloc" };
+        /// What a value is, seen from the allocation.
+        const Mode = enum {
+            /// The result of the call: nothing else holds the memory.
+            fresh,
+            /// The whole slice, with its sentinel type.
+            sentinel,
+            /// The whole slice without the sentinel, beside a holder that has it.
+            plain,
+            /// A part of the slice.
+            part,
+        };
 
-        /// Whether the sentinel of the value of `start` is lost. `start_plain` says that the
-        /// value already is a slice without it: a sub-slice, or the result of peer type
-        /// resolution with a plain slice. Such a value is lost when it is freed or stored.
-        fn losesSentinel(self: Flow, start: u32, start_plain: bool, depth: u32) bool {
-            if (depth > max_alias_depth) return false;
+        const Holder = struct { decl: DeclId, mode: Mode };
+
+        const Fate = enum {
+            /// The use only looks at the value.
+            borrowed,
+            /// The use can keep the value, or give it to an owner that the rule cannot see.
+            unknown,
+            /// The holder with the sentinel is freed, as it should be.
+            freed,
+            /// The function returns the value without its sentinel.
+            returned,
+            /// A field, an element or a container without the sentinel receives the value.
+            stored,
+            /// A slice without the sentinel is freed, or is the only holder.
+            lost,
+        };
+
+        /// Container methods that keep their last argument.
+        const element_methods = [_][]const u8{ "append", "appendAssumeCapacity", "push", "prepend", "insert", "add" };
+        const entry_methods = [_][]const u8{ "put", "putNoClobber", "putAssumeCapacity", "putAssumeCapacityNoClobber" };
+
+        fn init(allocator: std.mem.Allocator, file: *const types.File) std.mem.Allocator.Error!Flow {
+            const tree = file.tree;
+            const decl_count = file.bindings.declCount();
+
+            const parents = try ast_walk.buildParentMap(allocator, tree);
+            errdefer allocator.free(parents);
+            const use_starts = try allocator.alloc(u32, decl_count + 1);
+            errdefer allocator.free(use_starts);
+
+            var total: u32 = 0;
+            for (0..decl_count) |index| {
+                use_starts[index] = total;
+                total += file.bindings.useCount(@enumFromInt(index));
+            }
+            use_starts[decl_count] = total;
+            const use_nodes = try allocator.alloc(u32, total);
+            errdefer allocator.free(use_nodes);
+
+            var self: Flow = .{
+                .allocator = allocator,
+                .file = file,
+                .parents = parents,
+                .use_starts = use_starts,
+                .use_nodes = use_nodes,
+            };
+            errdefer self.deinitTables();
+            try self.recordDeclsAndUses();
+            try self.recordBreaks();
+            return self;
+        }
+
+        fn deinit(self: *Flow) void {
+            self.deinitTables();
+            self.allocator.free(self.use_nodes);
+            self.allocator.free(self.use_starts);
+            self.allocator.free(self.parents);
+        }
+
+        fn deinitTables(self: *Flow) void {
+            var breaks = self.breaks.valueIterator();
+            while (breaks.next()) |entry| entry.values.deinit(self.allocator);
+            self.breaks.deinit(self.allocator);
+            self.decls.deinit(self.allocator);
+            self.plain_values.deinit(self.allocator);
+            self.parameters.deinit(self.allocator);
+            self.holders.deinit(self.allocator);
+        }
+
+        fn recordDeclsAndUses(self: *Flow) std.mem.Allocator.Error!void {
+            const bindings = self.file.bindings;
+            const filled = try self.allocator.alloc(u32, bindings.declCount());
+            defer self.allocator.free(filled);
+            @memset(filled, 0);
+            for (0..bindings.declCount()) |index| {
+                const id: DeclId = @enumFromInt(index);
+                try self.decls.put(self.allocator, bindings.decl(id).name_token, id);
+            }
+            for (self.file.tree.nodes.items(.tag), 0..) |tag, node| {
+                if (tag != .identifier) continue;
+                const index = @intFromEnum(bindings.resolve(@intCast(node)) orelse continue);
+                self.use_nodes[self.use_starts[index] + filled[index]] = @intCast(node);
+                filled[index] += 1;
+            }
+        }
+
+        fn usesOf(self: *const Flow, id: DeclId) []const u32 {
+            const index = @intFromEnum(id);
+            return self.use_nodes[self.use_starts[index]..self.use_starts[index + 1]];
+        }
+
+        fn recordBreaks(self: *Flow) std.mem.Allocator.Error!void {
+            const tree = self.file.tree;
+            for (tree.nodes.items(.tag), 0..) |tag, node| {
+                if (tag != .@"break") continue;
+                const label_token, const value = tree.nodeData(@enumFromInt(node)).opt_token_and_opt_node;
+                const label = tree.tokenSlice(label_token.unwrap() orelse continue);
+                const value_node = value.unwrap() orelse continue;
+
+                var may_be_comptime_choice = false;
+                var current = self.parents[node];
+                while (current != 0) : (current = self.parents[current]) {
+                    if (self.mayBeComptimeChoice(current)) may_be_comptime_choice = true;
+                    if (self.hasLabel(current, label)) break;
+                } else continue;
+                const entry = try self.breaks.getOrPut(self.allocator, current);
+                if (!entry.found_existing) entry.value_ptr.* = .{};
+                try entry.value_ptr.values.append(self.allocator, @intFromEnum(value_node));
+                if (may_be_comptime_choice) entry.value_ptr.may_be_comptime_choice = true;
+            }
+        }
+
+        /// True for a block with the label. A loop or a `switch` has other ways to end.
+        fn hasLabel(self: *const Flow, node: u32, label: []const u8) bool {
+            const tree = self.file.tree;
+            if (!ast_walk.isBlockTag(tree.nodeTag(@enumFromInt(node)))) return false;
+            const brace = tree.nodeMainToken(@enumFromInt(node));
+            if (brace < 2 or tree.tokenTag(brace - 1) != .colon) return false;
+            return std.mem.eql(u8, tree.tokenSlice(brace - 2), label);
+        }
+
+        /// True for an `if` or a `switch` that is not certain to choose its branch at run time.
+        /// The other branches then may take no part in the type of its value.
+        fn mayBeComptimeChoice(self: *const Flow, node: u32) bool {
+            const tree = self.file.tree;
+            const operand = switch (tree.nodeTag(@enumFromInt(node))) {
+                .@"if", .if_simple => (tree.fullIf(@enumFromInt(node)) orelse return true).ast.cond_expr,
+                .@"switch", .switch_comma => tree.switchFull(@enumFromInt(node)).ast.condition,
+                else => return false,
+            };
+            return !self.isRuntimeValue(operand, types.max_depth);
+        }
+
+        /// True when the value is certainly known only at run time: it is read from a parameter
+        /// or a `var`, or computed from such a value.
+        fn isRuntimeValue(self: *const Flow, node: Ast.Node.Index, depth: u32) bool {
+            if (depth == 0) return false;
+            const tree = self.file.tree;
+            switch (tree.nodeTag(node)) {
+                .identifier => {
+                    const ident = @intFromEnum(node);
+                    if (self.file.paramOf(ident)) |param| {
+                        if (param.comptime_noalias) |token| if (tree.tokenTag(token) == .keyword_comptime) return false;
+                        // `anytype` and `type` can stand for a value that is known at compile time.
+                        const type_expr = param.type_expr orelse return false;
+                        return !std.mem.eql(u8, tree.getNodeSource(type_expr), "type");
+                    }
+                    const decl = self.file.varDeclOf(ident) orelse return false;
+                    if (decl.comptime_token != null) return false;
+                    if (!self.file.isConst(decl)) return true;
+                    return self.isRuntimeValue(decl.ast.init_node.unwrap() orelse return false, depth - 1);
+                },
+                .grouped_expression, .unwrap_optional => return self.isRuntimeValue(tree.nodeData(node).node_and_token[0], depth - 1),
+                .field_access => {
+                    const base, const name_token = tree.nodeData(node).node_and_token;
+                    // The length of an array is a part of its type.
+                    if (std.mem.eql(u8, tree.tokenSlice(name_token), "len")) {
+                        const base_type = self.file.expr(@intFromEnum(base)).declaredType() orelse return false;
+                        if (base_type.sliceSentinel() == null) return false;
+                    }
+                    return self.isRuntimeValue(base, depth - 1);
+                },
+                .bool_not, .deref, .@"try" => return self.isRuntimeValue(tree.nodeData(node).node, depth - 1),
+                .array_access => return self.isRuntimeValue(tree.nodeData(node).node_and_node[0], depth - 1),
+                .equal_equal, .bang_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal => {
+                    const lhs, const rhs = tree.nodeData(node).node_and_node;
+                    return self.isRuntimeValue(lhs, depth - 1) or self.isRuntimeValue(rhs, depth - 1);
+                },
+                // One side that is known at compile time can decide the result.
+                .bool_and, .bool_or => {
+                    const lhs, const rhs = tree.nodeData(node).node_and_node;
+                    return self.isRuntimeValue(lhs, depth - 1) and self.isRuntimeValue(rhs, depth - 1);
+                },
+                else => return false,
+            }
+        }
+
+        fn enclosing(self: *const Flow, node: u32, tag: Ast.Node.Tag) ?u32 {
+            var current = self.parents[node];
+            while (current != 0) : (current = self.parents[current]) {
+                const current_tag = self.file.tree.nodeTag(@enumFromInt(current));
+                if (current_tag == tag) return current;
+                if (current_tag == .fn_decl) return null;
+            }
+            return null;
+        }
+
+        // The allocation.
+
+        /// Whether the call allocates with a sentinel from a `std.mem.Allocator` that can free
+        /// single allocations. An arena frees all its memory at once, whatever the slices are.
+        fn usesKnownAllocator(self: *const Flow, node: u32, kind: SentinelCallKind) bool {
+            const tree = self.file.tree;
+            var buffer: [1]Ast.Node.Index = undefined;
+            const call = tree.fullCall(&buffer, @enumFromInt(node)) orelse return false;
+            const params = call.ast.params;
+            const receiver = tree.nodeData(call.ast.fn_expr).node_and_token[0];
+
+            const sentinel_index: ?usize = switch (kind) {
+                .read_to_end_alloc_options => 4,
+                .alloc_with_options => 3,
+                .alloc_sentinel, .dupe_z, .alloc_print_sentinel => null,
+            };
+            if (sentinel_index) |index| {
+                if (index >= params.len or !self.isLiteralValue(params[index])) return false;
+            }
+
+            if (self.isFreeingAllocator(receiver)) return true;
+            return switch (kind) {
+                // The allocator is the first argument of these functions of `std`.
+                .read_to_end_alloc_options, .alloc_print_sentinel => params.len > 0 and self.isFreeingAllocator(params[0]),
+                .alloc_with_options, .alloc_sentinel, .dupe_z => false,
+            };
+        }
+
+        /// True for a number or a character, or a constant that is one: never null.
+        fn isLiteralValue(self: *const Flow, node: Ast.Node.Index) bool {
+            const tree = self.file.tree;
+            const value = if (tree.nodeTag(node) == .identifier) blk: {
+                const decl = self.file.varDeclOf(@intFromEnum(node)) orelse return false;
+                break :blk decl.ast.init_node.unwrap() orelse return false;
+            } else node;
+            return switch (tree.nodeTag(value)) {
+                .number_literal, .char_literal => true,
+                else => false,
+            };
+        }
+
+        fn isFreeingAllocator(self: *const Flow, node: Ast.Node.Index) bool {
+            const expr = self.file.expr(@intFromEnum(node));
+            const std_allocators = [_][]const []const u8{
+                &.{ "testing", "allocator" },
+                &.{ "heap", "page_allocator" },
+                &.{ "heap", "c_allocator" },
+                &.{ "heap", "raw_c_allocator" },
+                &.{ "heap", "smp_allocator" },
+            };
+            for (std_allocators) |path| {
+                if (expr.isStdPath(path)) return true;
+            }
+            const declared = expr.declaredType() orelse return false;
+            if (!declared.isStdAllocator()) return false;
+            // The type does not tell an arena, but Zig code names one that it takes as a parameter.
+            const name = self.file.tree.tokenSlice(self.file.tree.lastToken(node));
+            for (0..name.len) |start| {
+                if (std.ascii.startsWithIgnoreCase(name[start..], "arena")) return false;
+            }
+            return true;
+        }
+
+        /// Whether a slice without the sentinel certainly owns the memory of the call.
+        fn losesSentinel(self: *Flow, call_node: u32) std.mem.Allocator.Error!bool {
+            self.holders.clearRetainingCapacity();
+            var seen: std.EnumSet(Fate) = .empty;
+            seen.insert(try self.fateOf(call_node, .fresh));
+
+            var index: usize = 0;
+            while (index < self.holders.count()) : (index += 1) {
+                const holder = self.holders.keys()[index];
+                for (self.usesOf(holder.decl)) |use| {
+                    const fate = try self.fateOf(use, holder.mode);
+                    // Nothing that happens to a part changes who owns the whole.
+                    if (holder.mode == .part and fate != .returned) continue;
+                    seen.insert(fate);
+                }
+            }
+
+            if (seen.contains(.lost)) return true;
+            if (seen.contains(.unknown)) return false;
+            // A function can free the value on one path and return it on another.
+            return seen.contains(.returned) or (seen.contains(.stored) and !seen.contains(.freed));
+        }
+
+        // The uses.
+
+        /// What happens to the value of `start`. A local that receives it is added to
+        /// `holders`, and its own uses decide.
+        fn fateOf(self: *Flow, start: u32, start_mode: Mode) std.mem.Allocator.Error!Fate {
             const tree = self.file.tree;
             var current = start;
-            var plain = start_plain;
+            var mode = start_mode;
+            // Another value can take the place of this one.
+            var is_merged = false;
             while (true) {
                 const parent = self.parents[current];
-                if (parent == 0) return false;
+                if (parent == 0) return .unknown;
                 const node: Ast.Node.Index = @enumFromInt(parent);
                 switch (tree.nodeTag(node)) {
                     .grouped_expression, .@"try" => {},
-                    .@"catch", .@"orelse" => {
-                        const lhs, const rhs = tree.nodeData(node).node_and_node;
-                        const other = if (@intFromEnum(lhs) == current) rhs else lhs;
-                        if (self.mergesWithPlain(other, &plain, 0)) return true;
-                    },
-                    .@"if", .if_simple => {
-                        const full = tree.fullIf(node) orelse return false;
-                        if (@intFromEnum(full.ast.cond_expr) == current) return false;
-                        const else_expr = full.ast.else_expr.unwrap() orelse return false;
-                        const other = if (@intFromEnum(full.ast.then_expr) == current) else_expr else full.ast.then_expr;
-                        if (self.mergesWithPlain(other, &plain, 0)) return true;
+                    .@"catch", .@"orelse", .@"if", .if_simple => {
+                        if (tree.fullIf(node)) |full| {
+                            if (@intFromEnum(full.ast.cond_expr) == current) return .unknown;
+                            is_merged = true;
+                        } else if (!control_flow.neverYieldsValue(tree, @intFromEnum(tree.nodeData(node).node_and_node[1]))) {
+                            is_merged = true;
+                        }
+                        if (try self.isPlainValue(parent)) {
+                            if (mode == .fresh) return .lost;
+                            if (mode == .sentinel) mode = .plain;
+                        }
                     },
                     .switch_case_one, .switch_case_inline_one, .switch_case, .switch_case_inline => {
-                        const case = tree.fullSwitchCase(node) orelse return false;
-                        if (@intFromEnum(case.ast.target_expr) != current) return false;
-                        current = self.parents[parent];
-                        const full_switch = tree.fullSwitch(@enumFromInt(current)) orelse return false;
-                        for (full_switch.ast.cases) |other_case| {
-                            if (other_case == node) continue;
-                            const other = tree.fullSwitchCase(other_case) orelse continue;
-                            if (self.mergesWithPlain(other.ast.target_expr, &plain, 0)) return true;
+                        const case = tree.fullSwitchCase(node) orelse return .unknown;
+                        if (@intFromEnum(case.ast.target_expr) != current) return .unknown;
+                        const switch_node = self.parents[parent];
+                        if (switch_node == 0) return .unknown;
+                        is_merged = true;
+                        if (try self.isPlainValue(switch_node)) {
+                            if (mode == .fresh) return .lost;
+                            if (mode == .sentinel) mode = .plain;
                         }
+                        current = switch_node;
                         continue;
                     },
                     .@"break" => {
-                        const target = self.breakTarget(parent) orelse return false;
-                        if (self.breaksMergeWithPlain(target, parent, &plain, 0)) return true;
+                        const label_token = tree.nodeData(node).opt_token_and_opt_node[0].unwrap() orelse return .unknown;
+                        const label = tree.tokenSlice(label_token);
+                        var target = self.parents[parent];
+                        while (target != 0 and !self.hasLabel(target, label)) target = self.parents[target];
+                        const breaks = self.breaks.get(target) orelse return .unknown;
+                        if (breaks.values.items.len > 1) is_merged = true;
+                        if (try self.isPlainValue(target)) {
+                            if (mode == .fresh) return .lost;
+                            if (mode == .sentinel) mode = .plain;
+                        }
                         current = target;
                         continue;
                     },
-                    .slice_open, .slice, .slice_sentinel => {
-                        const full = tree.fullSlice(node) orelse return false;
-                        if (@intFromEnum(full.ast.sliced) != current) return false;
-                        switch (tree.nodeTag(node)) {
-                            .slice => plain = true,
-                            .slice_open => {},
-                            else => return false,
+                    .slice_open, .slice => {
+                        const full = tree.fullSlice(node) orelse return .unknown;
+                        if (@intFromEnum(full.ast.sliced) != current) return .borrowed;
+                        // `s[0..]` is `s`.
+                        const is_whole = tree.nodeTag(node) == .slice_open and
+                            std.mem.eql(u8, tree.getNodeSource(full.ast.start), "0");
+                        if (!is_whole) {
+                            if (mode == .fresh) return .unknown;
+                            mode = .part;
                         }
                     },
                     .simple_var_decl, .local_var_decl, .global_var_decl, .aligned_var_decl => {
-                        const full = tree.fullVarDecl(node) orelse return false;
-                        if (full.ast.init_node.unwrap() != @as(Ast.Node.Index, @enumFromInt(current))) return false;
-                        if (full.ast.type_node.unwrap()) |type_node| return isPlainSlice(self.file.expr(@intFromEnum(type_node)));
-                        return self.localLosesSentinel(parent, plain, depth);
+                        return self.localFate(node, current, mode, is_merged);
                     },
-                    .call, .call_comma, .call_one, .call_one_comma => return self.callLosesSentinel(parent, current, plain, depth),
-                    .@"return" => return !self.in_callee and isPlainSlice(self.returnType(parent)),
-                    else => return isPlainSlice(self.expectedType(current, 0)),
+                    .assign => return self.assignmentFate(node, current, mode, is_merged),
+                    .@"return" => return typeFate(self.returnType(parent), mode, .returned),
+                    .call, .call_comma, .call_one, .call_one_comma => return self.callFate(parent, current, mode),
+                    .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                        const name = type_exprs.builtinCallName(tree, parent) orelse return .unknown;
+                        if (std.mem.eql(u8, name, "@as")) {
+                            const sentinel = (self.slotType(current) orelse return .unknown).sliceSentinel() orelse return .unknown;
+                            if (!sentinel) {
+                                if (mode == .fresh) return .lost;
+                                if (mode == .sentinel) mode = .plain;
+                            }
+                        } else if (std.mem.eql(u8, name, "@unionInit")) {
+                            return self.memberFate(current, mode);
+                        } else {
+                            for ([_][]const u8{ "@memcpy", "@memset", "@memmove", "@TypeOf" }) |reading| {
+                                if (std.mem.eql(u8, name, reading)) return .borrowed;
+                            }
+                            return .unknown;
+                        }
+                    },
+                    .field_access => {
+                        // `s.ptr` is a pointer that can still free the memory.
+                        const name_token = tree.nodeData(node).node_and_token[1];
+                        return if (std.mem.eql(u8, tree.tokenSlice(name_token), "len")) .borrowed else .unknown;
+                    },
+                    .array_access, .equal_equal, .bang_equal, .for_simple, .@"for" => return .borrowed,
+                    .struct_init,
+                    .struct_init_comma,
+                    .struct_init_one,
+                    .struct_init_one_comma,
+                    .struct_init_dot,
+                    .struct_init_dot_comma,
+                    .struct_init_dot_two,
+                    .struct_init_dot_two_comma,
+                    .array_init,
+                    .array_init_comma,
+                    .array_init_one,
+                    .array_init_one_comma,
+                    .array_init_dot,
+                    .array_init_dot_comma,
+                    .array_init_dot_two,
+                    .array_init_dot_two_comma,
+                    => return self.memberFate(current, mode),
+                    else => return .unknown,
                 }
                 current = parent;
             }
         }
 
-        fn isPlainSlice(type_expr: ?types.Expr) bool {
-            const sentinel = (type_expr orelse return false).sliceSentinel() orelse return false;
-            return !sentinel;
+        /// The fate of a value that goes into a place of type `slot`. A value that nothing else
+        /// holds is lost there at once.
+        fn typeFate(slot: ?types.Expr, mode: Mode, fate: Fate) Fate {
+            const sentinel = (slot orelse return .unknown).sliceSentinel() orelse return .unknown;
+            if (sentinel) return .unknown;
+            return if (mode == .fresh) .lost else fate;
         }
 
-        /// Looks at a value that peer type resolution merges with the allocation. True when
-        /// its declared type is a plain slice, which loses the sentinel on the spot. A plain
-        /// allocation sets `plain`: whether the branches meet at run time is not known, so
-        /// this only matters when the result is freed or stored.
-        fn mergesWithPlain(self: Flow, other: Ast.Node.Index, plain: *bool, depth: u32) bool {
-            if (depth > max_alias_depth) return false;
-            const tree = self.file.tree;
-            if (control_flow.neverYieldsValue(tree, @intFromEnum(other))) return false;
-            switch (tree.nodeTag(other)) {
-                .grouped_expression => return self.mergesWithPlain(tree.nodeData(other).node_and_token[0], plain, depth + 1),
-                .@"try" => return self.mergesWithPlain(tree.nodeData(other).node, plain, depth + 1),
-                .block, .block_semicolon, .block_two, .block_two_semicolon => return self.breaksMergeWithPlain(@intFromEnum(other), 0, plain, depth + 1),
-                .@"catch", .@"orelse" => {
-                    const lhs, const rhs = tree.nodeData(other).node_and_node;
-                    return self.mergesWithPlain(lhs, plain, depth + 1) or self.mergesWithPlain(rhs, plain, depth + 1);
-                },
-                else => {},
+        fn localFate(self: *Flow, node: Ast.Node.Index, value: u32, mode: Mode, is_merged: bool) std.mem.Allocator.Error!Fate {
+            const full = self.file.tree.fullVarDecl(node) orelse return .unknown;
+            if (full.ast.init_node.unwrap() != @as(Ast.Node.Index, @enumFromInt(value))) return .unknown;
+            const id = self.decls.get(full.ast.mut_token + 1) orelse return .unknown;
+            if (self.file.bindings.decl(id).kind != .local_var) return .unknown;
+            // The other value may be what a later use of the local frees.
+            if (is_merged and mode != .fresh) return .unknown;
+
+            if (full.ast.type_node.unwrap()) |type_node| {
+                const fate = typeFate(self.file.expr(@intFromEnum(type_node)), mode, .borrowed);
+                if (fate != .borrowed) return fate;
+                return self.addPlainHolder(id, mode, null);
             }
-            var buffer: [1]Ast.Node.Index = undefined;
-            if (tree.fullCall(&buffer, other)) |call| {
-                if (methodName(tree, call.ast.fn_expr)) |method| {
-                    for (plain_allocations) |name| {
-                        if (std.mem.eql(u8, method, name)) plain.* = true;
+            if (mode == .plain) return self.addPlainHolder(id, mode, null);
+            try self.holders.put(self.allocator, .{ .decl = id, .mode = if (mode == .fresh) .sentinel else mode }, {});
+            return .borrowed;
+        }
+
+        /// Follows a local without the sentinel, when it holds this value and no other. With
+        /// `assignment`, the local gets the value there, else in its declaration.
+        fn addPlainHolder(self: *Flow, id: DeclId, mode: Mode, assignment: ?Ast.Node.Index) std.mem.Allocator.Error!Fate {
+            const tree = self.file.tree;
+            const start = if (assignment) |node| tree.lastToken(node) else 0;
+            for (self.usesOf(id)) |use| {
+                const parent: Ast.Node.Index = @enumFromInt(self.parents[use]);
+                const is_target = tree.nodeTag(parent) == .assign and @intFromEnum(tree.nodeData(parent).node_and_node[0]) == use;
+                if (is_target) {
+                    if (parent != assignment) return .unknown;
+                } else if (tree.nodeMainToken(@enumFromInt(use)) < start) return .unknown;
+            }
+            try self.holders.put(self.allocator, .{ .decl = id, .mode = if (mode == .part) .part else .plain }, {});
+            return .borrowed;
+        }
+
+        fn assignmentFate(self: *Flow, node: Ast.Node.Index, value: u32, mode: Mode, is_merged: bool) std.mem.Allocator.Error!Fate {
+            const tree = self.file.tree;
+            const target, const assigned = tree.nodeData(node).node_and_node;
+            if (@intFromEnum(assigned) != value) return .unknown;
+            const target_node = @intFromEnum(target);
+            if (tree.nodeTag(target) == .identifier) {
+                if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(target)), "_")) return .borrowed;
+                const fate = typeFate(self.file.expr(target_node).declaredType(), mode, .borrowed);
+                if (fate != .borrowed) return fate;
+                const id = self.file.bindings.resolve(target_node) orelse return .unknown;
+                if (self.file.bindings.decl(id).kind != .local_var) return .stored;
+                if (is_merged) return .unknown;
+                return self.addPlainHolder(id, mode, node);
+            }
+            return typeFate(self.file.expr(target_node).declaredType(), mode, .stored);
+        }
+
+        /// The fate of a value inside a struct, union or array literal: of the slot it goes
+        /// into, and of the literal.
+        fn memberFate(self: *Flow, value: u32, mode: Mode) Fate {
+            const fate = typeFate(self.slotType(value), mode, .stored);
+            const tree = self.file.tree;
+            var current = self.parents[value];
+            while (true) {
+                const parent = self.parents[current];
+                if (parent == 0) return .unknown;
+                const node: Ast.Node.Index = @enumFromInt(parent);
+                var buffer: [2]Ast.Node.Index = undefined;
+                if (tree.fullStructInit(&buffer, node) == null and tree.fullArrayInit(&buffer, node) == null) {
+                    switch (tree.nodeTag(node)) {
+                        .grouped_expression, .address_of, .@"try" => {},
+                        .@"return" => return if (fate == .stored) .returned else fate,
+                        .simple_var_decl, .local_var_decl, .global_var_decl, .aligned_var_decl, .assign => return fate,
+                        .call, .call_comma, .call_one, .call_one_comma => {
+                            if (self.keptArgumentType(parent, current) != null) return fate;
+                            if (fate == .lost) return fate;
+                            // The arguments of `std.debug.print("{s}", .{s})`.
+                            return if (self.isStdCall(parent)) .borrowed else .unknown;
+                        },
+                        else => return if (fate == .lost) fate else .unknown,
                     }
                 }
+                current = parent;
             }
-            return isPlainSlice(self.file.expr(@intFromEnum(other)).declaredType());
         }
 
-        /// The labeled block, loop or `switch` that a `break` with a value leaves.
-        fn breakTarget(self: Flow, break_node: u32) ?u32 {
+        fn callFate(self: *Flow, call_node: u32, argument: u32, mode: Mode) std.mem.Allocator.Error!Fate {
             const tree = self.file.tree;
-            const label_token = tree.nodeData(@enumFromInt(break_node)).opt_token_and_opt_node[0].unwrap() orelse return null;
-            const label = tree.tokenSlice(label_token);
-            var node = self.parents[break_node];
-            while (node != 0) : (node = self.parents[node]) {
-                const first = tree.firstToken(@enumFromInt(node));
-                if (tree.tokenTag(first) != .identifier or tree.tokenTag(first + 1) != .colon) continue;
-                if (std.mem.eql(u8, tree.tokenSlice(first), label)) return node;
+            var buffer: [1]Ast.Node.Index = undefined;
+            const call = tree.fullCall(&buffer, @enumFromInt(call_node)) orelse return .unknown;
+            if (@intFromEnum(call.ast.fn_expr) == argument) return .unknown;
+
+            if (methodName(tree, call.ast.fn_expr)) |method| {
+                if (std.mem.eql(u8, method, "free")) {
+                    const receiver = tree.nodeData(call.ast.fn_expr).node_and_token[0];
+                    if (!self.isFreeingAllocator(receiver)) return .unknown;
+                    return switch (mode) {
+                        .plain => .lost,
+                        // After an error the value goes nowhere else.
+                        .sentinel => if (self.enclosing(call_node, .@"errdefer") != null) .borrowed else .freed,
+                        .fresh, .part => .unknown,
+                    };
+                }
+            }
+            if (self.keptArgumentType(call_node, argument)) |element_type| return typeFate(element_type, mode, .stored);
+            if (mode != .fresh and self.isStdCall(call_node)) return .borrowed;
+
+            const parameter = self.plainParameter(call_node, argument) orelse return .unknown;
+            const fate = try self.parameterFate(parameter);
+            return if (mode == .fresh and fate != .lost) .unknown else fate;
+        }
+
+        /// True for a call of a function of `std` by its path, such as `std.mem.eql`. None of
+        /// them takes over a slice that it gets.
+        fn isStdCall(self: *const Flow, call_node: u32) bool {
+            const tree = self.file.tree;
+            var buffer: [1]Ast.Node.Index = undefined;
+            const call = tree.fullCall(&buffer, @enumFromInt(call_node)) orelse return false;
+            if (tree.nodeTag(call.ast.fn_expr) != .field_access) return false;
+            return self.file.expr(@intFromEnum(call.ast.fn_expr)).isFromOutside();
+        }
+
+        /// The parameter, a slice without a sentinel, that an argument goes into, when this
+        /// file declares the function.
+        fn plainParameter(self: *const Flow, call_node: u32, argument: u32) ?DeclId {
+            const tree = self.file.tree;
+            const call = self.file.expr(call_node);
+            const callee = call.callee() orelse return null;
+            if (callee.function.file != self.file or tree.nodeTag(@enumFromInt(callee.function.node)) != .fn_decl) return null;
+            var buffer: [1]Ast.Node.Index = undefined;
+            const proto = tree.fullFnProto(&buffer, @enumFromInt(callee.function.node)) orelse return null;
+            var params = proto.iterate(tree);
+            var index: u32 = 0;
+            while (params.next()) |param| : (index += 1) {
+                const passed = callee.argument(call, index) orelse continue;
+                if (passed.node != argument) continue;
+                const sentinel = self.file.expr(@intFromEnum(param.type_expr orelse return null)).sliceSentinel() orelse return null;
+                return if (sentinel) null else self.decls.get(param.name_token orelse return null);
             }
             return null;
         }
 
-        /// `mergesWithPlain` of the values that the other `break`s give to `target`.
-        fn breaksMergeWithPlain(self: Flow, target: u32, break_node: u32, plain: *bool, depth: u32) bool {
+        /// What a function does with a slice that it gets without the sentinel: it frees it, it
+        /// only reads it, or it does something else. Only the uses of the parameter itself
+        /// count, so the answer does not lead to another function.
+        fn parameterFate(self: *Flow, parameter: DeclId) std.mem.Allocator.Error!Fate {
+            const known = try self.parameters.getOrPut(self.allocator, parameter);
+            if (known.found_existing) return known.value_ptr.*;
+            known.value_ptr.* = .unknown;
+
+            var fate: Fate = .borrowed;
+            for (self.usesOf(parameter)) |use| {
+                if (self.isFreed(use)) {
+                    fate = .lost;
+                    break;
+                }
+                if (!self.isRead(use)) fate = .unknown;
+            }
+            // Nothing above adds to the table, so the slot is still there.
+            known.value_ptr.* = fate;
+            return fate;
+        }
+
+        fn isFreed(self: *const Flow, use: u32) bool {
             const tree = self.file.tree;
-            for (tree.nodes.items(.tag), 0..) |tag, i| {
-                if (tag != .@"break" or i == break_node) continue;
-                if (self.breakTarget(@intCast(i)) != target) continue;
-                const value = tree.nodeData(@enumFromInt(i)).opt_token_and_opt_node[1].unwrap() orelse continue;
-                if (self.mergesWithPlain(value, plain, depth)) return true;
-            }
-            return false;
+            const parent = self.parents[use];
+            var buffer: [1]Ast.Node.Index = undefined;
+            const call = tree.fullCall(&buffer, @enumFromInt(parent)) orelse return false;
+            const method = methodName(tree, call.ast.fn_expr) orelse return false;
+            if (!std.mem.eql(u8, method, "free") or @intFromEnum(call.ast.fn_expr) == use) return false;
+            return self.isFreeingAllocator(tree.nodeData(call.ast.fn_expr).node_and_token[0]);
         }
 
-        /// A local without a type annotation has the type of its value, so the sentinel is
-        /// lost only where a use of the local loses it.
-        fn localLosesSentinel(self: Flow, decl_node: u32, plain: bool, depth: u32) bool {
-            const bindings = self.file.bindings;
-            for (0..bindings.declCount()) |index| {
-                if (bindings.decl(@enumFromInt(index)).node != decl_node) continue;
-                return self.useLosesSentinel(@enumFromInt(index), plain, depth);
-            }
-            return false;
+        fn isRead(self: *const Flow, use: u32) bool {
+            const tree = self.file.tree;
+            const parent: Ast.Node.Index = @enumFromInt(self.parents[use]);
+            var buffer: [2]Ast.Node.Index = undefined;
+            return switch (tree.nodeTag(parent)) {
+                .array_access, .for_simple, .@"for" => true,
+                .field_access => std.mem.eql(u8, tree.tokenSlice(tree.nodeData(parent).node_and_token[1]), "len"),
+                .assign => blk: {
+                    const target = tree.nodeData(parent).node_and_node[0];
+                    break :blk tree.nodeTag(target) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(target)), "_");
+                },
+                .call, .call_comma, .call_one, .call_one_comma => self.isStdCall(@intFromEnum(parent)),
+                else => tree.fullArrayInit(&buffer, parent) != null and self.isStdCall(self.parents[@intFromEnum(parent)]),
+            };
         }
 
-        fn useLosesSentinel(self: Flow, id: DeclId, plain: bool, depth: u32) bool {
-            const bindings = self.file.bindings;
-            for (self.file.tree.nodes.items(.tag), 0..) |tag, i| {
-                if (tag != .identifier or bindings.resolve(@intCast(i)) != id) continue;
-                if (self.losesSentinel(@intCast(i), plain, depth + 1)) return true;
-            }
-            return false;
-        }
+        // The types.
 
-        /// The type that the context of `node` asks for, or null when it asks for none or
-        /// the rule does not know it.
-        fn expectedType(self: Flow, node: u32, depth: u32) ?types.Expr {
-            if (depth > max_alias_depth) return null;
+        /// The type of the place that the context of `node` gives it, or null when there is
+        /// none or the rule does not know it.
+        fn slotType(self: *const Flow, node: u32) ?types.Expr {
             const tree = self.file.tree;
             const parent = self.parents[node];
             if (parent == 0) return null;
@@ -297,7 +730,7 @@ pub const SentinelAllocRule = struct {
                 const init_type = if (struct_init.ast.type_expr.unwrap()) |type_expr|
                     self.file.expr(@intFromEnum(type_expr))
                 else
-                    self.expectedType(parent, depth + 1) orelse return null;
+                    self.slotType(parent) orelse return null;
                 const container = init_type.payloadType().container() orelse return null;
                 return container.fieldType(types.identifierName(tree, name_token) orelse return null);
             }
@@ -305,30 +738,32 @@ pub const SentinelAllocRule = struct {
                 const init_type = if (array_init.ast.type_expr.unwrap()) |type_expr|
                     self.file.expr(@intFromEnum(type_expr))
                 else
-                    self.expectedType(parent, depth + 1) orelse return null;
+                    self.slotType(parent) orelse return null;
                 return init_type.payloadType().elementType();
             }
 
             switch (tree.nodeTag(parent_node)) {
+                .grouped_expression => return self.slotType(parent),
+                // `const names: []const []const u8 = &.{s};`
+                .address_of => return if (tree.fullArrayInit(&buffer, child) == null) null else self.slotType(parent),
                 .assign => {
-                    const lhs, const rhs = tree.nodeData(parent_node).node_and_node;
-                    if (rhs != child) return null;
-                    return self.file.expr(@intFromEnum(lhs)).declaredType();
+                    const target, const value = tree.nodeData(parent_node).node_and_node;
+                    return if (value == child) self.file.expr(@intFromEnum(target)).declaredType() else null;
                 },
                 .@"return" => return self.returnType(parent),
                 .simple_var_decl, .local_var_decl, .global_var_decl, .aligned_var_decl => {
                     const full = tree.fullVarDecl(parent_node) orelse return null;
                     return self.file.expr(@intFromEnum(full.ast.type_node.unwrap() orelse return null));
                 },
+                .call, .call_comma, .call_one, .call_one_comma => return self.keptArgumentType(parent, node),
                 .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
                     const name = type_exprs.builtinCallName(tree, parent) orelse return null;
                     const params = tree.builtinCallParams(&buffer, parent_node) orelse return null;
-                    if (std.mem.eql(u8, name, "@as")) {
-                        if (params.len != 2 or params[1] != child) return null;
+                    if (std.mem.eql(u8, name, "@as") and params.len == 2 and params[1] == child) {
                         return self.file.expr(@intFromEnum(params[0]));
                     }
-                    if (std.mem.eql(u8, name, "@unionInit")) {
-                        if (params.len != 3 or params[2] != child or tree.nodeTag(params[1]) != .string_literal) return null;
+                    if (std.mem.eql(u8, name, "@unionInit") and params.len == 3 and params[2] == child) {
+                        if (tree.nodeTag(params[1]) != .string_literal) return null;
                         const quoted = tree.tokenSlice(tree.nodeMainToken(params[1]));
                         const container = self.file.expr(@intFromEnum(params[0])).container() orelse return null;
                         return container.fieldType(quoted[1 .. quoted.len - 1]);
@@ -339,84 +774,99 @@ pub const SentinelAllocRule = struct {
             }
         }
 
-        fn returnType(self: Flow, node: u32) ?types.Expr {
-            const tree = self.file.tree;
-            var current = self.parents[node];
-            while (current != 0) : (current = self.parents[current]) {
-                if (tree.nodeTag(@enumFromInt(current)) != .fn_decl) continue;
-                var buffer: [1]Ast.Node.Index = undefined;
-                const proto = tree.fullFnProto(&buffer, @enumFromInt(current)) orelse return null;
-                return self.file.expr(@intFromEnum(proto.ast.return_type.unwrap() orelse return null));
-            }
-            return null;
-        }
-
-        /// Whether passing the value `argument` to a call loses its sentinel: `free` of a
-        /// plain slice, a container of plain slices that keeps it, or a `[]T` parameter of a
-        /// function that frees or stores it.
-        fn callLosesSentinel(self: Flow, call_node: u32, argument: u32, plain: bool, depth: u32) bool {
+        fn returnType(self: *const Flow, node: u32) ?types.Expr {
             const tree = self.file.tree;
             var buffer: [1]Ast.Node.Index = undefined;
-            const call = tree.fullCall(&buffer, @enumFromInt(call_node)) orelse return false;
-            const argument_node: Ast.Node.Index = @enumFromInt(argument);
-            if (call.ast.fn_expr == argument_node) return false;
+            const proto = tree.fullFnProto(&buffer, @enumFromInt(self.enclosing(node, .fn_decl) orelse return null)) orelse return null;
+            return self.file.expr(@intFromEnum(proto.ast.return_type.unwrap() orelse return null));
+        }
 
-            if (methodName(tree, call.ast.fn_expr)) |method| {
-                if (plain and std.mem.eql(u8, method, "free")) return true;
-                for (storing_methods) |storing| {
-                    if (std.mem.eql(u8, method, storing)) {
-                        const receiver = tree.nodeData(call.ast.fn_expr).node_and_token[0];
-                        if (self.holdsPlainSlices(self.file.expr(@intFromEnum(receiver)))) return true;
-                        break;
+        /// The type that a container of `std` keeps its last argument in: `T` for
+        /// `list.append(gpa, value)` with `list: std.ArrayList(T)`. Null for every other call
+        /// and argument.
+        fn keptArgumentType(self: *const Flow, call_node: u32, argument: u32) ?types.Expr {
+            const tree = self.file.tree;
+            var buffer: [1]Ast.Node.Index = undefined;
+            const call = tree.fullCall(&buffer, @enumFromInt(call_node)) orelse return null;
+            const method = methodName(tree, call.ast.fn_expr) orelse return null;
+            const keeps_element = contains(&element_methods, method);
+            if (!keeps_element and !contains(&entry_methods, method)) return null;
+            if (call.ast.params.len == 0 or @intFromEnum(call.ast.params[call.ast.params.len - 1]) != argument) return null;
+
+            const receiver = self.file.expr(@intFromEnum(tree.nodeData(call.ast.fn_expr).node_and_token[0]));
+            const container_type = (receiver.declaredType() orelse return null).pointeeOrSelf();
+            const instance = container_type.genericCall() orelse return null;
+            var type_buffer: [1]Ast.Node.Index = undefined;
+            const generic = instance.file.tree.fullCall(&type_buffer, @enumFromInt(instance.node)) orelse return null;
+            if (!instance.at(generic.ast.fn_expr).isFromOutside() or generic.ast.params.len == 0) return null;
+            // `StringHashMap(V)` has only the type of the value, the other maps have the key first.
+            const index: usize = if (keeps_element or generic.ast.params.len == 1) 0 else 1;
+            return instance.at(generic.ast.params[index]);
+        }
+
+        fn contains(names: []const []const u8, name: []const u8) bool {
+            for (names) |candidate| {
+                if (std.mem.eql(u8, candidate, name)) return true;
+            }
+            return false;
+        }
+
+        /// Whether the value is certainly a slice without a sentinel, for an expression that
+        /// can have the values of several others: one of them is such a slice, and all of them
+        /// take part in its type, so the others are coerced to it.
+        fn isPlainValue(self: *Flow, node: u32) std.mem.Allocator.Error!bool {
+            if (self.plain_values.get(node)) |known| return known;
+            const is_plain = try self.computePlainValue(@enumFromInt(node));
+            try self.plain_values.put(self.allocator, node, is_plain);
+            return is_plain;
+        }
+
+        fn computePlainValue(self: *Flow, node: Ast.Node.Index) std.mem.Allocator.Error!bool {
+            const tree = self.file.tree;
+            const index = @intFromEnum(node);
+            switch (tree.nodeTag(node)) {
+                .grouped_expression => return self.isPlainValue(@intFromEnum(tree.nodeData(node).node_and_token[0])),
+                .@"try" => return self.isPlainValue(@intFromEnum(tree.nodeData(node).node)),
+                .@"catch", .@"orelse" => |tag| {
+                    const operand, const other = tree.nodeData(node).node_and_node;
+                    if (tag == .@"orelse" and !self.isRuntimeValue(operand, types.max_depth)) return false;
+                    return try self.isPlainValue(@intFromEnum(operand)) or try self.isPlainValue(@intFromEnum(other));
+                },
+                .@"if", .if_simple => {
+                    const full = tree.fullIf(node) orelse return false;
+                    const else_expr = full.ast.else_expr.unwrap() orelse return false;
+                    if (self.mayBeComptimeChoice(index)) return false;
+                    return try self.isPlainValue(@intFromEnum(full.ast.then_expr)) or try self.isPlainValue(@intFromEnum(else_expr));
+                },
+                .@"switch", .switch_comma => {
+                    if (self.mayBeComptimeChoice(index)) return false;
+                    for (tree.switchFull(node).ast.cases) |case_node| {
+                        const case = tree.fullSwitchCase(case_node) orelse continue;
+                        if (try self.isPlainValue(@intFromEnum(case.ast.target_expr))) return true;
+                    }
+                    return false;
+                },
+                .block, .block_semicolon, .block_two, .block_two_semicolon => {
+                    const breaks = self.breaks.get(index) orelse return false;
+                    if (breaks.may_be_comptime_choice) return false;
+                    for (breaks.values.items) |value| {
+                        if (try self.isPlainValue(value)) return true;
+                    }
+                    return false;
+                },
+                else => {},
+            }
+            var buffer: [1]Ast.Node.Index = undefined;
+            if (tree.fullCall(&buffer, node)) |call| {
+                if (methodName(tree, call.ast.fn_expr)) |method| {
+                    if (contains(&.{ "alloc", "dupe" }, method)) {
+                        const receiver = self.file.expr(@intFromEnum(tree.nodeData(call.ast.fn_expr).node_and_token[0]));
+                        if ((receiver.declaredType() orelse receiver).isStdAllocator()) return true;
                     }
                 }
             }
-
-            const call_expr = self.file.expr(call_node);
-            const callee = call_expr.callee() orelse return false;
-            const function = callee.function;
-            // The uses of a parameter are followed in the file of the call only.
-            if (function.file != self.file) return false;
-            var proto_buffer: [1]Ast.Node.Index = undefined;
-            const proto = tree.fullFnProto(&proto_buffer, @enumFromInt(function.node)) orelse return false;
-            var params = proto.iterate(tree);
-            var index: u32 = 0;
-            while (params.next()) |param| : (index += 1) {
-                const passed = callee.argument(call_expr, index) orelse continue;
-                if (passed.node != argument) continue;
-                if (!isPlainSlice(self.file.expr(@intFromEnum(param.type_expr orelse return false)))) return false;
-                return self.parameterLosesSentinel(param.name_token orelse return false, depth);
-            }
-            return false;
-        }
-
-        /// Whether the function frees or stores the plain slice that its parameter holds.
-        fn parameterLosesSentinel(self: Flow, name_token: Ast.TokenIndex, depth: u32) bool {
-            var in_callee = self;
-            in_callee.in_callee = true;
-            const bindings = self.file.bindings;
-            for (0..bindings.declCount()) |index| {
-                if (bindings.decl(@enumFromInt(index)).name_token != name_token) continue;
-                return in_callee.useLosesSentinel(@enumFromInt(index), true, depth + 1);
-            }
-            return false;
-        }
-
-        /// Whether the declared type of `receiver` is a generic type over plain slices, such as
-        /// `std.ArrayList([]u8)`, and none with a sentinel.
-        fn holdsPlainSlices(self: Flow, receiver: types.Expr) bool {
-            _ = self;
-            const declared = receiver.declaredType() orelse return false;
-            const container_type = declared.pointeeOrSelf();
-            var buffer: [1]Ast.Node.Index = undefined;
-            const call = container_type.file.tree.fullCall(&buffer, @enumFromInt(container_type.node)) orelse return false;
-            var plain = false;
-            for (call.ast.params) |param| {
-                const sentinel = container_type.at(param).sliceSentinel() orelse continue;
-                if (sentinel) return false;
-                plain = true;
-            }
-            return plain;
+            const declared = self.file.expr(index).declaredType() orelse return false;
+            return !(declared.sliceSentinel() orelse return false);
         }
     };
 };
