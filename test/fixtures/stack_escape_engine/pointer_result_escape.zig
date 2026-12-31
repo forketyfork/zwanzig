@@ -173,6 +173,17 @@ fn manyPointerOfArrayPointer() [*]u8 {
     return rawOfAny(bytes);
 }
 
+const Parsed = struct { event: ?[]u8, rest: usize };
+
+fn parse(bytes: []u8) !Parsed {
+    return .{ .event = bytes, .rest = 0 };
+}
+
+fn fieldOfCallResult() !?[]u8 {
+    var buf: [8]u8 = undefined;
+    return (try parse(&buf)).event;
+}
+
 // EXPECT: line=32 rule=stack-escape-engine severity=error
 // EXPECT: line=37 rule=stack-escape-engine severity=error
 // EXPECT: line=43 rule=stack-escape-engine severity=error
@@ -193,3 +204,4 @@ fn manyPointerOfArrayPointer() [*]u8 {
 // EXPECT: line=161 rule=stack-escape-engine severity=error
 // EXPECT: line=167 rule=stack-escape-engine severity=error
 // EXPECT: line=173 rule=stack-escape-engine severity=error
+// EXPECT: line=184 rule=stack-escape-engine severity=error

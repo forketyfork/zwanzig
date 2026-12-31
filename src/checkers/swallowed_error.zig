@@ -11,10 +11,12 @@ const CfgNodeId = ids.CfgNodeId;
 const AstNodeId = ids.AstNodeId;
 const engine_mod = @import("../engine.zig");
 const engine_scan = @import("engine_scan.zig");
+const handlers = @import("../analysis/handlers.zig");
 const AnalysisEngine = engine_mod.AnalysisEngine;
 
 /// Engine-based checker that detects catch blocks that swallow errors.
-/// An error is considered "swallowed" when:
+/// A handler that was written on purpose, as `analysis/handlers.zig` tells, is not reported.
+/// Otherwise an error is considered "swallowed" when:
 /// - The catch block has a non-empty handler body
 /// - The handler does NOT rethrow the error (return error or propagate)
 /// - The handler does NOT log the error (call to std.debug/log functions)
@@ -64,6 +66,9 @@ pub const SwallowedErrorChecker = struct {
                 const handler_ast = ids.astId(handler_node);
                 const engine_ptr: ?*const AnalysisEngine = if (engine_ok) run.engine else null;
                 if (try isErrorSwallowed(cfg, cfg_node.index, handler_ast, tree, engine_ptr, allocator)) {
+                    // Asked last: it reads the whole tree.
+                    const bindings = try src.bindings();
+                    if (try handlers.isHandledOnPurpose(allocator, tree, bindings, @enumFromInt(catch_ast))) continue;
                     // Get source range from IR node
                     if (cfg_node.ir_node.source_range) |range| {
                         const diag = Diagnostic.init(
@@ -71,7 +76,7 @@ pub const SwallowedErrorChecker = struct {
                             src.getFilePath(),
                             "swallowed-error",
                             .warning,
-                            "Error is swallowed without logging or rethrowing. Consider handling the error properly.",
+                            "Error is swallowed without logging or rethrowing. Handle it, or explain in a comment inside the handler why it is ignored.",
                             range,
                         ) catch return;
 

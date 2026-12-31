@@ -183,7 +183,7 @@ fn bar(x: i32) void {
 
 ### empty-defer
 
-Flags empty `defer {}` blocks.
+Flags empty `defer {}` blocks. A block with a comment is not empty: the comment says why there is nothing to do.
 
 **Bad:**
 ```zig
@@ -202,7 +202,7 @@ fn foo() !void {
 
 ### empty-errdefer
 
-Flags empty `errdefer {}` blocks.
+Flags empty `errdefer {}` blocks. A block with a comment is not empty: the comment says why there is nothing to do.
 
 **Bad:**
 ```zig
@@ -804,7 +804,7 @@ Limitations:
 
 ### empty-catch-engine
 
-Detects empty `catch {}` blocks.
+Detects empty `catch {}` blocks. A comment between `catch` and the end of the block says why the error is ignored, and such a block is not reported. A comment above or behind the statement does not count.
 
 **Bad:**
 ```zig
@@ -819,6 +819,12 @@ const file = std.fs.cwd().openFile("test.txt", .{}) catch |err| {
 };
 ```
 
+```zig
+wakeup.notify() catch {
+    // The reader polls again after a second, so a lost wakeup is harmless.
+};
+```
+
 ### swallowed-error
 
 Detects catch blocks that ignore errors without rethrowing or logging. An error is "swallowed" when the handler:
@@ -827,6 +833,14 @@ Detects catch blocks that ignore errors without rethrowing or logging. An error 
 - Doesn't rethrow the error
 - Doesn't call any functions (potential logging)
 - Simply continues execution
+
+A handler that was written on purpose is not reported:
+
+- It has a comment, between `catch` and the end of the handler, that says why. A comment above or behind the statement does not count.
+- It reads the captured error as a value: stores it (`out.* = err;`), puts it in a struct (`.{ .failed = err }`), yields it, or passes it on, also through the capture of a `switch` prong (`else => |e| e`). A `switch (err)` or a comparison only chooses what to do, and `_ = err;` drops the error.
+- On every path it returns, yields another error (`catch error.InvalidAddress`) or asserts that it is not reached (`catch |err| switch (err) { error.WriteFailed => unreachable }`). A handler with a `break` or a `continue` that leaves it goes on in the function and does not count.
+
+So `catch |err| switch (err) { error.NotFound => {} }` is reported, until the prong or the handler has a comment.
 
 **Bad:**
 ```zig
@@ -864,7 +878,11 @@ Detects allocator/resource misuse: double-free, free-without-alloc, close-withou
 
 **Error-path leak policy:** Leak checks run only on normal return paths. When a function returns an error (detected by literal error values or type-based analysis), leak reports are suppressed. This avoids false positives in code that cleans up via `errdefer`.
 
-**Tracking scope:** The rule only tracks resources created by known alloc/open APIs (including built-in models for common std allocator and file/posix patterns). Closing a value that was not opened by a tracked API is reported as "close without tracked open". This includes manually constructed handles (for example, `std.fs.File{ .handle = fd }`) or values provided by external code, unless you model ownership with `resource_models`.
+**Tracking scope:** The rule only tracks resources created by known alloc/open APIs (including built-in models for common std allocator and file/posix patterns). Closing a handle that is built from literals only (for example, `std.fs.File{ .handle = 0 }`) is reported as "close without tracked open". A handle that wraps another value, as in `std.fs.File{ .handle = fd }`, or that comes from other code is not known to be open or closed, and closing it once is not reported.
+
+**What counts as a close:** `file.close()` and `file.close(io)` on a tracked resource or on a value whose declared type is a handle of the standard library (`std.Io.File`, `std.Io.Dir`, `std.fs.File`, `std.posix.fd_t` and similar); the functions of the standard library that close their first argument, such as `std.posix.close(fd)` and `std.Io.File.close(file, io)`, also through an alias; and a method named `close` that gets a tracked resource as an argument, as in `loop.close(file)`. Closing the raw handle (`posix.close(file.handle)`) closes the resource that holds it. A close counts wherever it is always evaluated, also inside another expression, as in `if (linux.close(fd) != 0)` or `posix.errno(linux.close(fd))`. The condition of an `if` that is used as a value is not followed yet. When a close fails and its `catch` handler runs, the state of the handle is unknown. A method named `close` of any other type says nothing about resources.
+
+**Parts of a resource:** An element (`list[0]`), a pointee (`p.*`) and a field (`node.name`) are resources of their own, so freeing the elements and then the slice is correct. A slice of a slice (`list[0..n]`) and `list.ptr` name the same memory as `list`. An element is told apart by a literal index, a parameter or a local `const`; with any other index it is not known which element it is. A part has no known state after its holder gets another value, and after a call that gets the holder. A pointer into an allocation (`const first = &buf[0];`) is not followed, so a leak of that allocation is not reported.
 
 **Diagnostics per path:** When multiple control-flow paths violate the rule, multiple diagnostics can be emitted for the same source line.
 
@@ -983,6 +1001,14 @@ The result of a call points into the frame when the called function returns the 
 A value whose declared type holds no pointer points nowhere, whatever it was read from: a scalar, an enum, a vector, or a struct, union, array, optional or error union of these. A call of `fn sum(bytes: []const u8) usize` gives such a value, and a function that returns one is not reported for its return value. Locals of a `comptime { }` block and `comptime var` locals have static storage and are not reported either.
 
 The result of an allocating method of an allocator is new memory, so `return allocator.dupe(u8, &buf);` is not reported. `dupe` copies the elements only: `gpa.dupe([]u8, &.{&buf})` still holds a pointer to `buf` and is reported.
+
+Memory of an allocator lies where the allocator gets it from. The checker follows this for the allocators and lists of the standard library:
+- memory of a `FixedBufferAllocator` lies in its buffer, also when an `ArenaAllocator` or a struct field is in between: `return arena.allocator().create(Node);` with an arena over `fba.allocator()` is reported when `fba` has a local buffer;
+- memory of `stackFallback` may lie in the frame, because small allocations come from its own buffer;
+- `x.allocator()` points to `x`, so an allocator of a local arena must not be returned or stored, not even together with the arena: `return .{ .arena = arena, .gpa = arena.allocator() };` moves the arena and leaves the pointer behind;
+- a list that is made with `initBuffer(&buf)`, or that grew with such an allocator, points to the same memory as the allocator.
+
+Memory of an allocator that the function receives outlives the function. For any other allocator, the place of the memory is not known and nothing is reported, whatever the allocator is named.
 
 The checker includes the former rule `return-local-ptr`. That name is still accepted in this release: `--do` and `enabled_rules` select `stack-escape-engine` for it, a suppression comment that has it suppresses `stack-escape-engine`, and in `--skip` and `disabled_rules` it has no effect. Zwanzig prints a warning when a flag or the config file has it.
 
