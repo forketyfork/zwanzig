@@ -590,6 +590,32 @@ pub const Expr = struct {
 
     // Questions about type expressions.
 
+    /// True when no value of the type is or contains an error that a `return` of it would hand
+    /// on: a scalar, a pointer, an array, a container, and an optional of one of these. False for
+    /// an error set and an error union, and for a type that is not known.
+    pub fn cannotHoldError(self: Expr) bool {
+        var current = self;
+        for (0..max_depth) |_| {
+            switch (current.tag()) {
+                .optional_type => {
+                    current = current.at(current.data().node);
+                    continue;
+                },
+                .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => return true,
+                .array_type, .array_type_sentinel => return true,
+                .identifier => {
+                    const name = current.file.tree.tokenSlice(current.file.tree.nodeMainToken(@enumFromInt(current.node)));
+                    if (std.mem.eql(u8, name, "anyerror")) return false;
+                    if (isScalarTypeName(name)) return true;
+                },
+                else => {},
+            }
+            if (current.container() != null) return true;
+            current = current.aliasTargetAt(max_depth) orelse return false;
+        }
+        return false;
+    }
+
     pub fn shape(self: Expr) Shape {
         // The depth alone does not bound the work: each level can name several other types.
         var steps: u32 = 256;

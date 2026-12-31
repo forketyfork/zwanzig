@@ -151,6 +151,7 @@ AST/token rules:
 - unreachable-code: code after unconditional terminators or fully terminating branches
 - empty-defer: empty `defer {}` blocks
 - empty-errdefer: empty `errdefer {}` blocks
+- errdefer-without-error: `errdefer` in a function that cannot return an error
 - shadowed-variable: name reuse across scopes
 - sentinel-alloc: sentinel-terminated allocations losing sentinel type
 - identifier-style: naming conventions for types/functions/values
