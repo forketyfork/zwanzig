@@ -87,7 +87,7 @@ pub const SourceLines = struct {
         const content = compat.readFileAlloc(self.io_context, self.allocator, file_path, std.math.maxInt(u32)) catch |err| {
             if (err == error.OutOfMemory or err == error.Canceled) return err;
             log.warn(
-                "cannot read {s} again ({s}): its reports have no source line, and their SARIF columns count bytes",
+                "cannot read {s} again ({s}): its reports have no source line, and their SARIF and GitHub columns count bytes",
                 .{ file_path, @errorName(err) },
             );
             try self.remember(file_path, null);

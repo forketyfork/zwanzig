@@ -12,7 +12,7 @@ A finding has a range: it starts at the first character that it is about, and it
 | SARIF | Unicode code points (the run has `"columnKind": "unicodeCodePoints"`) |
 | GitHub annotations | Unicode code points in `col` and `endColumn`, bytes in the message |
 
-The text output marks the range with one caret for each character on its first line. A file that is gone or cannot be read at the time of the output has no source line in the text output, and its SARIF columns count bytes; zwanzig warns about it on stderr.
+The text output marks the range with one caret for each character on its first line. A file that is gone or cannot be read at the time of the output has no source line in the text output, and its SARIF and GitHub columns count bytes; zwanzig warns about it on stderr.
 
 ## Text (default)
 

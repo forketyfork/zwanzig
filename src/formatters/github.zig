@@ -24,6 +24,9 @@ const SourceRange = diagnostic_mod.SourceRange;
 /// every command in the log.
 const annotations_per_level = 10;
 
+/// The title of the annotation of a file that does not parse.
+const parse_error_title = "parse-error";
+
 pub const GithubFormatter = struct {
     allocator: std.mem.Allocator,
     /// The absolute directory that relative file paths start from.
@@ -68,6 +71,13 @@ pub const GithubFormatter = struct {
         written.set(.err, parse_failure_count);
         var omitted: std.ArrayList(Omitted) = .empty;
         defer omitted.deinit(self.allocator);
+        if (parse_failure_count > annotations_per_level) {
+            try omitted.append(self.allocator, .{
+                .severity = .err,
+                .rule_id = parse_error_title,
+                .count = parse_failure_count - annotations_per_level,
+            });
+        }
 
         for (diagnostics) |diagnostic| {
             const count = written.getPtr(diagnostic.severity);
@@ -120,7 +130,7 @@ pub const GithubFormatter = struct {
         const start = Location.init(failure.line, failure.column);
         try self.writeProperties(writer, command(.err), failure.file_path, start);
         const columns = try self.lines.inCodePoints(failure.file_path, SourceRange.fromSingleLocation(start));
-        try writer.print(",col={d},title=parse-error::", .{columns.start.column});
+        try writer.print(",col={d},title={s}::", .{ columns.start.column, parse_error_title });
         try writeMessageStart(writer, failure.file_path, start);
         try writeEscaped(writer, failure.message, .data);
         try writer.writeByte('\n');
@@ -252,7 +262,7 @@ test "GitHub output: a clean run writes nothing" {
 test "GitHub output: columns count code points, and the message keeps bytes" {
     var lines = SourceLines.init(std.testing.allocator, compat.defaultContext());
     defer lines.deinit();
-    // `x` is byte column 9 and code point column 8, because `é` is two bytes.
+    // `x` is byte column 8 and code point column 7, because `é` is two bytes.
     try lines.add("a.zig", "\t\"é\"; x\n");
     const range = SourceRange.init(Location.init(1, 8), Location.init(1, 9));
     try expectOutputWith(&lines, &.{testDiagnostic(.warning, "a.zig", "m", range)}, &.{},
@@ -266,7 +276,7 @@ test "GitHub output: the findings without an annotation are counted by level and
     var diagnostics: [2 * annotations_per_level + 5]Diagnostic = undefined;
     for (&diagnostics, 0..) |*diagnostic, i| {
         diagnostic.* = testDiagnostic(if (i < annotations_per_level + 2) .warning else .err, "a.zig", "m", point);
-        if (i == annotations_per_level + 1) diagnostic.rule_id = "other-rule";
+        if (i == annotations_per_level) diagnostic.rule_id = "other-rule";
     }
     var path = "/elsewhere/broken.zig".*;
     var message = "expected expression".*;
@@ -287,6 +297,39 @@ test "GitHub output: the findings without an annotation are counted by level and
         \\  4 error(s) of demo-rule
         \\  1 warning(s) of demo-rule
         \\  1 warning(s) of other-rule
+        \\
+    );
+}
+
+test "GitHub output: the columns of a parse failure count code points" {
+    var path = "a.zig".*;
+    var message = "expected expression".*;
+    var lines = SourceLines.init(std.testing.allocator, compat.defaultContext());
+    defer lines.deinit();
+    try lines.add("a.zig", "\"é\" x\n");
+    try expectOutputWith(&lines, &.{}, &.{.{ .file_path = &path, .line = 1, .column = 6, .message = &message }},
+        \\::error file=/work/repo/a.zig,line=1,col=5,title=parse-error::a.zig:1:6: expected expression
+        \\
+    );
+}
+
+test "GitHub output: files that do not parse beyond the annotations are counted" {
+    var path = "a.zig".*;
+    var message = "expected expression".*;
+    var many: [annotations_per_level + 2]ParseFailure = undefined;
+    for (&many) |*failure| failure.* = .{ .file_path = &path, .line = 1, .column = 1, .message = &message };
+
+    var lines = SourceLines.init(std.testing.allocator, compat.defaultContext());
+    defer lines.deinit();
+    try lines.add("a.zig", "x\n");
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    const formatter: GithubFormatter = .{ .allocator = std.testing.allocator, .working_dir = "/work/repo", .lines = &lines };
+    try formatter.write(&output.writer, &.{}, &many);
+
+    try std.testing.expectStringEndsWith(output.written(),
+        \\Without an annotation:
+        \\  2 error(s) of parse-error
         \\
     );
 }
