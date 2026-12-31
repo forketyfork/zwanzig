@@ -40,6 +40,7 @@ pub const Location = struct {
 
 /// A range of source code, from `start` up to but not including `end`: `end` is the column
 /// after the last byte. `Source.tokenRange` and `Source.nodeRange` give the ranges of syntax.
+/// A range with `end` equal to `start` is a position, not a piece of code.
 pub const SourceRange = struct {
     start: Location,
     end: Location,
@@ -48,10 +49,10 @@ pub const SourceRange = struct {
         return .{ .start = start, .end = end };
     }
 
-    /// The range of the one byte at `loc`, for a finding that is not about a piece of syntax,
-    /// such as one about a whole file.
+    /// The position `loc`, for a finding that is not about a piece of code, such as one about
+    /// a whole file.
     pub fn fromSingleLocation(loc: Location) SourceRange {
-        return .{ .start = loc, .end = Location.init(loc.line, loc.column + 1) };
+        return .{ .start = loc, .end = loc };
     }
 };
 
@@ -397,7 +398,7 @@ test "SourceRange from single location" {
     try testing.expectEqual(@as(usize, 3), range.start.line);
     try testing.expectEqual(@as(usize, 7), range.start.column);
     try testing.expectEqual(@as(usize, 3), range.end.line);
-    try testing.expectEqual(@as(usize, 8), range.end.column);
+    try testing.expectEqual(@as(usize, 7), range.end.column);
 }
 
 test "Diagnostic formatting" {

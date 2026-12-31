@@ -128,6 +128,31 @@ pub const Source = struct {
         return self.tokensRange(tree.firstToken(node), tree.lastToken(node));
     }
 
+    /// The range of `node` for a finding at `token`, one of its tokens: from the first token
+    /// of the node on the line of `token`, so that the finding stays on that line.
+    pub fn nodeRangeOnLine(self: *Source, node: std.zig.Ast.Node.Index, token: std.zig.Ast.TokenIndex) !SourceRange {
+        const tree = try self.ast();
+        const line = (try self.tokenRange(token)).start.line;
+        var first = tree.firstToken(node);
+        while (first < token and (try self.tokenRange(first)).start.line < line) first += 1;
+        return self.tokensRange(first, tree.lastToken(node));
+    }
+
+    /// The range of a finding that is known by one token only. The `(` of a call says nothing
+    /// by itself, so it stands for the call; every other token stands for itself.
+    pub fn rangeAtToken(self: *Source, token: std.zig.Ast.TokenIndex) !SourceRange {
+        const tree = try self.ast();
+        if (tree.tokens.items(.tag)[token] == .l_paren) {
+            for (tree.nodes.items(.main_token), 0..) |main_token, index| {
+                if (main_token != token) continue;
+                const node: std.zig.Ast.Node.Index = @enumFromInt(index);
+                var buffer: [1]std.zig.Ast.Node.Index = undefined;
+                if (tree.fullCall(&buffer, node) != null) return self.nodeRangeOnLine(node, token);
+            }
+        }
+        return self.tokenRange(token);
+    }
+
     /// The range from the first byte of token `first` to the last byte of token `last`.
     pub fn tokensRange(self: *Source, first: std.zig.Ast.TokenIndex, last: std.zig.Ast.TokenIndex) !SourceRange {
         const tree = try self.ast();
@@ -396,6 +421,33 @@ test "Source ranges of tokens and nodes end after their last byte" {
     try std.testing.expectEqual(Location.init(1, 14), sum.start);
     // The end counts the two bytes of the non-ASCII character.
     try std.testing.expectEqual(Location.init(2, 9), sum.end);
+}
+
+test "Source ranges for a finding at one token keep its line" {
+    var source = Source.init(std.testing.allocator, "test.zig", "const a = list\n    .dupe(u8, s);\nconst b = f(1);\n");
+    defer source.deinit();
+
+    const tree = try source.ast();
+    const tags = tree.tokens.items(.tag);
+    var parens: [2]u32 = undefined;
+    var found: usize = 0;
+    for (tags, 0..) |tag, token| {
+        if (tag != .l_paren) continue;
+        parens[found] = @intCast(token);
+        found += 1;
+    }
+
+    // The call starts on line 1, and the finding at its `(` is on line 2.
+    const chained = try source.rangeAtToken(parens[0]);
+    try std.testing.expectEqual(Location.init(2, 5), chained.start);
+    try std.testing.expectEqual(Location.init(2, 17), chained.end);
+
+    const call = try source.rangeAtToken(parens[1]);
+    try std.testing.expectEqual(Location.init(3, 11), call.start);
+    try std.testing.expectEqual(Location.init(3, 15), call.end);
+
+    const name = try source.rangeAtToken(1);
+    try std.testing.expectEqual(Location.init(1, 8), name.end);
 }
 
 test "Source byteRangeToSourceRange" {

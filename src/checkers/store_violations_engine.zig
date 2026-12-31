@@ -88,7 +88,7 @@ pub const StoreViolationsEngineChecker = struct {
         };
 
         const token = violation.call_token orelse ids.varIndex(violation.region);
-        const range = src.tokenRange(token) catch |err| {
+        const range = src.rangeAtToken(token) catch |err| {
             log.warn("failed to map store violation location: {}", .{err});
             return;
         };

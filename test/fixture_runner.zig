@@ -74,8 +74,12 @@ fn verifyRange(content: []const u8, range: src.diagnostic.SourceRange) !void {
 
 fn verifyRanges(fixture_path: []const u8, content: []const u8, diagnostics: []const Diagnostic) !void {
     for (diagnostics) |diag| {
-        // A finding about the whole file marks its first byte, whatever it is.
-        if (std.mem.eql(u8, diag.rule_id, "file-as-struct")) continue;
+        // A finding about the whole file is the position at its start.
+        if (std.mem.eql(u8, diag.rule_id, "file-as-struct")) {
+            const start: src.diagnostic.Location = .init(1, 1);
+            try std.testing.expectEqual(src.diagnostic.SourceRange.fromSingleLocation(start), diag.range);
+            continue;
+        }
         errdefer std.debug.print("\n{s}: bad range {any} of [{s}]\n", .{ fixture_path, diag.range, diag.rule_id });
         try verifyRange(content, diag.range);
         if (diag.related_range) |related| try verifyRange(content, related);
@@ -232,6 +236,9 @@ fn runSubjectFixturesInDir(
 
     var fixture_count: usize = 0;
     var failure_count: usize = 0;
+    // Only an expected end column shows that the rule marks the code and not one character.
+    var expects_findings = false;
+    var expects_an_end = false;
     while (try compat.nextDir(io_context, &dir)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
         fixture_count += 1;
@@ -241,6 +248,15 @@ fn runSubjectFixturesInDir(
 
         const content = try compat.readFileAlloc(io_context, allocator, fixture_path, max_fixture_size);
         defer allocator.free(content);
+
+        {
+            var expectations = try loadExpectations(allocator, fixture_path, content);
+            defer expectations.deinit();
+            for (expectations.diagnostics) |expected| {
+                expects_findings = true;
+                if (expected.end_col != null) expects_an_end = true;
+            }
+        }
 
         const result = switch (subject) {
             .rule => |rule| runFixture(allocator, rule, fixture_path, content),
@@ -255,6 +271,10 @@ fn runSubjectFixturesInDir(
     if (fixture_count == 0) {
         std.debug.print("No fixtures in {s}\n", .{dir_path});
         return error.NoFixtures;
+    }
+    if (expects_findings and !expects_an_end) {
+        std.debug.print("No fixture in {s} says where a range ends; add 'end_col=' to an expectation\n", .{dir_path});
+        return error.NoExpectedRangeEnd;
     }
     if (failure_count != 0) {
         std.debug.print("\n{d} of {d} fixtures failed in {s}\n", .{ failure_count, fixture_count, dir_path });

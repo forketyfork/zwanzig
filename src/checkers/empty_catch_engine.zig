@@ -233,6 +233,9 @@ test "empty_catch_engine - detects empty catch via CFG" {
 
     try testing.expectEqual(@as(usize, 1), diagnostics.items.len);
     try testing.expectEqualStrings("empty-catch-engine", diagnostics.items[0].rule_id);
+    // The finding marks the `catch` keyword.
+    const range = diagnostics.items[0].range;
+    try testing.expectEqual(range.start.column + "catch".len, range.end.column);
 }
 
 test "empty_catch_engine - no diagnostic for non-empty catch" {

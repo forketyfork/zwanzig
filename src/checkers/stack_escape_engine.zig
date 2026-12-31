@@ -1230,12 +1230,12 @@ pub const StackEscapeEngineChecker = struct {
         capture_desc: []const u8,
         diagnostics: *std.ArrayList(Diagnostic),
     ) CheckerError!void {
-        const capture_range = ctx.src.tokenRange(capture_token) catch |err| {
+        const capture_range = ctx.src.rangeAtToken(capture_token) catch |err| {
             log.warn("failed to map capture location: {}", .{err});
             return;
         };
 
-        const origin_range = ctx.src.tokenRange(origin_token) catch |err| {
+        const origin_range = ctx.src.rangeAtToken(origin_token) catch |err| {
             log.warn("failed to map origin location: {}", .{err});
             return;
         };

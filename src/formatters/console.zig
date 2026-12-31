@@ -47,14 +47,12 @@ pub const ConsoleFormatter = struct {
             @max(std.mem.trimEnd(u8, line, " \t").len, start);
 
         try writer.writeAll("  ");
-        for (line[0..start]) |byte| {
-            if (byte == '\t') {
-                try writer.writeByte('\t');
-            } else {
-                try writer.splatByteAll(' ', source_lines.codePointCount(&.{byte}));
-            }
+        var indent = std.mem.splitScalar(u8, line[0..start], '\t');
+        while (indent.next()) |between_tabs| {
+            try writer.splatByteAll(' ', source_lines.columnCount(between_tabs));
+            if (indent.index != null) try writer.writeByte('\t');
         }
-        try writer.splatByteAll('^', @max(source_lines.codePointCount(line[start..end]), 1));
+        try writer.splatByteAll('^', @max(source_lines.columnCount(line[start..end]), 1));
         try writer.writeByte('\n');
     }
 };

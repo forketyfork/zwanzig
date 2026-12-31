@@ -6,4 +6,4 @@ fn foo() !void {
     file.close();
 }
 
-// EXPECT: line=6 rule=store-violations-engine severity=error
+// EXPECT: line=6 rule=store-violations-engine severity=error end_col=17

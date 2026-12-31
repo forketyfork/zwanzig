@@ -263,6 +263,8 @@ test "SarifFormatter reports a file that does not parse as an unsuccessful invoc
     const location = try member((try member(notification, "locations")).array.items[0], "physicalLocation");
     try testing.expectEqualStrings("src/broken%231.zig", (try member(try member(location, "artifactLocation"), "uri")).string);
     try testing.expectEqual(@as(i64, 3), (try member(try member(location, "region"), "startLine")).integer);
+    // Byte column 7 of `é = ;` is code point column 6.
+    try testing.expectEqual(@as(i64, 6), (try member(try member(location, "region"), "startColumn")).integer);
 }
 
 test "SarifFormatter has no invocations when every file parses" {

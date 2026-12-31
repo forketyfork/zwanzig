@@ -146,7 +146,7 @@ pub const SentinelAllocRule = struct {
                 .alloc_print_sentinel => "allocPrintSentinel allocates len+1 bytes; if stored as []u8, freeing will cause size mismatch",
             };
 
-            const range = try src.tokenRange(main_tokens[callee_idx]);
+            const range = try src.nodeRangeOnLine(@enumFromInt(i), main_tokens[callee_idx]);
             const diag = try Diagnostic.init(allocator, src.getFilePath(), rule.name, .warning, message, range);
             try diagnostics.append(allocator, diag);
         }
