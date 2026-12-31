@@ -40,9 +40,10 @@ pub const SourceLines = struct {
 
     /// Gives the content of `file_path` without reading a file.
     pub fn add(self: *SourceLines, file_path: []const u8, content: []const u8) !void {
-        const owned = try self.allocator.dupeZ(u8, content);
+        const owned = try self.allocator.allocSentinel(u8, content.len, 0);
         errdefer self.allocator.free(owned);
-        try self.put(file_path, owned);
+        @memcpy(owned, content);
+        _ = try self.put(file_path, owned);
     }
 
     /// The line without its line ending, or null when the file has no line with this number.
@@ -78,16 +79,18 @@ pub const SourceLines = struct {
         // The parser counts offsets in `u32`, so no analyzed file is larger.
         const content = try compat.readFileAlloc(self.io_context, self.allocator, file_path, std.math.maxInt(u32));
         errdefer self.allocator.free(content.ptr[0 .. content.len + 1]);
-        try self.put(file_path, content);
-        return self.files.get(file_path).?;
+        return self.put(file_path, content);
     }
 
-    fn put(self: *SourceLines, file_path: []const u8, content: [:0]const u8) !void {
+    /// Takes ownership of `content` when it succeeds.
+    fn put(self: *SourceLines, file_path: []const u8, content: [:0]const u8) !File {
         var mapper = try LocationMapper.init(self.allocator, content);
         errdefer mapper.deinit();
         const key = try self.allocator.dupe(u8, file_path);
         errdefer self.allocator.free(key);
-        try self.files.putNoClobber(self.allocator, key, .{ .content = content, .mapper = mapper });
+        const file: File = .{ .content = content, .mapper = mapper };
+        try self.files.putNoClobber(self.allocator, key, file);
+        return file;
     }
 };
 

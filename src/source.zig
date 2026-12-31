@@ -390,7 +390,8 @@ test "Source ranges of tokens and nodes end after their last byte" {
     try std.testing.expectEqual(Location.init(1, 7), name.start);
     try std.testing.expectEqual(Location.init(1, 11), name.end);
 
-    const value = tree.fullVarDecl(tree.rootDecls()[0]).?.ast.init_node.unwrap().?;
+    const decl = tree.fullVarDecl(tree.rootDecls()[0]) orelse return error.TestUnexpectedResult;
+    const value = decl.ast.init_node.unwrap() orelse return error.TestUnexpectedResult;
     const sum = try source.nodeRange(value);
     try std.testing.expectEqual(Location.init(1, 14), sum.start);
     // The end counts the two bytes of the non-ASCII character.

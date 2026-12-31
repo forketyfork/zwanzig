@@ -78,7 +78,7 @@ fn expectText(content: []const u8, range: SourceRange, expected: []const u8) !vo
     const header = "Found 1 issue(s):\n";
     try std.testing.expectStringStartsWith(output.written(), header);
     const after_header = output.written()[header.len..];
-    const location_end = std.mem.indexOfScalar(u8, after_header, '\n').?;
+    const location_end = std.mem.indexOfScalar(u8, after_header, '\n') orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings(expected, after_header[location_end + 1 ..]);
 }
 
