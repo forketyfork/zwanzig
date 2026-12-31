@@ -17,6 +17,10 @@ test {
 }
 
 pub fn main() !void {
+    try compat.runOnAnalysisStack(run, .{});
+}
+
+fn run() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{ .thread_safe = true }){};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();

@@ -85,6 +85,7 @@ test {
     _ = @import("source.zig");
     _ = @import("source_lines.zig");
     _ = @import("suppression.zig");
+    _ = @import("syntax.zig");
     _ = @import("type_context.zig");
     _ = @import("types/type_info.zig");
     _ = @import("types/decl_index.zig");

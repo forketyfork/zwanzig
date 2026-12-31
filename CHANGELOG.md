@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A very deep expression, such as a chain of 20,000 operators in generated code, no longer crashes the run. Zwanzig reports a file with more than 12,000 levels as one that does not parse, and analyzes the other files. (#295)
 - The engine checkers no longer keep the known value of a variable that code can change without an assignment to it: a local whose address is given to a function or stored in a pointer, a global after a call, a capture by pointer, the output of `asm`, and an assignment in a labeled block or a `comptime` block. `var x: u8 = 0; init(&x); return 10 / x;` is no longer reported as a division by zero. A branch on such a variable, such as `if (ok)` after `var ok = false; set(&ok);`, is now analyzed. (#266)
 - The release of an owner by a `free_owned` model now closes an open handle that the owner holds. It was reported as "free without tracked allocation". (#408)
 - `sentinel-alloc` reports an allocation only when it sees that a slice without the sentinel receives it, such as a `[]u8` field or a return type `[]u8`. Before, it reported every allocation that it could not prove safe, which was mostly wrong on real code. (#359)

@@ -10,6 +10,7 @@ const members = @import("semantic/members.zig");
 const Project = @import("semantic/project.zig").Project;
 const types = @import("semantic/types.zig");
 const suppression = @import("suppression.zig");
+const syntax = @import("syntax.zig");
 
 const rule_id = "unused-decl";
 const FileSet = import_resolver.FileSet;
@@ -46,7 +47,7 @@ const PassFile = union(enum) {
 
     const Unparsed = struct {
         content: [:0]const u8,
-        /// Lacks parts of the file; only its tokens are complete.
+        /// Has the tokens of the file and no nodes.
         tree: std.zig.Ast,
     };
 
@@ -199,7 +200,7 @@ fn markExternalBuildRootSourceFiles(
     };
     defer allocator.free(content.ptr[0 .. content.len + 1]);
 
-    var tree = try compat.parseAst(allocator, content);
+    var tree = (try syntax.parse(allocator, content)).tree;
     defer tree.deinit(allocator);
 
     markBuildRootSourceFiles(lookup, &tree, build_path, roots);
@@ -298,7 +299,7 @@ fn loadFile(
         return .left_out;
     };
     errdefer allocator.free(content);
-    return .{ .unparsed = .{ .content = content, .tree = try compat.parseAst(allocator, content) } };
+    return .{ .unparsed = .{ .content = content, .tree = (try syntax.parse(allocator, content)).tree } };
 }
 
 /// Reports the unused ones of the declarations of one file.
