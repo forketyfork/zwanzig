@@ -54,10 +54,10 @@ const IndexCheck = struct {
 
         const is_evidence = index.is_attained or !index.is_computed;
 
-        if (length.range.max) |longest| {
+        if (length.range.max) |longest| if (!length.is_derived) {
             if (lowest != null and lowest.? >= longest) return if (lowest.? == longest and has_sentinel != false) .unknown else .wrong;
             if (is_evidence and highest != null and highest.? >= longest) return .can_go_wrong;
-        }
+        };
         if (index.is_attained and lowest != null and lowest.? < 0) return .can_go_wrong;
         const shortest = length.range.min orelse return .unknown;
         const last_index = highest orelse return .unknown;

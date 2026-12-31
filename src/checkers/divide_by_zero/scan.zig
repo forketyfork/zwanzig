@@ -40,6 +40,7 @@ const DivisorCheck = struct {
         if (divisor.value() == 0) return .wrong;
         if (divisor.is_not_zero or !divisor.range.contains(0)) return .right;
         if (divisor.is_attained) return .can_go_wrong;
+        if (divisor.is_derived) return .unknown;
         // A check that stops at zero allows it, and so does one that allows the numbers around it.
         // An upper limit alone, as in `n < 10`, says nothing about zero.
         const range = divisor.range;

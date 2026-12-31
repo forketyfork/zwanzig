@@ -25,6 +25,10 @@ pub const Estimate = struct {
     /// The expression is more than a variable or a constant. A limit of the variable says little
     /// about it: in `while (i < 18) : (i += 2)`, `i + 1` is below 18 too.
     is_computed: bool = false,
+    /// A limit follows from the value of another variable. After `while (i < n)`, `n` is at most 0
+    /// on the path where the loop ends at once and `i` is still 0. Such a limit rules values out,
+    /// and is no reason to think that one occurs: every loop has this path.
+    is_derived: bool = false,
 
     pub fn constant(known: i64) Estimate {
         return .{ .range = .{ .min = known, .max = known }, .is_attained = true, .is_not_zero = known != 0 };
@@ -126,6 +130,7 @@ pub const Evaluator = struct {
             .range = range,
             .is_attained = is_attained or (range.min != null and range.isSingle(range.min.?)),
             .is_not_zero = !range.contains(0) or state.constraints.excludes(variable.var_id, 0),
+            .is_derived = !std.meta.eql(range, state.constraints.directRange(variable.var_id, &state.env)),
         };
     }
 
@@ -209,7 +214,11 @@ pub const Evaluator = struct {
         const state = self.state orelse return .{};
         const length_var = self.lengthVar(node) orelse return .{};
         const range = state.constraints.knownRange(length_var, &state.env);
-        return .{ .range = range, .is_not_zero = !range.contains(0) or state.constraints.excludes(length_var, 0) };
+        return .{
+            .range = range,
+            .is_not_zero = !range.contains(0) or state.constraints.excludes(length_var, 0),
+            .is_derived = !std.meta.eql(range, state.constraints.directRange(length_var, &state.env)),
+        };
     }
 
     /// The id of the variable `node.len`.
@@ -281,6 +290,7 @@ fn negated(operand: Estimate) Estimate {
         },
         .is_attained = operand.is_attained,
         .is_not_zero = operand.is_not_zero,
+        .is_derived = operand.is_derived,
     };
 }
 
@@ -311,6 +321,7 @@ fn arithmetic(tag: Ast.Node.Tag, lhs: Estimate, rhs: Estimate) Estimate {
         .is_attained = lhs.is_attained and rhs.is_attained,
         .is_not_zero = !range.contains(0) or (tag == .mul and lhs.is_not_zero and rhs.is_not_zero),
         .is_computed = true,
+        .is_derived = lhs.is_derived or rhs.is_derived,
     };
 }
 

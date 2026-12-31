@@ -1537,7 +1537,7 @@ When a constraint is added, the engine refines the variable's abstract value (e.
 - `src/checkers/path_values.zig` evaluates an integer expression, or the length of an array, in one state. The result is an `Estimate`: a range, and where it comes from. A range is *attained* when the variable had these values on some path, and otherwise it comes from checks.
 - `src/checkers/path_verdict.zig` asks the checker about each state that gets to the code. A finding is **definite** when it goes wrong in every state, and **possible** when it goes wrong in some state or a state allows it. A state that does not know the value counts as one where it does not go wrong, so the finding is not definite.
 
-"Possible" needs evidence, because most values are not known, and a report for each of them would be noise. The evidence is a value from some path, or a check that allows exactly the bad value: `if (x < 0) return;` allows 0 for a divisor, and `i <= s.len` allows the index that is one too large. `if (n < 10) return 100 / n;` is no evidence, because the check is not about 0.
+"Possible" needs evidence, because most values are not known, and a report for each of them would be noise. The evidence is a value from some path, or a check that allows exactly the bad value: `if (x < 0) return;` allows 0 for a divisor, and `i <= s.len` allows the index that is one too large. `if (n < 10) return 100 / n;` is no evidence, because the check is not about 0. Neither is a limit that follows from the value of another variable (`Estimate.is_derived`): every `while (i < n)` has a path where it ends at once with `i` equal to 0, and that is no reason to think that `n` is 0.
 
 ### Usage example
 

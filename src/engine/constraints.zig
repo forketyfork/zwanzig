@@ -639,7 +639,8 @@ pub const ConstraintManager = struct {
         return range;
     }
 
-    fn directRange(self: *const ConstraintManager, var_id: VarId, env: *const Environment) Range {
+    /// What the value of the variable and the checks of the variable itself say.
+    pub fn directRange(self: *const ConstraintManager, var_id: VarId, env: *const Environment) Range {
         const from_value: Range = if (env.get(var_id)) |value| .fromValue(value) else .{};
         return from_value.both(self.rangeOf(var_id));
     }
