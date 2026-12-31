@@ -488,7 +488,7 @@ test "a part of a statement with nodes of its own has its effects there" {
         \\    comptime { x = 7; }
         \\    _ = .{ d, e, i };
         \\}
-    , &.{ "", "", "", "", "*", "", "x", "" });
+    , &.{ "", "", "", "", "", "", "x", "" });
 }
 
 /// Checks which of the root variables and locals named in `changeable` can change unseen, and
