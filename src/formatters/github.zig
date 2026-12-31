@@ -179,7 +179,8 @@ fn expectOutput(diagnostics: []const Diagnostic, parse_failures: []const ParseFa
     defer lines.deinit();
     // Lines that are long and ASCII, so that a column stays what the test gave.
     for ([_][]const u8{ "a.zig", "./dir/a,b:c%.zig", "/elsewhere/broken.zig" }) |path| {
-        try lines.add(path, ("x" ** 20 ++ "\n") ** 8);
+        const long = "xxxxxxxxxxxxxxxxxxxx\n";
+        try lines.add(path, long ++ long ++ long ++ long ++ long ++ long ++ long ++ long);
     }
     try expectOutputWith(&lines, diagnostics, parse_failures, expected);
 }
