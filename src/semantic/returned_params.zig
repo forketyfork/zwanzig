@@ -296,6 +296,8 @@ const Body = struct {
             .value => try self.addValue(operand, links),
             .address => if (operand.isIndirect()) try self.addValue(operand, links) else try self.addAddress(operand, links),
             .memory, .pointer_into_memory => try self.addMemory(operand, links),
+            // What the elements of a container of the caller hold is not told by its address.
+            .elements => {},
         }
     }
 

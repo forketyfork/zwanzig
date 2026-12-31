@@ -1100,13 +1100,6 @@ if (ctx.isExpressionErrorUnion(ast_node)) {
     // Expression may return an error
 }
 
-// Get the return type of the containing function
-if (ctx.getContainingFunctionReturnType(ast_node)) |ti| {
-    if (ti.kind == .error_union) {
-        // Function returns error union
-    }
-}
-
 // Get expression type for a call node
 if (ctx.getExpressionType(call_node)) |ti| {
     // ti.kind indicates the type category (e.g., .error_union)

@@ -1426,6 +1426,26 @@ pub const Expr = struct {
         }
     }
 
+    /// For a type expression that is a slice, also behind `?T`, `E!T` and aliases: whether
+    /// the slice type has a sentinel. Null for every other type, and for a type that does
+    /// not resolve.
+    pub fn sliceSentinel(self: Expr) ?bool {
+        var current = self;
+        for (0..max_depth) |_| {
+            const tree = current.file.tree;
+            switch (current.tag()) {
+                .error_union => current = current.at(current.data().node_and_node[1]),
+                .optional_type => current = current.at(current.data().node),
+                .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
+                    const ptr = tree.fullPtrType(@enumFromInt(current.node)) orelse return null;
+                    return if (ptr.size == .slice) ptr.ast.sentinel != .none else null;
+                },
+                else => current = current.aliasTargetAt(max_depth) orelse return null,
+            }
+        }
+        return null;
+    }
+
     /// The type of a value without what may wrap it: `T` for `T`, `?T`, `E!T` and `E!?T`.
     pub fn payloadType(self: Expr) Expr {
         const payload = self.errorUnionPayload();
