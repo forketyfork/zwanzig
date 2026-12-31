@@ -1,5 +1,4 @@
 const std = @import("std");
-const assertions = @import("../../assertions.zig");
 const ast_walk = @import("../../ast_walk.zig");
 const checker_mod = @import("../../checker.zig");
 const Diagnostic = checker_mod.Diagnostic;
@@ -36,9 +35,7 @@ pub fn scanForUnsafeUnwraps(
     @memset(parent_map, 0);
     ast_walk.fillParentMap(tree, fn_index, parent_map);
 
-    const allow_bare = tags[fn_index] == .test_decl;
-    var assertion_scope = try assertions.buildAssertionScope(allocator, tree, fn_index, allow_bare);
-    defer assertion_scope.deinit(allocator);
+    const in_test = tags[fn_index] == .test_decl;
 
     // Collect all unwrap_optional nodes within this function's body
     var unwraps: std.ArrayList(u32) = .empty;
@@ -52,7 +49,7 @@ pub fn scanForUnsafeUnwraps(
 
         // Skip unwraps inside test assertion calls (expectEqual, expectEqualStrings, etc.)
         // These are intentional - the test will panic if the value is null
-        if (diagnostics.isInsideTestAssertion(tree, ast_node, parent_map, &assertion_scope)) continue;
+        if (try diagnostics.isInsideTestAssertion(src, tree, ast_node, parent_map, in_test)) continue;
 
         // Skip unwraps inside comptime type expressions (@typeInfo, @TypeOf, etc.)
         // These are evaluated at compile time and will produce a compile error, not a runtime panic

@@ -3,14 +3,13 @@ const compat = @import("../compat.zig");
 const args_mod = @import("args.zig");
 const config = @import("../config.zig");
 const RuleFilter = @import("../rule_filter.zig").RuleFilter;
+const AnalysisLimits = @import("../engine/base.zig").AnalysisLimits;
 
 const CliArgs = args_mod.CliArgs;
 
 pub const MergedConfig = struct {
     rule_filter: RuleFilter,
-    max_worklist_steps: ?usize,
-    max_states_per_point: ?u32,
-    use_widening: ?bool,
+    analysis_limits: AnalysisLimits,
     resource_models: []const config.ResourceModel = &.{},
     escape_models: []const config.EscapeModel = &.{},
     escape_max_depth: ?u32 = null,
@@ -55,9 +54,7 @@ pub fn mergeLoadedConfig(allocator: std.mem.Allocator, cli_args: CliArgs, loaded
         };
         return .{
             .rule_filter = rule_filter,
-            .max_worklist_steps = cli_args.max_worklist_steps,
-            .max_states_per_point = cli_args.max_states_per_point,
-            .use_widening = cli_args.use_widening orelse true,
+            .analysis_limits = (AnalysisLimits{}).withOverrides(cli_args),
             .escape_max_depth = null,
         };
     };
@@ -74,9 +71,7 @@ pub fn mergeLoadedConfig(allocator: std.mem.Allocator, cli_args: CliArgs, loaded
     };
     return .{
         .rule_filter = rule_filter,
-        .max_worklist_steps = cli_args.max_worklist_steps orelse loaded_config.max_worklist_steps,
-        .max_states_per_point = cli_args.max_states_per_point orelse loaded_config.max_states_per_point,
-        .use_widening = cli_args.use_widening orelse loaded_config.use_widening orelse true,
+        .analysis_limits = (AnalysisLimits{}).withOverrides(loaded_config).withOverrides(cli_args),
         .resource_models = loaded_config.resource_models,
         .escape_models = loaded_config.escape_models,
         .escape_max_depth = loaded_config.escape_max_depth,
@@ -269,4 +264,42 @@ test "mergeConfig: the exclude patterns of the config stay when the CLI replaces
     try std.testing.expectEqual(@as(usize, 2), result.config_exclude.len);
     try std.testing.expectEqualStrings(".tmp", result.config_exclude[0]);
     try std.testing.expectEqualStrings("vendor/**", result.config_exclude[1]);
+}
+
+test "mergeConfig: the CLI limits override the config, and the config overrides the defaults" {
+    const allocator = std.testing.allocator;
+
+    var tmp_dir = compat.TestDir.init();
+    defer tmp_dir.cleanup();
+
+    var config_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const config_path = try std.fmt.bufPrint(&config_path_buf, "{s}/.zwanzig.json", .{tmp_dir.path()});
+    try tmp_dir.writeFile(".zwanzig.json",
+        \\{
+        \\  "max_worklist_steps": 10,
+        \\  "use_widening": false
+        \\}
+    );
+
+    const cli_args = CliArgs{
+        .paths = &.{},
+        .rule_filter = .none,
+        .build_metadata = null,
+        .config_path = config_path,
+        .output_format = .text,
+        .use_cache = false,
+        .max_worklist_steps = 20,
+        .max_states_per_point = null,
+        .use_widening = null,
+        .dump_cfg_dir = null,
+        .dump_exploded_graph_dir = null,
+        .dump_annotated_cfg_dir = null,
+        .dump_path_trace_dir = null,
+        .thread_count = 1,
+    };
+
+    const result = try mergeConfigForTest(compat.defaultContext(), allocator, cli_args);
+    defer freeMergedConfig(allocator, cli_args, result);
+
+    try std.testing.expectEqual(AnalysisLimits{ .max_worklist_steps = 20, .use_widening = false }, result.analysis_limits);
 }

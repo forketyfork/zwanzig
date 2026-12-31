@@ -43,9 +43,7 @@ pub const Analyzer = struct {
     cache: ?Cache = null,
     use_cache: bool = false,
     analysis_stats: checker_mod.AnalysisStats = .{},
-    max_worklist_steps: ?usize = null,
-    max_states_per_point: ?u32 = null,
-    use_widening: ?bool = null,
+    analysis_limits: checker_mod.AnalysisLimits = .{},
     config: ?Config = null,
     dump_cfg_dir: ?[]const u8 = null,
     dump_exploded_graph_dir: ?[]const u8 = null,
@@ -140,16 +138,8 @@ pub const Analyzer = struct {
         self.build_metadata = try metadata.clone(self.allocator);
     }
 
-    pub fn setMaxWorklistSteps(self: *Analyzer, steps: usize) void {
-        self.max_worklist_steps = steps;
-    }
-
-    pub fn setMaxStatesPerPoint(self: *Analyzer, max: u32) void {
-        self.max_states_per_point = max;
-    }
-
-    pub fn setUseWidening(self: *Analyzer, use_w: bool) void {
-        self.use_widening = use_w;
+    pub fn setAnalysisLimits(self: *Analyzer, limits: checker_mod.AnalysisLimits) void {
+        self.analysis_limits = limits;
     }
 
     pub fn setDumpCfgDir(self: *Analyzer, dir: []const u8) void {
@@ -458,11 +448,7 @@ pub const Analyzer = struct {
             .build_metadata = self.getBuildMetadata(),
             .type_context = &type_ctx,
             .analysis_stats = analysis_stats,
-            .analysis_limits = .{
-                .max_worklist_steps = self.max_worklist_steps,
-                .max_states_per_point = self.max_states_per_point,
-                .use_widening = self.use_widening,
-            },
+            .analysis_limits = self.analysis_limits,
             .config = self.getConfig(),
             .cached_artifacts = cached_artifacts,
             .dump_cfg_dir = self.dump_cfg_dir,

@@ -6,11 +6,12 @@ const CheckerError = checker_mod.CheckerError;
 const Source = @import("../../source.zig").Source;
 
 pub fn isInsideTestAssertion(
+    src: *Source,
     tree: *const std.zig.Ast,
     unwrap_node: u32,
     parent_map: []const u32,
-    scope: *const assertions.AssertionScope,
-) bool {
+    in_test: bool,
+) std.mem.Allocator.Error!bool {
     const tags = tree.nodes.items(.tag);
     var node = unwrap_node;
     var depth: u32 = 0;
@@ -20,9 +21,10 @@ pub fn isInsideTestAssertion(
         if (parent == 0 or parent >= tags.len) break;
         switch (tags[parent]) {
             .call, .call_comma, .call_one, .call_one_comma => {
-                if (isTestAssertionCall(tree, parent, scope)) {
-                    return true;
-                }
+                var buf: [1]std.zig.Ast.Node.Index = undefined;
+                const call = tree.fullCall(&buf, @enumFromInt(parent)) orelse unreachable;
+                const assertion = try assertions.resolve(src, call.ast.fn_expr, in_test);
+                if (assertion != null and assertion.?.namespace == .testing) return true;
             },
             else => {},
         }
@@ -30,17 +32,6 @@ pub fn isInsideTestAssertion(
     }
 
     return false;
-}
-
-fn isTestAssertionCall(tree: *const std.zig.Ast, call_node: u32, scope: *const assertions.AssertionScope) bool {
-    const tags = tree.nodes.items(.tag);
-
-    if (call_node >= tags.len) return false;
-
-    var buf: [1]std.zig.Ast.Node.Index = undefined;
-    const full = tree.fullCall(&buf, @enumFromInt(call_node)) orelse return false;
-
-    return assertions.resolveAssertionName(tree, full.ast.fn_expr, scope) != null;
 }
 
 pub fn isInsideComptimeTypeExpr(
