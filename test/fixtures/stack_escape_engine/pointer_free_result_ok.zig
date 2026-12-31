@@ -126,3 +126,55 @@ fn literalFieldInLocal() Named {
     const named = Named{ .n = whole(&state), .bytes = "" };
     return named;
 }
+
+fn lengthOf(p: anytype) @TypeOf(p) {
+    return p;
+}
+
+fn literalWithoutType() Named {
+    var buf: [8]u8 = undefined;
+    return .{ .n = lengthOf(&buf).len, .bytes = "" };
+}
+
+fn literalInTypedLocal() Named {
+    var buf: [8]u8 = undefined;
+    const named: Named = .{ .n = lengthOf(&buf).len, .bytes = "" };
+    return named;
+}
+
+fn literalAssigned() error{Bad}!?Named {
+    var buf: [8]u8 = undefined;
+    var named: Named = undefined;
+    named = .{ .n = lengthOf(&buf).len, .bytes = "" };
+    return named;
+}
+
+const User = struct { name: []const u8 };
+
+fn nameOf(user: anytype) []const u8 {
+    return user.name;
+}
+
+fn groupedPointerArgument() []const u8 {
+    var user: User = .{ .name = "x" };
+    return nameOf((&user));
+}
+
+fn chosenPointerArgument(first_one: bool) []const u8 {
+    var a: User = .{ .name = "a" };
+    var b: User = .{ .name = "b" };
+    return nameOf(if (first_one) &a else &b);
+}
+
+fn copiedPointerArgument() []const u8 {
+    var user: User = .{ .name = "x" };
+    const p = &user;
+    const q = p;
+    return nameOf(q);
+}
+
+fn pointerFieldArgument() []const u8 {
+    var user: User = .{ .name = "x" };
+    const holder = .{ .inner = &user };
+    return nameOf(holder.inner);
+}

@@ -6,6 +6,7 @@
 //! must treat null as "unknown", never as "no".
 
 const std = @import("std");
+const ast_walk = @import("../ast_walk.zig");
 const bindings_mod = @import("../bindings.zig");
 const control_flow = @import("../analysis/control_flow.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
@@ -591,11 +592,14 @@ pub const Expr = struct {
     // Questions about type expressions.
 
     pub fn shape(self: Expr) Shape {
-        return self.shapeAt(max_depth);
+        // The depth alone does not bound the work: each level can name several other types.
+        var steps: u32 = 256;
+        return self.shapeAt(max_depth, &steps);
     }
 
-    fn shapeAt(self: Expr, depth: u32) Shape {
-        if (depth == 0) return .other;
+    fn shapeAt(self: Expr, depth: u32, steps: *u32) Shape {
+        if (depth == 0 or steps.* == 0) return .other;
+        steps.* -= 1;
         const tree = self.file.tree;
 
         switch (self.tag()) {
@@ -605,45 +609,48 @@ pub const Expr = struct {
             },
             .array_type, .array_type_sentinel => {
                 const array = tree.fullArrayType(@enumFromInt(self.node)) orelse return .other;
-                const element = self.at(array.ast.elem_type).shapeAt(depth - 1);
+                const element = self.at(array.ast.elem_type).shapeAt(depth - 1, steps);
                 return if (element == .pointer_free) .pointer_free else .other;
             },
             .identifier => {
                 if (isScalarTypeName(tree.tokenSlice(tree.nodeMainToken(@enumFromInt(self.node))))) return .pointer_free;
                 const target = self.aliasInit() orelse return .other;
                 // The scope of `const Self = @This();` tells the container without a search.
-                if (target.isThis()) return self.containerShapeAt(depth);
-                return target.shapeAt(depth - 1);
+                if (target.isThis()) return self.containerShapeAt(depth, steps);
+                return target.shapeAt(depth - 1, steps);
             },
             .field_access => {
                 const target = self.aliasTargetAt(depth) orelse return .other;
-                return target.shapeAt(depth - 1);
+                return target.shapeAt(depth - 1, steps);
             },
-            .grouped_expression => return self.at(self.data().node_and_token[0]).shapeAt(depth - 1),
+            .grouped_expression => return self.at(self.data().node_and_token[0]).shapeAt(depth - 1, steps),
             // A wrapper adds a tag, which is a scalar. An optional pointer is not a pointer to
             // read through, so only the absence of pointers passes through.
-            .optional_type => return self.at(self.data().node).wrappedShapeAt(depth - 1),
-            .error_union => return self.at(self.data().node_and_node[1]).wrappedShapeAt(depth - 1),
+            .optional_type => return self.at(self.data().node).wrappedShapeAt(depth - 1, steps),
+            .error_union => return self.at(self.data().node_and_node[1]).wrappedShapeAt(depth - 1, steps),
             .error_set_decl, .merge_error_sets => return .pointer_free,
             .builtin_call_two, .builtin_call_two_comma => {
                 const name = type_exprs.builtinCallName(tree, self.node) orelse return .other;
-                if (!std.mem.eql(u8, name, "@Vector")) return self.containerShapeAt(depth);
+                if (!std.mem.eql(u8, name, "@Vector")) return self.containerShapeAt(depth, steps);
                 var buffer: [2]Ast.Node.Index = undefined;
                 const params = tree.builtinCallParams(&buffer, @enumFromInt(self.node)) orelse return .other;
-                return if (params.len == 2) self.at(params[1]).wrappedShapeAt(depth - 1) else .other;
+                return if (params.len == 2) self.at(params[1]).wrappedShapeAt(depth - 1, steps) else .other;
             },
-            .call, .call_comma, .call_one, .call_one_comma => return self.containerShapeAt(depth),
-            else => return if (isContainerTag(self.tag())) self.containerShapeAt(depth) else .other,
+            .call, .call_comma, .call_one, .call_one_comma => {
+                const generic = (self.callee() orelse return .other).function;
+                return if (generic.returnsOnce()) self.containerShapeAt(depth, steps) else .other;
+            },
+            else => return if (isContainerTag(self.tag())) self.containerShapeAt(depth, steps) else .other,
         }
     }
 
-    fn wrappedShapeAt(self: Expr, depth: u32) Shape {
-        return if (self.shapeAt(depth) == .pointer_free) .pointer_free else .other;
+    fn wrappedShapeAt(self: Expr, depth: u32, steps: *u32) Shape {
+        return if (self.shapeAt(depth, steps) == .pointer_free) .pointer_free else .other;
     }
 
     /// The shape of a type that is a container: free of pointers when all its fields are. In an
     /// instance of a generic type, a field typed with a parameter has an unknown type.
-    fn containerShapeAt(self: Expr, depth: u32) Shape {
+    fn containerShapeAt(self: Expr, depth: u32, steps: *u32) Shape {
         const declaration = self.containerWithin(depth) orelse return .other;
         const tree = declaration.file.tree;
         const keyword = if (declaration.node == 0) .keyword_struct else tree.tokenTag(tree.nodeMainToken(@enumFromInt(declaration.node)));
@@ -656,7 +663,7 @@ pub const Expr = struct {
             // So does a field of a tagged union without a payload.
             if (keyword == .keyword_union and field.ast.tuple_like) continue;
             const field_type = field.ast.type_expr.unwrap() orelse return .other;
-            if (declaration.file.expr(@intFromEnum(field_type)).shapeAt(depth - 1) != .pointer_free) return .other;
+            if (declaration.file.expr(@intFromEnum(field_type)).shapeAt(depth - 1, steps) != .pointer_free) return .other;
         }
         return .pointer_free;
     }
@@ -718,6 +725,34 @@ pub const Expr = struct {
         if (tree.nodeTag(last) != .@"return") return null;
         return generic.at(tree.nodeData(last).opt_node.unwrap() orelse return null).containerWithin(calls - 1);
     }
+
+    /// True when the function has one `return` only, without those of the functions in it. For
+    /// another one, `instantiatedContainer` gives one of several results.
+    fn returnsOnce(self: Expr) bool {
+        if (self.tag() != .fn_decl) return false;
+        var returns: ReturnCounter = .{};
+        ReturnCounter.visit(self.file.tree, @intFromEnum(self.data().node_and_node[1]), &returns) catch |err| switch (err) {
+            error.SecondReturn => return false,
+        };
+        return returns.count == 1;
+    }
+
+    const ReturnCounter = struct {
+        count: u32 = 0,
+
+        fn visit(tree: *const Ast, node: u32, self: *ReturnCounter) error{SecondReturn}!void {
+            if (node == 0) return;
+            switch (tree.nodeTag(@enumFromInt(node))) {
+                .fn_decl, .test_decl => return,
+                .@"return" => {
+                    self.count += 1;
+                    if (self.count > 1) return error.SecondReturn;
+                },
+                else => {},
+            }
+            try ast_walk.walkChildren(ReturnCounter, tree, node, self, visit);
+        }
+    };
 
     fn isThis(self: Expr) bool {
         const name = type_exprs.builtinCallName(self.file.tree, self.node) orelse return false;
@@ -1346,7 +1381,9 @@ test "wrappers, enums and unions are pointer-free when what they hold is" {
         \\const Handle = opaque {};
         \\fn Generic(comptime T: type) type { return struct { a: u32, b: T }; }
         \\fn Counted(comptime T: type) type { return struct { a: u32, const Item = T; }; }
+        \\fn Either(comptime borrowed: bool) type { if (borrowed) return struct { bytes: []u8 }; return struct { len: usize }; }
         \\const Instance = Generic(u8);
+        \\const Early = Either(true);
         \\const CountedInstance = Counted([]u8);
         \\const Outer = struct { n: u32, const Self = @This(); const Alias = Self; };
         \\const self = Outer.Self;
@@ -1357,10 +1394,24 @@ test "wrappers, enums and unions are pointer-free when what they hold is" {
         errdefer std.debug.print("type: {s}\n", .{name});
         try std.testing.expectEqual(Shape.pointer_free, (try file.value(name)).shape());
     }
-    for ([_][]const u8{ "PointerKind", "OptionalPointer", "FalliblePointer", "Vectors", "Tuple", "Handle", "Instance" }) |name| {
+    for ([_][]const u8{ "PointerKind", "OptionalPointer", "FalliblePointer", "Vectors", "Tuple", "Handle", "Instance", "Early" }) |name| {
         errdefer std.debug.print("type: {s}\n", .{name});
         try std.testing.expectEqual(Shape.other, (try file.value(name)).shape());
     }
+}
+
+test "the shape of deeply nested generic instances is bounded" {
+    comptime var code: [:0]const u8 = "fn G0(comptime T: type) type { return struct { const Item = T; a: u8 }; }\nconst top = G7(u8);\n";
+    inline for (1..8) |level| {
+        const name = std.fmt.comptimePrint("G{d}(T)", .{level - 1});
+        code = code ++ std.fmt.comptimePrint("fn G{d}(comptime T: type) type {{ return struct {{ a: {s}, b: {s}, c: {s}, d: {s}, e: {s}, f: {s}, g: {s}, h: {s} }}; }}\n", .{ level, name, name, name, name, name, name, name, name });
+    }
+    var file = TestFile.init(code);
+    defer file.deinit();
+    const top = try file.value("top");
+    var steps: u32 = 256;
+    try std.testing.expectEqual(Shape.other, top.shapeAt(max_depth, &steps));
+    try std.testing.expectEqual(Shape.other, top.shape());
 }
 
 test "a container is found through @This and nested declarations" {
