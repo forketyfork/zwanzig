@@ -6,6 +6,7 @@ const Cfg = @import("../../cfg.zig").Cfg;
 const CfgNode = @import("../../cfg.zig").CfgNode;
 const Source = @import("../../source.zig").Source;
 const Constraint = @import("../constraints.zig").Constraint;
+const CompareOp = @import("../constraints.zig").CompareOp;
 
 const Error = std.mem.Allocator.Error;
 
@@ -47,7 +48,7 @@ pub fn mixin(comptime _Engine: type) type {
             const key: CaseKey = .{ .node = statement, .truth = truth, .question = .branch };
             if (self.condition_cases.get(key)) |known| return known;
             const cases = switch (operandTest(tree, statement)) {
-                .boolean => try wholeConditionCases(self, operand, truth, current_cfg),
+                .boolean => try conditionCases(self, operand, truth, current_cfg),
                 .payload => try payloadCases(self, operand, truth, current_cfg),
                 .other => no_facts,
             };
@@ -101,22 +102,8 @@ pub fn mixin(comptime _Engine: type) type {
             return singleFact(self, .{ .null_check = .{
                 .var_id = variable.var_id,
                 .is_null = false,
-                .weak = variable.shares_id,
+                .weak = variable.sharing != .none,
             } }, has_payload);
-        }
-
-        /// A condition that is a single literal or a single variable gives a fact as well. As an
-        /// operand of a larger condition these give none.
-        fn wholeConditionCases(self: *_Engine, cond_node: u32, truth: bool, current_cfg: *const Cfg) Error!Cases {
-            if (_Engine.literals.evaluateLiteral(self, cond_node)) |literal| {
-                const value = literal.toBool() orelse return no_facts;
-                return singleFact(self, Constraint.literalBool(value), truth);
-            }
-            if (try _Engine.var_resolution.resolveConditionVar(self, cond_node, current_cfg)) |variable| {
-                if (variable.shares_id) return no_facts;
-                return singleFact(self, Constraint.boolCheck(variable.var_id, true), truth);
-            }
-            return conditionCases(self, cond_node, truth, current_cfg);
         }
 
         /// The cases in which a boolean expression evaluates to `truth`.
@@ -136,13 +123,35 @@ pub fn mixin(comptime _Engine: type) type {
                     try self.condition_cases.put(key, cases);
                     return cases;
                 },
-                .equal_equal, .bang_equal => {
+                .equal_equal, .bang_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal => {
                     const lhs, const rhs = data.node_and_node;
-                    const check = try nullComparison(self, @intFromEnum(lhs), @intFromEnum(rhs), current_cfg) orelse return no_facts;
-                    return singleFact(self, check, (tag == .equal_equal) == truth);
+                    const op = compareOp(tag);
+                    const holds = if (truth) op else op.negate();
+                    const fact = try _Engine.comparisons.comparisonFact(self, @intFromEnum(lhs), holds, @intFromEnum(rhs), current_cfg) orelse return no_facts;
+                    return singleFact(self, fact, true);
                 },
-                else => return no_facts,
+                else => {
+                    if (_Engine.literals.evaluateLiteral(self, cond_node)) |literal| {
+                        const value = literal.toBool() orelse return no_facts;
+                        return if (value == truth) no_facts else singleFact(self, Constraint.literalBool(false), true);
+                    }
+                    const variable = try _Engine.var_resolution.resolveConditionVar(self, cond_node, current_cfg) orelse return no_facts;
+                    if (variable.sharing == .others) return no_facts;
+                    return singleFact(self, Constraint.boolCheck(variable.var_id, truth), true);
+                },
             }
+        }
+
+        fn compareOp(tag: std.zig.Ast.Node.Tag) CompareOp {
+            return switch (tag) {
+                .equal_equal => .eq,
+                .bang_equal => .ne,
+                .less_than => .lt,
+                .greater_than => .gt,
+                .less_or_equal => .le,
+                .greater_or_equal => .ge,
+                else => unreachable, // the caller passes comparisons only
+            };
         }
 
         fn operatorCases(
@@ -240,17 +249,6 @@ pub fn mixin(comptime _Engine: type) type {
             return arena.dupe(Facts, &.{facts});
         }
 
-        /// What `lhs == rhs` says when one of them is the literal `null`; null for any other
-        /// comparison.
-        fn nullComparison(self: *_Engine, lhs: u32, rhs: u32, current_cfg: *const Cfg) Error!?Constraint {
-            const lhs_is_null = _Engine.literals.isNullLiteral(self, lhs);
-            if (lhs_is_null == _Engine.literals.isNullLiteral(self, rhs)) return null;
-
-            const var_node = if (lhs_is_null) rhs else lhs;
-            const variable = try _Engine.var_resolution.resolveConditionVar(self, var_node, current_cfg) orelse return null;
-            return .{ .null_check = .{ .var_id = variable.var_id, .is_null = true, .weak = variable.shares_id } };
-        }
-
         /// The cases of an assertion call that did not fail, such as `std.debug.assert(x != null)`
         /// or `testing.expectEqual(x, null)`, also with `try` in front. Null for any other node.
         pub fn assertionCases(self: *_Engine, node: u32, current_cfg: *const Cfg) Error!?Cases {
@@ -289,7 +287,7 @@ pub fn mixin(comptime _Engine: type) type {
                     if (args.len < 2) return null;
                     const lhs = @intFromEnum(args[0]);
                     const rhs = @intFromEnum(args[1]);
-                    if (try nullComparison(self, lhs, rhs, current_cfg)) |check| return try singleFact(self, check, true);
+                    if (try _Engine.comparisons.comparisonFact(self, lhs, .eq, rhs, current_cfg)) |fact| return try singleFact(self, fact, true);
 
                     const lhs_is_value = _Engine.literals.isNonNullLiteral(self, lhs);
                     if (!lhs_is_value and !_Engine.literals.isNonNullLiteral(self, rhs)) return null;
@@ -336,7 +334,7 @@ pub fn mixin(comptime _Engine: type) type {
                         const truth = @intFromEnum(full_if.ast.then_expr) == child;
                         break :blk switch (operandTest(tree, parent)) {
                             .payload => try payloadCases(self, @intFromEnum(full_if.ast.cond_expr), truth, current_cfg),
-                            .boolean => try wholeConditionCases(self, @intFromEnum(full_if.ast.cond_expr), truth, current_cfg),
+                            .boolean => try conditionCases(self, @intFromEnum(full_if.ast.cond_expr), truth, current_cfg),
                             .other => unreachable,
                         };
                     },

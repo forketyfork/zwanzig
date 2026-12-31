@@ -174,6 +174,19 @@ pub const Container = struct {
         return null;
     }
 
+    /// True when the container has a field named `name`, also for a field without a type, as in an
+    /// enum.
+    pub fn hasField(self: Container, name: []const u8) bool {
+        const tree = self.file.tree;
+        var buffer: [2]Ast.Node.Index = undefined;
+        for (self.members(&buffer)) |member| {
+            const field = tree.fullContainerField(member) orelse continue;
+            const field_name = identifierName(tree, field.ast.main_token) orelse continue;
+            if (std.mem.eql(u8, field_name, name)) return true;
+        }
+        return false;
+    }
+
     /// The `const` or `var` named `name` that the container declares.
     pub fn varDecl(self: Container, name: []const u8) ?Ast.full.VarDecl {
         const tree = self.file.tree;

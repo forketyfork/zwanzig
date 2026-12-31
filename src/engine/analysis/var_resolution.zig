@@ -12,8 +12,17 @@ pub const VarDeclInfo = struct {
 
 pub const ConditionVar = struct {
     var_id: ids.VarId,
-    /// Other values have the same id.
-    shares_id: bool,
+    sharing: Sharing,
+
+    /// Whether other values have the same id.
+    pub const Sharing = enum {
+        none,
+        /// The value is the pointee of a pointer or the payload of an optional, which has the id of
+        /// its holder. Only one of the two can be a number or a bool.
+        holder,
+        /// The value is one of several that have the same id, such as an element of an array.
+        others,
+    };
 };
 
 /// The variable ids of the fields that a function names, under the id of each variable that holds
@@ -205,14 +214,14 @@ pub fn mixin(comptime _Engine: type) type {
 
         /// The variable that a condition on `expr_node` is about. An element, a pointee and a
         /// payload have the id of their container, so what holds for `a[i]` need not hold for
-        /// another value with the same id, and `shares_id` is true. Null for an expression that
-        /// is not a variable, or that can have one of several values, such as `a catch b`.
+        /// another value with the same id. Null for an expression that is not a variable, or that
+        /// can have one of several values, such as `a catch b`.
         pub fn resolveConditionVar(self: *_Engine, expr_node: u32, current_cfg: *const Cfg) error{OutOfMemory}!?ConditionVar {
             const src = self.source orelse return null;
             const tree = try src.ast();
             const datas = tree.nodes.items(.data);
 
-            var shares_id = false;
+            var sharing: ConditionVar.Sharing = .none;
             var current = expr_node;
             while (true) {
                 current = switch (tree.nodes.items(.tag)[current]) {
@@ -230,19 +239,23 @@ pub fn mixin(comptime _Engine: type) type {
                         }
                     },
                     .unwrap_optional => blk: {
-                        shares_id = true;
+                        if (sharing == .none) sharing = .holder;
                         break :blk @intFromEnum(datas[current].node_and_token[0]);
                     },
-                    .deref, .address_of, .@"try" => blk: {
-                        shares_id = true;
+                    .deref => blk: {
+                        if (sharing == .none) sharing = .holder;
+                        break :blk @intFromEnum(datas[current].node);
+                    },
+                    .address_of, .@"try" => blk: {
+                        sharing = .others;
                         break :blk @intFromEnum(datas[current].node);
                     },
                     .array_access => blk: {
-                        shares_id = true;
+                        sharing = .others;
                         break :blk @intFromEnum(datas[current].node_and_node[0]);
                     },
                     .slice, .slice_open, .slice_sentinel => blk: {
-                        shares_id = true;
+                        sharing = .others;
                         const slice = tree.fullSlice(@enumFromInt(current)) orelse unreachable;
                         break :blk @intFromEnum(slice.ast.sliced);
                     },
@@ -250,13 +263,13 @@ pub fn mixin(comptime _Engine: type) type {
                         // The field of a call result, as in `next().value`, has an id that every
                         // field of that name on any call result shares.
                         if (current == expr_node) return null;
-                        shares_id = true;
+                        sharing = .others;
                         break;
                     },
                 };
             }
             const var_id = resolveVarIdFromExpr(self, expr_node, current_cfg) orelse return null;
-            return .{ .var_id = var_id, .shares_id = shares_id };
+            return .{ .var_id = var_id, .sharing = sharing };
         }
 
         /// The variable whose known value and path conditions an assignment to `target_node` voids.

@@ -125,6 +125,7 @@ pub const AnalysisEngine = struct {
     pub const payloads = @import("payloads.zig").mixin(@This());
     pub const defer_scan = @import("defer_scan.zig").mixin(@This());
     pub const branch_constraints = @import("branch_constraints.zig").mixin(@This());
+    pub const comparisons = @import("comparisons.zig").mixin(@This());
     pub const summaries = @import("summaries.zig").mixin(@This());
 
     const WorklistItem = struct {
