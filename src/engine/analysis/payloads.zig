@@ -9,6 +9,7 @@ pub fn mixin(comptime _Engine: type) type {
         pub fn bindPayloadAlias(self: *_Engine, state: *ProgramState, payload_token: u32, expr_node: u32, current_cfg: *const Cfg) !void {
             const var_id = ids.varId(payload_token);
             state.resetRegion(var_id);
+            state.dropConstraintsOn(var_id);
             try state.setVar(var_id, .unknown);
             if (_Engine.var_resolution.resolveVarIdFromExpr(self, expr_node, current_cfg)) |alias_target| {
                 if (alias_target != var_id) {
@@ -21,6 +22,7 @@ pub fn mixin(comptime _Engine: type) type {
             _ = self;
             const var_id = ids.varId(payload_token);
             state.resetRegion(var_id);
+            state.dropConstraintsOn(var_id);
             try state.setVar(var_id, .unknown);
         }
 

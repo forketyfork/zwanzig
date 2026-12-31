@@ -1414,7 +1414,7 @@ A condition can get its value in several ways, and each of them is a case with i
 
 - An operand that is not a null check gives no fact. A case without facts covers every other case, so the condition then has only that one.
 - A condition with more than 8 cases has one case without facts, because each case is a state of its own.
-- An operand can change what an earlier operand checked, as in `self.cur == null and self.load() and self.cur != null`. After a call, only a check against null that says "not null" stays, as a weak one. After an assignment, no earlier fact stays.
+- An operand can change what an earlier operand checked, as in `self.cur == null and self.load() and self.cur != null`. An assignment voids the facts about its target. A call leaves of the facts about a variable that it can change only "not null", as a weak check.
 - The cases depend only on the syntax tree, so the engine computes them once for each condition.
 
 On an edge of a branch, a fact that contradicts the state prunes the path.
@@ -1429,7 +1429,22 @@ The `ConstraintManager` tracks active constraints on a path. Operations: `addCon
 
 #### Assignments
 
-A constraint describes the value that a variable had when the condition ran. When the transfer function gives a variable a new value, it removes the constraints that mention the variable (`ProgramState.dropConstraintsOn`, `ProgramState.forgetVar`), so a later check or branch does not use a condition on the old value. This applies to an assignment, to a compound assignment and to each target of a destructuring assignment. The new value of a local is the literal that is assigned, `non_null` for `a orelse <exit>` such as `x = next() orelse return null;`, and `unknown` otherwise. A field has its own variable id; an element `a[i]` and a pointee `p.*` share the id of `a` and `p`, so a write to them voids what is known under that id. A declaration that runs again in a loop and a call that changes a variable through a pointer do not void anything.
+A constraint describes the value that a variable had when the condition ran. When the transfer function gives a variable a new value, it removes the constraints that mention the variable (`ProgramState.dropConstraintsOn`, `ProgramState.forgetVar`), so a later check or branch does not use a condition on the old value. This applies to an assignment, to a compound assignment and to each target of a destructuring assignment. The new value of a local is the literal that is assigned, `non_null` for `a orelse <exit>` such as `x = next() orelse return null;`, and `unknown` otherwise. A field has its own variable id; an element `a[i]` and a pointee `p.*` share the id of `a` and `p`, so a write to them voids what is known under that id. A declaration or a capture that runs again in a loop makes a new variable, so what was known about the last one goes.
+
+#### Writes that no assignment shows
+
+A variable can change without an assignment that names it: through a pointer, in a call, or in assembly. `src/semantic/unseen_writes.zig` answers two questions about this from the syntax tree and the declared types:
+
+- Which variables can change this way? A global `var`, a local `var` whose address the source takes, and everything that is reached through a pointer. `&x`, a slice of an array, a method call and a capture by pointer (`|*v|`) take the address. An argument for a `*const` parameter does not. The answer holds for the whole function: a pointer that is made late in a loop exists when the loop runs again. When the source does not show that a variable is safe, it can change.
+- What does the evaluation of a statement do besides its own assignment? It can hold a call, a write through a pointer, or assignments that have no node in the graph, as in a labeled block, a `comptime` block or a condition. A part that ends the function, such as `orelse { x = null; return; }`, does not count, because the code after the statement runs only when that part did not. One that ends in `break` or `continue` counts: the code after the loop can see it.
+
+Before the transfer function runs a node, the engine forgets the assigned variables and what the statement can write (`AnalysisEngine.applyEffects`):
+
+- A call, a write to a pointee and assembly can change every variable that can change this way.
+- An assignment to a field through a pointer, such as `self.count = 0`, changes only fields with that name, also those of another pointer.
+- An assignment to a global changes only that global.
+
+That a variable was not null stays as a weak null check: most code between a check and an unwrap leaves the optional as it is. A later check that finds the variable null removes it.
 
 #### Compound assignments
 

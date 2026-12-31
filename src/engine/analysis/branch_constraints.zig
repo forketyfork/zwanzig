@@ -1,13 +1,11 @@
 const std = @import("std");
 const assertions = @import("../../assertions.zig");
-const ast_walk = @import("../../ast_walk.zig");
 const call_utils = @import("../../analysis/call_utils.zig");
 const ids = @import("../../ids.zig");
 const Cfg = @import("../../cfg.zig").Cfg;
 const CfgNode = @import("../../cfg.zig").CfgNode;
 const Source = @import("../../source.zig").Source;
 const Constraint = @import("../constraints.zig").Constraint;
-const int_arith = @import("../int_arith.zig");
 
 const Error = std.mem.Allocator.Error;
 
@@ -30,30 +28,6 @@ pub const CaseKey = struct {
     truth: bool,
     question: enum { branch, condition, assertion },
 };
-
-/// What the evaluation of an expression can do to variables.
-const Effect = enum { none, call, assignment };
-
-const EffectFinder = struct {
-    strongest: Effect = .none,
-    stop: bool = false,
-
-    pub fn visit(self: *EffectFinder, tree: *const std.zig.Ast, node: u32, tag: std.zig.Ast.Node.Tag) error{}!void {
-        if (call_utils.isCallNode(tag)) self.strongest = .call;
-        const is_assignment = tag == .assign or tag == .assign_destructure or
-            int_arith.Operation.fromAssignTag(tag) != null;
-        if (is_assignment or tree.fullAsm(@enumFromInt(node)) != null) {
-            self.strongest = .assignment;
-            self.stop = true;
-        }
-    }
-};
-
-fn strongestEffect(tree: *const std.zig.Ast, node: u32) Effect {
-    var finder: EffectFinder = .{};
-    ast_walk.walk(EffectFinder, tree, node, &finder) catch |err| switch (err) {};
-    return finder.strongest;
-}
 
 pub fn mixin(comptime _Engine: type) type {
     return struct {
@@ -115,7 +89,7 @@ pub fn mixin(comptime _Engine: type) type {
                     const lhs, const rhs = tree.nodes.items(.data)[operand].node_and_node;
                     const both = try combined(
                         self,
-                        try afterEvaluating(self, try payloadCases(self, @intFromEnum(lhs), false, current_cfg), @intFromEnum(rhs)),
+                        try afterEvaluating(self, try payloadCases(self, @intFromEnum(lhs), false, current_cfg), @intFromEnum(rhs), current_cfg),
                         try payloadCases(self, @intFromEnum(rhs), has_payload, current_cfg),
                     );
                     if (!has_payload) return both;
@@ -184,37 +158,55 @@ pub fn mixin(comptime _Engine: type) type {
             const deciding = tag == .bool_or;
             const both = try combined(
                 self,
-                try afterEvaluating(self, try conditionCases(self, lhs, !deciding, current_cfg), rhs),
+                try afterEvaluating(self, try conditionCases(self, lhs, !deciding, current_cfg), rhs, current_cfg),
                 try conditionCases(self, rhs, truth, current_cfg),
             );
             if (truth != deciding) return both;
             return either(self, try conditionCases(self, lhs, deciding, current_cfg), both);
         }
 
-        /// What is left of the facts of `cases` when `node` is evaluated after them. An assignment
-        /// in it voids them. A call can change a variable, so it leaves only that a variable was
-        /// not null, as a guard that contradicts nothing.
-        fn afterEvaluating(self: *_Engine, cases: Cases, node: u32) Error!Cases {
-            const src = self.source orelse return no_facts;
-            switch (strongestEffect(try src.ast(), node)) {
-                .none => return cases,
-                .assignment => return no_facts,
-                .call => {},
-            }
+        /// What is left of the facts of `cases` when `node` is evaluated after them. A fact about a
+        /// variable that `node` assigns goes. A variable that `node` can change in another way, for
+        /// example in a call, keeps only that it was not null, as a guard that contradicts nothing.
+        fn afterEvaluating(self: *_Engine, cases: Cases, node: u32, current_cfg: *const Cfg) Error!Cases {
+            const effects = try self.effectsOf(node, .operand) orelse return cases;
+            if (effects.assigned.len == 0 and !effects.writes_unseen and effects.written_fields.len == 0) return cases;
+            try self.scanChangeableVars(current_cfg);
+
             const arena = self.condition_arena.allocator();
             const result = try arena.alloc(Facts, cases.len);
-            for (cases, result) |facts, *kept| {
-                var guards: std.ArrayList(Constraint) = .empty;
-                for (facts) |fact| {
-                    if (fact != .null_check or fact.null_check.is_null) continue;
-                    var guard = fact;
-                    guard.null_check.weak = true;
-                    try guards.append(arena, guard);
+            for (cases, result) |facts, *kept_facts| {
+                var kept: std.ArrayList(Constraint) = .empty;
+                next_fact: for (facts) |fact| {
+                    for (effects.assigned) |target| {
+                        if (try isPartOfTarget(self, fact, target, current_cfg)) continue :next_fact;
+                    }
+                    const can_change = for (fact.variables()) |variable| {
+                        if (self.canChangeVar(effects, variable orelse continue)) break true;
+                    } else false;
+                    if (!can_change) {
+                        try kept.append(arena, fact);
+                    } else if (fact == .null_check and !fact.null_check.is_null) {
+                        var guard = fact;
+                        guard.null_check.weak = true;
+                        try kept.append(arena, guard);
+                    }
                 }
-                if (guards.items.len == 0) return no_facts;
-                kept.* = guards.items;
+                if (kept.items.len == 0) return no_facts;
+                kept_facts.* = kept.items;
             }
             return result;
+        }
+
+        /// True when the fact is about the assigned variable, or about a field of it.
+        fn isPartOfTarget(self: *_Engine, fact: Constraint, target: u32, current_cfg: *const Cfg) Error!bool {
+            const target_var = _Engine.var_resolution.resolveAssignedVarId(self, target, current_cfg) orelse return false;
+            if (fact.mentions(target_var)) return true;
+            const field_vars = try _Engine.var_resolution.fieldVarsOf(self, current_cfg) orelse return false;
+            for (field_vars.of(target_var)) |field_var| {
+                if (fact.mentions(field_var)) return true;
+            }
+            return false;
         }
 
         /// The cases in which a case of `first` and a case of `second` hold.
@@ -350,7 +342,7 @@ pub fn mixin(comptime _Engine: type) type {
                     },
                     else => no_facts,
                 };
-                cases = try combined(self, try afterEvaluating(self, step, child), cases);
+                cases = try combined(self, try afterEvaluating(self, step, child, current_cfg), cases);
                 child = parent;
             }
             return cases;

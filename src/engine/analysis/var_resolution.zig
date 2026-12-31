@@ -44,7 +44,7 @@ pub const FieldVars = struct {
 
 /// The expression whose field `node` is, looking through the forms that `resolveVarIdFromExpr`
 /// gives the id of their operand: `box` for `box.value`, `box.*.value` and `box[i].value`.
-fn holderOf(tree: *const std.zig.Ast, node: u32) ?u32 {
+pub fn holderOf(tree: *const std.zig.Ast, node: u32) ?u32 {
     const tags = tree.nodes.items(.tag);
     const datas = tree.nodes.items(.data);
 
@@ -275,6 +275,20 @@ pub fn mixin(comptime _Engine: type) type {
                 .grouped_expression => resolveAssignedVarId(self, @intFromEnum(datas[target_node].node_and_token[0]), current_cfg),
                 .array_access => resolveAssignedVarId(self, @intFromEnum(datas[target_node].node_and_node[0]), current_cfg),
                 .deref => resolveAssignedVarId(self, @intFromEnum(datas[target_node].node), current_cfg),
+                else => null,
+            };
+        }
+
+        /// The optional whose payload an assignment to `target_node` changes: `x` for `x.? = v`. Null
+        /// for any other target, also for the pointee of a payload.
+        pub fn resolveAssignedPayloadHolder(self: *_Engine, target_node: u32, current_cfg: *const Cfg) ?ids.VarId {
+            const src = self.source orelse return null;
+            const tree = src.ast() catch return null;
+            const datas = tree.nodes.items(.data);
+            if (target_node >= tree.nodes.len) return null;
+            return switch (tree.nodes.items(.tag)[target_node]) {
+                .grouped_expression => resolveAssignedPayloadHolder(self, @intFromEnum(datas[target_node].node_and_token[0]), current_cfg),
+                .unwrap_optional => resolveAssignedVarId(self, @intFromEnum(datas[target_node].node_and_token[0]), current_cfg),
                 else => null,
             };
         }

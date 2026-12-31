@@ -447,6 +447,25 @@ pub const ProgramState = struct {
         }
     }
 
+    /// Forgets the values of the variables of `changed`: code that the engine does not follow can
+    /// have changed them. A variable that was not null keeps that as a weak null check.
+    pub fn forgetUnseen(self: *ProgramState, changed: *const std.AutoHashMapUnmanaged(VarId, void)) !void {
+        self.constraints.weakenConstraintsOn(changed);
+        var values = self.env.bindings.iterator();
+        while (values.next()) |entry| {
+            if (!changed.contains(entry.key_ptr.*)) continue;
+            const was_non_null = switch (entry.value_ptr.*) {
+                .unknown, .null_val => false,
+                .non_null, .int_range, .concrete_int, .concrete_bool => true,
+            };
+            entry.value_ptr.* = .unknown;
+            if (was_non_null) {
+                try self.constraints.addConstraint(.{ .null_check = .{ .var_id = entry.key_ptr.*, .is_null = false, .weak = true } });
+            }
+        }
+        self.invalidateCache();
+    }
+
     /// Check if this state's constraints are satisfiable.
     pub fn isSatisfiable(self: *const ProgramState) bool {
         return self.constraints.isSatisfiable(&self.env);

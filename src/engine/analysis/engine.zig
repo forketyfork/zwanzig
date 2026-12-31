@@ -11,6 +11,8 @@ const ast_walk = @import("../../ast_walk.zig");
 const call_utils = @import("../../analysis/call_utils.zig");
 const control_flow = @import("../../analysis/control_flow.zig");
 const branch_constraints_mod = @import("branch_constraints.zig");
+const semantic_types = @import("../../semantic/types.zig");
+const unseen_writes = @import("../../semantic/unseen_writes.zig");
 const var_resolution_mod = @import("var_resolution.zig");
 const Source = @import("../../source.zig").Source;
 const BuildMetadata = @import("../../build_metadata.zig").BuildMetadata;
@@ -30,6 +32,10 @@ const ExplodedGraph = @import("../graph.zig").ExplodedGraph;
 const AstNodeId = ids.AstNodeId;
 const CfgNodeId = ids.CfgNodeId;
 const CachedArtifacts = cached_artifacts_mod.CachedArtifacts;
+
+const VarSet = std.AutoHashMapUnmanaged(ids.VarId, void);
+
+const EffectsKey = struct { node: u32, role: unseen_writes.Role };
 
 const FunctionCfgEntry = struct {
     cfg: *Cfg,
@@ -72,6 +78,16 @@ pub const AnalysisEngine = struct {
     /// Cache of what the conditions of the file say; the slices are in `condition_arena`
     condition_cases: std.AutoHashMap(branch_constraints_mod.CaseKey, branch_constraints_mod.Cases),
     condition_arena: std.heap.ArenaAllocator,
+    /// The variables that can change without an assignment that names them, from the functions of
+    /// `scanned_functions`
+    changeable_vars: VarSet,
+    /// The same variables by the fields on the way to them: `self.inner.count` is under `inner`
+    /// and under `count`
+    changeable_by_field: std.StringHashMapUnmanaged(VarSet),
+    scanned_functions: std.AutoHashMapUnmanaged(AstNodeId, void),
+    /// Cache of what the evaluation of each statement and operand does to variables; the slices are
+    /// in `condition_arena`
+    effects: std.AutoHashMapUnmanaged(EffectsKey, unseen_writes.Effects),
     /// Cache of the fields that each function names, by the variable that holds them
     field_vars: std.AutoHashMap(AstNodeId, var_resolution_mod.FieldVars),
     /// Count of inlined calls (for testing/debugging)
@@ -136,6 +152,10 @@ pub const AnalysisEngine = struct {
             .function_names = std.StringHashMap(AstNodeId).init(allocator),
             .condition_cases = std.AutoHashMap(branch_constraints_mod.CaseKey, branch_constraints_mod.Cases).init(allocator),
             .condition_arena = std.heap.ArenaAllocator.init(allocator),
+            .changeable_vars = .empty,
+            .changeable_by_field = .empty,
+            .scanned_functions = .empty,
+            .effects = .empty,
             .field_vars = std.AutoHashMap(AstNodeId, var_resolution_mod.FieldVars).init(allocator),
             .inlined_call_count = 0,
             .summary_cache = SummaryCache.init(allocator),
@@ -170,6 +190,12 @@ pub const AnalysisEngine = struct {
         }
         self.function_cfgs.deinit();
         self.function_names.deinit();
+        self.changeable_vars.deinit(self.allocator);
+        var field_sets = self.changeable_by_field.valueIterator();
+        while (field_sets.next()) |set| set.deinit(self.allocator);
+        self.changeable_by_field.deinit(self.allocator);
+        self.scanned_functions.deinit(self.allocator);
+        self.effects.deinit(self.allocator);
         self.condition_cases.deinit();
         self.condition_arena.deinit();
         var field_vars_iter = self.field_vars.valueIterator();
@@ -459,6 +485,8 @@ pub const AnalysisEngine = struct {
         switch (point.kind) {
             .pre => {
                 const cfg_node = current_cfg.getNode(point.node_index);
+
+                if (cfg_node) |node| try self.applyEffects(&state_copy, node, current_cfg);
 
                 // Check if this is a call node that should be inlined
                 if (cfg_node) |node| {
@@ -765,6 +793,9 @@ pub const AnalysisEngine = struct {
         var inline_state = try state.clone(self.allocator);
         inline_state.incrementInlineDepth();
 
+        // The parameters have new values, also when an earlier call of the function was inlined.
+        try self.forgetParameters(&inline_state, callee_fn_node, callee_cfg);
+
         // Push the call site onto the stack
         try inline_state.pushCallSite(.{
             .call_node = cfg_node.index,
@@ -791,6 +822,19 @@ pub const AnalysisEngine = struct {
         self.inlined_call_count += 1;
 
         return .{ .inlined = true, .summary_applied = false };
+    }
+
+    fn forgetParameters(self: *AnalysisEngine, state: *ProgramState, fn_node: AstNodeId, callee_cfg: *const Cfg) EngineError!void {
+        const src = self.source orelse return;
+        const tree = try src.ast();
+        var buffer: [1]std.zig.Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, @enumFromInt(ids.astIndex(fn_node))) orelse return;
+        var params = proto.iterate(tree);
+        while (params.next()) |param| {
+            const var_id = ids.varId(param.name_token orelse continue);
+            try state.forgetVar(var_id);
+            try self.forgetFieldsOf(state, var_id, callee_cfg);
+        }
     }
 
     /// Handle returning from an inlined function.
@@ -849,6 +893,9 @@ pub const AnalysisEngine = struct {
                 if (ir_node.ast_node) |ast_node| {
                     const var_id = var_resolution.resolveVarIdFromVarDecl(self, ast_node) orelse ids.varId(ast_node);
                     new_state.resetRegion(var_id);
+                    // In a loop, the declaration makes a new variable each time.
+                    new_state.dropConstraintsOn(var_id);
+                    try self.forgetFieldsOf(&new_state, var_id, current_cfg);
                     // Try to evaluate literal value from init expression, fall back to unknown
                     const init_value = if (var_resolution.resolveVarDeclInitNode(self, ast_node)) |init_node|
                         literals.evaluateLiteral(self, init_node)
@@ -916,7 +963,9 @@ pub const AnalysisEngine = struct {
                             try ownership.checkUseAfterFreeInExpr(self, &new_state, rhs_node, current_cfg);
                         }
                     } else if (ir_node.operand2_node) |rhs_node| {
-                        if (var_resolution.resolveAssignedVarId(self, lhs_node, current_cfg)) |target_var| {
+                        if (var_resolution.resolveAssignedPayloadHolder(self, lhs_node, current_cfg)) |holder| {
+                            try self.assignPayload(&new_state, holder, current_cfg);
+                        } else if (var_resolution.resolveAssignedVarId(self, lhs_node, current_cfg)) |target_var| {
                             // The new value stays unknown, also for a literal: a call between the
                             // assignment and a later read can change a field or an element, and the
                             // engine does not follow that.
@@ -1119,6 +1168,111 @@ pub const AnalysisEngine = struct {
         return new_state;
     }
 
+    /// Voids what the state knows about the variables that the evaluation of a node can change
+    /// besides its own assignment.
+    fn applyEffects(self: *AnalysisEngine, state: *ProgramState, node: *const CfgNode, current_cfg: *const Cfg) EngineError!void {
+        const ir_node = node.ir_node;
+        switch (ir_node.tag) {
+            .var_decl, .assign, .call, .expr, .ret, .try_expr, .catch_expr => {
+                try self.applyEffectsOf(state, ir_node.ast_node orelse return, .statement, current_cfg);
+            },
+            .branch => try self.applyEffectsOf(state, ir_node.operand_node orelse return, .operand, current_cfg),
+            .loop_header => {
+                if (ir_node.operand_node) |condition| return self.applyEffectsOf(state, condition, .operand, current_cfg);
+                const src = self.source orelse return;
+                const tree = try src.ast();
+                const full_for = tree.fullFor(@enumFromInt(ir_node.ast_node orelse return)) orelse return;
+                for (full_for.ast.inputs) |input| try self.applyEffectsOf(state, @intFromEnum(input), .operand, current_cfg);
+            },
+            .fn_entry, .fn_exit, .block, .nop, .loop_body, .defer_stmt, .errdefer_stmt, .unreachable_stmt => {},
+        }
+    }
+
+    fn applyEffectsOf(self: *AnalysisEngine, state: *ProgramState, ast_node: u32, role: unseen_writes.Role, current_cfg: *const Cfg) EngineError!void {
+        const effects = try self.effectsOf(ast_node, role) orelse return;
+        for (effects.assigned) |target| {
+            if (var_resolution.resolveAssignedPayloadHolder(self, target, current_cfg)) |holder| {
+                try self.assignPayload(state, holder, current_cfg);
+                continue;
+            }
+            const target_var = var_resolution.resolveAssignedVarId(self, target, current_cfg) orelse continue;
+            try state.forgetVar(target_var);
+            try self.forgetFieldsOf(state, target_var, current_cfg);
+        }
+        if (!effects.writes_unseen and effects.written_fields.len == 0) return;
+        try self.scanChangeableVars(current_cfg);
+        if (effects.writes_unseen) return state.forgetUnseen(&self.changeable_vars);
+        for (effects.written_fields) |name| {
+            if (self.changeable_by_field.getPtr(name)) |changed| try state.forgetUnseen(changed);
+        }
+    }
+
+    /// `x.? = value` gives the optional `x` a value that is not null and not known.
+    pub fn assignPayload(self: *AnalysisEngine, state: *ProgramState, holder: ids.VarId, current_cfg: *const Cfg) std.mem.Allocator.Error!void {
+        try state.forgetVar(holder);
+        try self.forgetFieldsOf(state, holder, current_cfg);
+        try state.addConstraint(Constraint.nullCheck(holder, false));
+    }
+
+    /// What the evaluation of `node` does to variables besides its own assignment. Null when the
+    /// engine has no source.
+    pub fn effectsOf(self: *AnalysisEngine, node: u32, role: unseen_writes.Role) std.mem.Allocator.Error!?unseen_writes.Effects {
+        const src = self.source orelse return null;
+        const key: EffectsKey = .{ .node = node, .role = role };
+        if (self.effects.get(key)) |known| return known;
+        const effects = try unseen_writes.effectsOf(self.condition_arena.allocator(), try src.semantics(), try src.addressTaken(), node, role);
+        try self.effects.put(self.allocator, key, effects);
+        return effects;
+    }
+
+    /// True when the evaluation with these effects can change the variable, besides its named
+    /// assignments. `scanChangeableVars` must have run for the function.
+    pub fn canChangeVar(self: *const AnalysisEngine, effects: unseen_writes.Effects, var_id: ids.VarId) bool {
+        if (effects.writes_unseen and self.changeable_vars.contains(var_id)) return true;
+        for (effects.written_fields) |name| {
+            const changed = self.changeable_by_field.getPtr(name) orelse continue;
+            if (changed.contains(var_id)) return true;
+        }
+        return false;
+    }
+
+    /// Adds the variables of the function that can change without an assignment that names them to
+    /// `changeable_vars`.
+    pub fn scanChangeableVars(self: *AnalysisEngine, current_cfg: *const Cfg) std.mem.Allocator.Error!void {
+        const src = self.source orelse return;
+        const fn_node = current_cfg.fn_ast_node orelse return;
+        if (self.scanned_functions.contains(fn_node)) return;
+
+        const Collector = struct {
+            engine: *AnalysisEngine,
+            cfg: *const Cfg,
+            file: *const semantic_types.File,
+            address_taken: *const unseen_writes.AddressTaken,
+            stop: bool = false,
+
+            /// An element and a pointee have the id of their holder, which need not change with
+            /// them. What the state knows about them is weak already.
+            pub fn visit(collector: *@This(), walked_tree: *const std.zig.Ast, node: u32, tag: std.zig.Ast.Node.Tag) std.mem.Allocator.Error!void {
+                if (tag != .identifier and tag != .field_access) return;
+                if (!unseen_writes.canChangeUnseen(collector.file.expr(node), collector.address_taken)) return;
+                const engine = collector.engine;
+                const var_id = var_resolution.resolveVarIdFromExpr(engine, node, collector.cfg) orelse return;
+                try engine.changeable_vars.put(engine.allocator, var_id, {});
+
+                var place: ?u32 = node;
+                while (place) |current| : (place = var_resolution_mod.holderOf(walked_tree, current)) {
+                    if (walked_tree.nodes.items(.tag)[current] != .field_access) continue;
+                    const name = walked_tree.tokenSlice(walked_tree.nodes.items(.data)[current].node_and_token[1]);
+                    const entry = try engine.changeable_by_field.getOrPutValue(engine.allocator, name, .empty);
+                    try entry.value_ptr.put(engine.allocator, var_id, {});
+                }
+            }
+        };
+        var collector: Collector = .{ .engine = self, .cfg = current_cfg, .file = try src.semantics(), .address_taken = try src.addressTaken() };
+        try ast_walk.walk(Collector, try src.ast(), ids.astIndex(fn_node), &collector);
+        try self.scanned_functions.put(self.allocator, fn_node, {});
+    }
+
     /// True for `a orelse <exit>`, as in `x = next() orelse return null;`: where the code goes on,
     /// the value is not null.
     fn isOrelseThatLeaves(self: *AnalysisEngine, value_node: u32) bool {
@@ -1156,7 +1310,7 @@ pub const AnalysisEngine = struct {
 
     /// An assignment to a variable gives its fields new values too: `box = other` voids what the
     /// state knows about `box.value` and `box.inner.value`.
-    fn forgetFieldsOf(self: *AnalysisEngine, state: *ProgramState, holder: ids.VarId, current_cfg: *const Cfg) EngineError!void {
+    fn forgetFieldsOf(self: *AnalysisEngine, state: *ProgramState, holder: ids.VarId, current_cfg: *const Cfg) std.mem.Allocator.Error!void {
         const field_vars = (try var_resolution.fieldVarsOf(self, current_cfg)) orelse return;
         for (field_vars.of(holder)) |field_var| {
             try state.forgetVar(field_var);

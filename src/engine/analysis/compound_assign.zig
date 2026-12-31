@@ -24,6 +24,9 @@ pub fn mixin(comptime _Engine: type) type {
             const operation = int_arith.Operation.fromAssignTag(tags[ast_node]) orelse return;
 
             const target_node = @intFromEnum(tree.nodes.items(.data)[ast_node].node_and_node[0]);
+            if (_Engine.var_resolution.resolveAssignedPayloadHolder(self, target_node, current_cfg)) |holder| {
+                return self.assignPayload(state, holder, current_cfg);
+            }
             const target_var = _Engine.var_resolution.resolveAssignedVarId(self, target_node, current_cfg) orelse return;
 
             const new_value = try computedValue(self, state, tree, operation, ast_node, target_var, current_cfg);

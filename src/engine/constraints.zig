@@ -282,6 +282,15 @@ pub const ConstraintManager = struct {
         if (constraint == .null_check and constraint.null_check.weak) {
             return self.addWeakNullCheck(constraint.null_check.var_id, constraint.null_check.is_null);
         }
+        if (constraint == .null_check and constraint.null_check.is_null) {
+            // The variable is null now, whatever an older check says.
+            const guard: Constraint = .{ .null_check = .{ .var_id = constraint.null_check.var_id, .is_null = false, .weak = true } };
+            for (self.constraints.items, 0..) |existing, i| {
+                if (!existing.eql(guard)) continue;
+                _ = self.constraints.orderedRemove(i);
+                break;
+            }
+        }
         // Limit constraints to prevent state explosion
         if (self.constraints.items.len >= max_constraints) {
             return;
@@ -303,6 +312,35 @@ pub const ConstraintManager = struct {
             if (existing.eql(guard)) return;
         }
         try self.constraints.append(self.allocator, guard);
+    }
+
+    /// Removes what the constraints say about the variables of `changed`, which can have new
+    /// values. That a variable is not null stays as a weak check: most code between a check and
+    /// an unwrap leaves the optional as it is.
+    pub fn weakenConstraintsOn(self: *ConstraintManager, changed: *const std.AutoHashMapUnmanaged(VarId, void)) void {
+        var kept: usize = 0;
+        for (self.constraints.items) |constraint| {
+            const is_changed = for (constraint.variables()) |variable| {
+                if (changed.contains(variable orelse continue)) break true;
+            } else false;
+            if (is_changed and (constraint != .null_check or constraint.null_check.is_null)) continue;
+            const left = if (is_changed) weakened(constraint) else constraint;
+            for (self.constraints.items[0..kept]) |existing| {
+                if (existing.eql(left)) break;
+            } else {
+                self.constraints.items[kept] = left;
+                kept += 1;
+            }
+        }
+        self.constraints.shrinkRetainingCapacity(kept);
+
+        var lists = self.per_var_constraints.iterator();
+        while (lists.next()) |entry| {
+            if (!changed.contains(entry.key_ptr.*)) continue;
+            entry.value_ptr.int_constraints.clearRetainingCapacity();
+            entry.value_ptr.null_constraints.clearRetainingCapacity();
+            entry.value_ptr.bool_constraints.clearRetainingCapacity();
+        }
     }
 
     /// Removes the constraints that mention the variable. A constraint describes the value that
@@ -775,6 +813,31 @@ test "a weak null check guards, and contradicts nothing" {
     try cm.addConstraint(element_set.negate());
     try testing.expectEqual(@as(usize, 1), cm.size());
     try testing.expect(cm.isSatisfiable(&env));
+}
+
+test "weakenConstraintsOn keeps one guard for a variable, and a later null check removes it" {
+    const testing = std.testing;
+    const changing = ids.varId(1);
+    const other = ids.varId(2);
+    var changed: std.AutoHashMapUnmanaged(VarId, void) = .empty;
+    defer changed.deinit(testing.allocator);
+    try changed.put(testing.allocator, changing, {});
+    var env = Environment.init(testing.allocator);
+    defer env.deinit();
+    var cm = ConstraintManager.init(testing.allocator);
+    defer cm.deinit();
+
+    for (0..3) |_| {
+        try cm.addConstraint(Constraint.nullCheck(changing, false));
+        try cm.addConstraint(Constraint.boolCheck(other, true));
+        cm.weakenConstraintsOn(&changed);
+    }
+    try testing.expectEqual(@as(usize, 2), cm.size());
+    try cm.addConstraint(Constraint.nullCheck(changing, true));
+    try testing.expectEqual(@as(usize, 2), cm.size());
+    try testing.expect(cm.isSatisfiable(&env));
+    try cm.addConstraint(Constraint.boolCheck(other, false));
+    try testing.expect(!cm.isSatisfiable(&env));
 }
 
 test "a weak and a strong null check have the weak one in common" {
