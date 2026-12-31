@@ -565,7 +565,10 @@ fn readConfig(opt: ?[]const u8) []const u8 {
 }
 ```
 
-The rule reports every `.?` in a function body, wherever the expression sits: a `return` or `break` value, an operand of a binary operator, a call argument or an initializer.
+The rule reports every `.?` in a function body, wherever the expression sits: a `return` or `break` value, an operand of a binary operator, a call argument or an initializer. There are two exceptions:
+
+- **The outcome is fixed when the program is compiled.** In a `comptime` block or expression and in a function that returns `type`, the compiler runs the unwrap and rejects a `null`. The data of `@typeInfo(T)`, also through constants and the captures of an `inline for` or a `switch`, and a `comptime` parameter or a field of one have the same value in every run. An unwrap of a `null` there panics each time, so the first call shows it. A read through any other pointer is reported, because the memory behind it can change. So are a declaration of a type that `@typeInfo` names, the result of a call, a member of another package, and a plain constant: the compiler accepts `limit.?` for `const limit: ?usize = null;`, and it panics.
+- **The unwrap is in a `test`,** also in a function that is declared in the test, such as a callback. There, the panic is the assertion. Such an unwrap is reported only when a null check shows that the value is `null` there, as in `if (p == null) return p.?;`. A helper function outside of the test is checked like any other function, also when only tests call it.
 
 #### Recognized safe patterns
 
