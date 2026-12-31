@@ -14,6 +14,7 @@ const argument_use = @import("../../semantic/argument_use.zig");
 const std_models = @import("../../semantic/std_models.zig");
 const type_exprs = @import("../../analysis/type_exprs.zig");
 const branch_constraints_mod = @import("branch_constraints.zig");
+const Numbers = @import("../../semantic/numbers.zig").Numbers;
 const semantic_types = @import("../../semantic/types.zig");
 const unseen_writes = @import("../../semantic/unseen_writes.zig");
 const resource_calls_mod = @import("resource_calls.zig");
@@ -38,6 +39,8 @@ const ExplodedGraph = @import("../graph.zig").ExplodedGraph;
 const AstNodeId = ids.AstNodeId;
 const CfgNodeId = ids.CfgNodeId;
 const CachedArtifacts = cached_artifacts_mod.CachedArtifacts;
+
+const VarSet = std.AutoHashMapUnmanaged(ids.VarId, void);
 
 const EffectsKey = struct {
     node: u32,
@@ -91,13 +94,17 @@ pub const AnalysisEngine = struct {
     function_cfgs: std.AutoHashMap(AstNodeId, FunctionCfgEntry),
     /// Map from function name to AST node index
     function_names: std.StringHashMap(AstNodeId),
+    /// The kinds and values of the numbers in the source
+    numbers: Numbers,
     /// Cache of what the conditions of the file say; the slices are in `condition_arena`
     condition_cases: std.AutoHashMap(branch_constraints_mod.CaseKey, branch_constraints_mod.Cases),
     condition_arena: std.heap.ArenaAllocator,
     /// The variables that can change without an assignment that names them, from the functions of
     /// `scanned_functions`
     changeable_vars: ChangedVars,
-    /// The same variables by the fields on the way to them: `self.inner.count` is under `inner`
+    /// The variables whose pointee the source reads or writes; the pointee has their id
+    pointers: VarSet,
+    /// The changeable variables by the fields on the way to them: `self.inner.count` is under `inner`
     /// and under `count`
     changeable_by_field: std.StringHashMapUnmanaged(ChangedVars),
     scanned_functions: std.AutoHashMapUnmanaged(AstNodeId, void),
@@ -148,6 +155,7 @@ pub const AnalysisEngine = struct {
     pub const payloads = @import("payloads.zig").mixin(@This());
     pub const defer_scan = @import("defer_scan.zig").mixin(@This());
     pub const branch_constraints = @import("branch_constraints.zig").mixin(@This());
+    pub const comparisons = @import("comparisons.zig").mixin(@This());
     pub const summaries = @import("summaries.zig").mixin(@This());
 
     const WorklistItem = struct {
@@ -173,9 +181,11 @@ pub const AnalysisEngine = struct {
             .source = null,
             .function_cfgs = std.AutoHashMap(AstNodeId, FunctionCfgEntry).init(allocator),
             .function_names = std.StringHashMap(AstNodeId).init(allocator),
+            .numbers = .init(allocator),
             .condition_cases = std.AutoHashMap(branch_constraints_mod.CaseKey, branch_constraints_mod.Cases).init(allocator),
             .condition_arena = std.heap.ArenaAllocator.init(allocator),
             .changeable_vars = .empty,
+            .pointers = .empty,
             .changeable_by_field = .empty,
             .scanned_functions = .empty,
             .effects = .empty,
@@ -217,11 +227,13 @@ pub const AnalysisEngine = struct {
         self.function_cfgs.deinit();
         self.function_names.deinit();
         self.changeable_vars.deinit(self.allocator);
+        self.pointers.deinit(self.allocator);
         var field_sets = self.changeable_by_field.valueIterator();
         while (field_sets.next()) |set| set.deinit(self.allocator);
         self.changeable_by_field.deinit(self.allocator);
         self.scanned_functions.deinit(self.allocator);
         self.effects.deinit(self.allocator);
+        self.numbers.deinit();
         self.condition_cases.deinit();
         self.condition_arena.deinit();
         var field_vars_iter = self.field_vars.valueIterator();
@@ -480,12 +492,58 @@ pub const AnalysisEngine = struct {
         return null;
     }
 
-    pub const Cases = branch_constraints_mod.Cases;
+    pub const OperandPath = branch_constraints_mod.OperandPath;
 
-    /// The ways in which the statement `statement` gets to its operand `expr_node`; see
-    /// `branch_constraints.operandCases`.
-    pub fn operandCases(self: *AnalysisEngine, expr_node: u32, statement: u32, parent_map: []const u32, current_cfg: *const Cfg) std.mem.Allocator.Error!Cases {
-        return branch_constraints.operandCases(self, expr_node, statement, parent_map, current_cfg);
+    /// The way that the evaluation of the graph node takes to the expression `expr_node`.
+    pub fn operandPath(self: *AnalysisEngine, expr_node: u32, node_index: CfgNodeId, parent_map: []const u32, current_cfg: *const Cfg) std.mem.Allocator.Error!OperandPath {
+        const node = current_cfg.getNode(node_index) orelse unreachable;
+        const statement = node.ir_node.ast_node orelse unreachable; // only a node with code evaluates something
+        return branch_constraints.operandPath(self, expr_node, statement, parent_map, current_cfg);
+    }
+
+    /// The states in which an operand is evaluated.
+    pub const OperandStates = struct {
+        allocator: std.mem.Allocator,
+        list: std.ArrayList(ProgramState) = .empty,
+
+        pub fn deinit(self: *OperandStates) void {
+            for (self.list.items) |*state| state.deinit();
+            self.list.deinit(self.allocator);
+        }
+    };
+
+    /// The states at the end of `path` for a state before its statement. None when the evaluation
+    /// does not get to the operand in this state.
+    pub fn statesAtOperand(self: *AnalysisEngine, before: *const ProgramState, path: OperandPath, current_cfg: *const Cfg) std.mem.Allocator.Error!OperandStates {
+        var states: OperandStates = .{ .allocator = self.allocator };
+        errdefer states.deinit();
+        try states.list.ensureUnusedCapacity(self.allocator, 1);
+        states.list.appendAssumeCapacity(try before.clone(self.allocator));
+
+        for (path.steps) |step| {
+            for (states.list.items) |*state| {
+                for (step.evaluated_before) |operand| try self.applyEffectsOf(state, operand, current_cfg);
+            }
+            if (step.cases.len == 1 and step.cases[0].len == 0) continue;
+
+            var next: OperandStates = .{ .allocator = self.allocator };
+            errdefer next.deinit();
+            for (states.list.items) |*state| {
+                for (step.cases) |facts| {
+                    try next.list.ensureUnusedCapacity(self.allocator, 1);
+                    var case_state = try state.clone(self.allocator);
+                    next.list.appendAssumeCapacity(case_state);
+                    const added = &next.list.items[next.list.items.len - 1];
+                    try added.addConstraints(facts);
+                    if (added.isSatisfiable()) continue;
+                    case_state = next.list.pop() orelse unreachable;
+                    case_state.deinit();
+                }
+            }
+            states.deinit();
+            states = next;
+        }
+        return states;
     }
 
     pub fn resolveVarIdFromExpr(self: *AnalysisEngine, expr_node: u32, current_cfg: *const Cfg) ?ids.VarId {
@@ -611,22 +669,18 @@ pub const AnalysisEngine = struct {
                         }
 
                         if (cfg_node) |node| {
-                            try payloads.applyPayloadBindings(self, node, edge.kind, &succ_state, current_cfg);
+                            try payloads.applyPayloadBindings(self, node, edge, &succ_state, current_cfg);
                         }
 
-                        const cases = try self.edgeCases(cfg_node, edge.kind, current_cfg);
                         const is_loop = cfg_node != null and cfg_node.?.ir_node.tag == .loop_header;
+                        const cases = try self.edgeCases(cfg_node, edge, current_cfg);
                         for (cases) |facts| {
                             var case_state = try succ_state.clone(self.allocator);
                             const is_feasible = feasible: {
                                 errdefer case_state.deinit();
-                                if (is_loop) {
-                                    // A contradiction does not show an infeasible path here: a call
-                                    // in the body can have changed the variable through a pointer.
-                                    try case_state.replaceKnowledge(facts);
-                                    break :feasible true;
-                                }
                                 try case_state.addConstraints(facts);
+                                // A loop ends when its body changed what the condition checks.
+                                if (is_loop) case_state.needs_unseen_change = succ_state.needs_unseen_change;
                                 break :feasible facts.len == 0 or case_state.isSatisfiable();
                             };
                             if (!is_feasible) {
@@ -693,20 +747,24 @@ pub const AnalysisEngine = struct {
     /// What the condition of a branch or of a `while` says on an edge from its node. The first
     /// operand of a loop header is the condition where the code enters the body, the second one
     /// where it leaves through the header.
-    fn edgeCases(self: *AnalysisEngine, cfg_node: ?*const CfgNode, edge_kind: EdgeKind, current_cfg: *const Cfg) EngineError!branch_constraints_mod.Cases {
+    fn edgeCases(self: *AnalysisEngine, cfg_node: ?*const CfgNode, edge: cfg_mod.CfgEdge, current_cfg: *const Cfg) EngineError!branch_constraints_mod.Cases {
         const node = cfg_node orelse return branch_constraints_mod.no_facts;
         switch (node.ir_node.tag) {
-            .branch => switch (edge_kind) {
+            .branch => switch (edge.kind) {
                 .branch_true => return branch_constraints.branchCases(self, node, true, current_cfg),
                 .branch_false => return branch_constraints.branchCases(self, node, false, current_cfg),
-                else => {},
+                else => if (edge.prong) |prong| {
+                    return branch_constraints.prongCases(self, node, prong, current_cfg);
+                },
             },
-            .loop_header => switch (edge_kind) {
+            .loop_header => switch (edge.kind) {
                 .branch_true => if (node.ir_node.operand_node) |cond_node| {
-                    return branch_constraints.conditionCases(self, cond_node, true, current_cfg);
+                    return branch_constraints.loopCases(self, node, cond_node, true, current_cfg);
+                } else {
+                    return branch_constraints.forBodyCases(self, node, current_cfg);
                 },
                 .loop_exit => if (node.ir_node.operand2_node) |cond_node| {
-                    return branch_constraints.conditionCases(self, cond_node, false, current_cfg);
+                    return branch_constraints.loopCases(self, node, cond_node, false, current_cfg);
                 },
                 else => {},
             },
@@ -1236,7 +1294,7 @@ pub const AnalysisEngine = struct {
         }
     }
 
-    fn applyEffectsOf(self: *AnalysisEngine, state: *ProgramState, ast_node: u32, current_cfg: *const Cfg) EngineError!void {
+    fn applyEffectsOf(self: *AnalysisEngine, state: *ProgramState, ast_node: u32, current_cfg: *const Cfg) std.mem.Allocator.Error!void {
         const effects = try self.effectsOf(ast_node, .own, current_cfg) orelse return;
         for (effects.assigned) |target| {
             if (var_resolution.resolveAssignedPayloadHolder(self, target, current_cfg)) |holder| {
@@ -1247,8 +1305,9 @@ pub const AnalysisEngine = struct {
             try state.forgetVar(target_var);
             try self.forgetFieldsOf(state, target_var, current_cfg);
         }
-        if (!effects.writes_unseen and effects.written_fields.len == 0) return;
+        if (!effects.writes_pointee) return;
         try self.scanChangeableVars(current_cfg);
+        state.forgetPointees(&self.pointers);
         if (effects.writes_unseen) return state.forgetUnseen(&self.changeable_vars);
         for (effects.written_fields) |name| {
             if (self.changeable_by_field.getPtr(name)) |changed| try state.forgetUnseen(changed);
@@ -1276,9 +1335,11 @@ pub const AnalysisEngine = struct {
         return effects;
     }
 
-    /// Whether the evaluation with these effects can change the variable, besides its named
-    /// assignments. `scanChangeableVars` must have run for the function.
-    pub fn changeOf(self: *const AnalysisEngine, effects: unseen_writes.Effects, var_id: ids.VarId) unseen_writes.Change {
+    /// Whether the evaluation with these effects can change what `fact` says about the variable,
+    /// besides its named assignments. `scanChangeableVars` must have run for the function.
+    pub fn changeOf(self: *const AnalysisEngine, effects: unseen_writes.Effects, var_id: ids.VarId, fact: Constraint) unseen_writes.Change {
+        // A null check is about the pointer itself.
+        if (fact != .null_check and effects.writes_pointee and self.pointers.contains(var_id)) return .possible;
         if (effects.writes_unseen) return self.changeable_vars.get(var_id) orelse .never;
         for (effects.written_fields) |name| {
             const changed = self.changeable_by_field.getPtr(name) orelse continue;
@@ -1304,6 +1365,10 @@ pub const AnalysisEngine = struct {
             /// An element and a pointee have the id of their holder, which need not change with
             /// them. What the state knows about them is weak already.
             pub fn visit(collector: *@This(), walked_tree: *const std.zig.Ast, node: u32, tag: std.zig.Ast.Node.Tag) std.mem.Allocator.Error!void {
+                if (tag == .deref) {
+                    const pointer = var_resolution.resolveVarIdFromExpr(collector.engine, node, collector.cfg) orelse return;
+                    return collector.engine.pointers.put(collector.engine.allocator, pointer, {});
+                }
                 if (tag != .identifier and tag != .field_access) return;
                 const change = unseen_writes.changeOf(collector.file.expr(node), collector.address_taken);
                 if (change == .never) return;

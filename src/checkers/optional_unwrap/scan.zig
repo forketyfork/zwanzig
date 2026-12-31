@@ -101,15 +101,12 @@ pub fn scanForUnsafeUnwraps(
 
         const node_idx = cfg.nodeOf(tree, parent_map, ast_node) orelse continue;
 
-        // Check if the variable is proven non-null at this point
-        const statement = cfg.nodes.items[ids.cfgIndex(node_idx)].ir_node.ast_node orelse unreachable;
-        const cases = try engine.operandCases(ast_node, statement, parent_map, cfg);
+        const path = try engine.operandPath(ast_node, node_idx, parent_map, cfg);
         const is_unsafe = if (in_test)
             // A panic makes the test fail, which is what an unwrap in a test is for
-            try isNullOnSomePath(engine, node_idx, unwrapped_node, cfg, cases)
+            try isNullOnSomePath(engine, node_idx, unwrapped_node, cfg, path)
         else
-            !(try isProvenNonNull(engine, node_idx, unwrapped_node, cfg, cases) or
-                (isInErrdefer(tree, ast_node, parent_map) and !isReached(engine, node_idx, cfg)));
+            !try isProvenNonNull(engine, node_idx, unwrapped_node, cfg, path);
         if (is_unsafe) {
             try diagnostics.reportUnsafeUnwrap(src, allocator, diagnostics_list, ast_node);
             try reported.put(ast_node, {});
@@ -148,68 +145,36 @@ fn collectUnwrapsInSubtree(
 }
 
 /// The unwrap runs before the statement of the node takes effect, as in `x = x.?.next`, so only the
-/// states before the node count. `cases` are the ways in which the statement gets to the unwrap.
-/// A path that exists only when code changed a checked optional unseen counts when there is no other.
+/// states before the node count. An unwrap that no state gets to does not run. A path that exists
+/// only when code changed a checked optional unseen counts when there is no other.
 fn isProvenNonNull(
     engine: *AnalysisEngine,
     cfg_node_idx: ids.CfgNodeId,
     unwrapped_node: u32,
     cfg: *const Cfg,
-    cases: AnalysisEngine.Cases,
-) CheckerError!bool {
+    path: AnalysisEngine.OperandPath,
+) std.mem.Allocator.Error!bool {
     const var_id = engine.resolveVarIdFromExpr(unwrapped_node, cfg) orelse return false;
-
-    var found_states = false;
-    var found_doubtful_states = false;
-    var holds_in_doubtful_states = true;
-    for (engine.getGraph().nodes.items) |exploded_node| {
+    var found_other_path = false;
+    var holds_in_doubt = true;
+    for (engine.getGraph().nodes.items) |*exploded_node| {
         if (exploded_node.point.cfg != cfg or !cfg.hasSameCode(exploded_node.point.node_index, cfg_node_idx)) continue;
         if (exploded_node.point.kind != .pre) continue;
-        const holds = try holdsNonNullInCases(engine, &exploded_node.state, var_id, cases);
-        if (exploded_node.state.needs_unseen_change) {
-            found_doubtful_states = true;
-            if (!holds) holds_in_doubtful_states = false;
-            continue;
+        const is_in_doubt = exploded_node.state.needs_unseen_change;
+        if (!is_in_doubt) found_other_path = true;
+
+        var states = try engine.statesAtOperand(&exploded_node.state, path, cfg);
+        defer states.deinit();
+        for (states.list.items) |*state| {
+            if (holdsNonNull(state, var_id)) continue;
+            if (is_in_doubt) {
+                holds_in_doubt = false;
+            } else if (!state.needs_unseen_change) {
+                return false;
+            }
         }
-        found_states = true;
-        if (!holds) return false;
     }
-
-    // If we found no states at this point, be conservative
-    return found_states or (found_doubtful_states and holds_in_doubtful_states);
-}
-
-/// The engine does not reach an `errdefer` when the function returns no error behind it. Such a body
-/// never runs.
-fn isReached(engine: *AnalysisEngine, cfg_node_idx: ids.CfgNodeId, cfg: *const Cfg) bool {
-    for (engine.getGraph().nodes.items) |exploded_node| {
-        if (exploded_node.point.cfg == cfg and cfg.hasSameCode(exploded_node.point.node_index, cfg_node_idx)) return true;
-    }
-    return false;
-}
-
-fn isInErrdefer(tree: *const std.zig.Ast, node: u32, parent_map: []const u32) bool {
-    var current = node;
-    while (current != 0) : (current = parent_map[current]) {
-        if (tree.nodeTag(@enumFromInt(current)) == .@"errdefer") return true;
-    }
-    return false;
-}
-
-fn holdsNonNullInCases(engine: *AnalysisEngine, before: *const ProgramState, var_id: ids.VarId, cases: AnalysisEngine.Cases) std.mem.Allocator.Error!bool {
-    for (cases) |facts| {
-        if (facts.len == 0) {
-            if (!holdsNonNull(before, var_id)) return false;
-            continue;
-        }
-        var state = try before.clone(engine.allocator);
-        defer state.deinit();
-        try state.addConstraints(facts);
-        if (!state.isSatisfiable()) continue;
-        if (state.needs_unseen_change and !before.needs_unseen_change) continue;
-        if (!holdsNonNull(&state, var_id)) return false;
-    }
-    return true;
+    return found_other_path or holds_in_doubt;
 }
 
 /// Whether the engine reaches the unwrap in a state where the value is known to be null. A path that
@@ -219,24 +184,27 @@ fn isNullOnSomePath(
     cfg_node_idx: ids.CfgNodeId,
     unwrapped_node: u32,
     cfg: *const Cfg,
-    cases: AnalysisEngine.Cases,
-) CheckerError!bool {
+    path: AnalysisEngine.OperandPath,
+) std.mem.Allocator.Error!bool {
     const var_id = engine.resolveVarIdFromExpr(unwrapped_node, cfg) orelse return false;
-    for (engine.getGraph().nodes.items) |exploded_node| {
+    for (engine.getGraph().nodes.items) |*exploded_node| {
         if (exploded_node.point.cfg != cfg or !cfg.hasSameCode(exploded_node.point.node_index, cfg_node_idx)) continue;
         if (exploded_node.point.kind != .pre) continue;
-        for (cases) |facts| {
-            var state = try exploded_node.state.clone(engine.allocator);
-            defer state.deinit();
-            try state.addConstraints(facts);
-            if (!state.isSatisfiable() or state.needs_unseen_change) continue;
-            if (state.getVar(var_id)) |value| {
-                if (value == .null_val) return true;
-            }
-            if (state.hasNullConstraint(var_id)) return true;
+
+        var states = try engine.statesAtOperand(&exploded_node.state, path, cfg);
+        defer states.deinit();
+        for (states.list.items) |*state| {
+            if (!state.needs_unseen_change and isKnownNull(state, var_id)) return true;
         }
     }
     return false;
+}
+
+fn isKnownNull(state: *const ProgramState, var_id: ids.VarId) bool {
+    if (state.getVar(var_id)) |value| {
+        if (value == .null_val) return true;
+    }
+    return state.hasNullConstraint(var_id);
 }
 
 fn holdsNonNull(state: *const ProgramState, var_id: ids.VarId) bool {

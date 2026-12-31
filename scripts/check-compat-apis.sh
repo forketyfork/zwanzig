@@ -11,6 +11,7 @@ cd "$(dirname "$0")/.."
 checks=(
     'Ast\.parse\(|compat.parseAst'
     '\.array_mult\b|compat.isArrayMultTag'
+    '\.asterisk_asterisk\b|compat.isDoubleAsteriskToken'
     'std\.meta\.fields\b|std.meta.fieldNames'
     '\.initEmpty\(\)|.init(.{})'
     '\.initFull\(\)|.initMany(std.enums.values(E))'

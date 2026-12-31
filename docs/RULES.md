@@ -773,8 +773,10 @@ The checker is path-sensitive and tracks:
 - constant literals
 - variable assignments of literal/range-like values
 - compound assignments to a local integer variable, such as `x -= 1`, `x +%= 1` or `x <<= 2`, when the old value and the operand are known
-- branch constraints such as `x == 0`, `x != 0`, `x > 0`, `x <= -1`
-- mixed-path outcomes (reports "possible" when some paths are safe and some are unsafe)
+- conditions: the six comparison operators with a literal or a named constant on either side, two variables, `x + 1 == 1`, `and`, `or`, `!`, and the prongs of a `switch`. This holds for `if`, `while`, `std.debug.assert` and the operands of an expression, as in `d != 0 and n / d > 1`
+- mixed-path outcomes
+
+A finding is definite when the divisor is zero on every path that gets there. It is possible when the divisor is zero on some path, as in `10 / (x orelse 0)`, or when a check stops at zero and allows it, as in `if (x < 0) return 0; return @divTrunc(10, x);`. A check that is not about zero gives no report: `if (n < 10) return 100 / n;`.
 
 A definite finding is an error and a possible one a warning. The config key [`possible`](CONFIG.md#settings-of-a-rule) sets the severity of the possible findings or turns them off.
 
@@ -814,6 +816,8 @@ fn goodGuarded(x: i32) i32 {
 
 Limitations:
 - A compound assignment that a loop repeats, such as a counter with `count += 1`, gives a value that the checker does not know. The same holds for a compound assignment to a field, an element or a pointee, and for a variable whose type is an alias or is inferred from a call.
+- Where paths join, only what each of them says about a variable stays. A divisor that is zero on one path and not known on another is not reported, unless `use_widening` is `false` in the config file.
+- A comparison of a value that can be a float, or whose type the file does not show, tells less: `x > 0` says only that `x` is not zero.
 - `+%=`, `-%=`, `*%=`, `<<=` and the saturating forms are computed only for `u0` to `u64`, `i0` to `i64`, and for `usize` and `isize` when the result does not depend on the target.
 
 ### empty-catch-engine
@@ -1121,16 +1125,18 @@ Detects array and slice out-of-bounds access using path-sensitive analysis with 
 
 The checker tracks index values and array/slice lengths through the dataflow engine. It reports:
 
-- **Definite OOB**: index is provably outside the valid range on all reaching paths
-- **Possible OOB**: index may be outside the valid range on some paths
+- **Definite OOB**: the index is outside the valid range on every path that gets there
+- **Possible OOB**: the index is outside the valid range on some path, or a check allows the index that is one too large, as in `while (i <= s.len) : (i += 1) sum += s[i];`
 
 Both are errors. The config key [`possible`](CONFIG.md#settings-of-a-rule) sets the severity of the possible findings or turns them off.
 
 Supported sources of length information:
 - Array literals (e.g., `[_]u8{ 1, 2, 3 }` — length 3)
 - String literals (e.g., `"hello"` — length 5)
+- Array types with a known number of elements (e.g., `buffer: *const [8]u8` — length 8)
+- Conditions on a length, such as `s.len == 0`, and conditions that compare the index with the length, such as `i < s.len` or `s.len - i < 4`
 
-Index values are tracked as concrete integers or ranges via the `AbstractValue` system.
+`s[s.len]` is the sentinel of a slice such as `[:0]const u8`, and is not reported. It is not reported either when the file does not show the type of `s`.
 
 **Bad:**
 ```zig
@@ -1147,6 +1153,12 @@ fn possibleOob(flag: bool) void {
     }
     _ = arr[@intCast(idx)]; // idx may be 1 or 5
 }
+
+fn afterSpaces(s: []const u8) u8 {
+    var i: usize = 0;
+    while (i < s.len and s[i] == ' ') i += 1;
+    return s[i]; // i is s.len when there is nothing but spaces
+}
 ```
 
 **Good:**
@@ -1156,10 +1168,18 @@ fn safeAccess() void {
     _ = arr[2]; // index 2 < length 3
     _ = arr[1];
 }
+
+fn afterSpacesChecked(s: []const u8) u8 {
+    var i: usize = 0;
+    while (i < s.len and s[i] == ' ') i += 1;
+    if (i == s.len) return 0;
+    return s[i];
+}
 ```
 
 Limitations:
-- Does not track dynamic `slice.len` from runtime operations
+- The length of a slice is known only from conditions. The length of the result of a call or of a slice operation such as `s[2..]` is not
+- An index that is computed from a checked variable, such as `i + 1` after `i < s.len`, is not reported
 - No interprocedural bounds tracking
 - Handles basic `+`/`-` arithmetic in index expressions only
 - An index that changes through a compound assignment, such as `idx += 1`, is computed for a local integer variable with a known value. A compound assignment that a loop repeats gives an index that the checker does not know

@@ -1,6 +1,6 @@
 // A write to a named place changes no other place, and the header of a `for` runs before its body.
 // EXPECT: line=16 rule=divide-by-zero-engine severity=error message=division by zero
-// EXPECT: line=25 rule=divide-by-zero-engine severity=error message=division by zero
+// EXPECT: line=25 rule=divide-by-zero-engine severity=warning message=possible division by zero
 // EXPECT: line=35 rule=divide-by-zero-engine severity=error message=division by zero
 var first: u8 = 0;
 var second: u8 = 0;

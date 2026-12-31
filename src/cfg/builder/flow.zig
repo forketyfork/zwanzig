@@ -36,6 +36,8 @@ pub const Error = std.mem.Allocator.Error || error{ TokenOutsideOfFile, InvalidA
 pub const Cursor = struct {
     node: CfgNodeId,
     kind: EdgeKind = .normal,
+    /// The case of a `switch` that the next edge enters.
+    prong: ?u32 = null,
 };
 
 /// A construct that a `break` or a `continue` can name.
@@ -142,14 +144,18 @@ pub const FlowBuilder = struct {
     }
 
     pub fn connect(self: *FlowBuilder, from: Cursor, to: CfgNodeId) Error!void {
-        try self.cfg.addEdgeWithKind(from.node, to, from.kind);
+        if (from.prong) |prong| {
+            try self.cfg.addProngEdge(from.node, to, prong);
+        } else {
+            try self.cfg.addEdgeWithKind(from.node, to, from.kind);
+        }
         self.reached.items[ids.cfgIndex(to)] = true;
     }
 
     /// Connects the cursor with an edge of the given kind. A cursor that already asks for a kind,
     /// such as the `try_success` of a last `try`, gets a node in between, so that both stay.
     pub fn connectAs(self: *FlowBuilder, from: Cursor, to: CfgNodeId, kind: EdgeKind) Error!void {
-        const node = if (from.kind == .normal) from.node else (try self.appendNode(from, IrNode.init(.nop))).node;
+        const node = if (from.kind == .normal and from.prong == null) from.node else (try self.appendNode(from, IrNode.init(.nop))).node;
         try self.connect(.{ .node = node, .kind = kind }, to);
     }
 

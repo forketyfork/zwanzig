@@ -1,4 +1,5 @@
 const std = @import("std");
+const analysis_stack_size = @import("../../compat.zig").analysis_stack_size;
 
 pub const Context = struct {
     threaded: ?std.Io.Threaded,
@@ -6,6 +7,7 @@ pub const Context = struct {
     pub fn init(allocator: std.mem.Allocator, thread_count: usize) !Context {
         return .{
             .threaded = .init(allocator, .{
+                .stack_size = analysis_stack_size,
                 .async_limit = .limited(thread_count),
                 .concurrent_limit = .limited(thread_count),
             }),

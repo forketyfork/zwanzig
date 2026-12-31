@@ -40,6 +40,12 @@ pub const AddressTaken = struct {
                 if (tree.nodeTag(init_node) != .address_of) continue;
                 if (!canWriteThrough(file.expr(@intFromEnum(type_node)), false)) try read_only.put(allocator, @intFromEnum(init_node), {});
             },
+            // `_ = &x;` only makes the compiler accept a `var` that never changes.
+            .assign => {
+                const target, const value = tree.nodes.items(.data)[i].node_and_node;
+                if (tree.nodeTag(value) != .address_of or tree.nodeTag(target) != .identifier) continue;
+                if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(target)), "_")) try read_only.put(allocator, @intFromEnum(value), {});
+            },
             else => {},
         };
         for (tree.nodes.items(.tag), 0..) |tag, i| {
@@ -231,6 +237,8 @@ pub const Effects = struct {
     /// It can write any memory that a pointer can reach: it holds a call, an assignment to a
     /// pointee, or assembly.
     writes_unseen: bool = false,
+    /// It assigns a place that a pointer can point to, so `p.*` can have a new value.
+    writes_pointee: bool = false,
     /// The names of the fields that it assigns through a pointer. `self.count = 0` can also change
     /// `other.count`, but no field with another name.
     written_fields: []const []const u8 = &.{},
@@ -248,6 +256,7 @@ pub fn effectsOf(arena: std.mem.Allocator, file: *const File, address_taken: *co
     try collector.scan(file.tree, node);
     return .{
         .writes_unseen = collector.writes_unseen,
+        .writes_pointee = collector.writes_unseen or collector.writes_pointee,
         .written_fields = collector.written_fields.items,
         .assigned = collector.assigned.items,
     };
@@ -260,6 +269,7 @@ const EffectCollector = struct {
     root: u32,
     elsewhere: ?*const GraphNodes,
     writes_unseen: bool = false,
+    writes_pointee: bool = false,
     written_fields: std.ArrayList([]const u8) = .empty,
     assigned: std.ArrayList(u32) = .empty,
 
@@ -301,6 +311,7 @@ const EffectCollector = struct {
         if (is_discard) return;
         if (assignment != self.root) try self.assigned.append(self.arena, target);
         const can_change_unseen = changeOf(self.file.expr(target), self.address_taken) != .never;
+        if (can_change_unseen) self.writes_pointee = true;
         switch (tree.nodes.items(.tag)[target]) {
             // Only this variable changes, unless a pointer to a part of it exists.
             .identifier => if (can_change_unseen and self.mayHoldFields(assignment, target)) {
@@ -566,6 +577,8 @@ test "the ways to take the address of a variable" {
         \\    write(&@field(by_name, "n"));
         \\    var payload: ?Box = .{};
         \\    (payload orelse return).change();
+        \\    var discarded: u8 = 0;
+        \\    _ = &discarded;
         \\    _ = .{ holder, view, constant_view };
         \\}
     , &.{ "argument", "far_argument", "stored", "field", "changed", "array", "optional", "looped", "foreign", "by_name", "payload" });

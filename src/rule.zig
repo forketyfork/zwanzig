@@ -18,8 +18,8 @@ pub const Rule = struct {
     name: []const u8,
     default_severity: Severity = .err,
     /// False for a rule that reads only the text or the tokens. Any other rule does not run on
-    /// a file that does not parse: the recovered tree lacks parts of the file, so a name can
-    /// look unused, or a cleanup missing, only because the parser dropped it.
+    /// a file that does not parse, whose tree has no nodes: a name could look unused, or a
+    /// cleanup missing, only because the code is not in the tree.
     needs_syntax_tree: bool = true,
     checkFn: *const fn (
         source: *Source,

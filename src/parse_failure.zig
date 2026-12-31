@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const compat = @import("compat.zig");
+const syntax = @import("syntax.zig");
 const sarif_uri = @import("sarif_uri.zig");
 
 pub const ParseFailure = struct {
@@ -55,6 +56,24 @@ pub const ParseFailure = struct {
             .line = location.line + 1,
             .column = location.column + tree.errorOffset(first) + 1,
             .message = owned_message,
+        };
+    }
+
+    /// Describes a file whose code nests too deeply at `token`.
+    pub fn tooDeep(
+        allocator: std.mem.Allocator,
+        file_path: []const u8,
+        tree: *const std.zig.Ast,
+        token: std.zig.Ast.TokenIndex,
+    ) std.mem.Allocator.Error!ParseFailure {
+        const owned_path = try allocator.dupe(u8, file_path);
+        errdefer allocator.free(owned_path);
+        const location = tree.tokenLocation(0, token);
+        return .{
+            .file_path = owned_path,
+            .line = location.line + 1,
+            .column = location.column + 1,
+            .message = try std.fmt.allocPrint(allocator, "the code nests more than {d} levels deep, which is the limit of zwanzig", .{syntax.max_depth}),
         };
     }
 

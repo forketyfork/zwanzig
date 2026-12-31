@@ -24,6 +24,7 @@ test {
     _ = @import("checkers/engine_scan.zig");
     _ = @import("checkers/optional_unwrap/guards.zig");
     _ = @import("checkers/optional_unwrap_engine.zig");
+    _ = @import("checkers/path_values.zig");
     _ = @import("checkers/slice_bounds_engine.zig");
     _ = @import("checkers/stack_escape_engine.zig");
     _ = @import("checkers/store_violations_engine.zig");
@@ -73,6 +74,7 @@ test {
     _ = @import("rules/suspicious_expression.zig");
     _ = @import("semantic/comptime_functions.zig");
     _ = @import("semantic/comptime_known.zig");
+    _ = @import("semantic/numbers.zig");
     _ = @import("semantic/members.zig");
     _ = @import("semantic/origins.zig");
     _ = @import("semantic/kinds.zig");
@@ -86,6 +88,7 @@ test {
     _ = @import("source.zig");
     _ = @import("source_lines.zig");
     _ = @import("suppression.zig");
+    _ = @import("syntax.zig");
     _ = @import("type_context.zig");
     _ = @import("types/type_info.zig");
     _ = @import("types/decl_index.zig");
