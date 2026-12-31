@@ -488,13 +488,18 @@ pub const ProgramState = struct {
 
     /// Check if there's a constraint proving a variable is non-null.
     pub fn hasNonNullConstraint(self: *const ProgramState, var_id: VarId) bool {
+        return self.hasNullCheck(var_id, false);
+    }
+
+    /// Whether the path conditions say that the variable is null.
+    pub fn hasNullConstraint(self: *const ProgramState, var_id: VarId) bool {
+        return self.hasNullCheck(var_id, true);
+    }
+
+    fn hasNullCheck(self: *const ProgramState, var_id: VarId, is_null: bool) bool {
         for (self.constraints.constraints.items) |constraint| {
             switch (constraint) {
-                .null_check => |nc| {
-                    if (nc.var_id == var_id and !nc.is_null) {
-                        return true;
-                    }
-                },
+                .null_check => |check| if (check.var_id == var_id and check.is_null == is_null) return true,
                 else => {},
             }
         }
