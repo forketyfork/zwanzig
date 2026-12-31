@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `unused-decl` no longer reports a public declaration that another file uses through an alias of a re-exported file (`const windows = os.windows;`), through a chain of re-exports or through a conditional import. (#315)
+- `unused-decl` no longer reports a declaration that is used through `anytype`, a type parameter, a field of a generic type or another value whose type it does not know. On the Zig 0.16.0 standard library, this and #315 remove about a third of the reports of the rule. (#316)
+- `unused-decl` and `stack-escape-engine` resolve an `@import` path relative to the importing file only. `../../a.zig` was taken for `a.zig`, an absolute path for a relative one, and a path relative to the current directory matched from any file. (#276)
+- A `build.zig` in the current directory that cannot be read is now reported. Before, `unused-decl` ignored the error and could report the public API of the package. (#276)
 - Files larger than 10 MB are now analyzed. Before, one such file ended the run with `error: StreamTooLong` and no file name. (#274)
 - On a file that does not parse, only the rules that read its text or tokens report: `todo`, `dupe-import` and `unknown-suppression`. The other rules reported names as unused because the parser had dropped their uses. `unused-decl` now counts every name in such a file as used, so the file causes no reports in other files. (#317)
 - Zwanzig no longer crashes on declarations that depend on themselves, in one file or through several. This affected `unused-decl` (`const a: b.T = undefined; const b: a.T = undefined;`) and `slice-bounds-engine` (`const i = i + 1;` used as an index). The type or value of such a declaration is unknown. (#273)

@@ -6,6 +6,8 @@ const Diagnostic = @import("diagnostic.zig").Diagnostic;
 const import_resolver = @import("analysis/import_resolver.zig");
 const read_failure = @import("read_failure.zig");
 const Source = @import("source.zig").Source;
+const Bindings = @import("bindings.zig").Bindings;
+const types = @import("semantic/types.zig");
 const suppression = @import("suppression.zig");
 
 const rule_id = "unused-decl";
@@ -636,12 +638,13 @@ fn collectProjectUsedDecls(
         .resolution = resolution,
         .table = &table,
         .marks = &marks,
+        .has_std = resolution.lookup.resolveImport("", "std") != null,
     };
     defer references.deinit();
     for (files, 0..) |*file, file_index| {
         if (parses(&file.tree)) try references.scanFile(file_index) else try references.scanTokens(&file.tree);
     }
-    try references.markNamesOfUnknownFiles();
+    try references.markNamesOfUnknownReferences();
 
     // The public surface of a used declaration uses the declarations it names.
     while (marks.pending.pop()) |decl_index| {
@@ -667,18 +670,24 @@ fn collectProjectUsedDecls(
 ///   and for the file whose root struct is the type of the receiver;
 /// - a typed declaration whose initializer calls a method on the result
 ///   location type, such as `const list: List = .init(gpa);`.
+///
+/// When the receiver or the result location is not known, as for `anytype`, the reference
+/// counts for every declaration with the name: a report that leads the reader to delete a used
+/// declaration costs more than a missed one.
 const ReferenceScanner = struct {
     allocator: std.mem.Allocator,
     resolution: *Resolution,
     table: *const DeclTable,
     marks: *UsedDecls,
-    /// The candidate names that a file which does not parse mentions.
-    names_of_unknown_files: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// True when the run analyzes the standard library itself.
+    has_std: bool,
+    /// The candidate names in references that may mean any file.
+    names_of_unknown_references: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
     const Error = std.mem.Allocator.Error;
 
     fn deinit(self: *ReferenceScanner) void {
-        self.names_of_unknown_files.deinit(self.allocator);
+        self.names_of_unknown_references.deinit(self.allocator);
     }
 
     fn scanFile(self: *ReferenceScanner, file_index: usize) Error!void {
@@ -696,6 +705,11 @@ const ReferenceScanner = struct {
 
         const has_decls = self.table.fileHasDecls(file_index);
 
+        var bindings = try Bindings.init(self.allocator, tree);
+        defer bindings.deinit();
+        var file = try types.File.init(self.allocator, tree, &bindings, null);
+        defer file.deinit(self.allocator);
+
         for (tags, 0..) |tag, node_index| {
             switch (tag) {
                 .identifier => {
@@ -709,12 +723,21 @@ const ReferenceScanner = struct {
                     const name_id = self.table.nameId(name) orelse continue;
                     const receiver = @intFromEnum(datas[node_index].node_and_token[0]);
 
+                    var is_known = false;
                     for (try self.resolution.import_targets.nodeTargets(file_index, receiver)) |target_index| {
                         if (target_index != file_index) try self.marks.markNamed(target_index, name_id);
+                        if (types.containerHasMember(self.resolution.files[target_index].tree, 0, name)) is_known = true;
                     }
                     if (try resolver.resolveExprType(receiver)) |receiver_type| {
                         try self.marks.markNamed(receiver_type.file_index, name_id);
+                        // The resolver does not consider scopes, so its answer can be the type of
+                        // another value with the same name. Such a type has no such member.
+                        if (resolver.containerNode(receiver_type)) |container_node| {
+                            if (types.containerHasMember(self.resolution.files[receiver_type.file_index].tree, container_node, name)) is_known = true;
+                        }
                     }
+                    if (is_known or self.isMemberKnownInFile(file.expr(receiver), name)) continue;
+                    try self.names_of_unknown_references.put(self.allocator, name_id, {});
                 },
                 .simple_var_decl,
                 .aligned_var_decl,
@@ -728,11 +751,28 @@ const ReferenceScanner = struct {
                     const name_id = self.table.nameId(method_name) orelse continue;
                     if (try resolver.resultTypeFile(full)) |type_file_index| {
                         try self.marks.markNamed(type_file_index, name_id);
+                        continue;
                     }
+                    const result_type = file.expr(@intFromEnum(full.ast.type_node.unwrap() orelse continue)).payloadType();
+                    if (self.isMemberKnownInFile(result_type, method_name)) continue;
+                    try self.names_of_unknown_references.put(self.allocator, name_id, {});
                 },
                 else => {},
             }
         }
+    }
+
+    /// True when `name` is not a declaration of another file, judged from the file of the
+    /// receiver alone: the member of a container that the file declares, of the standard
+    /// library, or of a slice or an array.
+    fn isMemberKnownInFile(self: *const ReferenceScanner, receiver: types.Expr, name: []const u8) bool {
+        const declared = if (receiver.declaredType()) |receiver_type| receiver_type.pointeeOrSelf() else receiver;
+        if (declared.container()) |container| return container.hasMember(name);
+        if (!self.has_std and receiver.isFromStd()) return true;
+        return declared.node != receiver.node and switch (declared.shape()) {
+            .slice, .pointer_free => true,
+            .pointer, .other => declared.isArrayType(),
+        };
     }
 
     /// The syntax tree of a file that does not parse lacks parts of the file, so its
@@ -741,15 +781,15 @@ const ReferenceScanner = struct {
         for (tree.tokens.items(.tag), 0..) |tag, token| {
             if (tag != .identifier) continue;
             const name_id = self.table.nameId(normalizeIdentifier(tree.tokenSlice(@intCast(token)))) orelse continue;
-            try self.names_of_unknown_files.put(self.allocator, name_id, {});
+            try self.names_of_unknown_references.put(self.allocator, name_id, {});
         }
     }
 
-    fn markNamesOfUnknownFiles(self: *ReferenceScanner) Error!void {
-        if (self.names_of_unknown_files.count() == 0) return;
+    fn markNamesOfUnknownReferences(self: *ReferenceScanner) Error!void {
+        if (self.names_of_unknown_references.count() == 0) return;
         for (self.table.decls, 0..) |decl, decl_index| {
             const name_id = self.table.nameId(decl.normalized_name) orelse unreachable;
-            if (self.names_of_unknown_files.contains(name_id)) try self.marks.markDecl(@intCast(decl_index));
+            if (self.names_of_unknown_references.contains(name_id)) try self.marks.markDecl(@intCast(decl_index));
         }
     }
 };
@@ -1392,4 +1432,115 @@ test "project unused declarations: a chain of declarations as long as the file e
         .{ "x.zig", content.items },
         .{ "y.zig", "pub const value = 1;\npub const used = 2;\n" },
     }, &.{"value"}, &.{"used"});
+}
+
+test "project unused declarations follow an alias of a re-exported file" {
+    try expectReportsOf(&.{
+        .{
+            "main.zig",
+            \\const os = @import("os.zig");
+            \\const windows = os.windows;
+            \\const again = windows;
+            \\const api = @import("root.zig").os.maybe;
+            \\fn run(window: again.Window) void {
+            \\    _ = windows.throughAlias;
+            \\    _ = again.throughAliasOfAlias;
+            \\    _ = api.throughCondition;
+            \\    window.throughType();
+            \\}
+            \\
+        },
+        .{ "root.zig", "pub const os = @import(\"os.zig\");\n" },
+        .{ "os.zig", "pub const windows = @import(\"windows.zig\");\npub const maybe = if (enabled) @import(\"capi.zig\") else void;\n" },
+        .{
+            "windows.zig",
+            \\pub const Window = @import("Window.zig");
+            \\pub const throughAlias = 1;
+            \\pub const throughAliasOfAlias = 2;
+            \\pub const notUsed = 3;
+            \\
+        },
+        .{ "capi.zig", "pub const throughCondition = 1;\npub const notUsedInApi = 2;\n" },
+        .{ "Window.zig", "x: u32,\npub fn throughType(_: @This()) void {}\npub fn notUsedInType(_: @This()) void {}\n" },
+    }, &.{ "notUsed", "notUsedInApi", "notUsedInType" }, &.{ "throughAlias", "throughAliasOfAlias", "throughCondition", "throughType" });
+}
+
+test "project unused declarations: an access through an unknown receiver may mean any file" {
+    try expectReportsOf(&.{
+        .{
+            "main.zig",
+            \\const std = @import("std");
+            \\fn Renderer(comptime Api: type) type {
+            \\    return struct {
+            \\        api: Api,
+            \\        fn draw(self: *@This()) void {
+            \\            self.api.genericField();
+            \\        }
+            \\    };
+            \\}
+            \\fn step(comptime tables: type, api: anytype) void {
+            \\    _ = tables.typeParameter;
+            \\    api.anytypeParameter();
+            \\    const made: @TypeOf(api) = .resultLocation(1);
+            \\    _ = made;
+            \\}
+            \\const Local = struct {
+            \\    fn ofLocalType(_: Local) void {}
+            \\};
+            \\fn known(local: Local, text: []const u8, list: *std.ArrayList(u8)) void {
+            \\    local.ofLocalType();
+            \\    _ = text.len;
+            \\    std.mem.ofStdNamespace();
+            \\    list.ofStdType();
+            \\    var other = std.ArrayList(u8).init(1);
+            \\    other.ofStdValue();
+            \\}
+            \\
+        },
+        .{
+            "Gl.zig",
+            \\pub fn genericField() void {}
+            \\pub fn anytypeParameter() void {}
+            \\pub fn resultLocation() void {}
+            \\pub const typeParameter = 1;
+            \\pub fn ofLocalType() void {}
+            \\pub const len = 1;
+            \\pub fn ofStdNamespace() void {}
+            \\pub fn ofStdType() void {}
+            \\pub fn ofStdValue() void {}
+            \\
+        },
+    }, &.{ "ofLocalType", "len", "ofStdNamespace", "ofStdType", "ofStdValue" }, &.{ "genericField", "anytypeParameter", "resultLocation", "typeParameter" });
+}
+
+test "project unused declarations: the use at the end of a very long chain of calls counts" {
+    const allocator = std.testing.allocator;
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(allocator);
+    try content.appendSlice(allocator, "const Q = @import(\"q.zig\");\nfn run() void {\n    const q0 = Q{};\n");
+    for (0..600) |i| try content.print(allocator, "    const q{d} = q{d}.next(q{d});\n", .{ i + 1, i, i });
+    try content.appendSlice(allocator, "    q600.atTheEnd();\n}\n");
+    try expectReportsOf(&.{
+        .{ "main.zig", content.items },
+        .{ "q.zig", "const Q = @This();\nx: u32 = 0,\npub fn next(q: Q, _: Q) Q {\n    return q;\n}\npub fn atTheEnd(_: Q) void {}\npub fn notUsed(_: Q) void {}\n" },
+    }, &.{"notUsed"}, &.{ "next", "atTheEnd" });
+}
+
+test "project unused declarations: a build.zig that cannot be read is listed" {
+    const allocator = std.testing.allocator;
+    var project = try GeneratedProject.init(allocator);
+    defer project.deinit();
+    try project.addFile("a.zig", "pub fn f() void {}\n");
+
+    var lookup = try import_resolver.FileLookup.init(allocator, "/", project.paths.items);
+    defer lookup.deinit();
+    var roots = try FileSet.initEmpty(allocator, 1);
+    defer roots.deinit(allocator);
+
+    // A directory cannot be read as a file.
+    try markExternalBuildRootSourceFiles(&project.io_context, allocator, &lookup, project.dir.path(), &roots, &project.read_failures);
+    try std.testing.expectEqual(@as(usize, 1), project.read_failures.count());
+
+    try markExternalBuildRootSourceFiles(&project.io_context, allocator, &lookup, "no-such-directory/build.zig", &roots, &project.read_failures);
+    try std.testing.expectEqual(@as(usize, 1), project.read_failures.count());
 }

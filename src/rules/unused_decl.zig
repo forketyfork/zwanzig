@@ -224,6 +224,8 @@ pub const UnusedDeclRule = struct {
         const token = tree.nodeMainToken(@enumFromInt(node));
         if (token >= tree.firstToken(owner) and token <= tree.lastToken(owner)) return true;
         if (decl.is_function) return true;
+        // A type parameter or a value of an unknown type may stand for any container of the file.
+        if (accessed == null and !base.isFromStd() and !isInImport(base)) return true;
         const owner_name = containerName(file, decl.owner.node) orelse return true;
         return mentionsName(base, owner_name);
     }

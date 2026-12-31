@@ -198,6 +198,11 @@ pub const Container = struct {
         return aliasInitOf(self.file, decl);
     }
 
+    /// True when the container has a field or a declaration named `name`.
+    pub fn hasMember(self: Container, name: []const u8) bool {
+        return containerHasMember(self.file.tree, self.node, name);
+    }
+
     /// The function named `name` that the container declares.
     pub fn function(self: Container, name: []const u8) ?Expr {
         const tree = self.file.tree;
@@ -951,6 +956,46 @@ pub const Expr = struct {
         }
     }
 
+    /// True when the expression names a part of `std` or `builtin`, such as `std.mem`, or is a
+    /// value of a type that one of them declares: `list` for `list: std.ArrayList(u8)`. A field
+    /// of such a value, or the result of a call, can still have a type of the project.
+    pub fn isFromStd(self: Expr) bool {
+        if (self.isStdName(max_depth)) return true;
+        if (self.declaredType()) |declared| {
+            return declared.payloadType().pointeeOrSelf().isStdName(max_depth);
+        }
+        // `var list = std.ArrayList(u8).init(gpa);`
+        const tree = self.file.tree;
+        const decl = self.file.varDeclOf(self.node) orelse return false;
+        var value = self.at(decl.ast.init_node.unwrap() orelse return false);
+        if (value.tag() == .@"try") value = value.at(value.data().node);
+        var buffer: [1]Ast.Node.Index = undefined;
+        const call = tree.fullCall(&buffer, @enumFromInt(value.node)) orelse return false;
+        if (tree.nodeTag(call.ast.fn_expr) != .field_access) return false;
+        const base, const name_token = tree.nodeData(call.ast.fn_expr).node_and_token;
+        return std.mem.startsWith(u8, tree.tokenSlice(name_token), "init") and self.at(base).isStdName(max_depth);
+    }
+
+    fn isStdName(self: Expr, depth: u32) bool {
+        if (depth == 0) return false;
+        const tree = self.file.tree;
+        switch (self.tag()) {
+            .identifier => return (self.aliasInit() orelse return false).isStdName(depth - 1),
+            .field_access => return self.at(self.data().node_and_token[0]).isStdName(depth - 1),
+            .call, .call_comma, .call_one, .call_one_comma => {
+                // Only a function that returns a type has a TitleCase name.
+                var buffer: [1]Ast.Node.Index = undefined;
+                const call = tree.fullCall(&buffer, @enumFromInt(self.node)) orelse return false;
+                const name_token = tree.lastToken(call.ast.fn_expr);
+                return std.ascii.isUpper(tree.tokenSlice(name_token)[0]) and self.at(call.ast.fn_expr).isStdName(depth - 1);
+            },
+            else => {
+                const import_path = self.importPath() orelse return false;
+                return std.mem.eql(u8, import_path, "std") or std.mem.eql(u8, import_path, "builtin");
+            },
+        }
+    }
+
     /// The string of `@import("...")`.
     pub fn importPath(self: Expr) ?[]const u8 {
         const tree = self.file.tree;
@@ -971,6 +1016,34 @@ pub const Expr = struct {
         return target.pointeeOrSelf().isStdPath(&.{ "mem", "Allocator" });
     }
 };
+
+/// True when the container has a field or a declaration named `name`. A node of 0 is the file.
+pub fn containerHasMember(tree: *const Ast, container_node: u32, name: []const u8) bool {
+    var buffer: [2]Ast.Node.Index = undefined;
+    const members = if (container_node == 0)
+        tree.rootDecls()
+    else
+        (tree.fullContainerDecl(&buffer, @enumFromInt(container_node)) orelse return false).ast.members;
+    for (members) |member| {
+        const name_token = memberNameToken(tree, member) orelse continue;
+        // A name with escape sequences can be any name.
+        const member_name = identifierName(tree, name_token) orelse return true;
+        if (std.mem.eql(u8, member_name, name)) return true;
+    }
+    return false;
+}
+
+/// The token with the name of a field, a variable or a function. Null for any other member.
+fn memberNameToken(tree: *const Ast, member: Ast.Node.Index) ?Ast.TokenIndex {
+    if (tree.fullContainerField(member)) |field| {
+        // A field of an enum has no type, so the parser takes its name for the type of a tuple field.
+        return if (tree.tokenTag(field.ast.main_token) == .identifier) field.ast.main_token else null;
+    }
+    if (tree.fullVarDecl(member)) |full| return full.ast.mut_token + 1;
+    var buffer: [1]Ast.Node.Index = undefined;
+    const proto = tree.fullFnProto(&buffer, member) orelse return null;
+    return proto.name_token;
+}
 
 /// The declared return type of a function declaration or prototype.
 fn returnTypeOf(function: Expr) ?Expr {

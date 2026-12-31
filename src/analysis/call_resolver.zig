@@ -697,6 +697,13 @@ pub const ProjectTypeResolver = struct {
         return null;
     }
 
+    /// The declaration of the container that the type denotes; 0 for the struct that a file is.
+    /// Null when the name of the type does not lead to one.
+    pub fn containerNode(self: ProjectTypeResolver, resolved: ResolvedType) ?u32 {
+        const name = resolved.type_name orelse return 0;
+        return self.findNamedContainerNode(resolved.file_index, name);
+    }
+
     fn resolveFieldType(self: ProjectTypeResolver, base_type: ResolvedType, field_name: []const u8) Error!?ResolvedType {
         if (base_type.type_name) |container_name| {
             if (self.findNamedContainerNode(base_type.file_index, container_name)) |container_node| {
