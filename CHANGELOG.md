@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `sentinel-alloc` reports an allocation only when it sees that a slice without the sentinel receives it, such as a `[]u8` field or a return type `[]u8`. Before, it reported every allocation that it could not prove safe, which was mostly wrong on real code. (#359)
+- `identifier-style` now knows what a call gives when the called function is reached through a constant, such as `pub const TaggedUnion = @import("union.zig").TaggedUnion;`. (#307)
+- `stack-escape-engine` no longer reports the address of a field or an element of a local whose type is not known, such as `const run = b.addSystemCommand(...); return &run.step;`: the local may be a pointer. `&run` itself is still reported, and so is `&x.field` when the type of `x` is known to be a value. (#307)
+- `stack-escape-engine` no longer reports threads that are kept in a local array or list and joined by a later loop, such as `for (threads) |t| t.join();`, also in a `defer`. It now reports a thread whose handle another `spawn` overwrites before the join, and the threads of earlier rounds when a `spawn` in a loop fails and the function returns without a join. (#308)
+- `stack-escape-engine` no longer reports `const final = buf; return &final;` in a private function that is called at compile time only. (#309)
 
 ## [0.22.0] - 2026-12-31
 

@@ -8,6 +8,7 @@
 const std = @import("std");
 const ast_walk = @import("../ast_walk.zig");
 const bindings_mod = @import("../bindings.zig");
+const compat = @import("../compat.zig");
 const call_utils = @import("../analysis/call_utils.zig");
 const control_flow = @import("../analysis/control_flow.zig");
 const type_exprs = @import("../analysis/type_exprs.zig");
@@ -405,6 +406,22 @@ pub const Callee = struct {
         return self.receiver != null and param_index == 0;
     }
 
+    /// The position of the parameter of this function that the identifier `name` names.
+    fn parameterIndex(self: Callee, name: Expr) ?u32 {
+        if (name.tag() != .identifier) return null;
+        const decl = name.file.declOf(name.node) orelse return null;
+        if (decl.kind != .param or decl.node != self.function.node) return null;
+        const tree = name.file.tree;
+        var buffer: [1]Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, @enumFromInt(decl.node)) orelse return null;
+        var params = proto.iterate(tree);
+        var index: u32 = 0;
+        while (params.next()) |param| : (index += 1) {
+            if (param.name_token == decl.name_token) return index;
+        }
+        return null;
+    }
+
     /// The expression that `call`, a call of this function, gives for a declared parameter.
     pub fn argument(self: Callee, call: Expr, param_index: u32) ?Expr {
         if (self.isReceiver(param_index)) return self.receiver;
@@ -412,6 +429,23 @@ pub const Callee = struct {
         const full = call.file.tree.fullCall(&buffer, @enumFromInt(call.node)) orelse return null;
         const index = if (self.receiver != null) param_index - 1 else param_index;
         return if (index < full.ast.params.len) call.at(full.ast.params[index]) else null;
+    }
+};
+
+/// How a variable reaches the fields and elements of its value.
+pub const Holding = enum {
+    /// Nothing tells, as for the result of a function that is not analyzed.
+    unknown,
+    /// The variable holds them.
+    value,
+    /// The variable is a pointer.
+    pointer,
+    /// The variable is a slice, so `ptr` and `len` are its own fields. A pointer to an array and
+    /// a slice have the slice as their common type.
+    slice,
+
+    fn join(self: Holding, other: Holding) Holding {
+        return @enumFromInt(@max(@intFromEnum(self), @intFromEnum(other)));
     }
 };
 
@@ -710,15 +744,34 @@ pub const Expr = struct {
                 const base = self.at(base_node);
                 const base_type = base.accessedTypeAt(depth -| 1);
                 const holder = (base_type orelse base).containerWithin(depth -| 1) orelse return null;
+                const name = identifierName(tree, name_token) orelse return null;
                 return .{
-                    .function = holder.function(identifierName(tree, name_token) orelse return null) orelse return null,
+                    .function = holder.function(name) orelse
+                        (holder.aliasInit(name) orelse return null).functionAt(depth -| 1) orelse return null,
                     .receiver = if (base_type != null) base else null,
                 };
             },
+            .identifier => return .{ .function = fn_expr.functionAt(depth) orelse return null, .receiver = null },
+            else => return null,
+        }
+    }
+
+    /// The function that an expression names, also through constants such as
+    /// `const make = library.make;`.
+    fn functionAt(self: Expr, depth: u32) ?Expr {
+        if (depth == 0) return null;
+        switch (self.tag()) {
             .identifier => {
-                const decl = self.file.declOf(fn_expr.node) orelse return null;
-                if (decl.kind != .container_fn) return null;
-                return .{ .function = self.at(decl.node), .receiver = null };
+                const decl = self.file.declOf(self.node) orelse return null;
+                if (decl.kind == .container_fn) return self.at(decl.node);
+                return (self.aliasInit() orelse return null).functionAt(depth - 1);
+            },
+            .field_access => {
+                const base, const name_token = self.data().node_and_token;
+                const holder = self.at(base).containerWithin(depth - 1) orelse return null;
+                const name = identifierName(self.file.tree, name_token) orelse return null;
+                if (holder.function(name)) |function| return function;
+                return (holder.aliasInit(name) orelse return null).functionAt(depth - 1);
             },
             else => return null,
         }
@@ -787,6 +840,217 @@ pub const Expr = struct {
         }
         const declared = self.declaredType() orelse return false;
         return declared.isArrayType();
+    }
+
+    /// Whether a variable that is initialized with the expression holds the fields and elements
+    /// itself, or reaches them through a pointer or slice.
+    pub fn holding(self: Expr) Holding {
+        // The depth alone does not bound the work: each arm of a `switch` can name another one.
+        var steps: u32 = 1024;
+        return self.holdingAt(null, max_depth, &steps);
+    }
+
+    const Wrapper = enum { error_union, optional };
+
+    /// The holding of the value of the expression, after `wrapper` is taken off it.
+    fn holdingAt(self: Expr, wrapper: ?Wrapper, depth: u32, steps: *u32) Holding {
+        if (depth == 0 or steps.* == 0) return .unknown;
+        steps.* -= 1;
+        const tree = self.file.tree;
+        if (self.valueTypeAt(depth)) |value_type| {
+            const payload = if (wrapper) |known| switch (known) {
+                // `fn f() !T` declares `T`, and so does a call of it.
+                .error_union => value_type.errorUnionPayload(),
+                .optional => value_type.optionalChild() orelse return .unknown,
+            } else value_type;
+            const by_type = payload.typeHolding(depth, steps);
+            if (by_type != .unknown) return by_type;
+        }
+        var buffer: [2]Ast.Node.Index = undefined;
+        if (tree.fullStructInit(&buffer, @enumFromInt(self.node)) != null) return .value;
+        if (tree.fullArrayInit(&buffer, @enumFromInt(self.node)) != null) return .value;
+        switch (self.tag()) {
+            .address_of, .string_literal, .multiline_string_literal => return .pointer,
+            .slice, .slice_open, .slice_sentinel => return .slice,
+            // A pointer to an array by its syntax. What any other pointer leads to is told by its
+            // type only.
+            .deref => return switch (self.at(self.data().node).tag()) {
+                .slice, .slice_open, .slice_sentinel, .string_literal, .multiline_string_literal => .value,
+                else => .unknown,
+            },
+            .array_cat => {
+                const left, const right = self.data().node_and_node;
+                return self.alternativesHolding(&.{ left, right }, wrapper, depth, steps);
+            },
+            .call, .call_comma, .call_one, .call_one_comma => {
+                // `fn create(comptime T: type) T` returns what the caller asks for.
+                const target = self.calleeAt(depth) orelse return .unknown;
+                const return_type = returnTypeOf(target.function) orelse return .unknown;
+                if (return_type.typeOfOperand()) |operand| {
+                    const index = target.parameterIndex(operand) orelse return .unknown;
+                    return (target.argument(self, index) orelse return .unknown).holdingAt(wrapper, depth - 1, steps);
+                }
+                const index = target.parameterIndex(return_type.errorUnionPayload()) orelse return .unknown;
+                const argument = target.argument(self, index) orelse return .unknown;
+                return if (argument.isTypeValued()) argument.typeHolding(depth - 1, steps) else .unknown;
+            },
+            .grouped_expression => return self.at(self.data().node_and_token[0]).holdingAt(wrapper, depth - 1, steps),
+            .@"comptime", .@"nosuspend" => return self.at(self.data().node).holdingAt(wrapper, depth - 1, steps),
+            .identifier => {
+                const decl = self.file.varDeclOf(self.node) orelse return .unknown;
+                return self.at(decl.ast.init_node.unwrap() orelse return .unknown).holdingAt(wrapper, depth - 1, steps);
+            },
+            // Two wrappers at once are told by a declared type only.
+            .@"try" => return if (wrapper != null) .unknown else self.at(self.data().node).holdingAt(.error_union, depth - 1, steps),
+            .@"catch", .@"orelse" => {
+                const operand, const other = self.data().node_and_node;
+                const taken_off: Wrapper = if (self.tag() == .@"catch") .error_union else .optional;
+                const payload = if (wrapper == null) self.at(operand).holdingAt(taken_off, depth - 1, steps) else .unknown;
+                return payload.join(self.alternativesHolding(&.{other}, wrapper, depth, steps));
+            },
+            .@"if", .if_simple => {
+                const full = tree.fullIf(@enumFromInt(self.node)) orelse return .unknown;
+                const else_expr = full.ast.else_expr.unwrap() orelse return .unknown;
+                return self.alternativesHolding(&.{ full.ast.then_expr, else_expr }, wrapper, depth, steps);
+            },
+            .@"switch", .switch_comma => {
+                var found: Holding = .unknown;
+                for (tree.switchFull(@enumFromInt(self.node)).ast.cases) |case_node| {
+                    const case = tree.fullSwitchCase(case_node) orelse continue;
+                    found = found.join(self.alternativesHolding(&.{case.ast.target_expr}, wrapper, depth, steps));
+                }
+                return found;
+            },
+            .block, .block_semicolon, .block_two, .block_two_semicolon => {
+                const brace = tree.nodeMainToken(@enumFromInt(self.node));
+                if (brace < 2 or tree.tokenTag(brace - 1) != .colon) return .unknown;
+                var breaks: LabeledBreaks = .{ .block = self, .label = tree.tokenSlice(brace - 2), .wrapper = wrapper, .depth = depth, .steps = steps };
+                ast_walk.walkChildren(LabeledBreaks, tree, self.node, &breaks, LabeledBreaks.visit) catch |err| switch (err) {};
+                return breaks.found;
+            },
+            else => {
+                // `[_]u8{0} ** 64` is an array, `"-" ** 64` a pointer to one.
+                if (!compat.isArrayMultTag(self.tag())) return .unknown;
+                return self.at(self.data().node_and_node[0]).holdingAt(wrapper, depth - 1, steps);
+            },
+        }
+    }
+
+    /// Alternatives have one type in common, so one of them tells for all.
+    fn alternativesHolding(self: Expr, nodes: []const Ast.Node.Index, wrapper: ?Wrapper, depth: u32, steps: *u32) Holding {
+        var found: Holding = .unknown;
+        for (nodes) |node| {
+            if (control_flow.neverYieldsValue(self.file.tree, @intFromEnum(node))) continue;
+            found = found.join(self.at(node).holdingAt(wrapper, depth - 1, steps));
+        }
+        return found;
+    }
+
+    /// What the `break` statements of a labeled block give.
+    const LabeledBreaks = struct {
+        block: Expr,
+        label: []const u8,
+        wrapper: ?Wrapper,
+        depth: u32,
+        steps: *u32,
+        found: Holding = .unknown,
+
+        fn visit(tree: *const Ast, node: u32, self: *LabeledBreaks) error{}!void {
+            if (node == 0) return;
+            switch (tree.nodeTag(@enumFromInt(node))) {
+                .fn_decl => return,
+                .@"break" => {
+                    const label_token, const value = tree.nodeData(@enumFromInt(node)).opt_token_and_opt_node;
+                    const is_own = if (label_token.unwrap()) |token| std.mem.eql(u8, tree.tokenSlice(token), self.label) else false;
+                    if (is_own) {
+                        if (value.unwrap()) |given| {
+                            self.found = self.found.join(self.block.alternativesHolding(&.{given}, self.wrapper, self.depth, self.steps));
+                        }
+                    }
+                },
+                else => {},
+            }
+            try ast_walk.walkChildren(LabeledBreaks, tree, node, self, visit);
+        }
+    };
+
+    /// The `x` of `@TypeOf(x)`.
+    fn typeOfOperand(self: Expr) ?Expr {
+        const name = type_exprs.builtinCallName(self.file.tree, self.node) orelse return null;
+        if (!std.mem.eql(u8, name, "@TypeOf")) return null;
+        var buffer: [2]Ast.Node.Index = undefined;
+        const params = self.file.tree.builtinCallParams(&buffer, @enumFromInt(self.node)) orelse return null;
+        return if (params.len == 1) self.at(params[0]) else null;
+    }
+
+    /// Whether a value of the type that the expression spells holds its fields and elements.
+    fn typeHolding(self: Expr, depth: u32, steps: *u32) Holding {
+        const spelled = self.withoutAliases();
+        switch (spelled.shape()) {
+            .pointer => return .pointer,
+            .slice => return .slice,
+            .pointer_free => return .value,
+            .other => {},
+        }
+        switch (spelled.tag()) {
+            .array_type, .array_type_sentinel, .optional_type, .error_union => return .value,
+            else => {},
+        }
+        if (spelled.container() != null or std_models.isValueType(spelled)) return .value;
+        if (depth == 0 or steps.* == 0) return .unknown;
+        steps.* -= 1;
+        if (spelled.typeOfOperand()) |operand| return operand.holdingAt(null, depth - 1, steps);
+        switch (spelled.tag()) {
+            // `const Impl = if (is_windows) struct { ... } else struct { ... };`
+            .@"if", .if_simple => {
+                const full = spelled.file.tree.fullIf(@enumFromInt(spelled.node)) orelse return .unknown;
+                const else_type = spelled.at(full.ast.else_expr.unwrap() orelse return .unknown).typeHolding(depth - 1, steps);
+                const then_type = spelled.at(full.ast.then_expr).typeHolding(depth - 1, steps);
+                return if (then_type == else_type) then_type else .unknown;
+            },
+            // `std.atomic.Value(u32)`
+            .call, .call_comma, .call_one, .call_one_comma => {
+                const function = spelled.genericFunction() orelse return .unknown;
+                return if (function.isStdStruct()) .value else .unknown;
+            },
+            // A type parameter or a name of another package may be a pointer type.
+            else => return if (spelled.isStdStruct()) .value else .unknown,
+        }
+    }
+
+    /// The type expression that a chain of names ends at.
+    fn withoutAliases(self: Expr) Expr {
+        var current = self;
+        for (0..max_depth) |_| {
+            current = switch (current.tag()) {
+                .identifier, .field_access => current.aliasTargetAt(max_depth) orelse return current,
+                .grouped_expression => current.at(current.data().node_and_token[0]),
+                else => return current,
+            };
+        }
+        return current;
+    }
+
+    /// True for `std.a.b`, a type or type function of the standard library that is taken for a
+    /// struct, enum or union. In the namespaces that declare the types of an operating system, and
+    /// in `std.meta`, which computes types, many are not.
+    fn isStdStruct(self: Expr) bool {
+        var current = self;
+        for (0..max_depth) |_| {
+            if (current.tag() == .field_access) {
+                const base, const name_token = current.data().node_and_token;
+                const name = current.file.tree.tokenSlice(name_token);
+                for ([_][]const u8{ "os", "c", "posix", "meta" }) |namespace| {
+                    if (std.mem.eql(u8, name, namespace)) return false;
+                }
+                current = current.at(base);
+                if (current.isStdPath(&.{})) return true;
+                continue;
+            }
+            if (current.tag() != .identifier) return false;
+            current = current.aliasInit() orelse return false;
+        }
+        return false;
     }
 
     /// True when the declared type of the expression is a pointer or a slice.
@@ -1184,18 +1448,16 @@ pub const Expr = struct {
 
     /// `T` for `?T`, also through aliases (`const Maybe = ?T;`).
     fn optionalChild(self: Expr) ?Expr {
-        var current = self;
-        for (0..max_depth) |_| {
-            if (current.tag() == .optional_type) return current.at(current.data().node);
-            current = current.aliasTargetAt(max_depth) orelse return null;
-        }
-        return null;
+        const spelled = self.withoutAliases();
+        if (spelled.tag() != .optional_type) return null;
+        return spelled.at(spelled.data().node);
     }
 
     /// `fn f() !T` declares `T` as its return type; only `E!T` has an error union node.
     fn errorUnionPayload(self: Expr) Expr {
-        if (self.tag() != .error_union) return self;
-        return self.at(self.data().node_and_node[1]);
+        const spelled = self.withoutAliases();
+        if (spelled.tag() != .error_union) return self;
+        return spelled.at(spelled.data().node_and_node[1]);
     }
 
     /// True for the expression `type`.
@@ -1818,6 +2080,60 @@ test "a shape is pointer-free only when every field is" {
     try std.testing.expectEqual(Shape.pointer_free, (try file.value("flat")).shape());
     try std.testing.expectEqual(Shape.other, (try file.value("holder")).shape());
     try std.testing.expectEqual(Shape.other, (try file.value("cycle_a")).shape());
+}
+
+test "a variable holds its value, a pointer, a slice, or something unknown" {
+    var file = TestFile.init(
+        \\const std = @import("std");
+        \\const Node = struct { count: u32 };
+        \\const Maybe = ?*Node;
+        \\const Fallible = anyerror!*Node;
+        \\fn make() !Node {}
+        \\fn maybe() Maybe {}
+        \\fn fallible() Fallible {}
+        \\fn array() anyerror!*[4]u8 {}
+        \\fn create(comptime T: type) T {}
+        \\const alias = make;
+        \\fn same(x: anytype) @TypeOf(x) {}
+        \\fn f(node: *Node, slice: []u8, any: anytype) !void {
+        \\    const v1 = try alias();
+        \\    const v2 = .{ .count = 1 };
+        \\    const v3 = [_]u8{0} ++ any.tail;
+        \\    const v4 = any.get() catch Node{ .count = 1 };
+        \\    const v5 = create(Node);
+        \\    const v6 = std.mem.zeroes(Node);
+        \\    const p1 = try fallible();
+        \\    const p2 = maybe() orelse node;
+        \\    const p3 = create(*Node);
+        \\    const p4 = "a" ++ "b";
+        \\    const s1 = array() catch slice;
+        \\    const s2 = blk: { break :blk slice; };
+        \\    const v7 = "abc".*;
+        \\    const v8 = @as(@TypeOf(v2), undefined);
+        \\    const v9 = same(v2);
+        \\    const v10 = @as(std.atomic.Value(u32), .init(0));
+        \\    const p5 = try (if (slice.len == 0) fallible() else fallible());
+        \\    const p6 = (if (slice.len == 0) maybe() else null) orelse return;
+        \\    const p7 = same(node);
+        \\    const u4 = @as(std.os.windows.PWSTR, any.wide);
+        \\    const u5 = @as(std.meta.Child(@TypeOf(any)), any.*);
+        \\    const u1 = any.get();
+        \\    const u2 = any.*;
+        \\    const u3 = if (slice.len == 0) any.get() else any.other();
+        \\}
+    );
+    defer file.deinit();
+    const names = [_][]const u8{ "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "s1", "s2", "u1", "u2", "u3", "u4", "u5" };
+    for (names) |name| {
+        errdefer std.debug.print("variable: {s}\n", .{name});
+        const expected: Holding = switch (name[0]) {
+            'v' => .value,
+            'p' => .pointer,
+            's' => .slice,
+            else => .unknown,
+        };
+        try std.testing.expectEqual(expected, (try file.value(name)).holding());
+    }
 }
 
 test "wrappers, enums and unions are pointer-free when what they hold is" {
