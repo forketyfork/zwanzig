@@ -783,6 +783,15 @@ pub const Expr = struct {
         return false;
     }
 
+    /// True for the type of a number, a slice or an array: `x.name` on such a value never names
+    /// a declaration.
+    pub fn isWithoutDeclarations(self: Expr) bool {
+        if (self.tag() == .identifier and !self.isTypeKeyword()) {
+            if (isScalarTypeName(self.file.tree.tokenSlice(self.file.tree.nodeMainToken(@enumFromInt(self.node))))) return true;
+        }
+        return self.shape() == .slice or self.isArrayType();
+    }
+
     pub fn isArrayType(self: Expr) bool {
         return self.isArrayTypeAt(max_depth);
     }

@@ -766,13 +766,11 @@ const ReferenceScanner = struct {
     /// receiver alone: the member of a container that the file declares, of the standard
     /// library, or of a slice or an array.
     fn isMemberKnownInFile(self: *const ReferenceScanner, receiver: types.Expr, name: []const u8) bool {
-        const declared = if (receiver.declaredType()) |receiver_type| receiver_type.pointeeOrSelf() else receiver;
-        if (declared.container()) |container| return container.hasMember(name);
+        const declared = receiver.declaredType();
+        const accessed = if (declared) |receiver_type| receiver_type.pointeeOrSelf() else receiver;
+        if (accessed.container()) |container| return container.hasMember(name);
         if (!self.has_std and receiver.isFromStd()) return true;
-        return declared.node != receiver.node and switch (declared.shape()) {
-            .slice, .pointer_free => true,
-            .pointer, .other => declared.isArrayType(),
-        };
+        return declared != null and accessed.isWithoutDeclarations();
     }
 
     /// The syntax tree of a file that does not parse lacks parts of the file, so its
