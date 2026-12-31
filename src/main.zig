@@ -16,7 +16,20 @@ test {
     _ = @import("test_modules.zig");
 }
 
+/// Runs on a thread of its own, because the main thread analyzes files too, and its stack has
+/// the size that the system gives it.
 pub fn main() !void {
+    var result: anyerror!void = {};
+    const thread = try std.Thread.spawn(.{ .stack_size = compat.analysis_stack_size }, storeResult, .{&result});
+    thread.join();
+    return result;
+}
+
+fn storeResult(result: *anyerror!void) void {
+    result.* = run();
+}
+
+fn run() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{ .thread_safe = true }){};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();

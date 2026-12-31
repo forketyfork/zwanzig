@@ -9,6 +9,7 @@ const Source = @import("source.zig").Source;
 const Bindings = @import("bindings.zig").Bindings;
 const types = @import("semantic/types.zig");
 const suppression = @import("suppression.zig");
+const syntax = @import("syntax.zig");
 
 const rule_id = "unused-decl";
 const FileSet = import_resolver.FileSet;
@@ -109,7 +110,7 @@ fn markExternalBuildRootSourceFiles(
     };
     defer allocator.free(content.ptr[0 .. content.len + 1]);
 
-    var tree = try compat.parseAst(allocator, content);
+    var tree = (try syntax.parse(allocator, content)).tree;
     defer tree.deinit(allocator);
 
     markBuildRootSourceFiles(lookup, &tree, build_path, roots);
@@ -174,7 +175,7 @@ pub fn analyze(
         };
         errdefer allocator.free(content.ptr[0 .. content.len + 1]);
 
-        var tree = try compat.parseAst(allocator, content);
+        var tree = (try syntax.parse(allocator, content)).tree;
         errdefer tree.deinit(allocator);
 
         var suppressions = try suppression.parseSuppressions(allocator, content);

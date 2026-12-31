@@ -364,7 +364,7 @@ pub const Analyzer = struct {
         var result = AnalysisResult.init();
         errdefer result.deinit(self.allocator);
 
-        if (try ParseFailure.fromTree(scratch_allocator, file_path, try source.ast())) |scratch_failure| {
+        if (try source.parseFailure(scratch_allocator)) |scratch_failure| {
             var failure = scratch_failure;
             defer failure.deinit(scratch_allocator);
             log.debug("analyzeResult: {s} does not parse: {s}", .{ file_path, failure.message });

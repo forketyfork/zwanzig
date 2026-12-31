@@ -73,6 +73,11 @@ pub fn errdeferData(node_data: std.zig.Ast.Node.Data) ErrdeferData {
     };
 }
 
+/// The stack of every thread that analyzes files. The analysis recurses on the syntax tree, and
+/// `syntax.max_depth` limits its depth. A debug build needs up to about 16 KiB for a level. The
+/// system gives memory only to the part of the stack that is used.
+pub const analysis_stack_size = 256 * 1024 * 1024;
+
 pub const Context = io.Context;
 pub const Executor = io.Executor;
 pub const Mutex = io.Mutex;
