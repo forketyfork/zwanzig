@@ -228,6 +228,51 @@ fn nestedArenaKeepsChildAllocator(gpa: Allocator) !SurfaceConfig {
     return .{ .font = try FontConfig.init(allocator, "mono"), .arena = arena };
 }
 
+fn elementMemoryIsNotTheList(names: []const []const u8) ![][]const u8 {
+    var buf: [4][]const u8 = undefined;
+    var list = std.ArrayList([]const u8).initBuffer(&buf);
+    list.appendAssumeCapacity(names[0]);
+    return list.items[0..1];
+}
+
+fn chosenBuffer(first: bool) !*u32 {
+    var buf: [64]u8 = undefined;
+    var fba = FixedBufferAllocator.init(&buf);
+    const allocator = fba.allocator();
+    const node = if (first) try allocator.create(Node) else try allocator.create(Node);
+    return &node.base;
+}
+
+fn bufferFirst(gpa: Allocator) !*Node {
+    var buf: [64]u8 = undefined;
+    var first = std.heap.BufferFirstAllocator.init(&buf, gpa);
+    return first.allocator().create(Node);
+}
+
+fn writerWithLocalArena(gpa: Allocator) std.Io.Writer.Allocating {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    return std.Io.Writer.Allocating.init(arena.allocator());
+}
+
+fn managedCopy(gpa: Allocator, source: *std.ArrayList(u8)) std.array_list.Managed(u8) {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    return source.toManaged(arena.allocator());
+}
+
+fn clonedList(source: *std.ArrayList(u8)) !std.ArrayList(u8) {
+    var buf: [64]u8 = undefined;
+    var fba = FixedBufferAllocator.init(&buf);
+    return source.clone(fba.allocator());
+}
+
+fn regrown() ![]u8 {
+    var buf: [64]u8 = undefined;
+    var fba = FixedBufferAllocator.init(&buf);
+    const allocator = fba.allocator();
+    const small = try allocator.alloc(u8, 1);
+    return allocator.realloc(small, 2);
+}
+
 // EXPECT: line=10 rule=stack-escape-engine severity=error
 // EXPECT: line=15 rule=stack-escape-engine severity=error
 // EXPECT: line=22 rule=stack-escape-engine severity=error
@@ -256,3 +301,10 @@ fn nestedArenaKeepsChildAllocator(gpa: Allocator) !SurfaceConfig {
 // EXPECT: line=200 rule=stack-escape-engine severity=error
 // EXPECT: line=208 rule=stack-escape-engine severity=error
 // EXPECT: line=228 rule=stack-escape-engine severity=error
+// EXPECT: line=235 rule=stack-escape-engine severity=error
+// EXPECT: line=243 rule=stack-escape-engine severity=error
+// EXPECT: line=249 rule=stack-escape-engine severity=error
+// EXPECT: line=254 rule=stack-escape-engine severity=error
+// EXPECT: line=259 rule=stack-escape-engine severity=error
+// EXPECT: line=265 rule=stack-escape-engine severity=error
+// EXPECT: line=273 rule=stack-escape-engine severity=error
