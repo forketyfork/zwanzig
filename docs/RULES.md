@@ -183,7 +183,7 @@ fn bar(x: i32) void {
 
 ### empty-defer
 
-Flags empty `defer {}` blocks.
+Flags empty `defer {}` blocks. A block with a comment is not empty: the comment says why there is nothing to do.
 
 **Bad:**
 ```zig
@@ -202,7 +202,7 @@ fn foo() !void {
 
 ### empty-errdefer
 
-Flags empty `errdefer {}` blocks.
+Flags empty `errdefer {}` blocks. A block with a comment is not empty: the comment says why there is nothing to do.
 
 **Bad:**
 ```zig
@@ -220,6 +220,36 @@ fn foo() !void {
     // ...
 }
 ```
+
+### errdefer-without-error
+
+Reports an `errdefer` in a function that cannot return an error. It never runs. The compiler accepts it, and the resource leaks when the function leaves early.
+
+**Bad:**
+```zig
+fn read(allocator: std.mem.Allocator) ?[]u8 {
+    const buf = allocator.alloc(u8, 4) catch return null;
+    errdefer allocator.free(buf); // never runs
+    if (buf[0] == 0) return null; // leaks `buf`
+    return buf;
+}
+```
+
+**Good:**
+```zig
+fn read(allocator: std.mem.Allocator) ?[]u8 {
+    const buf = allocator.alloc(u8, 4) catch return null;
+    if (buf[0] == 0) {
+        allocator.free(buf);
+        return null;
+    }
+    return buf;
+}
+```
+
+The rule reads the return type of the innermost function around the `errdefer`, also through aliases. It reports a scalar, a pointer, a slice, an array, `void`, `type`, a container, and an optional of one of these. It reports nothing for an error union, an error set or an optional of one, and nothing for a type that zwanzig cannot find, such as a generic `T` or a type of another package.
+
+`errdefer unreachable;`, `errdefer comptime unreachable;`, and an `errdefer` with only `@compileError` or `@panic` are not reported: they state that no error follows. An `errdefer` in a `test` is not reported either.
 
 ### shadowed-variable
 
@@ -732,6 +762,8 @@ The checker is path-sensitive and tracks:
 - branch constraints such as `x == 0`, `x != 0`, `x > 0`, `x <= -1`
 - mixed-path outcomes (reports "possible" when some paths are safe and some are unsafe)
 
+A definite finding is an error and a possible one a warning. The config key [`possible`](CONFIG.md#settings-of-a-rule) sets the severity of the possible findings or turns them off.
+
 Supported operations:
 - binary operators: `/` and `%`
 - builtins: `@divTrunc`, `@divFloor`, `@divExact`, `@mod`, `@rem`
@@ -772,7 +804,7 @@ Limitations:
 
 ### empty-catch-engine
 
-Detects empty `catch {}` blocks.
+Detects empty `catch {}` blocks. A comment between `catch` and the end of the block says why the error is ignored, and such a block is not reported. A comment above or behind the statement does not count.
 
 **Bad:**
 ```zig
@@ -787,6 +819,12 @@ const file = std.fs.cwd().openFile("test.txt", .{}) catch |err| {
 };
 ```
 
+```zig
+wakeup.notify() catch {
+    // The reader polls again after a second, so a lost wakeup is harmless.
+};
+```
+
 ### swallowed-error
 
 Detects catch blocks that ignore errors without rethrowing or logging. An error is "swallowed" when the handler:
@@ -795,6 +833,20 @@ Detects catch blocks that ignore errors without rethrowing or logging. An error 
 - Doesn't rethrow the error
 - Doesn't call any functions (potential logging)
 - Simply continues execution
+
+A handler that was written on purpose is not reported:
+
+- It has a comment, between `catch` and the end of the handler, that says why. A comment above or behind the statement does not count.
+- It reads the captured error as a value: stores it (`out.* = err;`), puts it in a struct (`.{ .failed = err }`), yields it, or passes it on, also through the capture of a `switch` prong (`else => |e| e`). A `switch (err)` or a comparison only chooses what to do, and `_ = err;` drops the error.
+- On every path it returns, yields another error (`catch error.InvalidAddress`) or asserts that it is not reached (`catch |err| switch (err) { error.WriteFailed => unreachable }`). A handler with a `break` or a `continue` that leaves it goes on in the function and does not count.
+
+So `catch |err| switch (err) { error.NotFound => {} }` is reported, until the prong or the handler has a comment.
+
+A handler that is one value or one jump states the outcome where the call is, and is not reported either: `catch null`, `catch 0`, `catch ""`, `catch .empty`, `catch continue`, `catch break`. The same holds for a `switch` or an `if` whose every branch is one of these or a failure (`error.Overflow => 255`). A block, an assignment (`error.Bad => failed = true`) and an empty prong are not. To have each default carry a comment, set the option `report_defaults`:
+
+```json
+{ "rules": { "swallowed-error": { "report_defaults": true } } }
+```
 
 **Bad:**
 ```zig
@@ -964,6 +1016,14 @@ A value whose declared type holds no pointer points nowhere, whatever it was rea
 
 The result of an allocating method of an allocator is new memory, so `return allocator.dupe(u8, &buf);` is not reported. `dupe` copies the elements only: `gpa.dupe([]u8, &.{&buf})` still holds a pointer to `buf` and is reported.
 
+Memory of an allocator lies where the allocator gets it from. The checker follows this for the allocators and lists of the standard library:
+- memory of a `FixedBufferAllocator` lies in its buffer, also when an `ArenaAllocator` or a struct field is in between: `return arena.allocator().create(Node);` with an arena over `fba.allocator()` is reported when `fba` has a local buffer;
+- memory of `stackFallback` may lie in the frame, because small allocations come from its own buffer;
+- `x.allocator()` points to `x`, so an allocator of a local arena must not be returned or stored, not even together with the arena: `return .{ .arena = arena, .gpa = arena.allocator() };` moves the arena and leaves the pointer behind;
+- a list that is made with `initBuffer(&buf)`, or that grew with such an allocator, points to the same memory as the allocator.
+
+Memory of an allocator that the function receives outlives the function. For any other allocator, the place of the memory is not known and nothing is reported, whatever the allocator is named.
+
 The checker includes the former rule `return-local-ptr`. That name is still accepted in this release: `--do` and `enabled_rules` select `stack-escape-engine` for it, a suppression comment that has it suppresses `stack-escape-engine`, and in `--skip` and `disabled_rules` it has no effect. Zwanzig prints a warning when a flag or the config file has it.
 
 A store is reported when its target outlives the function: storage under a parameter (a parameter cannot be assigned, so such a store goes through a pointer), a container-level variable, or a local `const` derived from one of them (`const self: *Self = @ptrCast(@alignCast(ctx));`). It is not reported when:
@@ -1024,6 +1084,8 @@ The checker tracks index values and array/slice lengths through the dataflow eng
 
 - **Definite OOB**: index is provably outside the valid range on all reaching paths
 - **Possible OOB**: index may be outside the valid range on some paths
+
+Both are errors. The config key [`possible`](CONFIG.md#settings-of-a-rule) sets the severity of the possible findings or turns them off.
 
 Supported sources of length information:
 - Array literals (e.g., `[_]u8{ 1, 2, 3 }` — length 3)

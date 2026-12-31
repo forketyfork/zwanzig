@@ -581,8 +581,7 @@ pub fn mixin(comptime _Engine: type) type {
             }
 
             if (self.type_context) |type_ctx| {
-                const token = ids.varIndex(container_var);
-                if (token < token_tags.len and token_tags[token] == .identifier) {
+                if (ids.varToken(container_var)) |token| {
                     const var_name = tree.tokenSlice(token);
                     if (type_ctx.getDeclType(var_name)) |type_info| {
                         if (type_info.kind == .pointer) {

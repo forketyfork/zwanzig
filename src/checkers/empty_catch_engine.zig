@@ -11,6 +11,7 @@ const Cfg = cfg_mod.Cfg;
 const CfgNodeId = ids.CfgNodeId;
 const AstNodeId = ids.AstNodeId;
 const engine_scan = @import("engine_scan.zig");
+const handlers = @import("../analysis/handlers.zig");
 
 /// Engine-based checker that detects empty catch blocks using CFG and ProgramState.
 /// This checker uses control-flow analysis to identify catch expressions where the
@@ -27,6 +28,8 @@ pub const EmptyCatchEngineChecker = struct {
         .checkAstFn = checkAst,
         .engine_scan = &engine_scan_hooks,
     };
+
+    const empty_message = "Empty catch block. Handle the error, or explain in a comment inside the block why it is ignored.";
 
     const engine_scan_hooks = engine_scan.scanOf(engine_scan.NoState, .untyped, false, scanFunction, finishFile);
 
@@ -94,7 +97,8 @@ pub const EmptyCatchEngineChecker = struct {
 
                 if (!inside_fn) {
                     // Check if the catch has an empty body
-                    if (hasEmptyCatchBody(token_tags, catch_token)) {
+                    const handler = datas[node_idx].node_and_node[1];
+                    if (hasEmptyCatchBody(token_tags, catch_token) and !handlers.hasComment(tree, catch_token, handler)) {
                         const range = src.tokenRange(catch_token) catch |err| {
                             log.warn("failed to get source range: {}", .{err});
                             continue;
@@ -105,7 +109,7 @@ pub const EmptyCatchEngineChecker = struct {
                             src.getFilePath(),
                             "empty-catch-engine",
                             .warning,
-                            "Empty catch block detected. Consider handling the error or using '_' to explicitly ignore it.",
+                            empty_message,
                             range,
                         ) catch return;
 
@@ -158,11 +162,15 @@ pub const EmptyCatchEngineChecker = struct {
         run: engine_scan.Run,
     ) CheckerError!void {
         const cfg = run.cfg;
+        const tree = try src.ast();
 
         // Examine CFG nodes for catch_expr with empty handlers
         for (cfg.nodes.items) |cfg_node| {
             if (cfg_node.ir_node.tag == .catch_expr) {
                 if (hasEmptyHandler(cfg, cfg_node.index)) {
+                    const catch_node: std.zig.Ast.Node.Index = @enumFromInt(cfg_node.ir_node.ast_node orelse continue);
+                    const handler = tree.nodeData(catch_node).node_and_node[1];
+                    if (handlers.hasComment(tree, tree.nodeMainToken(catch_node), handler)) continue;
                     // Get source range from IR node
                     if (cfg_node.ir_node.source_range) |range| {
                         const diag = Diagnostic.init(
@@ -170,7 +178,7 @@ pub const EmptyCatchEngineChecker = struct {
                             src.getFilePath(),
                             "empty-catch-engine",
                             .warning,
-                            "Empty catch block detected. Consider handling the error or using '_' to explicitly ignore it.",
+                            empty_message,
                             range,
                         ) catch return;
 

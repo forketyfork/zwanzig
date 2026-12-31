@@ -867,7 +867,7 @@ pub const AnalysisEngine = struct {
         switch (ir_node.tag) {
             .var_decl => {
                 if (ir_node.ast_node) |ast_node| {
-                    const var_id = var_resolution.resolveVarIdFromVarDecl(self, ast_node) orelse ids.varId(ast_node);
+                    const var_id = var_resolution.resolveVarIdFromVarDecl(self, ast_node) orelse ids.nodeVarId(ast_node);
                     const init_expr = var_resolution.resolveVarDeclInitNode(self, ast_node);
                     if (init_expr) |init_node| try resource_calls.releaseOrUseValue(self, &new_state, init_node, current_cfg);
                     try regions.rebind(self, &new_state, var_id, current_cfg);
@@ -911,7 +911,7 @@ pub const AnalysisEngine = struct {
                     }
 
                     if (lhs_is_identifier) {
-                        const var_id = var_resolution.resolveVarIdFromIdentifier(self, lhs_node, current_cfg) orelse ids.varId(lhs_node);
+                        const var_id = var_resolution.resolveVarIdFromIdentifier(self, lhs_node, current_cfg) orelse ids.nodeVarId(lhs_node);
                         const rhs_var = if (ir_node.operand2_node) |rhs| var_resolution.resolveResourceVar(self, rhs, current_cfg) else null;
                         if (ir_node.operand2_node) |rhs| try resource_calls.releaseOrUseValue(self, &new_state, rhs, current_cfg);
                         if (rhs_var == var_id) {
@@ -1432,7 +1432,7 @@ test "AnalysisEngine with var_decl propagates state" {
     var found_var_decl_post = false;
     for (graph.nodes.items) |node| {
         if (node.point.node_index == var_decl and node.point.kind == .post) {
-            const val = node.state.getVar(ids.varId(100));
+            const val = node.state.getVar(ids.nodeVarId(100));
             try testing.expect(val != null);
             try testing.expect(val.?.isUnknown());
             found_var_decl_post = true;
@@ -1486,7 +1486,7 @@ test "AnalysisEngine branch constraint pruning" {
     // This simulates the effect of an assignment before the branch
     const entry_point = ProgramPoint.initPre(entry, &cfg);
     var initial_state = ProgramState.init(allocator);
-    try initial_state.setVar(ids.varId(100), .{ .concrete_int = 5 });
+    try initial_state.setVar(ids.nodeVarId(100), .{ .concrete_int = 5 });
     const result = try engine.graph.getOrCreateNode(entry_point, &initial_state);
     try engine.worklist.append(allocator, .{ .node_index = result.index, .edge_kind = .normal, .pending_constraint = null, .cfg = &cfg });
     if (result.caller_should_deinit) {

@@ -20,7 +20,7 @@ const AstNodeId = ids.AstNodeId;
 const TypeContext = type_context_mod.TypeContext;
 const TypeInfo = type_context_mod.TypeInfo;
 
-pub const CfgError = std.mem.Allocator.Error || error{InvalidAst};
+pub const CfgError = std.mem.Allocator.Error || error{ TokenOutsideOfFile, InvalidAst };
 
 /// Builds CFG from a Zig AST for a single function.
 /// When a TypeContext is provided, IR nodes are annotated with type information

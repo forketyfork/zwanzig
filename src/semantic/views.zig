@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const call_utils = @import("../analysis/call_utils.zig");
+const std_models = @import("std_models.zig");
 const types = @import("types.zig");
 
 const Ast = std.zig.Ast;
@@ -154,7 +155,7 @@ pub const View = union(enum) {
 };
 
 /// The shape of `expr` when it is a view: the result of a `std_views` function, a slice
-/// expression, the address of an array, or a variable initialized with one of these.
+/// expression, the address of an array, the items of a standard list, or a variable initialized with one of these.
 pub fn viewOf(expr: Expr) ?View {
     return viewAt(expr, max_depth);
 }
@@ -168,6 +169,10 @@ fn viewAt(expr: Expr, depth: u32) ?View {
             const decl = expr.file.varDeclOf(expr.node) orelse return null;
             if (decl.ast.type_node != .none) return null;
             return viewAt(expr.at(decl.ast.init_node.unwrap() orelse return null), depth - 1);
+        },
+        .field_access => {
+            const element = std_models.itemsElementType(expr, depth - 1) orelse return null;
+            return .{ .sequence = .{ .indirection = .slice, .element = .{ .typed = element } } };
         },
         .grouped_expression, .unwrap_optional => return viewAt(expr.at(expr.data().node_and_token[0]), depth - 1),
         .@"try" => return viewAt(expr.at(expr.data().node), depth - 1),
