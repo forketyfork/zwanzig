@@ -176,6 +176,7 @@ fn outputFormatFromString(s: []const u8) ?OutputFormat {
     if (std.mem.eql(u8, s, "text")) return .text;
     if (std.mem.eql(u8, s, "json")) return .json;
     if (std.mem.eql(u8, s, "sarif")) return .sarif;
+    if (std.mem.eql(u8, s, "github")) return .github;
     return null;
 }
 
@@ -334,7 +335,7 @@ pub fn writeParseError(writer: *std.Io.Writer, err: CliError, diagnostic: Diagno
             .{ diagnostic.argument, flag_name },
         ),
         CliError.InvalidOutputFormat => try writer.print(
-            "Error: invalid output format '{s}' for {s} (use 'text', 'json', or 'sarif')\n",
+            "Error: invalid output format '{s}' for {s} (use 'text', 'json', 'sarif', or 'github')\n",
             .{ diagnostic.argument, flag_name },
         ),
         CliError.InvalidSeverity => try writer.print(
@@ -746,7 +747,7 @@ test "parseArgs: errors about a value name the flag and the value" {
     );
     try expectParseError(
         CliError.InvalidOutputFormat,
-        "Error: invalid output format 'xml' for --format (use 'text', 'json', or 'sarif')\n",
+        "Error: invalid output format 'xml' for --format (use 'text', 'json', 'sarif', or 'github')\n",
         &.{ "zwanzig", "--format", "xml" },
     );
     try expectParseError(

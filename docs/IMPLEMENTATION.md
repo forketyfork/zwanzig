@@ -1408,6 +1408,23 @@ pub const Constraint = union(enum) {
 
 **Comparison operators:** `eq`, `ne`, `lt`, `le`, `gt`, `ge`.
 
+#### Facts of a condition
+
+`src/engine/analysis/branch_constraints.zig` gives the constraints that hold when a condition is true, or when it is false. Branches, loops and assertions all use it.
+
+A condition can get its value in several ways, and each of them is a case with its own facts. `a != null and b != null` is true in one case, with a fact for each operand. It is false in two: `a` is null, or `a` is not null and `b` is null. An edge of a branch gets one state for each case. A constraint on both operands would be wrong there, and would make reachable code look unreachable. `or` is the reverse of `and`, and `!` swaps the two values. The operands can be nested to any depth.
+
+- An operand that is not a null check gives no fact. A case without facts covers every other case, so the condition then has only that one.
+- A condition with more than 8 cases has one case without facts, because each case is a state of its own.
+- An operand can change what an earlier operand checked, as in `self.cur == null and self.load() and self.cur != null`. After a call, only a check against null that says "not null" stays, as a weak one. After an assignment, no earlier fact stays.
+- The cases depend only on the syntax tree, so the engine computes them once for each condition.
+
+On an edge of a branch, a fact that contradicts the state prunes the path.
+
+An element, a pointee and a payload share the variable id of their container. A null check of such a value is weak: `a[0] != null` counts as a guard, but it does not contradict `a[1] == null`, which gives no fact. Where a path with a weak check and one with a strong check meet, the weak one stays.
+
+A checker asks `AnalysisEngine.operandCases` for the facts that hold where a statement evaluates one of its operands. `b.?` in `a orelse b.?` runs only when `a` is null.
+
 #### ConstraintManager
 
 The `ConstraintManager` tracks active constraints on a path. Operations: `addConstraint`, `removeConstraintsOn`, `isSatisfiable`, `refineValue`, `clone`.
@@ -1438,15 +1455,15 @@ An assignment to a variable also voids what is known about its fields: `box = ot
 
 #### Loop conditions
 
-The condition of a `while` is true on the `branch_true` edge from the loop header into the body. It is false on the `loop_exit` edge, when the header holds the condition as its second operand (see [Loop CFG](#loop-cfg)). On these edges the engine applies what the condition says about `null` (`collectNullFacts`): `a != null and b != null` gives two facts when it is true and none when it is false, `a == null or b == null` the reverse, and `!` swaps the two cases.
+The condition of a `while` is true on the `branch_true` edge from the loop header into the body. It is false on the `loop_exit` edge, when the header holds the condition as its second operand (see [Loop CFG](#loop-cfg)). On these edges the engine applies the facts of the condition (see [Facts of a condition](#facts-of-a-condition)).
 
-A fact replaces what the state knew about the variable, and never prunes the path. The state at the header can be out of date: a call in the body can change a variable through a pointer, and the engine does not follow that. The condition was evaluated last, so it wins.
+A fact replaces what the state knew about the variable, and never prunes the path (`ProgramState.replaceKnowledge`). The state at the header can be out of date, because a call in the body can change a variable through a pointer, and the engine does not follow that. The condition was evaluated last, so it wins.
 
 The engine does not use other loop conditions, such as `i < n`.
 
 #### Assertions
 
-After a call of an assertion function of `std.debug` or `std.testing`, the engine applies what the assertion proves about `null`, such as `x != null` after `assert(x != null)`. `src/assertions.zig` recognizes the function: it follows the callee through the `const` declarations of the file with the name bindings. A fact that contradicts the state voids what the state knew about the variable, and never prunes the path: `assert(self.value == null); self.load(); assert(self.value != null);` is a normal sequence, because the call can change the field (`ProgramState.assumeProven`). A fact that agrees with the state adds to it, so a known value stays known.
+After a call of an assertion function of `std.debug` or `std.testing`, the engine applies the facts of its condition, such as `x != null` after `assert(x != null and y != null)`. `src/assertions.zig` recognizes the function: it follows the callee through the `const` declarations of the file with the name bindings. A fact that contradicts the state voids what the state knew about the variable, and never prunes the path (`ProgramState.assumeProven`): `assert(self.value == null); self.load(); assert(self.value != null);` is a normal sequence, because the call can change the field. A fact that agrees with the state adds to it, so a known value stays known. An assertion that can hold in more than one case proves nothing.
 
 #### ProgramState with constraints
 

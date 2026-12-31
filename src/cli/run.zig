@@ -121,7 +121,7 @@ fn writeUsage(writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writer.writeAll("  --skip <rule>     Skip the specified rule (can be repeated)\n");
     try writer.writeAll("  --target <triple> Specify target triple (e.g., x86_64-linux-gnu)\n");
     try writer.writeAll("  --config <path>   Path to config file (default: .zwanzig.json)\n");
-    try writer.writeAll("  --format <format> Output format: 'text', 'json', or 'sarif' (default: text)\n");
+    try writer.writeAll("  --format <format> Output format: 'text', 'json', 'sarif', or 'github' (default: text)\n");
     try writer.writeAll("  --fail-on <severity> Lowest severity that fails the run: 'error', 'warning', or\n");
     try writer.writeAll("                    'hint' (default: hint)\n");
     try writer.writeAll("  --max-steps <n>   Max worklist steps per engine run\n");
