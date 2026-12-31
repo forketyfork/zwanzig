@@ -2201,7 +2201,11 @@ pub const StackEscapeEngineChecker = struct {
             .identifier => {
                 if (!isFrameLocal(ctx, expr_node) or isHeapBacked(ctx, state, expr_node)) return false;
                 return switch (declaredIndirection(ctx, expr_node)) {
-                    .none => ctx.file.expr(expr_node).isHeldByValue(),
+                    .none => switch (ctx.file.expr(expr_node).holding()) {
+                        .value => true,
+                        .slice => access == .field,
+                        .pointer, .unknown => false,
+                    },
                     // `ptr` and `len` are fields of the slice itself.
                     .slice => access == .field,
                     .pointer => false,
@@ -2335,7 +2339,7 @@ pub const StackEscapeEngineChecker = struct {
                 }
             },
             .field_access => {
-                if (localArrayFieldOrigin(ctx, expr_node)) |origin| return origin;
+                if (localArrayFieldOrigin(ctx, state, expr_node)) |origin| return origin;
             },
             .array_access => {
                 return originOfStorage(ctx, state, @intFromEnum(datas[expr_node].node_and_node[0]), depth);
@@ -2350,10 +2354,10 @@ pub const StackEscapeEngineChecker = struct {
 
     /// Origin of the array that a field of a local holds by value, known from the value that the
     /// declaration of the local initializes the field with, or from the type of the field.
-    fn localArrayFieldOrigin(ctx: *AnalysisContext, expr_node: u32) ?Origin {
+    fn localArrayFieldOrigin(ctx: *AnalysisContext, state: *const OriginState, expr_node: u32) ?Origin {
         const tree = ctx.tree;
         const base_node = @intFromEnum(tree.nodes.items(.data)[expr_node].node_and_token[0]);
-        if (!isFrameLocal(ctx, base_node)) return null;
+        if (!isFrameStorage(ctx, state, base_node, .field)) return null;
         if (fieldInitializer(ctx, expr_node)) |value_node| {
             if (localArrayOriginToken(ctx, value_node)) |token| return .{ .kind = .stack, .token = token };
             if (ctx.file.expr(value_node).isArrayValue()) return .{ .kind = .stack, .token = treeMainToken(tree, value_node) };

@@ -79,3 +79,105 @@ fn unknownTypeArgument(comptime T: type) !*u32 {
     const node = try create(T);
     return &node.count;
 }
+
+fn fallible() anyerror!*Node {
+    return error.Failed;
+}
+
+fn fallibleSlice() error{Failed}![]u32 {
+    return error.Failed;
+}
+
+const MaybeNode = ?*Node;
+const FallibleNode = anyerror!*Node;
+
+fn maybe() MaybeNode {
+    return null;
+}
+
+fn fallibleAlias() FallibleNode {
+    return error.Failed;
+}
+
+fn pointerOrDefault(default: *Node) *u32 {
+    const node = fallible() catch default;
+    return &node.count;
+}
+
+fn sliceOrDefault(default: []u32) *u32 {
+    const items = (fallibleSlice() catch default);
+    return &items[0];
+}
+
+fn optionalOrDefault(default: *Node) *u32 {
+    const node = maybe() orelse default;
+    return &node.count;
+}
+
+fn aliasedErrorUnion() !*u32 {
+    const node = try fallibleAlias();
+    return &node.count;
+}
+
+fn loadedFromUnknown(source: anytype) *u32 {
+    const node = source.*;
+    return &node.count;
+}
+
+fn loadedFromMap(map: *std.StringHashMap(*Node)) *u32 {
+    const node = map.getPtr("a").?.*;
+    return &node.count;
+}
+
+fn typeOfValue(value: anytype) *u32 {
+    const node: @TypeOf(value) = value;
+    return &node.count;
+}
+
+fn typeOfOtherPackage() *u32 {
+    const node: package.NodePointer = package.first();
+    return &node.count;
+}
+
+fn computedType(comptime T: type) *u32 {
+    const node: std.meta.Child(T) = package.first();
+    return &node.count;
+}
+
+fn Box(comptime T: type) type {
+    return struct {
+        p: *T,
+        value: T,
+
+        const Self = @This();
+        const Elem = T;
+
+        fn loaded(self: *Self) *u32 {
+            const node = self.p.*;
+            return &node.count;
+        }
+
+        fn aliased(self: *Self) *u32 {
+            const node: Elem = self.value;
+            return &node.count;
+        }
+
+        fn other(comptime U: type) T {
+            _ = U;
+            return undefined;
+        }
+    };
+}
+
+fn parameterOfOuterType() *u32 {
+    const node = Box(*Node).other(Node);
+    return &node.count;
+}
+
+const Sections = struct { buf: [2]Node, len: usize };
+const Module = struct { sections: ?(error{Failed}!Sections) };
+
+fn arrayBehindPointer(module: *Module) ![]Node {
+    const sections = &(module.sections.? catch |err| return err);
+    return sections.buf[0..sections.len];
+}

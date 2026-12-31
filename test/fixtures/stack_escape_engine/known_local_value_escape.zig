@@ -1,4 +1,5 @@
 // `&x.field` points into the frame when `x` is known to hold the struct, and `&x` always does.
+const std = @import("std");
 const package = @import("package");
 
 const Position = struct { line: u32 };
@@ -14,7 +15,7 @@ fn address() *const package.Node {
 }
 
 fn annotated() *const u32 {
-    const node: package.Node = package.first();
+    const node: Node = package.first();
     return &node.count;
 }
 
@@ -39,7 +40,7 @@ fn copyOfLiteral(count: u32) *const u32 {
     return &same.count;
 }
 
-fn dereferenced(source: anytype) *const u32 {
+fn dereferenced(source: *const Node) *const u32 {
     const node = source.*;
     return &node.count;
 }
@@ -77,15 +78,45 @@ fn typeArgument() !*const u32 {
     return &node.count;
 }
 
-// EXPECT: line=13 rule=stack-escape-engine severity=error
-// EXPECT: line=18 rule=stack-escape-engine severity=error
-// EXPECT: line=23 rule=stack-escape-engine severity=error
-// EXPECT: line=28 rule=stack-escape-engine severity=error
-// EXPECT: line=33 rule=stack-escape-engine severity=error
-// EXPECT: line=39 rule=stack-escape-engine severity=error
-// EXPECT: line=44 rule=stack-escape-engine severity=error
-// EXPECT: line=49 rule=stack-escape-engine severity=error
-// EXPECT: line=54 rule=stack-escape-engine severity=error
-// EXPECT: line=63 rule=stack-escape-engine severity=error
-// EXPECT: line=68 rule=stack-escape-engine severity=error
-// EXPECT: line=77 rule=stack-escape-engine severity=error
+fn labeledBlock(count: u32) *const u32 {
+    const node = blk: {
+        if (count == 0) break :blk package.first();
+        break :blk Node{ .count = count, .position = .{ .line = 0 } };
+    };
+    return &node.count;
+}
+
+fn zeroed() *const u32 {
+    var node = std.mem.zeroes(Node);
+    node.count = 1;
+    return &node.count;
+}
+
+const makeAlias = make;
+
+fn functionAlias() !*const u32 {
+    const node = try makeAlias(1);
+    return &node.count;
+}
+
+fn standardType() *const u64 {
+    const timer: std.time.Timer = package.timer();
+    return &timer.started;
+}
+
+// EXPECT: line=14 rule=stack-escape-engine severity=error
+// EXPECT: line=19 rule=stack-escape-engine severity=error
+// EXPECT: line=24 rule=stack-escape-engine severity=error
+// EXPECT: line=29 rule=stack-escape-engine severity=error
+// EXPECT: line=34 rule=stack-escape-engine severity=error
+// EXPECT: line=40 rule=stack-escape-engine severity=error
+// EXPECT: line=45 rule=stack-escape-engine severity=error
+// EXPECT: line=50 rule=stack-escape-engine severity=error
+// EXPECT: line=55 rule=stack-escape-engine severity=error
+// EXPECT: line=64 rule=stack-escape-engine severity=error
+// EXPECT: line=69 rule=stack-escape-engine severity=error
+// EXPECT: line=78 rule=stack-escape-engine severity=error
+// EXPECT: line=86 rule=stack-escape-engine severity=error
+// EXPECT: line=92 rule=stack-escape-engine severity=error
+// EXPECT: line=99 rule=stack-escape-engine severity=error
+// EXPECT: line=104 rule=stack-escape-engine severity=error
