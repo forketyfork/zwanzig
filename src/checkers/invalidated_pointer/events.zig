@@ -638,12 +638,22 @@ const Collector = struct {
         }
         // `if (list.append(gpa, x)) |_| {} else |err| {}`
         if (self.tree.fullIf(parent)) |full| {
-            if (full.error_token != null and @intFromEnum(full.ast.cond_expr) == child) return .false_edge;
+            if (full.error_token != null and @intFromEnum(full.ast.cond_expr) == child) return if (self.branches(call)) .false_edge else null;
         }
         if (self.tree.fullWhile(parent)) |full| {
-            if (full.error_token != null and @intFromEnum(full.ast.cond_expr) == child) return .false_edge;
+            if (full.error_token != null and @intFromEnum(full.ast.cond_expr) == child) return if (self.branches(call)) .false_edge else null;
         }
         return .any_edge;
+    }
+
+    /// An `if` that gives a value, as in `const ok = if (list.append(gpa, x)) |_| true else |_| false;`,
+    /// has no branches in the graph.
+    fn branches(self: *Collector, node: u32) bool {
+        const cfg_node = self.cfg.nodeOf(self.tree, self.parent_map, node) orelse return false;
+        for (self.cfg.edges.items) |edge| {
+            if (edge.from == cfg_node and (edge.kind == .branch_false or edge.kind == .loop_exit)) return true;
+        }
+        return false;
     }
 
     /// Whether the parameter takes its argument by value or as a pointer to `const`.

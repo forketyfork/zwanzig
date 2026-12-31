@@ -123,6 +123,12 @@ fn returnedOutcome(gpa: Allocator, list: *Ints) !void {
     return list.append(gpa, 1);
 }
 
+fn outcomeAsValue(gpa: Allocator, list: *Ints) !void {
+    const p = &list.items[0];
+    const has_grown = if (list.append(gpa, 1)) |_| true else |_| false;
+    if (!has_grown) p.* = 1;
+}
+
 // EXPECT: line=38 rule=invalidated-pointer severity=warning confidence=definite message=can have moved
 // EXPECT: line=45 rule=invalidated-pointer severity=warning confidence=definite message=can have moved
 // EXPECT: line=59 rule=invalidated-pointer severity=warning confidence=possible message=can have moved
