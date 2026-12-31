@@ -114,7 +114,7 @@ See existing rules in `src/rules/` for patterns. For CFG-based checkers, see `sr
 - `--do` and `--skip` are mutually exclusive; rule and checker names share the same namespace
 - `--target <triple>`: Specify target triple (e.g., `x86_64-linux-gnu`)
 - `--config <path>`: Path to config file (default: `.zwanzig.json`)
-- `--format <format>`: Output format (`text`, `json`, `sarif`)
+- `--format <format>`: Output format (`text`, `json`, `sarif`, `github`)
 - `--max-steps <n>`: Max worklist steps per engine run
 - `--max-states-per-point <n>`: Max unique states per CFG point
 - `--use-widening`: Enable widening for convergence (default: on; disable via config)

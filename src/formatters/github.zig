@@ -1,9 +1,10 @@
 //! GitHub Actions workflow commands, one for each finding, which GitHub shows as annotations.
 //!
 //! GitHub does not show the command line in the log, so the message repeats the location.
-//! The `file` property is absolute: the runner makes a path under the workspace relative to
-//! the repository, so the annotation names the right file also when the step has a
-//! `working-directory`.
+//! The `file` property is absolute: the runner cuts `GITHUB_WORKSPACE` off the path, so the
+//! annotation names the right file also when the step has a `working-directory`. A repository
+//! that is checked out into a subdirectory of the workspace keeps that subdirectory in the
+//! path, and GitHub cannot place its annotations on the files.
 
 const std = @import("std");
 const diagnostic_mod = @import("../diagnostic.zig");

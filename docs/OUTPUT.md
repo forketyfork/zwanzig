@@ -81,7 +81,8 @@ One [workflow command](https://docs.github.com/en/actions/reference/workflows-an
 - The severities `error`, `warning` and `hint` become `error`, `warning` and `notice`.
 - A file that does not parse gets an `error` annotation with the title `parse-error`.
 - A run without findings writes nothing.
-- The `file` property is an absolute path, which the runner makes relative to the repository. The annotations name the right files also when the step has a `working-directory`.
+- The `file` property is an absolute path, from which the runner cuts off `GITHUB_WORKSPACE`. The annotations name the right files also when the step has a `working-directory`.
+- The repository has to be checked out into the workspace itself, which `actions/checkout` does by default. With its `path` input, the annotations do not appear on the files; use [SARIF](#sarif) then.
 - A secondary location is part of the message, as `(related: <line>:<column>)`.
 
 GitHub shows only a limited number of annotations for each step and job, so a project with many findings sees more of them with [SARIF](#sarif). See [CI.md](CI.md) for a workflow.

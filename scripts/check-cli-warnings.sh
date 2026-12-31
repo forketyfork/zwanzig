@@ -81,4 +81,11 @@ clean_status=0
 "$zwanzig" "$work_dir" > "$work_dir/stdout.txt" 2> "$work_dir/stderr.txt" || clean_status=$?
 [ "$clean_status" -eq 0 ] || fail "expected exit status 0 when every file parses, got $clean_status"
 expect_in "$work_dir/stdout.txt" "No issues found."
+
+printf 'fn unused() void {}\n' > "$work_dir/finding.zig"
+finding_status=0
+(cd "$work_dir" && "$zwanzig" --format github finding.zig > stdout.github 2> stderr.github.txt) || finding_status=$?
+[ "$finding_status" -eq 1 ] || fail "github: expected exit status 1 for a finding, got $finding_status"
+expect_in "$work_dir/stdout.github" "::warning file=$(cd "$work_dir" && pwd -P)/finding.zig,line=1,col="
+expect_in "$work_dir/stdout.github" "title=unused-decl::finding.zig:1:"
 echo "CLI reports a file that does not parse on every output and fails the run."

@@ -53,7 +53,7 @@ error: 1 file(s) do not parse; rules that need the syntax tree skipped them:
   src/broken.zig:1:11: expected expression, found ';'
 ```
 
-A file that does not parse fails the run (see "Exit status" below); the version warning does not. The `json` and `sarif` formats stay on stdout, and the parse failures are part of them: `json` has a `parse_failures` array (`file`, `line`, `column`, `message`), and `sarif` reports an unsuccessful invocation (`runs[].invocations[].executionSuccessful: false`) with one `toolExecutionNotifications` entry of level `error` per file. The stderr messages are printed in every format.
+A file that does not parse fails the run (see "Exit status" below); the version warning does not. The `json`, `sarif` and `github` formats stay on stdout, and the parse failures are part of them: `github` writes an `error` annotation for each file, `json` has a `parse_failures` array (`file`, `line`, `column`, `message`), and `sarif` reports an unsuccessful invocation (`runs[].invocations[].executionSuccessful: false`) with one `toolExecutionNotifications` entry of level `error` per file. The stderr messages are printed in every format.
 
 ### Exit status
 
