@@ -1184,3 +1184,35 @@ test "Store clone copies every component and is independent of the source" {
     try testing.expectEqual(ResourceState.allocated, copy.getState(a).?);
     try testing.expect(!store.eql(&copy));
 }
+
+test "a store mentions each variable that a reset or an escape would change" {
+    const testing = std.testing;
+    const resource = ids.varId(1);
+    const alias = ids.varId(2);
+    const container = ids.varId(3);
+    const target = ids.varId(4);
+    const alias_of_target = ids.varId(5);
+
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    try store.markAllocated(resource);
+    try store.aliasRegion(alias, resource);
+    try store.recordOwnership(resource, container, .holds);
+    try store.aliasRegion(alias_of_target, target);
+
+    for ([_]VarId{ resource, alias, container, target, alias_of_target }) |region| {
+        try testing.expect(store.mentions(region));
+        var changed = try store.clone();
+        defer changed.deinit();
+        changed.resetRegion(region);
+        try testing.expect(!changed.eql(&store));
+    }
+
+    const other = ids.varId(6);
+    try testing.expect(!store.mentions(other));
+    var same = try store.clone();
+    defer same.deinit();
+    same.resetRegion(other);
+    same.escapeRegion(other);
+    try testing.expect(same.eql(&store));
+}

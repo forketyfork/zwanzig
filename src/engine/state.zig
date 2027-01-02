@@ -483,15 +483,23 @@ pub const ProgramState = struct {
             if (entry.value_ptr.* != .unknown and changed.contains(entry.key_ptr.*)) break true;
         } else false;
         if (has_known_value) {
+            var were_non_null: std.ArrayList(VarId) = .empty;
+            defer were_non_null.deinit(self.env.allocator);
             var changed_values = (try self.env.mutable()).bindings.iterator();
             while (changed_values.next()) |entry| {
                 if (!changed.contains(entry.key_ptr.*)) continue;
-                const was_non_null = isNonNullValue(entry.value_ptr.*);
+                if (isNonNullValue(entry.value_ptr.*)) try were_non_null.append(self.env.allocator, entry.key_ptr.*);
                 entry.value_ptr.* = .unknown;
-                if (was_non_null) try (try self.constraints.mutable()).addGuardForValue(entry.key_ptr.*);
             }
+            // Only some guards may fit, and the order of a hash table must not choose them.
+            std.mem.sortUnstable(VarId, were_non_null.items, {}, isDeclaredBefore);
+            for (were_non_null.items) |var_id| try (try self.constraints.mutable()).addGuardForValue(var_id);
         }
         self.invalidateCache();
+    }
+
+    fn isDeclaredBefore(_: void, first: VarId, second: VarId) bool {
+        return ids.varIndex(first) < ids.varIndex(second);
     }
 
     fn isNonNullValue(value: AbstractValue) bool {
@@ -1502,4 +1510,77 @@ test "ProgramState.widen with a path that needs an unseen change keeps the guard
         defer again.deinit();
         try testing.expect(again.eql(&joined));
     }
+}
+
+test "a change of a state is not seen by the states that share its parts" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const resource = ids.varId(1);
+    const number = ids.varId(2);
+
+    var first = ProgramState.init(allocator);
+    defer first.deinit();
+    try first.trackAllocation(resource);
+    try first.setVar(number, .unknown);
+    try first.addConstraint(Constraint.intCompare(number, .gt, 1));
+    const hash = first.computeHash();
+
+    var second = try first.clone(allocator);
+    defer second.deinit();
+    try testing.expectEqual(hash, second.computeHash());
+    try second.trackFree(resource, null);
+    try second.addConstraint(Constraint.intCompare(number, .lt, 9));
+
+    try testing.expectEqual(.allocated, first.getRegionState(resource).?);
+    try testing.expectEqual(null, first.constraints.get().rangeOf(number).max);
+    try testing.expectEqual(hash, first.computeHash());
+    try testing.expectEqual(.freed, second.getRegionState(resource).?);
+    try testing.expect(hash != second.computeHash());
+
+    var joined = try first.widen(&second);
+    defer joined.deinit();
+    try testing.expectEqual(.allocated, first.getRegionState(resource).?);
+    try testing.expectEqual(.unknown, joined.getRegionState(resource).?);
+}
+
+test "the first declared variables get a guard when there is no room for all" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const count = 40;
+
+    var changed: ChangedVars = .empty;
+    defer changed.deinit(allocator);
+    for (1..count + 1) |token| try changed.put(allocator, ids.varId(@intCast(token)), .possible);
+
+    for ([_]bool{ true, false }) |is_ascending| {
+        var state = ProgramState.init(allocator);
+        defer state.deinit();
+        for (1..count + 1) |token| {
+            try state.setVar(ids.varId(@intCast(if (is_ascending) token else count + 1 - token)), .non_null);
+        }
+        try state.forgetUnseen(&changed);
+        const guarded = state.constraintCount();
+        try testing.expect(0 < guarded and guarded < count);
+        for (1..count + 1) |token| {
+            try testing.expectEqual(token <= guarded, state.hasNonNullConstraint(ids.varId(@intCast(token))));
+        }
+    }
+}
+
+fn changeSharedState(allocator: std.mem.Allocator) !void {
+    var first = ProgramState.init(allocator);
+    defer first.deinit();
+    try first.trackAllocation(ids.varId(1));
+    try first.setVar(ids.varId(2), .non_null);
+    var second = try first.clone(allocator);
+    defer second.deinit();
+    try second.trackAlias(ids.varId(3), ids.varId(1));
+    try second.addConstraint(Constraint.nullCheck(ids.varId(2), false));
+    var joined = try first.widen(&second);
+    defer joined.deinit();
+    try joined.resetRegion(ids.varId(1));
+}
+
+test "a failed allocation leaves no state with a broken part" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, changeSharedState, .{});
 }

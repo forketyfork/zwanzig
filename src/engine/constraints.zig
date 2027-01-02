@@ -5,7 +5,7 @@ const Environment = @import("env.zig").Environment;
 const Change = @import("../semantic/unseen_writes.zig").Change;
 const VarId = ids.VarId;
 
-/// Each state has its own copy of its constraints, so without a limit the work for a function would
+/// A comparison of two states goes through their constraints, so without a limit the work for a function would
 /// grow with the square of the number of its checks. A full set takes no new constraint. It must not
 /// drop an old one for it: a join would bring that back, and a loop would not converge.
 const max_constraints: usize = 50;
