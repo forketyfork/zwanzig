@@ -93,17 +93,27 @@ of two builds on the Zig standard library:
 ```bash
 just corpus-diff              # base is origin/main
 just corpus-diff v0.18.0      # or any other ref
-./scripts/corpus-diff.sh origin/main path/to/other/project
+just corpus-diff origin/main path/to/project/src path/to/other/src
 ```
 
 `scripts/corpus-diff.sh` builds zwanzig at the base ref and from the working
-tree, runs both on the corpus and prints a Markdown report: the number of
-diagnostics and the run time of each build, the changes per rule, and the
-diagnostics that were removed and added. The corpus defaults to the standard
-library of the `zig` on `PATH`, so the embedded frontend matches the code. The
-script exits with 1 only when a run fails or crashes, which includes a run that exits with 1 without printing a diagnostic (a file discovery error); a difference in the reports is
-the expected result of a rule change and is for the author and the reviewer to
-judge.
+tree, runs both on each corpus and prints a Markdown report: the number of
+diagnostics, the run time and the peak memory of each build, the changes per
+rule, and the diagnostics that were removed and added. The corpus defaults to
+the standard library of the `zig` on `PATH`, so the embedded frontend matches
+the code. Pass the source folders of a project and not its root: a checkout can
+hold caches with many copies of the code.
+
+The report also names the files where more engine runs are over the step limit
+(`max_worklist_steps`) with the working tree than with the base. Most engine
+rules report nothing for the function of such a run, so a lower number of
+diagnostics is no good sign there. A function can count twice, because the
+engine can run on it once for each group of rules.
+
+The script needs `python3` for the measurement. It exits with 1 only when a run
+fails or crashes, which includes a run that exits with 1 without printing a
+diagnostic (a file discovery error). The corpora after it do not run then. A difference in the reports is the expected
+result of a rule change and is for the author and the reviewer to judge.
 
 CI runs the same comparison on every pull request that changes code (job
 `corpus-diff` in `.github/workflows/build.yml`) and writes the report to the
