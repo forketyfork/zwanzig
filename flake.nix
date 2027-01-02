@@ -31,6 +31,7 @@
         devShells.zig015 = pkgs.mkShell {
           nativeBuildInputs = with pkgs; [
             just
+            python3
             shellcheck
             zig.packages.${system}."0.15.2"
           ];
@@ -65,6 +66,7 @@
         devShells.default = pkgs.mkShell {
           nativeBuildInputs = with pkgs; [
             just
+            python3
             shellcheck
             zig.packages.${system}."0.16.0"
           ];

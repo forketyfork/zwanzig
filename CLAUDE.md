@@ -48,6 +48,16 @@ frontend; its formatter output is not authoritative.
 
 Any changes or additions to the existing rules/checkers must be documented. `just lint` runs `scripts/check-doc-rule-names.sh`: each rule needs a `### <name>` section in `docs/RULES.md` and an entry in the rule list of `README.md`, and the examples in the documentation can only name rules that exist.
 
+## Changing the engine or an engine checker
+
+Tests and lint are not enough for a change in `src/engine/` or `src/checkers/`:
+
+- Compare the reports with `origin/main` on the standard library and on several projects: `just corpus-diff origin/main <source folders>`. Read the code behind every added and every removed report, and say which ones are true.
+- The comparison names the files where more functions are over the step limit than before. Most engine rules report nothing for such a function, so solve this before you look at the numbers.
+- Look at the time and the peak memory in the comparison. Also try a function of 2,000 lines, and generated code: hundreds of branches, many resources in one loop.
+- When a rule gets an exception, add fixtures for the real defects that are close to it, and not only for the code that must stay silent.
+- Real projects do not have every pattern. Write small cases for loops with `break` and `continue`, out parameters, slices of a buffer, copied structs and sentinels.
+
 ## Changelog
 
 After completing a user-visible change, add a short entry to the `## [Unreleased]` section of `CHANGELOG.md` under `### Added`, `### Changed`, `### Fixed`, or `### Removed` as appropriate. Keep the entry user-focused (what changed from the user's perspective, not implementation detail) and include the related issue and/or PR number, e.g. `(#42)` or `(PR #42)`. Skip the entry for purely internal changes (refactors, test-only changes, CI tweaks) that a user would not notice.
@@ -101,6 +111,8 @@ This project uses GitHub both as a code host, CI and issue tracker. Use the mana
 - **`semantic/`** (`src/semantic/*.zig`): Declared types (`types.zig`), views into other values (`views.zig`) and comptime-known values (`comptime_known.zig`) of an expression, also through `@import("x.zig")` (`project.zig`). Reached with `Source.semantics()`. Teach a language construct to this layer, not to a checker. A returned `Expr` may belong to another file: read it through its own `file`.
 - **`ResolutionStack`** (`src/resolution_stack.zig`): The guard against cycles and very long chains for a resolver that follows declarations. A new recursive resolver enters each question here, and a question that leads back to itself is "unknown".
 - **`AbstractValue`** (`src/engine/value.zig`): Lattice value for abstract interpretation. Supports `unknown`, `null_val`, `non_null`, `int_range`, `concrete_int`, and `concrete_bool`. The engine evaluates boolean and integer literals from const declarations.
+- **`Shared`** (`src/engine/shared.zig`): Holds the environment, the constraints and the store of a `ProgramState`, which many states have in common. Change them only through the methods of `ProgramState`.
+- **Precision of paths**: A state that knows less must not absorb one that can show a defect (`subsumes`, `widen`). Read "Widening" in `docs/IMPLEMENTATION.md` before you change either.
 - **`Constraint`** (`src/engine/constraints.zig`): Path constraints for symbolic execution. Includes `int_compare`, `null_check`, `bool_check`, and `var_compare` for path-sensitive analysis.
 
 ### Adding a New Rule
