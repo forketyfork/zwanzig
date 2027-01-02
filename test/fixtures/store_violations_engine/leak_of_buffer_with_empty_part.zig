@@ -43,6 +43,11 @@ pub fn sentinelNeedsMemory(allocator: Allocator, text: []const u8) !void {
     if (copy.len > 0) allocator.free(copy);
 }
 
+pub fn sentinelInOptions(allocator: Allocator, n: usize) !void {
+    const buf = try allocator.allocWithOptions(u8, n, null, 0);
+    if (buf.len > 0) allocator.free(buf);
+}
+
 pub fn lengthChanged(allocator: Allocator) !void {
     var buf = try allocator.alloc(u8, 64);
     buf.len = num();
@@ -56,3 +61,4 @@ pub fn lengthChanged(allocator: Allocator) !void {
 // EXPECT: line=35 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=42 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=47 rule=store-violations-engine severity=error message=resource leak
+// EXPECT: line=52 rule=store-violations-engine severity=error message=resource leak

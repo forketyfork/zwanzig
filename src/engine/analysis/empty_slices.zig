@@ -15,6 +15,12 @@ const EngineError = @import("../base.zig").EngineError;
 const Ast = std.zig.Ast;
 const Node = Ast.Node.Index;
 
+/// The functions whose result has no sentinel. Any other one may add it, as `dupeZ` and
+/// `allocWithOptions(u8, n, null, 0)` do.
+const without_sentinel: std.StaticStringMap(void) = .initComptime(.{
+    .{"alloc"}, .{"alignedAlloc"}, .{"dupe"}, .{"realloc"}, .{"allocPrint"}, .{"join"}, .{"concat"},
+});
+
 /// What a check of a length is about.
 pub const Measured = union(enum) {
     /// Not the length of a whole allocation, as far as the source shows.
@@ -117,7 +123,7 @@ pub fn mixin(comptime _Engine: type) type {
                     const resource = (try _Engine.resource_calls.resolveResourceCall(self, @intFromEnum(value))) orelse return false;
                     if (resource.kind != .alloc) return false;
                     const name = std_models.calledName((try _Engine.resource_calls.exprOf(self, @intFromEnum(value))) orelse return false) orelse return false;
-                    return !std.mem.endsWith(u8, name, "Z") and std.mem.indexOf(u8, name, "Sentinel") == null;
+                    return without_sentinel.has(name);
                 },
                 else => return false,
             }
