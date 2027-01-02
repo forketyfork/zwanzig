@@ -74,7 +74,6 @@ fn returnsDefault(allocator: std.mem.Allocator, source: anytype) !u8 {
     return n;
 }
 
-// CONFIG: {"use_widening": false}
 // EXPECT: line=40 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=52 rule=store-violations-engine severity=error message=use after free
 // EXPECT: line=57 rule=store-violations-engine severity=error message=double-free

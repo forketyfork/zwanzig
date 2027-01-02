@@ -9,6 +9,7 @@ const ChangedVars = @import("constraints.zig").ChangedVars;
 const Environment = @import("env.zig").Environment;
 const store_mod = @import("store.zig");
 const Shared = @import("shared.zig").Shared;
+const Unnamed = @import("analysis/scopes.zig").Unnamed;
 const VarId = ids.VarId;
 const CfgNodeId = ids.CfgNodeId;
 const ResourceState = store_mod.ResourceState;
@@ -90,31 +91,36 @@ pub const CallSite = struct {
     return_node: CfgNodeId,
 };
 
-/// Key for identifying a widening point in a specific interprocedural context.
-/// Used to track states at loop headers and other join points for widening.
-/// States from different calling contexts must not be merged.
+/// The states that are widened together where a loop goes back to its start. States from different
+/// calling contexts must not be merged, and states that differ in their resources neither. There are
+/// finitely many states of the resources, so the analysis still converges.
 pub const WideningKey = struct {
     /// Hash of the ProgramPoint (node + CFG + pre/post)
     point_hash: u64,
     /// Hash of the calling context (inline depth + call stack)
     context_hash: u64,
+    /// Hash of what is known about the resources, see `Store`
+    store_hash: u64,
 
     pub fn init(point: ProgramPoint, state: *const ProgramState) WideningKey {
         return .{
             .point_hash = point.hash(),
             .context_hash = state.contextHash(),
+            .store_hash = state.store.computeHash(),
         };
     }
 
     pub fn eql(self: WideningKey, other: WideningKey) bool {
         return self.point_hash == other.point_hash and
-            self.context_hash == other.context_hash;
+            self.context_hash == other.context_hash and
+            self.store_hash == other.store_hash;
     }
 
     pub fn hash(self: WideningKey) u64 {
         var hasher = std.hash.Wyhash.init(0);
         hasher.update(std.mem.asBytes(&self.point_hash));
         hasher.update(std.mem.asBytes(&self.context_hash));
+        hasher.update(std.mem.asBytes(&self.store_hash));
         return hasher.final();
     }
 
@@ -314,11 +320,6 @@ pub const ProgramState = struct {
         self.invalidateCache();
     }
 
-    pub fn dropAliasesBetween(self: *ProgramState, first_token: u32, last_token: u32) std.mem.Allocator.Error!void {
-        (try self.store.mutable()).dropAliasesBetween(first_token, last_token);
-        self.invalidateCache();
-    }
-
     pub fn resetRegion(self: *ProgramState, region: VarId) std.mem.Allocator.Error!void {
         if (!self.store.get().mentions(region)) return;
         (try self.store.mutable()).resetRegion(region);
@@ -386,6 +387,13 @@ pub const ProgramState = struct {
         return self.store.get().getState(region);
     }
 
+    /// The node that found the violations keeps them. The states behind it must not differ by them.
+    pub fn forgetViolations(self: *ProgramState) !void {
+        if (self.store.get().violationCount() == 0) return;
+        (try self.store.mutable()).forgetViolations();
+        self.invalidateCache();
+    }
+
     /// Get store violations recorded in this state.
     pub fn getStoreViolations(self: *const ProgramState) []const StoreViolation {
         return self.store.get().getViolations();
@@ -440,6 +448,32 @@ pub const ProgramState = struct {
             try self.setVar(var_id, .unknown);
         }
         try self.dropConstraintsOn(var_id);
+    }
+
+    /// Forgets the variables of `unnamed`, which no code that follows can name. A resource that one of
+    /// them still has to release stays, because it leaks. What a condition says about such a variable
+    /// and another one stays as well: two others can be related through it. `goes_on` is false where
+    /// the program ends.
+    pub fn forgetVariables(self: *ProgramState, unnamed: Unnamed, goes_on: bool) !void {
+        var bounds = try self.constraints.get().boundsThrough(unnamed, self.env.get(), self.env.allocator);
+        defer bounds.deinit(self.env.allocator);
+        for (bounds.items) |bound| try self.addConstraint(bound);
+
+        if (self.env.get().mentionsAny(unnamed)) {
+            try (try self.env.mutable()).removeAll(unnamed);
+            self.invalidateCache();
+        }
+        if (self.constraints.get().isOnlyAboutAny(unnamed)) {
+            (try self.constraints.mutable()).removeAllAbout(unnamed);
+            self.invalidateCache();
+        }
+        // A resource of an inlined function can belong to the caller, an error path reports none, and
+        // the end of the program releases everything.
+        const finds_leaks = goes_on and !self.isInlined() and !self.isErrorPath();
+        if (self.store.get().hasForgettable(unnamed, finds_leaks)) {
+            try (try self.store.mutable()).forgetVariables(unnamed, finds_leaks);
+            self.invalidateCache();
+        }
     }
 
     /// Adds what one condition says.

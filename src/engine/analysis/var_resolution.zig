@@ -91,7 +91,24 @@ pub fn mixin(comptime _Engine: type) type {
                             try collector.addHeld(walked_tree, node, resolveResourceVar(collector.engine, node, collector.cfg));
                         },
                         .array_access, .deref => try collector.addHeld(walked_tree, node, resolveResourceVar(collector.engine, node, collector.cfg)),
+                        // The engine compares the rounds with the length, which the source does not name.
+                        .@"for", .for_simple => {
+                            const full_for = walked_tree.fullFor(@enumFromInt(node)) orelse return;
+                            for (full_for.ast.inputs) |input| try collector.addLength(walked_tree, @intFromEnum(input));
+                        },
                         else => {},
+                    }
+                }
+
+                fn addLength(collector: *@This(), walked_tree: *const std.zig.Ast, input: u32) error{OutOfMemory}!void {
+                    const length_var = switch (try _Engine.rounds.lengthOf(collector.engine, input, collector.cfg) orelse return) {
+                        .known => return,
+                        .variable => |var_id| var_id,
+                    };
+                    var holder_node: ?u32 = input;
+                    while (holder_node) |holder| : (holder_node = innerExpr(walked_tree, holder)) {
+                        const holder_var = resolveVarIdFromExpr(collector.engine, holder, collector.cfg) orelse continue;
+                        try collector.field_vars.add(collector.engine.allocator, holder_var, length_var);
                     }
                 }
 
@@ -242,7 +259,12 @@ pub fn mixin(comptime _Engine: type) type {
             const datas = tree.nodes.items(.data);
 
             switch (tree.nodes.items(.tag)[expr_node]) {
-                .identifier => return resolveVarIdFromIdentifier(self, expr_node, current_cfg),
+                .identifier => {
+                    // `null` and `undefined` are identifiers in the tree, and no resource. Otherwise,
+                    // `x = null;` would make `x` a name of what an earlier `x = null;` stood for.
+                    const word = std.meta.stringToEnum(enum { null, undefined, true, false }, tree.tokenSlice(tree.nodeMainToken(@enumFromInt(expr_node))));
+                    return if (word == null) resolveVarIdFromIdentifier(self, expr_node, current_cfg) else null;
+                },
                 .grouped_expression, .unwrap_optional, .address_of, .@"try", .slice, .slice_open, .slice_sentinel => {
                     return resolveResourceVar(self, innerExpr(tree, expr_node) orelse return null, current_cfg);
                 },

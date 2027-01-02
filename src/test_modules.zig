@@ -42,6 +42,9 @@ test {
     _ = @import("config_schema_test.zig");
     _ = @import("diagnostic.zig");
     _ = @import("engine/analysis/engine.zig");
+    _ = @import("engine/analysis/flow_order.zig");
+    _ = @import("engine/analysis/scopes.zig");
+    _ = @import("engine/analysis/worklist.zig");
     _ = @import("engine/constraints.zig");
     _ = @import("engine/dot.zig");
     _ = @import("engine/env.zig");

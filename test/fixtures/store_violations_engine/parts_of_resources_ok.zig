@@ -176,5 +176,4 @@ fn descriptors(pipe: [2]std.Io.File, io: std.Io) void {
     pipe[1].close(io);
 }
 
-// CONFIG: {"use_widening": false}
 // EXPECT: none

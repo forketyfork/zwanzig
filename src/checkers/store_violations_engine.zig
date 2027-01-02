@@ -222,11 +222,9 @@ test "store_violations_engine reports leak" {
         diagnostics.deinit(allocator);
     }
 
-    // Widening merges the leaking path with the error path of `try` at the exit of the function.
     try StoreViolationsEngineChecker.checker.checkAst(&source, allocator, &diagnostics, .{
         .build_metadata = null,
         .type_context = &type_ctx,
-        .analysis_limits = .{ .use_widening = false },
     });
     try testing.expectEqual(@as(usize, 1), diagnostics.items.len);
     try testing.expectEqualStrings("store-violations-engine", diagnostics.items[0].rule_id);

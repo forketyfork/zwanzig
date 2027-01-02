@@ -32,6 +32,5 @@ fn openedIntoField(allocator: Allocator, io: std.Io, dir: std.Io.Dir) void {
 
 const Holder = struct { file: std.Io.File };
 
-// CONFIG: {"use_widening": false}
 // EXPECT: line=9 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=29 rule=store-violations-engine severity=error message=resource leak

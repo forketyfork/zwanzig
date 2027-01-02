@@ -88,7 +88,6 @@ fn freedArgumentOfInlinedFunction(allocator: Allocator) !void {
 
 fn show(_: []const u8) void {}
 
-// CONFIG: {"use_widening": false}
 // EXPECT: line=20 rule=store-violations-engine severity=error message=use after free
 // EXPECT: line=26 rule=store-violations-engine severity=error message=use after free
 // EXPECT: line=31 rule=store-violations-engine severity=error message=free without tracked allocation

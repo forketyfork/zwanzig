@@ -1329,20 +1329,37 @@ const graph = engine.getGraph();
 // Analyze the exploded graph...
 ```
 
-#### Traversal order: LIFO (depth-first) by design
+#### Order of the nodes
 
-The worklist is an `ArrayList(WorklistItem)` consumed via `append` and `pop`, which is LIFO and gives a depth-first traversal of the exploded graph.
+The worklist (`src/engine/analysis/worklist.zig`) gives the nodes in the order of the control flow, which `src/engine/analysis/flow_order.zig` computes for each graph:
 
-Why DFS:
+- All paths to a join come before the code behind it. So this code is analyzed once for all of them, and not again for each path that arrives late.
+- All nodes of a loop, also those behind a `break`, come before the code behind the loop.
+- A round of a loop ends before the next one starts, so a path with a `continue` is not late.
+- An inlined function comes before the code behind its call.
 
-- **Correctness is order-independent in the pure-deduplication case.** Deduplication via `ExplodedGraph.getOrCreateNode` ensures every `(ProgramPoint, ProgramState)` pair is processed at most once, so with widening disabled the fixed point computed by the engine is identical under DFS, BFS, or any other order.
-- **Widening is order-sensitive.** With widening enabled (the default), traversal order can affect precision because `AbstractValue.widen` is not commutative. For example, `int_range[a,b].widen(concrete_int v)` keeps the range when `v` lies inside `[a,b]`, while `concrete_int(v).widen(int_range[a,b])` collapses to `unknown`. DFS vs BFS can therefore change which state arrives at a widening point first and how aggressively values are widened. The engine does not aim to be deterministic across order changes; widening is a precision/termination tool, and the cheaper traversal is preferred.
-- **`pop` is O(1).** Removing from the front of an `ArrayList` to get FIFO requires `orderedRemove(0)`, which is O(n); a true order-preserving deque needs `std.fifo.LinearFifo` or a head-index pattern with its own bookkeeping. DFS via `pop` is the cheapest implementation that satisfies the algorithm.
-- **Better cache locality.** Items pushed last are popped next, so the processing kernel tends to reuse state freshly written by the transfer function.
+A node whose state changes before its turn is in the worklist once. The order decides how many states there are, and so when `max_states_per_point` joins some. It also decides which states stay: one that subsumes another one that came before does not replace it.
+
+#### Variables that end
+
+A name is visible from its declaration to the end of its block. Where the code goes on at a place that cannot name a variable, the engine forgets it (`src/engine/analysis/scopes.zig`): its value, the conditions on it, and the state of its resource. Two paths that differ only in such a variable are then the same state. Without this, each `if` with a local resource would double the states behind it.
+
+A live resource that loses its last name and has no owner is a leak. The engine reports it there and not at the exit of the function, so a leak in `while (true)` is found as well. It reports none where the program ends, for example before `@panic`.
+
+A violation belongs to the node that found it. The states behind this node do not have it, because it would keep them apart.
+
+#### Widening
+
+The values of a counter differ in each iteration, so without a limit the analysis of a loop would not end. With `use_widening`, the engine widens the states on the `loop_back` edges of the graph: what differs between two iterations becomes unknown. The first two rounds are not widened, because one of them often has the value from before the loop. Each cycle of a graph has such an edge, which the oracle in `test/cfg_oracle/` checks.
+
+Two rules keep the defects that only one path has:
+
+- **No widening at the other joins.** The paths of an `if`, and the error path and the normal path at the exit of a function, stay apart. Their number grows with the code and not with the iterations. `max_states_per_point` limits it: beyond the limit, a new state is joined with one that knows the same about the resources, if there is one.
+- **States with different resources stay apart**, also on a `loop_back` edge (`WideningKey`). A resource has few states, so the analysis still ends. `if (skip) continue;` before a `free(buf)` leaks, and the join with an iteration that frees `buf` would hide it.
+
+For the same reason, a state where a number is not known does not subsume one where it is (`AbstractValue.subsumes`), and a state that does not know a resource does not subsume one where the resource is live or released (`Store.subsumes`). Only the path with the live one can leak it.
 
 When the step budget `max_worklist_steps` is exhausted, `run` returns `error.AnalysisLimitExceeded` and the engine itself produces no partial output. Some engine-based checkers (e.g., `empty-catch-engine`, `swallowed-error`) catch that error and fall back to a CFG/token scan, which emits diagnostics that do not depend on engine state and are therefore unaffected by traversal order.
-
-The BFS tradeoff to keep in mind: under a fixed step limit, DFS may explore one branch deeply before touching wide fan-outs, while BFS would cover all branches up to a shallower depth. This only matters if the step-limit behavior is ever changed from fail-stop to best-effort partial reporting; until then DFS is preferred. If a configurable order is added later, it should come with fixtures that demonstrate the divergence in coverage.
 
 ### Deduplication
 
@@ -1438,11 +1455,19 @@ What a comparison says depends on the kind of the number (`src/semantic/numbers.
 
 A state holds at most 50 constraints, because a comparison of two states goes through them. A full set takes no new one. It does not drop an old one instead: a join of paths would bring that back, and a loop would not converge.
 
-Where two paths join and widening is on, a limit stays when both paths have it or a stricter one. A relation stays only when it is the same on both paths. The relation between two different variables that each path knows in another way is lost.
+Where a loop goes back to its start and widening is on, a limit stays when both paths have it or a stricter one. A relation stays only when it is the same on both paths. The relation between two different variables that each path knows in another way is lost.
+
+#### Rounds of a `for`
+
+`while (i < items.len) : (i += 1)` relates `i` to the length in the source. A `for` has no such variable, so the engine adds one that counts the rounds (`src/engine/analysis/rounds.zig`): 0 where the code enters the loop, 1 or more where the loop starts again, less than the length in the body, and equal to it at the end. So a loop over an array with elements does not end at once, and when a first loop over a slice had no round, a second one has none.
+
+- The count ends with the last loop over the same input. Otherwise, each loop would double the states behind it.
+- The count only tells which paths exclude each other. A checker never takes it as a sign that a slice is empty, because every loop has a path where it ends at once.
+- A call that could change the length, and of which nothing shows that it does, leaves the relation, as it leaves a null check.
 
 #### Assignments
 
-A constraint describes the value that a variable had when the condition ran. When the transfer function gives a variable a new value, it removes the constraints that mention the variable (`ProgramState.dropConstraintsOn`, `ProgramState.forgetVar`), so a later check or branch does not use a condition on the old value. This applies to an assignment, to a compound assignment and to each target of a destructuring assignment. The new value of a local is the literal that is assigned, `non_null` for `a orelse <exit>` such as `x = next() orelse return null;`, and `unknown` otherwise. A field has its own variable id; an element `a[i]` and a pointee `p.*` share the id of `a` and `p`, so a write to them voids what is known under that id. A declaration or a capture that runs again in a loop makes a new variable, so what was known about the last one goes.
+A constraint describes the value that a variable had when the condition ran. When the transfer function gives a variable a new value, it removes the constraints that mention the variable (`ProgramState.dropConstraintsOn`, `ProgramState.forgetVar`), so a later check or branch does not use a condition on the old value. This applies to an assignment, to a compound assignment and to each target of a destructuring assignment. The new value of a local is the literal that is assigned, also `null`, `non_null` for `a orelse <exit>` such as `x = next() orelse return null;`, and `unknown` otherwise. A field has its own variable id; an element `a[i]` and a pointee `p.*` share the id of `a` and `p`, so a write to them voids what is known under that id. A declaration or a capture that runs again in a loop makes a new variable, so what was known about the last one goes.
 
 #### Writes that no assignment shows
 
@@ -1631,7 +1656,7 @@ The resource call model supports config-defined `free_owned` operations (for dei
 
 #### Releases on one of several paths
 
-Where paths meet, the widening makes a resource `unknown` when its states differ. That would hide `defer free(buf); if (done) free(buf);`. So the store keeps `released_on_some_path` for a resource that one path has released, when a deferred statement releases it again without a condition. A release under a condition, such as `defer if (owned) free(buf);`, does not count: the condition may tell the paths apart. For the same reason, a resource with any pending `defer` is not reported as a leak.
+When a point of the graph has too many states, the engine joins them, and a resource becomes `unknown` when its states differ. That would hide `defer free(buf); if (done) free(buf);`. So the store keeps `released_on_some_path` for a resource that one path has released, when a deferred statement releases it again without a condition. A release under a condition, such as `defer if (owned) free(buf);`, does not count: the condition may tell the paths apart. For the same reason, a resource with any pending `defer` is not reported as a leak.
 
 #### Calls of functions in the same file
 

@@ -1,7 +1,6 @@
 // The call can set the optional to null, and nothing shows that it does. The path where the second
 // check finds null is no evidence.
 // EXPECT: none
-// CONFIG: {"use_widening": false}
 const std = @import("std");
 extern fn log() void;
 var current: ?u8 = 5;

@@ -108,5 +108,4 @@ fn errorFromBlock(allocator: Allocator, r: *std.Io.Reader, x: anytype) ![]u8 {
     return b;
 }
 
-// CONFIG: {"use_widening": false}
 // EXPECT: none

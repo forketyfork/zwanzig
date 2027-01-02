@@ -145,6 +145,9 @@ pub const ExplodedGraph = struct {
         caller_should_deinit: bool = false,
     };
 
+    /// A state that comes to the start of a loop is widened from this visit on.
+    const first_widened_visit = 2;
+
     const CapWideningResult = struct {
         index: u32,
         applied: bool,
@@ -193,13 +196,17 @@ pub const ExplodedGraph = struct {
             return .{ .index = std.math.maxInt(u32), .applied = false, .converged = false, .state_updated = false };
         }
 
+        // A join with other resources would hide what one of the two does with them.
+        const store_hash = state.store.computeHash();
         var target_index: ?u32 = null;
         for (list.items) |index| {
             const existing_state = &self.nodes.items[index].state;
-            if (sameContext(existing_state, state)) {
+            if (!sameContext(existing_state, state)) continue;
+            if (existing_state.store.computeHash() == store_hash) {
                 target_index = index;
                 break;
             }
+            if (target_index == null) target_index = index;
         }
 
         const cap_index = target_index orelse
@@ -312,6 +319,14 @@ pub const ExplodedGraph = struct {
                             old_state.deinit();
                         }
 
+                        // The first two rounds stay apart. One of them often has the value from before the
+                        // loop, as where a `continue` leaves out `total += x;`.
+                        if (visit_count < first_widened_visit) {
+                            if (widened_state) |*first| first.deinit();
+                            widened_state = null;
+                            widening_applied = false;
+                        }
+
                         // Increment visit count
                         self.widening_visits.put(widening_key, visit_count + 1) catch |err| switch (err) {
                             error.OutOfMemory => return EngineError.OutOfMemory,
@@ -390,14 +405,9 @@ pub const ExplodedGraph = struct {
         const node_state = if (widened_state) |ws| ws else state.*;
         const node = ExplodedNode.init(point, node_state, index);
 
-        self.nodes.append(self.allocator, node) catch |err| switch (err) {
-            error.OutOfMemory => {
-                if (widened_state) |*ws| {
-                    ws.deinit();
-                }
-                return EngineError.OutOfMemory;
-            },
-        };
+        try self.nodes.append(self.allocator, node);
+        // The node has the state now.
+        widened_state = null;
         self.node_map.put(key, index) catch |err| switch (err) {
             error.OutOfMemory => return EngineError.OutOfMemory,
         };
@@ -539,7 +549,7 @@ test "ExplodedGraph subsumption avoids redundant states" {
     try testing.expect(result1.is_new);
 
     var specific = ProgramState.init(allocator);
-    try specific.setVar(ids.varId(1), .{ .concrete_int = 42 });
+    try specific.setVar(ids.varId(1), .non_null);
 
     const result2 = try graph.getOrCreateNode(point, &specific);
     try testing.expect(!result2.is_new);
@@ -547,6 +557,11 @@ test "ExplodedGraph subsumption avoids redundant states" {
     try testing.expectEqual(@as(usize, 1), graph.nodeCount());
 
     specific.deinit();
+
+    // A known number can show a defect that the unknown one hides.
+    var number = ProgramState.init(allocator);
+    try number.setVar(ids.varId(1), .{ .concrete_int = 42 });
+    try testing.expect((try graph.getOrCreateNode(point, &number)).is_new);
 }
 
 test "ExplodedGraph edge operations" {
@@ -710,22 +725,23 @@ test "ExplodedGraph widening subsequent visit applies widening" {
         .widening_key = widening_key,
     });
 
-    // Second visit: different state should be widened
-    var state2 = ProgramState.init(allocator);
-    try state2.setVar(ids.varId(1), .{ .concrete_int = 20 }); // different value
-
-    const result = try graph.getOrCreateNodeWithWidening(point, &state2, .{
-        .apply_widening = true,
-        .widening_key = widening_key,
-    });
-
-    try testing.expect(result.is_new);
-    try testing.expect(result.widening_applied);
-    try testing.expect(!result.converged); // widened to unknown, different from stored
+    // The first two rounds keep their values, and the third one is widened.
+    for ([_]i64{ 20, 30 }, [_]bool{ false, true }) |value, is_widened| {
+        var state = ProgramState.init(allocator);
+        try state.setVar(ids.varId(1), .{ .concrete_int = value });
+        const result = try graph.getOrCreateNodeWithWidening(point, &state, .{
+            .apply_widening = true,
+            .widening_key = widening_key,
+        });
+        // The widened state is another one than the one that came.
+        if (result.caller_should_deinit) state.deinit();
+        try testing.expect(result.is_new);
+        try testing.expectEqual(is_widened, result.widening_applied);
+        const known = graph.nodes.items[result.index].state.getVar(ids.varId(1)) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(is_widened, known.isUnknown());
+    }
     try testing.expectEqual(@as(u32, 1), graph.getWidenedNodeCount());
-    try testing.expectEqual(@as(?u32, 2), graph.widening_visits.get(widening_key));
-    // Caller needs to clean up state2 since it wasn't consumed (widened state was used instead)
-    state2.deinit();
+    try testing.expectEqual(@as(?u32, 3), graph.widening_visits.get(widening_key));
 }
 
 test "ExplodedGraph widening convergence detection" {
@@ -764,7 +780,6 @@ test "ExplodedGraph widening convergence detection" {
 
     // Should deduplicate since widened state equals stored state
     try testing.expect(!result.is_new);
-    try testing.expect(result.widening_applied);
     try testing.expect(result.converged);
     try testing.expectEqual(@as(u32, 1), graph.getWideningConvergedCount());
     // Caller needs to clean up state2 since it wasn't consumed
@@ -888,4 +903,37 @@ test "ExplodedGraph without widening options works as before" {
     try testing.expect(!result.widening_applied);
     try testing.expect(!result.converged);
     try testing.expectEqual(@as(u32, 0), graph.getWidenedNodeCount());
+}
+
+test "a state beyond the limit is joined with one that has the same resources" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var cfg = Cfg.init(allocator);
+    defer cfg.deinit();
+    _ = try cfg.addNode(IrNode.init(.nop));
+    var graph = ExplodedGraph.init(allocator, &cfg);
+    defer graph.deinit();
+    graph.setMaxStatesPerPoint(2);
+    const point = ProgramPoint.initPre(ids.cfgId(0), &cfg);
+    const resource = ids.varId(1);
+    const number = ids.varId(2);
+
+    var without = ProgramState.init(allocator);
+    try without.setVar(number, .{ .concrete_int = 1 });
+    _ = try graph.getOrCreateNode(point, &without);
+    var with = ProgramState.init(allocator);
+    try with.trackAllocation(resource);
+    try with.setVar(number, .{ .concrete_int = 2 });
+    const expected = try graph.getOrCreateNode(point, &with);
+
+    var beyond = ProgramState.init(allocator);
+    defer beyond.deinit();
+    try beyond.trackAllocation(resource);
+    try beyond.setVar(number, .{ .concrete_int = 3 });
+    const result = try graph.getOrCreateNode(point, &beyond);
+    try testing.expectEqual(expected.index, result.index);
+    try testing.expect(result.state_updated);
+    const joined = &graph.nodes.items[result.index].state;
+    try testing.expectEqual(.allocated, joined.getRegionState(resource).?);
+    try testing.expect(joined.getVar(number).?.isUnknown());
 }

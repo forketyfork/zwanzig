@@ -20,5 +20,4 @@ fn freedBefore(allocator: std.mem.Allocator) !void {
     std.mem.doNotOptimizeAway(buf);
 }
 
-// CONFIG: {"use_widening": false}
 // EXPECT: line=18 rule=store-violations-engine severity=error message=use after free

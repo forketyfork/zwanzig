@@ -157,5 +157,4 @@ fn descriptorTakenByMethod(s: *Raw) !void {
     s.take(fd);
 }
 
-// CONFIG: {"use_widening": false}
 // EXPECT: none

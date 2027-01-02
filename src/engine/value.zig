@@ -68,31 +68,18 @@ pub const AbstractValue = union(enum) {
         };
     }
 
+    /// The engine hashes each variable of each state, so this has to be quick.
     pub fn hash(self: AbstractValue) u64 {
-        var hasher = std.hash.Wyhash.init(0);
-        const tag_byte: u8 = switch (self) {
-            .unknown => 0,
-            .null_val => 1,
-            .non_null => 2,
-            .int_range => 3,
-            .concrete_int => 4,
-            .concrete_bool => 5,
+        const bits: [2]i64 = switch (self) {
+            .unknown, .null_val, .non_null => .{ 0, 0 },
+            .concrete_bool => |value| .{ @intFromBool(value), 0 },
+            .concrete_int => |value| .{ value, 0 },
+            .int_range => |range| .{ range.min, range.max },
         };
-        hasher.update(&[_]u8{tag_byte});
-        switch (self) {
-            .int_range => |r| {
-                hasher.update(std.mem.asBytes(&r.min));
-                hasher.update(std.mem.asBytes(&r.max));
-            },
-            .concrete_int => |v| {
-                hasher.update(std.mem.asBytes(&v));
-            },
-            .concrete_bool => |b| {
-                hasher.update(&[_]u8{if (b) 1 else 0});
-            },
-            else => {},
-        }
-        return hasher.final();
+        // The kind goes in behind the mixing, because no number may turn one kind into another.
+        const kind: u64 = @intFromEnum(self);
+        const mixed = std.hash.int(@as(u64, @bitCast(bits[0]))) +% std.hash.int(@as(u64, @bitCast(bits[1])) +% 0x9e3779b97f4a7c15);
+        return mixed +% (kind + 1) *% 0xd6e8feb86659fd93;
     }
 
     pub fn isUnknown(self: AbstractValue) bool {
@@ -220,7 +207,12 @@ pub const AbstractValue = union(enum) {
         if (self.eql(other)) return true;
 
         return switch (self) {
-            .unknown => true,
+            // A path where a number is known can show a defect, such as a division by zero. It must not
+            // get lost behind one where the number is not known.
+            .unknown => switch (other) {
+                .concrete_int => false,
+                .unknown, .null_val, .non_null, .int_range, .concrete_bool => true,
+            },
             .null_val => other == .null_val,
             .non_null => switch (other) {
                 .non_null,
@@ -476,7 +468,8 @@ test "AbstractValue subsumes ordering" {
     const range_big: AbstractValue = .{ .int_range = .{ .min = -10, .max = 10 } };
     const bool_true: AbstractValue = .{ .concrete_bool = true };
 
-    try testing.expect(unknown.subsumes(int_one));
+    try testing.expect(!unknown.subsumes(int_one));
+    try testing.expect(unknown.subsumes(range_small));
     try testing.expect(unknown.subsumes(null_val));
 
     try testing.expect(non_null.subsumes(int_one));
@@ -490,4 +483,22 @@ test "AbstractValue subsumes ordering" {
 
     try testing.expect(int_one.subsumes(int_one));
     try testing.expect(!int_one.subsumes(int_two));
+}
+
+test "different values have different hashes" {
+    const testing = std.testing;
+    var values: std.ArrayList(AbstractValue) = .empty;
+    defer values.deinit(testing.allocator);
+    try values.appendSlice(testing.allocator, &.{ .unknown, .null_val, .non_null, .{ .concrete_bool = true }, .{ .concrete_bool = false } });
+    const numbers = [_]i64{ 0, 1, -1, 2, 7, std.math.maxInt(i64), std.math.minInt(i64), 7 << 56, 1 << 58, 1 << 59, 3 << 56 };
+    for (numbers) |first| {
+        try values.append(testing.allocator, .{ .concrete_int = first });
+        for (numbers) |last| if (first <= last) try values.append(testing.allocator, .{ .int_range = .{ .min = first, .max = last } });
+    }
+    for (values.items, 0..) |value, i| {
+        for (values.items[i + 1 ..]) |other| if (value.hash() == other.hash()) {
+            std.debug.print("{any} and {any}\n", .{ value, other });
+            return error.TestUnexpectedResult;
+        };
+    }
 }

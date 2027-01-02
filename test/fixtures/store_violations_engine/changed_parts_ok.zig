@@ -140,5 +140,4 @@ fn reopenedInCondition(io: std.Io, node: *Node) void {
     node.file.close(io);
 }
 
-// CONFIG: {"use_widening": false}
 // EXPECT: none

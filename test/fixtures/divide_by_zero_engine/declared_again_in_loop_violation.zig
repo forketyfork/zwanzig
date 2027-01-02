@@ -1,8 +1,6 @@
 // Each iteration declares new variables, so the checks of the last iteration say nothing about them.
-// Widening joins the iterations, and the checks go with that.
-// CONFIG: {"use_widening": false}
-// EXPECT: line=18 rule=divide-by-zero-engine severity=error message=division by zero
-// EXPECT: line=33 rule=divide-by-zero-engine severity=error message=division by zero
+// EXPECT: line=16 rule=divide-by-zero-engine severity=error message=division by zero
+// EXPECT: line=31 rule=divide-by-zero-engine severity=error message=division by zero
 const Item = struct { value: ?u8 };
 
 extern fn next() ?u8;

@@ -24,5 +24,4 @@ pub fn readFromHeap(allocator: std.mem.Allocator) !u8 {
     return palette[0];
 }
 
-// CONFIG: {"use_widening": false}
 // EXPECT: line=22 rule=store-violations-engine severity=error message=resource leak

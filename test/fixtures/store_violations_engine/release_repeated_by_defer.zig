@@ -97,4 +97,6 @@ pub fn fileOfDirectory(io: std.Io, parent: std.Io.Dir) !void {
 // EXPECT: line=20 rule=store-violations-engine severity=error message=double-free
 // EXPECT: line=30 rule=store-violations-engine severity=error message=double-free
 // EXPECT: line=41 rule=store-violations-engine severity=error message=double-close
+// Without an error and with `done` false, nothing releases the resource.
+// EXPECT: line=46 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=47 rule=store-violations-engine severity=error message=double-free

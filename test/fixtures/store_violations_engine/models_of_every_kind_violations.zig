@@ -82,7 +82,7 @@ fn closedAfterReleaseOfOwner(io: std.Io, dir: std.Io.Dir) !void {
     file.close(io);
 }
 
-// CONFIG: {"use_widening": false, "resource_models": [{"kind": "alloc", "method_name": "acquire"}, {"kind": "free", "method_name": "release"}, {"kind": "open", "method_name": "begin"}, {"kind": "close", "method_name": "end"}, {"kind": "free_owned", "method_name": "deinit"}]}
+// CONFIG: {"resource_models": [{"kind": "alloc", "method_name": "acquire"}, {"kind": "free", "method_name": "release"}, {"kind": "open", "method_name": "begin"}, {"kind": "close", "method_name": "end"}, {"kind": "free_owned", "method_name": "deinit"}]}
 // EXPECT: line=36 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=43 rule=store-violations-engine severity=error message=double-free
 // EXPECT: line=49 rule=store-violations-engine severity=error message=use after free

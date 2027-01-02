@@ -123,7 +123,6 @@ fn elementFromBlock(allocator: Allocator) !u8 {
     return v;
 }
 
-// CONFIG: {"use_widening": false}
 // EXPECT: line=23 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=28 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=33 rule=store-violations-engine severity=error message=resource leak

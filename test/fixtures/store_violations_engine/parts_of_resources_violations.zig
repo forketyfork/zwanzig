@@ -66,7 +66,6 @@ const Box = struct {
     ptr: *u8,
 };
 
-// CONFIG: {"use_widening": false}
 // EXPECT: line=14 rule=store-violations-engine severity=error message=double-free
 // EXPECT: line=20 rule=store-violations-engine severity=error message=double-free
 // EXPECT: line=25 rule=store-violations-engine severity=error message=double-free

@@ -971,6 +971,23 @@ test "a continue of a labeled switch enters the prong of its value" {
     try std.testing.expect((try flow.find(text)) != null);
 }
 
+test "a continue of a labeled switch with a number enters the prong of the number" {
+    var flow = try TestFlow.init(
+        \\fn f(start: u32) void {
+        \\    sw: switch (start) {
+        \\        0 => { zero(); continue :sw 7; },
+        \\        1, 5...9 => { range(); continue :sw 'a'; },
+        \\        0x61 => { letter(); continue :sw 20; },
+        \\        else => other(),
+        \\    }
+        \\}
+    );
+    defer flow.deinit();
+    try flow.expectNext("continue :sw 7", &.{"range()"});
+    try flow.expectNext("continue :sw 'a'", &.{"letter()"});
+    try flow.expectNext("continue :sw 20", &.{"other()"});
+}
+
 test "control does not get past code that never returns" {
     inline for (.{ "@panic(\"no\")", "die()", "std.process.exit(1)", "unreachable", "fatal(\"no\", .{})" }) |exit_code| {
         var flow = try TestFlow.init("const std = @import(\"std\");\nconst fatal = std.process.fatal;\n" ++

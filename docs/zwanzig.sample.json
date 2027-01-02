@@ -5,7 +5,7 @@
   "rules": {
     "todo": { "severity": "hint" }
   },
-  "max_worklist_steps": 200000,
+  "max_worklist_steps": 400000,
   "max_states_per_point": 50,
   "use_widening": true
 }
