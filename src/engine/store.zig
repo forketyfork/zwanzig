@@ -117,7 +117,8 @@ pub const Store = struct {
         self.owners.deinit();
     }
 
-    pub fn clone(self: *const Store, allocator: std.mem.Allocator) !Store {
+    pub fn clone(self: *const Store) std.mem.Allocator.Error!Store {
+        const allocator = self.allocator;
         var resources = try cloneMap(&self.resources, allocator);
         errdefer resources.deinit();
         var violations = try self.violations.clone(allocator);
@@ -644,6 +645,17 @@ pub const Store = struct {
         try self.violations.append(self.allocator, violation);
     }
 
+    /// Whether the store has an entry that `resetRegion` or `escapeRegion` would change.
+    pub fn mentions(self: *const Store, region: VarId) bool {
+        if (self.aliases.contains(region) or self.resources.contains(region) or
+            self.pending_releases.contains(region) or self.owners.contains(region)) return true;
+        var owners = self.owners.valueIterator();
+        while (owners.next()) |owner| if (owner.container == region) return true;
+        var targets = self.aliases.valueIterator();
+        while (targets.next()) |target| if (target.* == region) return true;
+        return false;
+    }
+
     fn canonical(self: *const Store, region: VarId) VarId {
         var current = region;
         var next_opt = self.aliases.get(current);
@@ -1157,7 +1169,7 @@ test "Store clone copies every component and is independent of the source" {
     try store.recordOwnership(a, container, .holds);
     try store.aliasRegion(alias, a);
 
-    var copy = try store.clone(allocator);
+    var copy = try store.clone();
     defer copy.deinit();
 
     try testing.expect(store.eql(&copy));
@@ -1171,4 +1183,36 @@ test "Store clone copies every component and is independent of the source" {
     try store.markFreed(a, 5);
     try testing.expectEqual(ResourceState.allocated, copy.getState(a).?);
     try testing.expect(!store.eql(&copy));
+}
+
+test "a store mentions each variable that a reset or an escape would change" {
+    const testing = std.testing;
+    const resource = ids.varId(1);
+    const alias = ids.varId(2);
+    const container = ids.varId(3);
+    const target = ids.varId(4);
+    const alias_of_target = ids.varId(5);
+
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    try store.markAllocated(resource);
+    try store.aliasRegion(alias, resource);
+    try store.recordOwnership(resource, container, .holds);
+    try store.aliasRegion(alias_of_target, target);
+
+    for ([_]VarId{ resource, alias, container, target, alias_of_target }) |region| {
+        try testing.expect(store.mentions(region));
+        var changed = try store.clone();
+        defer changed.deinit();
+        changed.resetRegion(region);
+        try testing.expect(!changed.eql(&store));
+    }
+
+    const other = ids.varId(6);
+    try testing.expect(!store.mentions(other));
+    var same = try store.clone();
+    defer same.deinit();
+    same.resetRegion(other);
+    same.escapeRegion(other);
+    try testing.expect(same.eql(&store));
 }

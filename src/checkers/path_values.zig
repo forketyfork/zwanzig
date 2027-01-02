@@ -165,12 +165,12 @@ pub const Evaluator = struct {
         } else false;
         // A check of a value that can be a float, or that is not a number, says nothing here.
         if (!is_attained and !(try self.engine.numbers.kindOf(self.file.expr(node))).isInt()) return .{};
-        const range = state.constraints.knownRange(variable.var_id, &state.env);
+        const range = state.constraints.get().knownRange(variable.var_id, state.env.get());
         return .{
             .range = range,
             .is_attained = is_attained or (range.min != null and range.isSingle(range.min.?)),
-            .is_not_zero = !range.contains(0) or state.constraints.excludes(variable.var_id, 0),
-            .is_derived = !std.meta.eql(range, state.constraints.directRange(variable.var_id, &state.env)),
+            .is_not_zero = !range.contains(0) or state.constraints.get().excludes(variable.var_id, 0),
+            .is_derived = !std.meta.eql(range, state.constraints.get().directRange(variable.var_id, state.env.get())),
         };
     }
 
@@ -253,11 +253,11 @@ pub const Evaluator = struct {
     fn lengthInState(self: *Evaluator, node: u32) Estimate {
         const state = self.state orelse return .{};
         const length_var = self.lengthVar(node) orelse return .{};
-        const range = state.constraints.knownRange(length_var, &state.env);
+        const range = state.constraints.get().knownRange(length_var, state.env.get());
         return .{
             .range = range,
-            .is_not_zero = !range.contains(0) or state.constraints.excludes(length_var, 0),
-            .is_derived = !std.meta.eql(range, state.constraints.directRange(length_var, &state.env)),
+            .is_not_zero = !range.contains(0) or state.constraints.get().excludes(length_var, 0),
+            .is_derived = !std.meta.eql(range, state.constraints.get().directRange(length_var, state.env.get())),
         };
     }
 
@@ -280,7 +280,7 @@ pub const Evaluator = struct {
         }
         const variable = try AnalysisEngine.var_resolution.resolveConditionVar(self.engine, node, self.cfg) orelse return null;
         if (variable.sharing != .none) return null;
-        return state.constraints.relation(variable.var_id, length_var);
+        return state.constraints.get().relation(variable.var_id, length_var);
     }
 
     /// True when `node` is in a branch of an `if` whose condition allows that `array_node` has

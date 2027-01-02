@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The analysis of large functions uses much less memory and time. For a project with a function of 2,100 lines, the peak is 320 MB instead of 1,460 MB, and the run takes half of the time. The reports stay the same, except that in a function with more than 25 optionals whose address is taken, other ones can be reported. (#275)
+
 ## [0.23.0] - 2026-12-31
 
 ### Added

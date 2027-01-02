@@ -8,6 +8,7 @@ const ConstraintManager = @import("constraints.zig").ConstraintManager;
 const ChangedVars = @import("constraints.zig").ChangedVars;
 const Environment = @import("env.zig").Environment;
 const store_mod = @import("store.zig");
+const Shared = @import("shared.zig").Shared;
 const VarId = ids.VarId;
 const CfgNodeId = ids.CfgNodeId;
 const ResourceState = store_mod.ResourceState;
@@ -133,11 +134,11 @@ pub const WideningKey = struct {
 /// plus path constraints from branch conditions, and error state.
 pub const ProgramState = struct {
     /// Environment mapping variables to abstract values
-    env: Environment,
+    env: Shared(Environment),
     /// Constraint manager for path conditions
-    constraints: ConstraintManager,
+    constraints: Shared(ConstraintManager),
     /// Store tracking heap/resource regions
-    store: Store,
+    store: Shared(Store),
     /// Error state tracking (normal, error_active, error_handled)
     error_state: ErrorState,
     /// The path checked an optional, ran code that can change it, and finds it null now. So it
@@ -155,9 +156,9 @@ pub const ProgramState = struct {
 
     pub fn init(allocator: std.mem.Allocator) ProgramState {
         return .{
-            .env = Environment.init(allocator),
-            .constraints = ConstraintManager.init(allocator),
-            .store = Store.init(allocator),
+            .env = .init(allocator),
+            .constraints = .init(allocator),
+            .store = .init(allocator),
             .error_state = .normal,
             .needs_unseen_change = false,
             .cached_hash = null,
@@ -225,16 +226,10 @@ pub const ProgramState = struct {
         for (self.call_stack.items) |cs| {
             try new_call_stack.append(allocator, cs);
         }
-        var new_env = try self.env.clone();
-        errdefer new_env.deinit();
-        var new_constraints = try self.constraints.clone();
-        errdefer new_constraints.deinit();
-        var new_store = try self.store.clone(allocator);
-        errdefer new_store.deinit();
         return .{
-            .env = new_env,
-            .constraints = new_constraints,
-            .store = new_store,
+            .env = self.env.share(),
+            .constraints = self.constraints.share(),
+            .store = self.store.share(),
             .error_state = self.error_state,
             .needs_unseen_change = self.needs_unseen_change,
             .cached_hash = self.cached_hash,
@@ -249,150 +244,159 @@ pub const ProgramState = struct {
     }
 
     pub fn getVar(self: *const ProgramState, var_id: VarId) ?AbstractValue {
-        return self.env.get(var_id);
+        return self.env.get().get(var_id);
     }
 
     pub fn setVar(self: *ProgramState, var_id: VarId, value: AbstractValue) !void {
-        try self.env.set(var_id, value);
+        if (self.getVar(var_id)) |known| if (known.eql(value)) return;
+        try (try self.env.mutable()).set(var_id, value);
         self.invalidateCache();
     }
 
     pub fn envSize(self: *const ProgramState) usize {
-        return self.env.size();
+        return self.env.get().size();
     }
 
     /// Track a resource allocation for a region.
     pub fn trackAllocation(self: *ProgramState, region: VarId) !void {
-        try self.store.markAllocated(region);
+        try (try self.store.mutable()).markAllocated(region);
         self.invalidateCache();
     }
 
     /// Track a resource open for a region.
     pub fn trackOpen(self: *ProgramState, region: VarId) !void {
-        try self.store.markOpened(region);
+        try (try self.store.mutable()).markOpened(region);
         self.invalidateCache();
     }
 
     /// Track a resource free for a region.
     pub fn trackFree(self: *ProgramState, region: VarId, call_token: ?u32) !void {
-        try self.store.markFreed(region, call_token);
+        try (try self.store.mutable()).markFreed(region, call_token);
         self.invalidateCache();
     }
 
     /// Track freeing resources owned by a region (does not free the region itself).
     pub fn trackFreeOwned(self: *ProgramState, region: VarId, call_token: ?u32) !void {
-        try self.store.markFreeOwned(region, call_token);
+        try (try self.store.mutable()).markFreeOwned(region, call_token);
         self.invalidateCache();
     }
 
     /// Track a resource close for a region.
     pub fn trackClose(self: *ProgramState, region: VarId, call_token: ?u32) !void {
-        try self.store.markClosed(region, call_token);
+        try (try self.store.mutable()).markClosed(region, call_token);
         self.invalidateCache();
     }
 
     /// Track a resource known to be non-allocated.
     pub fn trackNonAllocation(self: *ProgramState, region: VarId) !void {
-        try self.store.markNonAllocated(region);
+        try (try self.store.mutable()).markNonAllocated(region);
         self.invalidateCache();
     }
 
     /// Forget the state of a resource that is still referred to.
     pub fn trackUnknown(self: *ProgramState, region: VarId) !void {
-        try self.store.markUnknown(region);
+        try (try self.store.mutable()).markUnknown(region);
         self.invalidateCache();
     }
 
-    pub fn forgetReleased(self: *ProgramState) void {
-        self.store.forgetReleased();
+    pub fn forgetReleased(self: *ProgramState) std.mem.Allocator.Error!void {
+        (try self.store.mutable()).forgetReleased();
         self.invalidateCache();
     }
 
-    pub fn forgetErrdeferred(self: *ProgramState) void {
-        self.store.forgetErrdeferred();
+    pub fn forgetErrdeferred(self: *ProgramState) std.mem.Allocator.Error!void {
+        (try self.store.mutable()).forgetErrdeferred();
         self.invalidateCache();
     }
 
     pub fn adoptPendingReleases(self: *ProgramState, other: *const ProgramState) !void {
-        try self.store.adoptPendingReleases(&other.store);
+        try (try self.store.mutable()).adoptPendingReleases(other.store.get());
         self.invalidateCache();
     }
 
-    pub fn dropAliasesBetween(self: *ProgramState, first_token: u32, last_token: u32) void {
-        self.store.dropAliasesBetween(first_token, last_token);
+    pub fn dropAliasesBetween(self: *ProgramState, first_token: u32, last_token: u32) std.mem.Allocator.Error!void {
+        (try self.store.mutable()).dropAliasesBetween(first_token, last_token);
         self.invalidateCache();
     }
 
-    pub fn resetRegion(self: *ProgramState, region: VarId) void {
-        self.store.resetRegion(region);
+    pub fn resetRegion(self: *ProgramState, region: VarId) std.mem.Allocator.Error!void {
+        if (!self.store.get().mentions(region)) return;
+        (try self.store.mutable()).resetRegion(region);
         self.invalidateCache();
     }
 
-    pub fn trackEscape(self: *ProgramState, region: VarId) void {
-        self.store.escapeRegion(region);
+    pub fn trackEscape(self: *ProgramState, region: VarId) std.mem.Allocator.Error!void {
+        if (!self.store.get().mentions(region)) return;
+        (try self.store.mutable()).escapeRegion(region);
         self.invalidateCache();
     }
 
     pub fn trackEscapeOwned(self: *ProgramState, region: VarId) std.mem.Allocator.Error!void {
-        try self.store.escapeOwned(region);
+        try (try self.store.mutable()).escapeOwned(region);
         self.invalidateCache();
     }
 
     pub fn trackEscapeOwnedWithoutDefer(self: *ProgramState, region: VarId) std.mem.Allocator.Error!void {
-        try self.store.escapeOwnedWithoutDefer(region);
+        try (try self.store.mutable()).escapeOwnedWithoutDefer(region);
         self.invalidateCache();
     }
 
     pub fn trackEscapeByName(self: *ProgramState, tree: *const std.zig.Ast, name: []const u8) !void {
-        try self.store.escapeByName(tree, name);
+        try (try self.store.mutable()).escapeByName(tree, name);
         self.invalidateCache();
     }
 
     /// Track a resource use for a region.
     pub fn trackUse(self: *ProgramState, region: VarId, call_token: ?u32) !void {
-        try self.store.markUsed(region, call_token);
+        try (try self.store.mutable()).markUsed(region, call_token);
         self.invalidateCache();
     }
 
     /// A `defer` or an `errdefer` releases the region later.
     pub fn trackPendingRelease(self: *ProgramState, region: VarId, pending: store_mod.PendingRelease) !void {
-        try self.store.markPendingRelease(region, pending);
+        try (try self.store.mutable()).markPendingRelease(region, pending);
         self.invalidateCache();
     }
 
     pub fn trackOwnership(self: *ProgramState, resource: VarId, container: VarId, how: Owner.How) !void {
-        try self.store.recordOwnership(resource, container, how);
+        try (try self.store.mutable()).recordOwnership(resource, container, how);
         self.invalidateCache();
     }
 
     /// Track a region aliasing another region.
     pub fn trackAlias(self: *ProgramState, alias: VarId, target: VarId) !void {
-        try self.store.aliasRegion(alias, target);
+        try (try self.store.mutable()).aliasRegion(alias, target);
+        self.invalidateCache();
+    }
+
+    /// The deferred free of the resource leaves a container with freed memory.
+    pub fn trackDeferFreesEscapee(self: *ProgramState, resource: VarId, call_token: ?u32) !void {
+        try (try self.store.mutable()).recordDeferFreesEscapee(resource, call_token);
         self.invalidateCache();
     }
 
     /// Track resource leaks in the current state.
     pub fn trackLeaks(self: *ProgramState, part_tokens: *const PartTokens) !void {
-        try self.store.recordLeaks(part_tokens);
+        try (try self.store.mutable()).recordLeaks(part_tokens);
         self.invalidateCache();
     }
 
     /// Get the resource state for a region, if known.
     pub fn getRegionState(self: *const ProgramState, region: VarId) ?ResourceState {
-        return self.store.getState(region);
+        return self.store.get().getState(region);
     }
 
     /// Get store violations recorded in this state.
     pub fn getStoreViolations(self: *const ProgramState) []const StoreViolation {
-        return self.store.getViolations();
+        return self.store.get().getViolations();
     }
 
     /// Add a constraint to this state and refine variable values accordingly.
     pub fn addConstraint(self: *ProgramState, constraint: Constraint) !void {
         if (constraint == .null_check and constraint.null_check.is_null and !constraint.null_check.weak) {
-            if (self.constraints.hasWeakGuard(constraint.null_check.var_id)) self.needs_unseen_change = true;
+            if (self.constraints.get().hasWeakGuard(constraint.null_check.var_id)) self.needs_unseen_change = true;
         }
-        try self.constraints.addConstraint(constraint);
+        try (try self.constraints.mutable()).addConstraint(constraint);
         self.invalidateCache();
 
         // Refine the relevant variable's value based on the constraint
@@ -406,16 +410,16 @@ pub const ProgramState = struct {
 
         // `dir.openDir(...) catch null` opened nothing where the value is null.
         if (constraint == .null_check and constraint.null_check.is_null) {
-            if (self.store.getState(constraint.null_check.var_id)) |resource_state| switch (resource_state) {
-                .allocated, .open, .released_on_some_path => try self.store.markUnknown(constraint.null_check.var_id),
+            if (self.getRegionState(constraint.null_check.var_id)) |resource_state| switch (resource_state) {
+                .allocated, .open, .released_on_some_path => try (try self.store.mutable()).markUnknown(constraint.null_check.var_id),
                 .unknown, .freed, .closed, .non_allocated => {},
             };
         }
 
         if (var_id) |vid| {
-            if (self.env.get(vid)) |current_val| {
+            if (self.getVar(vid)) |current_val| {
                 if (ConstraintManager.refineValue(current_val, constraint)) |refined| {
-                    try self.env.set(vid, refined);
+                    try self.setVar(vid, refined);
                 }
             }
         }
@@ -423,18 +427,19 @@ pub const ProgramState = struct {
 
     /// Forgets what the path conditions say about a variable. Call it when the variable gets a new
     /// value: the conditions were about the old one.
-    pub fn dropConstraintsOn(self: *ProgramState, var_id: VarId) void {
-        self.constraints.removeConstraintsOn(var_id);
+    pub fn dropConstraintsOn(self: *ProgramState, var_id: VarId) std.mem.Allocator.Error!void {
+        if (!self.constraints.get().mentions(var_id)) return;
+        (try self.constraints.mutable()).removeConstraintsOn(var_id);
         self.invalidateCache();
     }
 
     /// Forgets the value of a variable and what the path conditions say about it. Call it when
     /// the variable gets a value that the engine does not know.
     pub fn forgetVar(self: *ProgramState, var_id: VarId) !void {
-        if (self.env.get(var_id) != null) {
+        if (self.getVar(var_id) != null) {
             try self.setVar(var_id, .unknown);
         }
-        self.dropConstraintsOn(var_id);
+        try self.dropConstraintsOn(var_id);
     }
 
     /// Adds what one condition says.
@@ -450,7 +455,7 @@ pub const ProgramState = struct {
         const needed_unseen_change = self.needs_unseen_change;
         defer self.needs_unseen_change = needed_unseen_change;
         for (constraints) |constraint| {
-            if (!self.constraints.contradicts(constraint, &self.env)) continue;
+            if (!self.constraints.get().contradicts(constraint, self.env.get())) continue;
             try self.forgetVariablesOf(constraint);
         }
         try self.addConstraints(constraints);
@@ -463,23 +468,38 @@ pub const ProgramState = struct {
     }
 
     /// Forgets the values that the pointers of `pointers` point to.
-    pub fn forgetPointees(self: *ProgramState, pointers: *const std.AutoHashMapUnmanaged(VarId, void)) void {
-        self.constraints.removePointeeConstraints(pointers);
+    pub fn forgetPointees(self: *ProgramState, pointers: *const std.AutoHashMapUnmanaged(VarId, void)) std.mem.Allocator.Error!void {
+        if (self.constraintCount() == 0) return;
+        (try self.constraints.mutable()).removePointeeConstraints(pointers);
         self.invalidateCache();
     }
 
     /// Forgets the values of the variables of `changed`: code that the engine does not follow can
     /// have changed them. A variable that was not null keeps that as a weak null check.
     pub fn forgetUnseen(self: *ProgramState, changed: *const ChangedVars) !void {
-        self.constraints.weakenConstraintsOn(changed);
-        var values = self.env.bindings.iterator();
-        while (values.next()) |entry| {
-            if (!changed.contains(entry.key_ptr.*)) continue;
-            const was_non_null = isNonNullValue(entry.value_ptr.*);
-            entry.value_ptr.* = .unknown;
-            if (was_non_null) try self.constraints.addGuardForValue(entry.key_ptr.*);
+        if (self.constraintCount() != 0) (try self.constraints.mutable()).weakenConstraintsOn(changed);
+        var values = self.env.get().bindings.iterator();
+        const has_known_value = while (values.next()) |entry| {
+            if (entry.value_ptr.* != .unknown and changed.contains(entry.key_ptr.*)) break true;
+        } else false;
+        if (has_known_value) {
+            var were_non_null: std.ArrayList(VarId) = .empty;
+            defer were_non_null.deinit(self.env.allocator);
+            var changed_values = (try self.env.mutable()).bindings.iterator();
+            while (changed_values.next()) |entry| {
+                if (!changed.contains(entry.key_ptr.*)) continue;
+                if (isNonNullValue(entry.value_ptr.*)) try were_non_null.append(self.env.allocator, entry.key_ptr.*);
+                entry.value_ptr.* = .unknown;
+            }
+            // Only some guards may fit, and the order of a hash table must not choose them.
+            std.mem.sortUnstable(VarId, were_non_null.items, {}, isDeclaredBefore);
+            for (were_non_null.items) |var_id| try (try self.constraints.mutable()).addGuardForValue(var_id);
         }
         self.invalidateCache();
+    }
+
+    fn isDeclaredBefore(_: void, first: VarId, second: VarId) bool {
+        return ids.varIndex(first) < ids.varIndex(second);
     }
 
     fn isNonNullValue(value: AbstractValue) bool {
@@ -491,21 +511,21 @@ pub const ProgramState = struct {
 
     /// Check if this state's constraints are satisfiable.
     pub fn isSatisfiable(self: *const ProgramState) bool {
-        return self.constraints.isSatisfiable(&self.env);
+        return self.constraints.get().isSatisfiable(self.env.get());
     }
 
     pub fn constraintCount(self: *const ProgramState) usize {
-        return self.constraints.size();
+        return self.constraints.get().size();
     }
 
     /// Check if there's a constraint proving a variable is non-null.
     pub fn hasNonNullConstraint(self: *const ProgramState, var_id: VarId) bool {
-        return self.constraints.provesNonNull(var_id);
+        return self.constraints.get().provesNonNull(var_id);
     }
 
     /// Whether the path conditions say that the variable is null.
     pub fn hasNullConstraint(self: *const ProgramState, var_id: VarId) bool {
-        return self.constraints.isKnownNull(var_id);
+        return self.constraints.get().isKnownNull(var_id);
     }
 
     /// Set the error state of this program state.
@@ -607,18 +627,30 @@ pub const ProgramState = struct {
     pub fn widen(self: *const ProgramState, other: *const ProgramState) !ProgramState {
         const allocator = self.env.allocator;
 
-        var new_env = try self.env.widen(&other.env);
+        var new_env: Shared(Environment) = if (self.env.isSame(&other.env)) self.env.share() else env: {
+            var widened = try self.env.get().widen(other.env.get(), allocator);
+            errdefer widened.deinit();
+            break :env try .initOwned(allocator, widened);
+        };
         errdefer new_env.deinit();
 
-        var new_constraints = try self.constraints.widen(&other.constraints);
+        var new_constraints = constraints: {
+            var widened = try self.constraints.get().widen(other.constraints.get(), allocator);
+            errdefer widened.deinit();
+            try addCommonGuards(&widened, self, other);
+            try addCommonGuards(&widened, other, self);
+            if (self.needs_unseen_change != other.needs_unseen_change) {
+                try addGuardsOf(&widened, if (self.needs_unseen_change) other else self);
+            }
+            break :constraints try Shared(ConstraintManager).initOwned(allocator, widened);
+        };
         errdefer new_constraints.deinit();
-        try addCommonGuards(&new_constraints, self, other);
-        try addCommonGuards(&new_constraints, other, self);
-        if (self.needs_unseen_change != other.needs_unseen_change) {
-            try addGuardsOf(&new_constraints, if (self.needs_unseen_change) other else self);
-        }
 
-        var new_store = try self.store.widen(&other.store, allocator);
+        var new_store: Shared(Store) = if (self.store.isSame(&other.store)) self.store.share() else store: {
+            var widened = try self.store.get().widen(other.store.get(), allocator);
+            errdefer widened.deinit();
+            break :store try .initOwned(allocator, widened);
+        };
         errdefer new_store.deinit();
 
         const new_error_state: ErrorState = if (self.error_state == other.error_state)
@@ -652,10 +684,10 @@ pub const ProgramState = struct {
     /// Adds that a variable is not null when both states know it, one as a value and the other as a
     /// null check. The join of the values and the join of the constraints lose it.
     fn addCommonGuards(common: *ConstraintManager, by_value: *const ProgramState, by_check: *const ProgramState) !void {
-        for (by_check.constraints.constraints.items) |constraint| {
+        for (by_check.constraints.get().constraints.items) |constraint| {
             if (!constraint.impliesNonNull()) continue;
             const var_id = constraint.variables()[0] orelse unreachable;
-            const value = by_value.env.get(var_id) orelse continue;
+            const value = by_value.getVar(var_id) orelse continue;
             if (constraint == .null_check and isNonNullValue(value)) {
                 try common.addConstraint(constraint);
             } else if (value == .non_null) {
@@ -667,7 +699,7 @@ pub const ProgramState = struct {
     /// Adds what the conditions of the state say not to be null, for a join with a path that exists only
     /// when code changed an optional unseen. That path is no evidence against a guard.
     fn addGuardsOf(common: *ConstraintManager, state: *const ProgramState) !void {
-        for (state.constraints.constraints.items) |constraint| {
+        for (state.constraints.get().constraints.items) |constraint| {
             if (!constraint.impliesNonNull()) continue;
             const var_id = constraint.variables()[0] orelse unreachable;
             try common.addConstraint(Constraint.guard(var_id));
@@ -1417,8 +1449,8 @@ test "ProgramState.assumeProven keeps what it agrees with and voids what it cont
     try state.assumeProven(&.{ Constraint.intCompare(known, .gt, 6), Constraint.intCompare(known, .lt, 9) });
     try testing.expect(state.isSatisfiable());
     try testing.expect(state.getVar(known).?.isUnknown());
-    try testing.expectEqual(7, state.constraints.rangeOf(known).min);
-    try testing.expectEqual(8, state.constraints.rangeOf(known).max);
+    try testing.expectEqual(7, state.constraints.get().rangeOf(known).min);
+    try testing.expectEqual(8, state.constraints.get().rangeOf(known).max);
 }
 
 test "ProgramState.widen keeps that a variable is not null when one state knows it as a value" {
@@ -1478,4 +1510,77 @@ test "ProgramState.widen with a path that needs an unseen change keeps the guard
         defer again.deinit();
         try testing.expect(again.eql(&joined));
     }
+}
+
+test "a change of a state is not seen by the states that share its parts" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const resource = ids.varId(1);
+    const number = ids.varId(2);
+
+    var first = ProgramState.init(allocator);
+    defer first.deinit();
+    try first.trackAllocation(resource);
+    try first.setVar(number, .unknown);
+    try first.addConstraint(Constraint.intCompare(number, .gt, 1));
+    const hash = first.computeHash();
+
+    var second = try first.clone(allocator);
+    defer second.deinit();
+    try testing.expectEqual(hash, second.computeHash());
+    try second.trackFree(resource, null);
+    try second.addConstraint(Constraint.intCompare(number, .lt, 9));
+
+    try testing.expectEqual(.allocated, first.getRegionState(resource).?);
+    try testing.expectEqual(null, first.constraints.get().rangeOf(number).max);
+    try testing.expectEqual(hash, first.computeHash());
+    try testing.expectEqual(.freed, second.getRegionState(resource).?);
+    try testing.expect(hash != second.computeHash());
+
+    var joined = try first.widen(&second);
+    defer joined.deinit();
+    try testing.expectEqual(.allocated, first.getRegionState(resource).?);
+    try testing.expectEqual(.unknown, joined.getRegionState(resource).?);
+}
+
+test "the first declared variables get a guard when there is no room for all" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const count = 40;
+
+    var changed: ChangedVars = .empty;
+    defer changed.deinit(allocator);
+    for (1..count + 1) |token| try changed.put(allocator, ids.varId(@intCast(token)), .possible);
+
+    for ([_]bool{ true, false }) |is_ascending| {
+        var state = ProgramState.init(allocator);
+        defer state.deinit();
+        for (1..count + 1) |token| {
+            try state.setVar(ids.varId(@intCast(if (is_ascending) token else count + 1 - token)), .non_null);
+        }
+        try state.forgetUnseen(&changed);
+        const guarded = state.constraintCount();
+        try testing.expect(0 < guarded and guarded < count);
+        for (1..count + 1) |token| {
+            try testing.expectEqual(token <= guarded, state.hasNonNullConstraint(ids.varId(@intCast(token))));
+        }
+    }
+}
+
+fn changeSharedState(allocator: std.mem.Allocator) !void {
+    var first = ProgramState.init(allocator);
+    defer first.deinit();
+    try first.trackAllocation(ids.varId(1));
+    try first.setVar(ids.varId(2), .non_null);
+    var second = try first.clone(allocator);
+    defer second.deinit();
+    try second.trackAlias(ids.varId(3), ids.varId(1));
+    try second.addConstraint(Constraint.nullCheck(ids.varId(2), false));
+    var joined = try first.widen(&second);
+    defer joined.deinit();
+    try joined.resetRegion(ids.varId(1));
+}
+
+test "a failed allocation leaves no state with a broken part" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, changeSharedState, .{});
 }

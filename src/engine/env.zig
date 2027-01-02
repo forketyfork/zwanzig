@@ -21,7 +21,7 @@ pub const Environment = struct {
         self.bindings.deinit();
     }
 
-    pub fn clone(self: *const Environment) !Environment {
+    pub fn clone(self: *const Environment) std.mem.Allocator.Error!Environment {
         return .{
             .bindings = try self.bindings.clone(),
             .allocator = self.allocator,
@@ -80,8 +80,8 @@ pub const Environment = struct {
     /// - Union of variables from both environments.
     /// - For variables in both: widen the values.
     /// - For variables in only one side: set to `unknown`.
-    pub fn widen(self: *const Environment, other: *const Environment) !Environment {
-        var result = Environment.init(self.allocator);
+    pub fn widen(self: *const Environment, other: *const Environment, allocator: std.mem.Allocator) !Environment {
+        var result = Environment.init(allocator);
         errdefer result.deinit();
 
         // Size the table once: growing it entry by entry rehashes it repeatedly.
@@ -196,7 +196,7 @@ test "Environment widen with overlapping variables" {
     try env1.set(ids.varId(2), .{ .concrete_int = 20 });
     try env2.set(ids.varId(2), .{ .concrete_int = 30 });
 
-    var widened = try env1.widen(&env2);
+    var widened = try env1.widen(&env2, allocator);
     defer widened.deinit();
 
     // var1 should be preserved (same value)
@@ -226,7 +226,7 @@ test "Environment widen with disjoint variables" {
     // Variable only in env2
     try env2.set(ids.varId(2), .{ .concrete_int = 20 });
 
-    var widened = try env1.widen(&env2);
+    var widened = try env1.widen(&env2, allocator);
     defer widened.deinit();
 
     // Both variables should be present but widened to unknown
@@ -252,14 +252,14 @@ test "Environment widen with empty environments" {
     defer env2.deinit();
 
     // Both empty
-    var widened1 = try env1.widen(&env2);
+    var widened1 = try env1.widen(&env2, allocator);
     defer widened1.deinit();
     try testing.expectEqual(@as(usize, 0), widened1.size());
 
     // One has values, one empty
     try env1.set(ids.varId(1), .{ .concrete_int = 10 });
 
-    var widened2 = try env1.widen(&env2);
+    var widened2 = try env1.widen(&env2, allocator);
     defer widened2.deinit();
 
     try testing.expectEqual(@as(usize, 1), widened2.size());

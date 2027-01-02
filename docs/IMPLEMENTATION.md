@@ -1249,6 +1249,8 @@ pub const ProgramState = struct {
 
 **Operations:** `init`, `clone`, `getVar`, `setVar`, `eql`, `computeHash`.
 
+**Sharing:** most nodes of the graph change one part of the state or none. So the environment, the constraints and the store are `Shared` (`src/engine/shared.zig`): a copy of a state only counts one more owner, and the first change gives the state a part of its own. `get()` reads a part, and `mutable()` gives it for a change. Use the methods of `ProgramState` for a change, because they also reset the cached hash. A call of `mutable()` ends the sharing of the part, so the methods that often change nothing, such as `setVar` and `resetRegion`, look first.
+
 #### Abstract values
 
 Abstract values represent possible runtime values:
@@ -1434,7 +1436,7 @@ What a comparison says depends on the kind of the number (`src/semantic/numbers.
 - One relation for each pair of variables. `a <= b` and `a != b` together are `a < b`.
 - One enum field, or the excluded ones. Two names can stand for one value, as in `pub const default: Mode = .fast;`. Two different names exclude each other only when both are fields of the declared type.
 
-A state holds at most 50 constraints, because each state has its own copy of them. A full set takes no new one. It does not drop an old one instead: a join of paths would bring that back, and a loop would not converge.
+A state holds at most 50 constraints, because a comparison of two states goes through them. A full set takes no new one. It does not drop an old one instead: a join of paths would bring that back, and a loop would not converge.
 
 Where two paths join and widening is on, a limit stays when both paths have it or a stricter one. A relation stays only when it is the same on both paths. The relation between two different variables that each path knows in another way is lost.
 

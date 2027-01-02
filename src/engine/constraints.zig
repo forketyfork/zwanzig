@@ -5,7 +5,7 @@ const Environment = @import("env.zig").Environment;
 const Change = @import("../semantic/unseen_writes.zig").Change;
 const VarId = ids.VarId;
 
-/// Each state has its own copy of its constraints, so without a limit the work for a function would
+/// A comparison of two states goes through their constraints, so without a limit the work for a function would
 /// grow with the square of the number of its checks. A full set takes no new constraint. It must not
 /// drop an old one for it: a join would bring that back, and a loop would not converge.
 const max_constraints: usize = 50;
@@ -407,7 +407,7 @@ pub const ConstraintManager = struct {
         self.constraints.deinit(self.allocator);
     }
 
-    pub fn clone(self: *const ConstraintManager) !ConstraintManager {
+    pub fn clone(self: *const ConstraintManager) std.mem.Allocator.Error!ConstraintManager {
         return .{
             .constraints = try self.constraints.clone(self.allocator),
             .allocator = self.allocator,
@@ -671,6 +671,11 @@ pub const ConstraintManager = struct {
         return false;
     }
 
+    pub fn mentions(self: *const ConstraintManager, var_id: VarId) bool {
+        for (self.constraints.items) |constraint| if (constraint.mentions(var_id)) return true;
+        return false;
+    }
+
     /// Removes the constraints that mention the variable. A constraint describes the value that
     /// the variable had when the condition ran, so it says nothing once the variable is assigned.
     /// A contradiction that was found before stays: the path was already infeasible when it
@@ -908,8 +913,8 @@ pub const ConstraintManager = struct {
 
     /// The constraints that hold on both of two paths. A widening point uses it as well: the
     /// limits come from the source, so they cannot grow without end.
-    pub fn widen(self: *const ConstraintManager, other: *const ConstraintManager) !ConstraintManager {
-        var result = ConstraintManager.init(self.allocator);
+    pub fn widen(self: *const ConstraintManager, other: *const ConstraintManager, allocator: std.mem.Allocator) !ConstraintManager {
+        var result = ConstraintManager.init(allocator);
         errdefer result.deinit();
 
         for ([_][2]*const ConstraintManager{ .{ self, other }, .{ other, self } }) |pair| {
@@ -1209,7 +1214,7 @@ test "a weak and a strong null check have the weak one in common" {
     try changed.addConstraint(weak);
 
     for ([_][2]*const ConstraintManager{ .{ &checked, &changed }, .{ &changed, &checked } }) |pair| {
-        var common = try pair[0].widen(pair[1]);
+        var common = try pair[0].widen(pair[1], testing.allocator);
         defer common.deinit();
         try testing.expectEqual(@as(usize, 1), common.size());
         try testing.expect(common.constraints.items[0].eql(weak));
@@ -1442,7 +1447,7 @@ test "ConstraintManager widen keeps intersection" {
     // Constraint only in cm2
     try cm2.addConstraint(Constraint.nullCheck(ids.varId(3), true));
 
-    var widened = try cm1.widen(&cm2);
+    var widened = try cm1.widen(&cm2, testing.allocator);
     defer widened.deinit();
 
     // Only the shared constraint should remain
@@ -1470,14 +1475,14 @@ test "ConstraintManager widen with empty managers" {
     defer cm2.deinit();
 
     // Both empty
-    var widened1 = try cm1.widen(&cm2);
+    var widened1 = try cm1.widen(&cm2, testing.allocator);
     defer widened1.deinit();
     try testing.expectEqual(@as(usize, 0), widened1.size());
 
     // One has constraints, one empty -> result empty (intersection)
     try cm1.addConstraint(Constraint.intCompare(ids.varId(1), .eq, 42));
 
-    var widened2 = try cm1.widen(&cm2);
+    var widened2 = try cm1.widen(&cm2, testing.allocator);
     defer widened2.deinit();
     try testing.expectEqual(@as(usize, 0), widened2.size());
 }
@@ -1498,7 +1503,7 @@ test "ConstraintManager widen with identical constraints" {
     try cm2.addConstraint(Constraint.intCompare(ids.varId(1), .eq, 42));
     try cm2.addConstraint(Constraint.nullCheck(ids.varId(2), false));
 
-    var widened = try cm1.widen(&cm2);
+    var widened = try cm1.widen(&cm2, testing.allocator);
     defer widened.deinit();
 
     // All constraints should remain
@@ -1893,7 +1898,7 @@ test "what two sets have in common" {
         var second = try TestSet.init(case[1]);
         defer second.deinit();
         for ([_][2]*const ConstraintManager{ .{ &first.manager, &second.manager }, .{ &second.manager, &first.manager } }) |pair| {
-            var common = try pair[0].widen(pair[1]);
+            var common = try pair[0].widen(pair[1], std.testing.allocator);
             defer common.deinit();
             try TestSet.expectSet(&common, case[2]);
             try std.testing.expect(common.subsumes(pair[0]));
