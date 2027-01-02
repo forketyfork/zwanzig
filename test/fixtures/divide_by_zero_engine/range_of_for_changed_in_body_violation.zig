@@ -1,8 +1,7 @@
 // The range of a `for` is evaluated once. That it is not empty says nothing about a variable that
 // the body changes.
-// CONFIG: {"use_widening": false}
-// EXPECT: line=10 rule=divide-by-zero-engine severity=warning message=possible
-// EXPECT: line=19 rule=divide-by-zero-engine severity=error
+// EXPECT: line=9 rule=divide-by-zero-engine severity=warning message=possible
+// EXPECT: line=18 rule=divide-by-zero-engine severity=error
 pub fn changedAfterUse(n: u32) u32 {
     var total: u32 = 0;
     var count: u32 = 3;

@@ -18,6 +18,11 @@ const Numbers = @import("../../semantic/numbers.zig").Numbers;
 const semantic_types = @import("../../semantic/types.zig");
 const unseen_writes = @import("../../semantic/unseen_writes.zig");
 const resource_calls_mod = @import("resource_calls.zig");
+const scopes_mod = @import("scopes.zig");
+const Expr = @import("../../semantic/types.zig").Expr;
+const FlowOrder = @import("flow_order.zig").FlowOrder;
+const Worklist = @import("worklist.zig").Worklist;
+const Place = @import("worklist.zig").Place;
 const var_resolution_mod = @import("var_resolution.zig");
 const Source = @import("../../source.zig").Source;
 const BuildMetadata = @import("../../build_metadata.zig").BuildMetadata;
@@ -70,16 +75,11 @@ pub const AnalysisEngine = struct {
     allocator: std.mem.Allocator,
     /// The exploded graph being built
     graph: ExplodedGraph,
-    /// Worklist of (exploded node index, edge kind from predecessor, optional constraint) pairs to process.
-    ///
-    /// Items are pushed with `append` and popped with `pop`, i.e. LIFO order, producing a
-    /// depth-first traversal of the exploded graph. With widening disabled, state
-    /// deduplication in `ExplodedGraph` makes the final fixed point independent of
-    /// traversal order; with widening enabled (the default), order can affect precision
-    /// because `AbstractValue.widen` is not commutative. DFS is kept regardless: `pop`
-    /// is O(1) and recent state stays warm in cache. See `docs/IMPLEMENTATION.md` §
-    /// "Worklist algorithm" for the full rationale and the BFS tradeoff.
-    worklist: std.ArrayList(WorklistItem),
+    /// The nodes of the exploded graph to process, in the order of the control flow. All paths to a
+    /// join come before the code behind it, so that this code is analyzed once for all of them.
+    worklist: Worklist,
+    /// Cache of the order of the nodes of each graph
+    flow_orders: std.AutoHashMapUnmanaged(*const Cfg, FlowOrder),
     /// Count of pruned paths (for testing/debugging)
     pruned_path_count: u32,
     /// Maximum inline depth for interprocedural analysis
@@ -113,6 +113,10 @@ pub const AnalysisEngine = struct {
     effects: std.AutoHashMapUnmanaged(EffectsKey, unseen_writes.Effects),
     /// Cache of the fields that each function names, by the variable that holds them
     field_vars: std.AutoHashMap(AstNodeId, var_resolution_mod.FieldVars),
+    /// Cache of what the checked lengths belong to; the slices are in `condition_arena`
+    measured: std.AutoHashMapUnmanaged(ids.VarId, @import("empty_slices.zig").Measured),
+    /// Cache of where the variables of each function are visible
+    visibility: std.AutoHashMapUnmanaged(AstNodeId, scopes_mod.Visibility),
     /// By the variable of a parameter, whether its function releases it on every path.
     released_params: std.AutoHashMap(ids.VarId, bool),
     /// Count of inlined calls (for testing/debugging)
@@ -153,28 +157,21 @@ pub const AnalysisEngine = struct {
     pub const var_resolution = @import("var_resolution.zig").mixin(@This());
     pub const ownership = @import("ownership.zig").mixin(@This());
     pub const payloads = @import("payloads.zig").mixin(@This());
+    pub const rounds = @import("rounds.zig").mixin(@This());
+    pub const scopes = @import("scopes.zig").mixin(@This());
+    pub const empty_slices = @import("empty_slices.zig").mixin(@This());
     pub const defer_scan = @import("defer_scan.zig").mixin(@This());
     pub const branch_constraints = @import("branch_constraints.zig").mixin(@This());
     pub const comparisons = @import("comparisons.zig").mixin(@This());
     pub const summaries = @import("summaries.zig").mixin(@This());
-
-    const WorklistItem = struct {
-        /// Index of the exploded graph node to process
-        node_index: u32,
-        /// The kind of edge that led to this node (for path-sensitive analysis)
-        edge_kind: EdgeKind,
-        /// Optional constraint to apply (from branch condition)
-        pending_constraint: ?Constraint,
-        /// CFG to use for this worklist item (for interprocedural analysis)
-        cfg: *const Cfg,
-    };
 
     pub fn init(allocator: std.mem.Allocator, cfg: *const Cfg) AnalysisEngine {
         const limits: AnalysisLimits = .{};
         return .{
             .allocator = allocator,
             .graph = ExplodedGraph.init(allocator, cfg),
-            .worklist = .empty,
+            .worklist = .{},
+            .flow_orders = .empty,
             .pruned_path_count = 0,
             .max_inline_depth = default_max_inline_depth,
             .max_worklist_steps = limits.max_worklist_steps,
@@ -190,6 +187,8 @@ pub const AnalysisEngine = struct {
             .scanned_functions = .empty,
             .effects = .empty,
             .field_vars = std.AutoHashMap(AstNodeId, var_resolution_mod.FieldVars).init(allocator),
+            .measured = .empty,
+            .visibility = .empty,
             .released_params = std.AutoHashMap(ids.VarId, bool).init(allocator),
             .inlined_call_count = 0,
             .summary_cache = SummaryCache.init(allocator),
@@ -217,6 +216,9 @@ pub const AnalysisEngine = struct {
     pub fn deinit(self: *AnalysisEngine) void {
         self.graph.deinit();
         self.worklist.deinit(self.allocator);
+        var orders = self.flow_orders.valueIterator();
+        while (orders.next()) |order| order.deinit(self.allocator);
+        self.flow_orders.deinit(self.allocator);
         // Deinit and free all cached CFGs
         var iter = self.function_cfgs.valueIterator();
         while (iter.next()) |entry| {
@@ -241,6 +243,10 @@ pub const AnalysisEngine = struct {
             field_vars.deinit(self.allocator);
         }
         self.field_vars.deinit();
+        var visibility_iter = self.visibility.valueIterator();
+        while (visibility_iter.next()) |visibility| visibility.deinit(self.allocator);
+        self.visibility.deinit(self.allocator);
+        self.measured.deinit(self.allocator);
         self.released_params.deinit();
         self.resource_calls_by_node.deinit();
         self.part_tokens.deinit();
@@ -343,7 +349,7 @@ pub const AnalysisEngine = struct {
         }
 
         // Seed only when starting fresh; otherwise continue from the pre-seeded worklist.
-        if (self.worklist.items.len == 0) {
+        if (self.worklist.count() == 0) {
             var initial_state = ProgramState.init(self.allocator);
             initial_state.build_metadata = self.build_metadata;
             const entry_point = ProgramPoint.initPre(cfg.entry, cfg);
@@ -352,31 +358,59 @@ pub const AnalysisEngine = struct {
             if (result.caller_should_deinit) {
                 initial_state.deinit();
             }
-            try self.worklist.append(self.allocator, .{ .node_index = result.index, .edge_kind = .normal, .pending_constraint = null, .cfg = cfg });
+            try self.enqueue(result.index);
         }
 
         var worklist_steps: usize = 0;
-        // LIFO (depth-first) by design: see the `worklist` field doc-comment.
-        while (self.worklist.pop()) |item| {
+        while (self.worklist.pop()) |node_index| {
             worklist_steps += 1;
             if (worklist_steps > self.max_worklist_steps) {
                 const file_path = if (self.source) |src| src.getFilePath() else "unknown";
                 const checker = self.checker_name orelse "unknown";
-                const cfg_size = item.cfg.nodeCount();
+                const cfg_size = self.graph.nodes.items[node_index].point.cfg.nodeCount();
                 const inlined_cfgs = self.function_cfgs.count();
                 log.warn("[{s}] analysis limit exceeded: {d} steps, {d} unique states, worklist {d}, cfg nodes {d}, inlined fns {d} in {s}", .{
                     checker,
                     worklist_steps,
                     self.graph.nodes.items.len,
-                    self.worklist.items.len,
+                    self.worklist.count(),
                     cfg_size,
                     inlined_cfgs,
                     file_path,
                 });
                 return error.AnalysisLimitExceeded;
             }
-            try self.processNode(item.node_index, item.edge_kind, item.pending_constraint, item.cfg);
+            try self.processNode(node_index);
         }
+    }
+
+    /// Puts a node of the exploded graph into the worklist.
+    fn enqueue(self: *AnalysisEngine, node_index: u32) EngineError!void {
+        try self.enqueueVia(node_index, .normal);
+    }
+
+    /// A state that comes back to the start of a loop waits until the other paths of the round are at
+    /// their end. Otherwise, the next round starts without them.
+    fn enqueueVia(self: *AnalysisEngine, node_index: u32, edge_kind: EdgeKind) EngineError!void {
+        const node = &self.graph.nodes.items[node_index];
+        var place: Place = .{};
+        for (node.state.call_stack.items) |call_site| {
+            place.append(3 * (try self.flowOrder(call_site.caller_cfg)).placeOf(call_site.call_node));
+        }
+        const order = try self.flowOrder(node.point.cfg);
+        place.append(if (edge_kind == .loop_back)
+            3 * order.loopEndOf(node.point.node_index) + 2
+        else
+            3 * order.placeOf(node.point.node_index) + @intFromBool(node.point.kind == .post));
+        try self.worklist.push(self.allocator, node_index, place);
+    }
+
+    pub fn flowOrder(self: *AnalysisEngine, cfg: *const Cfg) EngineError!*const FlowOrder {
+        if (self.flow_orders.getPtr(cfg)) |known| return known;
+        var order = try FlowOrder.init(self.allocator, cfg);
+        errdefer order.deinit(self.allocator);
+        try self.flow_orders.put(self.allocator, cfg, order);
+        return self.flow_orders.getPtr(cfg) orelse unreachable;
     }
 
     /// Build an index of function names to AST node indices.
@@ -558,16 +592,16 @@ pub const AnalysisEngine = struct {
         return var_resolution.resolveDeclInfoFromIdentifier(self, identifier_node, current_cfg);
     }
 
-    fn processNode(self: *AnalysisEngine, node_index: u32, edge_kind: EdgeKind, pending_constraint: ?Constraint, current_cfg: *const Cfg) EngineError!void {
-        _ = edge_kind;
-
+    fn processNode(self: *AnalysisEngine, node_index: u32) EngineError!void {
         const exploded_node = self.graph.getNode(node_index) orelse return;
         const point = exploded_node.point;
+        const current_cfg = point.cfg;
 
         // Clone the state immediately - we can't hold a reference to exploded_node.state
         // because graph operations may reallocate the nodes array and invalidate pointers.
         var state_copy = try exploded_node.state.clone(self.allocator);
         defer state_copy.deinit();
+        try state_copy.forgetViolations();
 
         switch (point.kind) {
             .pre => {
@@ -600,18 +634,6 @@ pub const AnalysisEngine = struct {
                 const post_point = ProgramPoint.initPost(point.node_index, current_cfg);
                 var new_state = try self.transferFunction(point, &state_copy, current_cfg);
 
-                // Apply any pending constraint from a branch edge
-                if (pending_constraint) |constraint| {
-                    try new_state.addConstraint(constraint);
-
-                    // Check if the state is still satisfiable after adding the constraint
-                    if (!new_state.isSatisfiable()) {
-                        self.pruned_path_count += 1;
-                        new_state.deinit();
-                        return; // Prune this path
-                    }
-                }
-
                 const result = try self.graph.getOrCreateNode(post_point, &new_state);
                 if (result.caller_should_deinit) {
                     new_state.deinit();
@@ -619,7 +641,7 @@ pub const AnalysisEngine = struct {
                 try self.graph.addEdge(node_index, result.index);
 
                 if (result.is_new or result.state_updated) {
-                    try self.worklist.append(self.allocator, .{ .node_index = result.index, .edge_kind = .normal, .pending_constraint = null, .cfg = current_cfg });
+                    try self.enqueue(result.index);
                 }
             },
             .post => {
@@ -633,68 +655,67 @@ pub const AnalysisEngine = struct {
                     }
                 }
 
-                for (current_cfg.edges.items) |edge| {
-                    if (edge.from == point.node_index) {
-                        var succ_state = try state_copy.clone(self.allocator);
-                        defer succ_state.deinit();
+                for ((try self.flowOrder(current_cfg)).outgoing.of(point.node_index)) |edge| {
+                    var succ_state = try state_copy.clone(self.allocator);
+                    defer succ_state.deinit();
 
-                        // Handle error state transitions based on edge kind
-                        switch (edge.kind) {
-                            .try_error => {
-                                succ_state.setErrorState(.error_active);
-                            },
-                            .try_success => {
-                                // Continue on normal path
-                            },
-                            .catch_error => {
-                                // Entering catch block - error is being handled
-                                if (!keepsReturnedError(cfg_node, &succ_state)) succ_state.setErrorState(.error_handled);
-                                if (cfg_node) |node| {
-                                    if (node.ir_node.ast_node) |ast_node| {
-                                        try resource_calls.forgetFailedCloses(self, &succ_state, ast_node, current_cfg);
-                                    }
+                    // Handle error state transitions based on edge kind
+                    switch (edge.kind) {
+                        .try_error => {
+                            succ_state.setErrorState(.error_active);
+                        },
+                        .try_success => {
+                            // Continue on normal path
+                        },
+                        .catch_error => {
+                            // Entering catch block - error is being handled
+                            if (!keepsReturnedError(cfg_node, &succ_state)) succ_state.setErrorState(.error_handled);
+                            if (cfg_node) |node| {
+                                if (node.ir_node.ast_node) |ast_node| {
+                                    try resource_calls.forgetFailedCloses(self, &succ_state, ast_node, current_cfg);
                                 }
-                            },
-                            .catch_success => {
-                                // Exiting catch block - return to normal
-                                if (!keepsReturnedError(cfg_node, &succ_state)) succ_state.setErrorState(.normal);
-                            },
-                            .errdefer_edge => {
-                                if (!succ_state.isErrorPath()) {
-                                    if (!try self.returnsPossibleError(cfg_node)) continue;
-                                    // Maybe the `errdefer` never runs here, so a release before the
-                                    // `return` is no evidence against one in it.
-                                    try succ_state.forgetReleased();
-                                    succ_state.setErrorState(.error_active);
-                                }
-                            },
-                            // A `return` of an error takes the errdefer edge, if there is one.
-                            .jump => if (succ_state.isErrorPath() and hasErrdeferEdge(current_cfg, edge.from)) continue,
-                            else => {},
-                        }
-
-                        if (cfg_node) |node| {
-                            try payloads.applyPayloadBindings(self, node, edge, &succ_state, current_cfg);
-                        }
-
-                        const is_loop = cfg_node != null and cfg_node.?.ir_node.tag == .loop_header;
-                        const cases = try self.edgeCases(cfg_node, edge, current_cfg);
-                        for (cases) |facts| {
-                            var case_state = try succ_state.clone(self.allocator);
-                            const is_feasible = feasible: {
-                                errdefer case_state.deinit();
-                                try case_state.addConstraints(facts);
-                                // A loop ends when its body changed what the condition checks.
-                                if (is_loop) case_state.needs_unseen_change = succ_state.needs_unseen_change;
-                                break :feasible facts.len == 0 or case_state.isSatisfiable();
-                            };
-                            if (!is_feasible) {
-                                self.pruned_path_count += 1;
-                                case_state.deinit();
-                                continue;
                             }
-                            try self.enterSuccessor(node_index, edge, case_state, current_cfg);
+                        },
+                        .catch_success => {
+                            // Exiting catch block - return to normal
+                            if (!keepsReturnedError(cfg_node, &succ_state)) succ_state.setErrorState(.normal);
+                        },
+                        .errdefer_edge => {
+                            if (!succ_state.isErrorPath()) {
+                                if (!try self.returnsPossibleError(cfg_node)) continue;
+                                // Maybe the `errdefer` never runs here, so a release before the
+                                // `return` is no evidence against one in it.
+                                try succ_state.forgetReleased();
+                                succ_state.setErrorState(.error_active);
+                            }
+                        },
+                        // A `return` of an error takes the errdefer edge, if there is one.
+                        .jump => if (succ_state.isErrorPath() and hasErrdeferEdge(current_cfg, edge.from)) continue,
+                        else => {},
+                    }
+
+                    if (cfg_node) |node| {
+                        try payloads.applyPayloadBindings(self, node, edge, &succ_state, current_cfg);
+                    }
+
+                    const is_loop = cfg_node != null and cfg_node.?.ir_node.tag == .loop_header;
+                    const cases = try self.edgeCases(cfg_node, edge, current_cfg);
+                    for (cases) |facts| {
+                        var case_state = try succ_state.clone(self.allocator);
+                        const is_feasible = feasible: {
+                            errdefer case_state.deinit();
+                            try case_state.addConstraints(facts);
+                            try empty_slices.forgetEmpty(self, &case_state, facts, current_cfg);
+                            // A loop ends when its body changed what the condition checks.
+                            if (is_loop) case_state.needs_unseen_change = succ_state.needs_unseen_change;
+                            break :feasible facts.len == 0 or case_state.isSatisfiable();
+                        };
+                        if (!is_feasible) {
+                            self.pruned_path_count += 1;
+                            case_state.deinit();
+                            continue;
                         }
+                        try self.enterSuccessor(node_index, edge, case_state, current_cfg);
                     }
                 }
             },
@@ -710,41 +731,26 @@ pub const AnalysisEngine = struct {
         current_cfg: *const Cfg,
     ) EngineError!void {
         var state = succ_state;
+        if (current_cfg.getNode(edge.to)) |succ_node| {
+            errdefer state.deinit();
+            try scopes.forgetUnnamedAt(self, &state, succ_node, current_cfg);
+            if (try rounds.countedLoop(self, current_cfg, edge.to)) |for_node| try rounds.startRound(&state, for_node, edge);
+        }
         const succ_point = ProgramPoint.initPre(edge.to, current_cfg);
 
-        // Determine if widening should be applied at this point.
-        // Widening triggers on loop-back edges into loop headers and on other join points
-        // when widening is enabled.
-        const widening_options = blk: {
-            if (self.use_widening) {
-                const is_loop_header = blk_loop: {
-                    if (edge.kind != .loop_back) break :blk_loop false;
-                    if (current_cfg.getNode(edge.to)) |succ_cfg_node| {
-                        break :blk_loop succ_cfg_node.ir_node.tag == .loop_header;
-                    }
-                    break :blk_loop false;
-                };
-                const is_join = AnalysisEngine.hasMultiplePredecessors(current_cfg, edge.to);
+        // Each cycle of a CFG has a back edge, so widening there is enough to converge. At another
+        // join, it would lose what only one of the paths did, such as an allocation.
+        const widening_options: ExplodedGraph.WideningOptions = if (self.use_widening and edge.kind == .loop_back)
+            .{ .apply_widening = true, .widening_key = WideningKey.init(succ_point, &state) }
+        else
+            .{};
 
-                if (is_loop_header or is_join) {
-                    // succ_point is already a pre-state (from ProgramPoint.initPre above)
-                    const widening_key = WideningKey.init(succ_point, &state);
-                    break :blk ExplodedGraph.WideningOptions{
-                        .apply_widening = true,
-                        .widening_key = widening_key,
-                    };
-                }
-            }
-            break :blk ExplodedGraph.WideningOptions{};
-        };
-
-        try self.worklist.ensureUnusedCapacity(self.allocator, 1);
         const result = try self.graph.getOrCreateNodeWithWidening(succ_point, &state, widening_options);
-        if (result.is_new or result.state_updated) {
-            self.worklist.appendAssumeCapacity(.{ .node_index = result.index, .edge_kind = edge.kind, .pending_constraint = null, .cfg = current_cfg });
-        }
         if (result.caller_should_deinit) {
             state.deinit();
+        }
+        if (result.is_new or result.state_updated) {
+            try self.enqueueVia(result.index, edge.kind);
         }
         try self.graph.addEdge(node_index, result.index);
     }
@@ -770,6 +776,8 @@ pub const AnalysisEngine = struct {
                 },
                 .loop_exit => if (node.ir_node.operand2_node) |cond_node| {
                     return branch_constraints.loopCases(self, node, cond_node, false, current_cfg);
+                } else {
+                    return branch_constraints.forExitCases(self, node, current_cfg);
                 },
                 else => {},
             },
@@ -857,12 +865,7 @@ pub const AnalysisEngine = struct {
                             summary_state.deinit();
                         }
                         if (result.is_new or result.state_updated) {
-                            try self.worklist.append(self.allocator, .{
-                                .node_index = result.index,
-                                .edge_kind = .normal,
-                                .pending_constraint = null,
-                                .cfg = caller_cfg,
-                            });
+                            try self.enqueue(result.index);
                         }
 
                         try self.graph.addEdge(exploded_node_index, result.index);
@@ -911,12 +914,7 @@ pub const AnalysisEngine = struct {
             inline_state.deinit();
         }
         if (result.is_new or result.state_updated) {
-            try self.worklist.append(self.allocator, .{
-                .node_index = result.index,
-                .edge_kind = .normal,
-                .pending_constraint = null,
-                .cfg = callee_cfg,
-            });
+            try self.enqueue(result.index);
         }
 
         try self.graph.addEdge(exploded_node_index, result.index);
@@ -966,14 +964,10 @@ pub const AnalysisEngine = struct {
         callee_cfg: *const Cfg,
     ) EngineError!void {
         // Pop the call site from the stack
+        // While the state is still inlined: what is left of the function is no leak of it.
+        try scopes.forgetAllOf(self, state, callee_cfg);
         const call_site = state.popCallSite() orelse return;
         state.decrementInlineDepth();
-        if (try self.sourceTree()) |tree| {
-            if (callee_cfg.fn_ast_node) |fn_node| {
-                const node: std.zig.Ast.Node.Index = @enumFromInt(ids.astIndex(fn_node));
-                try state.dropAliasesBetween(tree.firstToken(node), tree.lastToken(node));
-            }
-        }
 
         // Create a state for continuing after the call
         var return_state = try state.clone(self.allocator);
@@ -985,12 +979,7 @@ pub const AnalysisEngine = struct {
             return_state.deinit();
         }
         if (result.is_new or result.state_updated) {
-            try self.worklist.append(self.allocator, .{
-                .node_index = result.index,
-                .edge_kind = .normal,
-                .pending_constraint = null,
-                .cfg = call_site.caller_cfg,
-            });
+            try self.enqueue(result.index);
         }
 
         try self.graph.addEdge(exploded_node_index, result.index);
@@ -1017,17 +1006,6 @@ pub const AnalysisEngine = struct {
         return false;
     }
 
-    fn hasMultiplePredecessors(cfg: *const Cfg, node_index: CfgNodeId) bool {
-        var count: u32 = 0;
-        for (cfg.edges.items) |edge| {
-            if (edge.to == node_index) {
-                count += 1;
-                if (count > 1) return true;
-            }
-        }
-        return false;
-    }
-
     /// Transfer function: compute the new state after executing a CFG node.
     /// Evaluates literals and assignments, updating the environment.
     /// For call nodes that couldn't be inlined, treats them as having unknown effects.
@@ -1049,7 +1027,7 @@ pub const AnalysisEngine = struct {
                     try self.forgetFieldsOf(&new_state, var_id, current_cfg);
                     // Try to evaluate literal value from init expression, fall back to unknown
                     const init_value = if (init_expr) |init_node|
-                        literals.evaluateLiteral(self, init_node)
+                        literals.evaluateLiteralAs(self, init_node, try self.typeOfVarDecl(ast_node))
                     else
                         null;
                     try new_state.setVar(var_id, init_value orelse .unknown);
@@ -1094,7 +1072,7 @@ pub const AnalysisEngine = struct {
                         }
                         // Try to evaluate literal value from RHS, fall back to unknown
                         const rhs_value = if (ir_node.operand2_node) |rhs|
-                            literals.evaluateLiteral(self, rhs)
+                            literals.evaluateLiteralAs(self, rhs, if (try resource_calls.exprOf(self, lhs_node)) |lhs| lhs.declaredType() else null)
                         else
                             null;
                         const leaves_on_null = if (ir_node.operand2_node) |rhs| self.isOrelseThatLeaves(rhs) else false;
@@ -1113,7 +1091,9 @@ pub const AnalysisEngine = struct {
                                 }
                             } else if (rhs_var) |alias_target| {
                                 // After `node = node.next`, the name `node.next` stands for another value.
-                                if (alias_target != var_id and !try regions.isPartOf(self, alias_target, var_id, current_cfg)) {
+                                // `_ = buf;` gives `buf` no other name.
+                                const is_discard = std.mem.eql(u8, try self.tokenText(lhs_node), "_");
+                                if (!is_discard and alias_target != var_id and !try regions.isPartOf(self, alias_target, var_id, current_cfg)) {
                                     try new_state.trackAlias(var_id, alias_target);
                                 }
                             } else if (try resource_calls.isDefinitelyNonAlloc(self, rhs_node)) {
@@ -1396,9 +1376,21 @@ pub const AnalysisEngine = struct {
     }
 
     /// The syntax tree, or null for an engine that runs on a graph without a source.
-    fn sourceTree(self: *AnalysisEngine) EngineError!?*const std.zig.Ast {
+    pub fn sourceTree(self: *AnalysisEngine) EngineError!?*const std.zig.Ast {
         const src = self.source orelse return null;
         return try src.ast();
+    }
+
+    fn tokenText(self: *AnalysisEngine, node: u32) EngineError![]const u8 {
+        const tree = (try self.sourceTree()) orelse return "";
+        return tree.tokenSlice(tree.nodeMainToken(@enumFromInt(node)));
+    }
+
+    fn typeOfVarDecl(self: *AnalysisEngine, var_decl_node: u32) EngineError!?Expr {
+        const tree = (try self.sourceTree()) orelse return null;
+        const full = tree.fullVarDecl(@enumFromInt(var_decl_node)) orelse return null;
+        const type_node = full.ast.type_node.unwrap() orelse return null;
+        return try resource_calls.exprOf(self, @intFromEnum(type_node));
     }
 
     /// True for `a orelse <exit>`, as in `x = next() orelse return null;`: where the code goes on,
@@ -1896,7 +1888,7 @@ test "AnalysisEngine branch constraint pruning" {
     var initial_state = ProgramState.init(allocator);
     try initial_state.setVar(ids.nodeVarId(100), .{ .concrete_int = 5 });
     const result = try engine.graph.getOrCreateNode(entry_point, &initial_state);
-    try engine.worklist.append(allocator, .{ .node_index = result.index, .edge_kind = .normal, .pending_constraint = null, .cfg = &cfg });
+    try engine.enqueue(result.index);
     if (result.caller_should_deinit) {
         initial_state.deinit();
     }

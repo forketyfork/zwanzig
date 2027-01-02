@@ -281,7 +281,6 @@ fn arenaForThread(gpa: Allocator) !void {
     thread.join();
 }
 
-// CONFIG: {"use_widening": false}
 // EXPECT: none
 
 pub fn grown(gpa: std.mem.Allocator) !void {

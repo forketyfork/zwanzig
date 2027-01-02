@@ -1,7 +1,6 @@
 // Every loop has a path where it ends at once. That `i < n` is false for `i = 0` there is no reason
 // to think that `n` is zero.
 // EXPECT: none
-// CONFIG: {"use_widening": false}
 extern fn work() usize;
 
 pub fn average(n: usize) usize {

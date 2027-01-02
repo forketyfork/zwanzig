@@ -106,8 +106,28 @@ pub fn mixin(comptime _Engine: type) type {
                 const start, const end = tree.nodeData(input).node_and_opt_node;
                 try addComparison(self, arena, &facts, @intFromEnum(start), .lt, @intFromEnum(end.unwrap() orelse continue), current_cfg);
             }
+            if (try _Engine.rounds.countedLoop(self, current_cfg, header.index)) |_| {
+                try _Engine.rounds.appendFacts(self, arena, &facts, for_node, .lt, current_cfg);
+            }
             const at_start = if (facts.items.len == 0) no_facts else try arena.dupe(Facts, &.{facts.items});
             const cases = try afterEvaluating(self, at_start, @intFromEnum(full_for.ast.then_expr), current_cfg);
+            try self.condition_cases.put(key, cases);
+            return cases;
+        }
+
+        /// What holds behind a `for` that ends without a `break`.
+        pub fn forExitCases(self: *_Engine, header: *const CfgNode, current_cfg: *const Cfg) Error!Cases {
+            const for_node = (try _Engine.rounds.countedLoop(self, current_cfg, header.index)) orelse return no_facts;
+            const key: CaseKey = .{ .node = for_node, .truth = false, .question = .for_body };
+            if (self.condition_cases.get(key)) |known| return known;
+            const src = self.source orelse return no_facts;
+            const tree = try src.ast();
+            const full_for = tree.fullFor(@enumFromInt(for_node)) orelse return no_facts;
+            const arena = self.condition_arena.allocator();
+            var facts: std.ArrayList(Constraint) = .empty;
+            try _Engine.rounds.appendFacts(self, arena, &facts, for_node, .eq, current_cfg);
+            const at_end = if (facts.items.len == 0) no_facts else try arena.dupe(Facts, &.{facts.items});
+            const cases = try afterEvaluating(self, at_end, @intFromEnum(full_for.ast.then_expr), current_cfg);
             try self.condition_cases.put(key, cases);
             return cases;
         }
@@ -349,7 +369,8 @@ pub fn mixin(comptime _Engine: type) type {
                         const of_variable = self.changeOf(effects, variable orelse continue, fact);
                         if (@intFromEnum(of_variable) > @intFromEnum(change)) change = of_variable;
                     }
-                    const stays = change == .never or (change == .unknown and fact == .null_check);
+                    const stays = change == .never or (change == .unknown and fact == .null_check) or
+                        (change == .possible and fact.isAboutRounds());
                     if (stays) {
                         try kept.append(arena, fact);
                     } else if (fact == .null_check and !fact.null_check.is_null) {

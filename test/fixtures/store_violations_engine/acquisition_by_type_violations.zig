@@ -137,7 +137,6 @@ fn allocatorFromBlock(debug: bool) !usize {
     return buf.len;
 }
 
-// CONFIG: {"use_widening": false}
 // EXPECT: line=9 rule=store-violations-engine severity=error message=double-free
 // EXPECT: line=15 rule=store-violations-engine severity=error message=use after free
 // EXPECT: line=22 rule=store-violations-engine severity=error message=resource leak

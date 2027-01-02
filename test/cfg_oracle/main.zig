@@ -136,6 +136,10 @@ fn check(arena: std.mem.Allocator, options: Options, subject: Subject, report: *
     var builder: zwanzig.cfg.CfgBuilder = .init(arena);
     var cfg = (try builder.buildFromFn(&source, @enumFromInt(@intFromEnum(function)))) orelse return error.NoGraph;
     defer cfg.deinit();
+    if (!try isAcyclicWithoutBackEdges(arena, &cfg)) {
+        std.debug.print("{s}\n", .{subject.text});
+        return error.CycleWithoutBackEdge;
+    }
     var graph: Pairs = try .init(arena, event_count);
     try graph.addGraph(arena, tree, &cfg);
 
@@ -155,6 +159,29 @@ fn check(arena: std.mem.Allocator, options: Options, subject: Subject, report: *
     for (missing) |pair| std.debug.print("missing in the graph: {d} -> {d}\n", .{ pair[0], pair[1] });
     if (options.extra) for (extra.items) |pair| std.debug.print("only in the graph: {d} -> {d}\n", .{ pair[0], pair[1] });
     std.debug.print("\n", .{});
+}
+
+/// The analysis engine widens its states only on the `loop_back` edges, so each cycle needs one.
+/// Otherwise, the analysis of the cycle ends only at a limit.
+fn isAcyclicWithoutBackEdges(arena: std.mem.Allocator, cfg: *const zwanzig.cfg.Cfg) !bool {
+    const incoming = try arena.alloc(usize, cfg.nodes.items.len);
+    @memset(incoming, 0);
+    for (cfg.edges.items) |edge| {
+        if (edge.kind != .loop_back) incoming[zwanzig.ids.cfgIndex(edge.to)] += 1;
+    }
+    var pending: std.ArrayList(usize) = .empty;
+    for (incoming, 0..) |count, node| if (count == 0) try pending.append(arena, node);
+    var removed: usize = 0;
+    while (pending.pop()) |node| {
+        removed += 1;
+        for (cfg.edges.items) |edge| {
+            if (edge.kind == .loop_back or zwanzig.ids.cfgIndex(edge.from) != node) continue;
+            const target = zwanzig.ids.cfgIndex(edge.to);
+            incoming[target] -= 1;
+            if (incoming[target] == 0) try pending.append(arena, target);
+        }
+    }
+    return removed == cfg.nodes.items.len;
 }
 
 /// Writes the functions with the prelude and a table of them.

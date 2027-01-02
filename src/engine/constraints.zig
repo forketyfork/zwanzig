@@ -2,6 +2,7 @@ const std = @import("std");
 const ids = @import("../ids.zig");
 const AbstractValue = @import("value.zig").AbstractValue;
 const Environment = @import("env.zig").Environment;
+const Unnamed = @import("analysis/scopes.zig").Unnamed;
 const Change = @import("../semantic/unseen_writes.zig").Change;
 const VarId = ids.VarId;
 
@@ -256,6 +257,13 @@ pub const Constraint = union(enum) {
             .tag_check => |tc| .{ tc.var_id, null },
             .literal_bool => .{ null, null },
         };
+    }
+
+    /// Whether the constraint relates the rounds of a loop to a length. A call that can change the
+    /// length, but of which nothing shows that it does, leaves it, as it leaves a null check.
+    pub fn isAboutRounds(self: Constraint) bool {
+        for (self.variables()) |variable| if (ids.isRoundVar(variable orelse continue)) return true;
+        return false;
     }
 
     /// True when the constraint describes the value of the variable.
@@ -630,9 +638,16 @@ pub const ConstraintManager = struct {
     /// The limits of the variable from its value in `env`, from its comparisons with integers and,
     /// one step away, from its comparisons with other variables.
     pub fn knownRange(self: *const ConstraintManager, var_id: VarId, env: *const Environment) Range {
+        return self.rangeFromRelations(var_id, env, .without_rounds);
+    }
+
+    /// Every loop has a path where it ends at once. That is no reason to think that its input is
+    /// empty, so a relation to the rounds of a loop only tells which paths exclude each other.
+    fn rangeFromRelations(self: *const ConstraintManager, var_id: VarId, env: *const Environment, relations: enum { all, without_rounds }) Range {
         var range = self.directRange(var_id, env);
         for (self.constraints.items) |constraint| switch (constraint) {
             .var_compare => |comparison| {
+                if (relations == .without_rounds and constraint.isAboutRounds()) continue;
                 if (comparison.var1_id == var_id) {
                     range = range.limitedBy(.of(comparison.op), self.directRange(comparison.var2_id, env));
                 } else if (comparison.var2_id == var_id) {
@@ -676,6 +691,53 @@ pub const ConstraintManager = struct {
         return false;
     }
 
+    fn isOnlyAbout(constraint: Constraint, unnamed: Unnamed) bool {
+        var is_about_variable = false;
+        for (constraint.variables()) |variable| if (unnamed.endsRelationsOf(variable orelse continue)) return true;
+        for (constraint.variables()) |variable| {
+            if (!unnamed.contains(variable orelse continue)) return false;
+            is_about_variable = true;
+        }
+        return is_about_variable;
+    }
+
+    /// What the relations of the variables of `unnamed` say about other variables. Behind
+    /// `if (i >= n or i < 4) return;`, `n` is more than 4, also when `i` ends. Only a limit that rules
+    /// out zero counts: one that allows it would be taken for a check of the source.
+    pub fn boundsThrough(self: *const ConstraintManager, unnamed: Unnamed, env: *const Environment, allocator: std.mem.Allocator) std.mem.Allocator.Error!std.ArrayList(Constraint) {
+        var bounds: std.ArrayList(Constraint) = .empty;
+        errdefer bounds.deinit(allocator);
+        for (self.constraints.items) |constraint| {
+            if (constraint != .var_compare or constraint.isAboutRounds()) continue;
+            const comparison = constraint.var_compare;
+            const ends_first = unnamed.contains(comparison.var1_id);
+            if (ends_first == unnamed.contains(comparison.var2_id)) continue;
+            const ended = if (ends_first) comparison.var1_id else comparison.var2_id;
+            const other = if (ends_first) comparison.var2_id else comparison.var1_id;
+            const op = if (ends_first) comparison.op.flip() else comparison.op;
+            const limits = (Range{}).limitedBy(.of(op), self.directRange(ended, env));
+            if (op == .eq and self.excludes(ended, 0)) try bounds.append(allocator, Constraint.intCompare(other, .ne, 0));
+            if (limits.min) |min| if (min > 0) try bounds.append(allocator, Constraint.intCompare(other, .ge, min));
+            if (limits.max) |max| if (max < 0) try bounds.append(allocator, Constraint.intCompare(other, .le, max));
+        }
+        return bounds;
+    }
+
+    pub fn isOnlyAboutAny(self: *const ConstraintManager, unnamed: Unnamed) bool {
+        for (self.constraints.items) |constraint| if (isOnlyAbout(constraint, unnamed)) return true;
+        return false;
+    }
+
+    pub fn removeAllAbout(self: *ConstraintManager, unnamed: Unnamed) void {
+        var kept: usize = 0;
+        for (self.constraints.items) |constraint| {
+            if (isOnlyAbout(constraint, unnamed)) continue;
+            self.constraints.items[kept] = constraint;
+            kept += 1;
+        }
+        self.constraints.shrinkRetainingCapacity(kept);
+    }
+
     /// Removes the constraints that mention the variable. A constraint describes the value that
     /// the variable had when the condition ran, so it says nothing once the variable is assigned.
     /// A contradiction that was found before stays: the path was already infeasible when it
@@ -713,7 +775,12 @@ pub const ConstraintManager = struct {
                     Constraint.nullCheck(changed_var, false)
                 else
                     continue,
-                .possible => if (constraint.impliesNonNull()) Constraint.guard(changed_var) else continue,
+                .possible => if (constraint.isAboutRounds())
+                    constraint
+                else if (constraint.impliesNonNull())
+                    Constraint.guard(changed_var)
+                else
+                    continue,
             };
             for (self.constraints.items[0..kept]) |existing| {
                 if (existing.eql(left)) break;
@@ -806,6 +873,13 @@ pub const ConstraintManager = struct {
         return true;
     }
 
+    /// Whether the variable cannot have the value of the other one, as after `if (s.len == 0) return;`.
+    fn excludesValueOf(self: *const ConstraintManager, var_id: VarId, other_id: VarId, env: *const Environment) bool {
+        const other = self.directRange(other_id, env);
+        const value = other.min orelse return false;
+        return other.isSingle(value) and self.excludes(var_id, value);
+    }
+
     fn agreesWithValues(self: *const ConstraintManager, constraint: Constraint, env: *const Environment) bool {
         switch (constraint) {
             .int_compare => |ic| {
@@ -826,8 +900,12 @@ pub const ConstraintManager = struct {
                 return !tc.is or value != .null_val;
             },
             .var_compare => |vc| {
-                const possible = self.directRange(vc.var1_id, env).orders(self.directRange(vc.var2_id, env));
-                return !possible.both(.of(vc.op)).isImpossible();
+                // `a == n`, `b < n` and the values of `a` and `b` can exclude each other, so the range
+                // of `n` comes from its other relations too.
+                const possible = self.rangeFromRelations(vc.var1_id, env, .all).orders(self.rangeFromRelations(vc.var2_id, env, .all));
+                var order = possible.both(.of(vc.op));
+                if (self.excludesValueOf(vc.var1_id, vc.var2_id, env) or self.excludesValueOf(vc.var2_id, vc.var1_id, env)) order.equal = false;
+                return !order.isImpossible();
             },
             .literal_bool => |lb| return lb.value,
         }

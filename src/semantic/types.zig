@@ -1459,14 +1459,14 @@ pub const Expr = struct {
     }
 
     /// `T` for `?T`, also through aliases (`const Maybe = ?T;`).
-    fn optionalChild(self: Expr) ?Expr {
+    pub fn optionalChild(self: Expr) ?Expr {
         const spelled = self.withoutAliases();
         if (spelled.tag() != .optional_type) return null;
         return spelled.at(spelled.data().node);
     }
 
     /// `fn f() !T` declares `T` as its return type; only `E!T` has an error union node.
-    fn errorUnionPayload(self: Expr) Expr {
+    pub fn errorUnionPayload(self: Expr) Expr {
         const spelled = self.withoutAliases();
         if (spelled.tag() != .error_union) return self;
         return spelled.at(spelled.data().node_and_node[1]);

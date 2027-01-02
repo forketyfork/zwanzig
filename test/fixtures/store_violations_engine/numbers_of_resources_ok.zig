@@ -48,5 +48,4 @@ fn addressesInTurn(allocator: Allocator, base: usize) void {
     allocator.destroy(@as(*u64, @ptrFromInt(address)));
 }
 
-// CONFIG: {"use_widening": false}
 // EXPECT: none

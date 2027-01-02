@@ -33,6 +33,4 @@ fn firstValid(allocator: std.mem.Allocator, keys: []const u8) !void {
     }
 }
 
-// Widening at the joins hides the violation that a missing jump gives.
-// CONFIG: {"use_widening": false}
 // EXPECT: none

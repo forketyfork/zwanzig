@@ -122,5 +122,4 @@ fn errdeferredBranches(io: std.Io, dir: std.Io.Dir, k: bool) !std.Io.File {
     return file;
 }
 
-// CONFIG: {"use_widening": false}
 // EXPECT: none

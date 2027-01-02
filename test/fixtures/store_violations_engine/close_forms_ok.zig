@@ -104,5 +104,4 @@ fn wrappedDescriptorInDefer(io: std.Io, fd: posix.fd_t) u64 {
     return 1;
 }
 
-// CONFIG: {"use_widening": false}
 // EXPECT: none

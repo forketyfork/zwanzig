@@ -124,5 +124,5 @@ fn poolSession(pool: *Pool, name: []const u8) usize {
     return name.len;
 }
 
-// CONFIG: {"use_widening": false, "resource_models": [{"kind": "alloc", "method_name": "acquire"}, {"kind": "free", "method_name": "release"}, {"kind": "open", "method_name": "begin"}, {"kind": "close", "method_name": "end"}, {"kind": "free_owned", "method_name": "deinit"}]}
+// CONFIG: {"resource_models": [{"kind": "alloc", "method_name": "acquire"}, {"kind": "free", "method_name": "release"}, {"kind": "open", "method_name": "begin"}, {"kind": "close", "method_name": "end"}, {"kind": "free_owned", "method_name": "deinit"}]}
 // EXPECT: none

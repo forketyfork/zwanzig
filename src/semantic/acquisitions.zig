@@ -51,14 +51,17 @@ const opening_calls = [_][]const u8{
 const opening_methods = [_][]const u8{ "createFile", "openDir", "openFile", "openIterableDir" };
 const opening_methods_of_dir = [_][]const u8{ "createDirPathOpen", "makeOpenPath" };
 
-/// The parameters that a call in the file fills with an arena. A function whose parameter is
-/// declared as `alloc: Allocator` cannot know it, but its callers in the same file do.
+/// The parameters and fields that code in the file fills with an arena. A function whose parameter
+/// is declared as `alloc: Allocator` cannot know it, but its callers in the same file do. The same
+/// holds for a method that uses `self.alloc`, and the code that makes the struct.
 pub const ArenaParams = struct {
     /// The name tokens of the parameters.
     tokens: std.AutoHashMapUnmanaged(Ast.TokenIndex, void) = .empty,
     /// Calls of functions that are not resolved, by the hash of the name and the position of the
     /// argument. A function of the file with such a name may be the called one.
     unresolved: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// The fields of the containers of the file, by the hash of the name and the container.
+    fields: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
     /// An arena that is passed on through more functions than this is not followed to the last one.
     const max_rounds = 8;
@@ -68,11 +71,95 @@ pub const ArenaParams = struct {
         errdefer self.deinit(allocator);
         // A function can pass the arena on to the next one, so each round finds one more level.
         for (0..max_rounds) |_| {
-            const known = self.tokens.count() + self.unresolved.count();
+            const known = self.count();
             try self.addCalls(allocator, file);
-            if (self.tokens.count() + self.unresolved.count() == known) break;
+            try self.addFields(allocator, file);
+            if (self.count() == known) break;
         }
         return self;
+    }
+
+    fn count(self: *const ArenaParams) u32 {
+        return self.tokens.count() + self.unresolved.count() + self.fields.count();
+    }
+
+    fn addFields(self: *ArenaParams, allocator: std.mem.Allocator, file: *const types.File) std.mem.Allocator.Error!void {
+        const tree = file.tree;
+        for (0..tree.nodes.len) |i| {
+            const expr = file.expr(@intCast(i));
+            switch (expr.tag()) {
+                .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
+                    const variable = tree.fullVarDecl(@enumFromInt(i)) orelse continue;
+                    const var_type = variable.ast.type_node.unwrap() orelse continue;
+                    try self.addLiteral(allocator, expr.at(variable.ast.init_node.unwrap() orelse continue), expr.at(var_type));
+                },
+                .assign => {
+                    const target, const value = expr.data().node_and_node;
+                    var buffer: [2]Ast.Node.Index = undefined;
+                    if (tree.fullStructInit(&buffer, value) != null) {
+                        if (expr.at(target).declaredType()) |target_type| try self.addLiteral(allocator, expr.at(value), target_type);
+                    }
+                    if (tree.nodeTag(target) != .field_access) continue;
+                    // Whether the value is an arena takes the longest to find out.
+                    const target_type = expr.at(target).declaredType() orelse continue;
+                    if (!target_type.isStdAllocator() or !self.isArenaArgument(expr.at(value))) continue;
+                    const field = fieldKey(expr.at(target)) orelse continue;
+                    try self.fields.put(allocator, field, {});
+                },
+                .fn_decl => {
+                    const proto_node, const body = expr.data().node_and_node;
+                    var buffer: [1]Ast.Node.Index = undefined;
+                    const proto = tree.fullFnProto(&buffer, proto_node) orelse continue;
+                    const return_type = expr.at(proto.ast.return_type.unwrap() orelse continue);
+                    var returns: ReturnedLiterals = .{ .params = self, .allocator = allocator, .return_type = return_type };
+                    try ast_walk.walk(ReturnedLiterals, tree, @intFromEnum(body), &returns);
+                },
+                .struct_init, .struct_init_comma, .struct_init_one, .struct_init_one_comma => {
+                    var buffer: [2]Ast.Node.Index = undefined;
+                    const literal = tree.fullStructInit(&buffer, @enumFromInt(i)) orelse continue;
+                    try self.addLiteral(allocator, expr, expr.at(literal.ast.type_expr.unwrap() orelse continue));
+                },
+                else => {},
+            }
+        }
+    }
+
+    const ReturnedLiterals = struct {
+        params: *ArenaParams,
+        allocator: std.mem.Allocator,
+        return_type: Expr,
+        stop: bool = false,
+
+        pub fn visit(self: *ReturnedLiterals, tree: *const Ast, node: u32, tag: Ast.Node.Tag) std.mem.Allocator.Error!void {
+            if (tag != .@"return") return;
+            const value = tree.nodeData(@enumFromInt(node)).opt_node.unwrap() orelse return;
+            try self.params.addLiteral(self.allocator, self.return_type.at(value), self.return_type);
+        }
+    };
+
+    /// Adds the fields that the literal of the type fills with an arena.
+    fn addLiteral(self: *ArenaParams, allocator: std.mem.Allocator, value: Expr, value_type: Expr) std.mem.Allocator.Error!void {
+        const tree = value.file.tree;
+        var buffer: [2]Ast.Node.Index = undefined;
+        const literal = tree.fullStructInit(&buffer, @enumFromInt(value.node)) orelse return;
+        if (literal.ast.fields.len == 0) return;
+        const container = value_type.payloadType().container() orelse return;
+        if (!container.file.isSameFile(value.file)) return;
+        for (literal.ast.fields) |field| {
+            const token = types.structInitFieldNameToken(tree, @intFromEnum(field)) orelse continue;
+            const name = types.identifierName(tree, token) orelse continue;
+            const field_type = container.fieldType(name) orelse continue;
+            if (!field_type.isStdAllocator() or !self.isArenaArgument(value.at(field))) continue;
+            try self.fields.put(allocator, key(name, container.node), {});
+        }
+    }
+
+    /// The key of the field that `holder.name` reads, when the file declares the type of `holder`.
+    fn fieldKey(access: Expr) ?u64 {
+        const holder = access.at(access.data().node_and_token[0]);
+        const container = (holder.declaredType() orelse return null).payloadType().pointeeOrSelf().container() orelse return null;
+        if (!container.file.isSameFile(access.file)) return null;
+        return key(lastName(access) orelse return null, container.node);
     }
 
     fn addCalls(self: *ArenaParams, allocator: std.mem.Allocator, file: *const types.File) std.mem.Allocator.Error!void {
@@ -129,11 +216,15 @@ pub const ArenaParams = struct {
     pub fn deinit(self: *ArenaParams, allocator: std.mem.Allocator) void {
         self.tokens.deinit(allocator);
         self.unresolved.deinit(allocator);
+        self.fields.deinit(allocator);
     }
 
     /// True when `allocator` is a parameter of a function that a call in the file gives, or may
-    /// give, an arena.
+    /// give, an arena, or a field that some code in the file fills with one.
     pub fn contains(self: *const ArenaParams, allocator: Expr) bool {
+        if (allocator.tag() == .field_access and self.fields.count() != 0) {
+            return self.fields.contains(fieldKey(allocator) orelse return false);
+        }
         if (allocator.tag() != .identifier) return false;
         const decl = allocator.file.declOf(allocator.node) orelse return false;
         if (decl.kind != .param) return false;

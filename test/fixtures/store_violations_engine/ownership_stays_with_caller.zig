@@ -118,7 +118,6 @@ fn errorInLocalConstant(allocator: Allocator, c: bool) !void {
     if (c) return e;
 }
 
-// CONFIG: {"use_widening": false}
 // EXPECT: line=28 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=33 rule=store-violations-engine severity=error message=resource leak
 // EXPECT: line=40 rule=store-violations-engine severity=error message=double-free

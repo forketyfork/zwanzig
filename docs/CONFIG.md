@@ -7,7 +7,7 @@ Create `.zwanzig.json` for persistent settings. It loads automatically from the 
 ```json
 {
   "enabled_rules": ["empty-catch-engine", "dupe-import", "todo"],
-  "max_worklist_steps": 200000,
+  "max_worklist_steps": 400000,
   "max_states_per_point": 50
 }
 ```
@@ -17,7 +17,7 @@ Or to disable specific rules:
 ```json
 {
   "disabled_rules": ["todo", "unused-decl"],
-  "max_worklist_steps": 200000,
+  "max_worklist_steps": 400000,
   "max_states_per_point": 50
 }
 ```
@@ -66,7 +66,7 @@ zwanzig --max-steps 300000 --max-states-per-point 100 src/
 zwanzig --use-widening src/
 ```
 
-Widening is on by default. Use `--use-widening` to force it on from the CLI (overriding config), or set `use_widening: false` in config to disable it. Widening helps convergence on loops by applying sound approximations at loop headers. The per-point state cap (`--max-states-per-point`) remains as a safety net.
+Widening is on by default. Use `--use-widening` to force it on from the CLI (overriding config), or set `use_widening: false` in config to disable it. Where a loop goes back to its start, widening replaces the values that differ between the iterations with an unknown one, so that the analysis of the loop ends. It does not merge the paths of an `if` or a `switch`, and it keeps an iteration that holds a resource apart from one that does not. The per-point state cap (`--max-states-per-point`) remains as a safety net.
 
 ## Config file format
 

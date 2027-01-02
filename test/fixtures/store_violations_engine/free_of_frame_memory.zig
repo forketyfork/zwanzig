@@ -12,6 +12,5 @@ fn arrayLiteral(allocator: Allocator) void {
     allocator.free(bytes);
 }
 
-// CONFIG: {"use_widening": false}
 // EXPECT: line=7 rule=store-violations-engine severity=error message=free without tracked allocation
 // EXPECT: line=12 rule=store-violations-engine severity=error message=free without tracked allocation

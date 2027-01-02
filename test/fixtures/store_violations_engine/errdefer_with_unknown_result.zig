@@ -33,5 +33,4 @@ pub fn releasedTwiceOnError(allocator: std.mem.Allocator, options: Options) !Res
     return result;
 }
 
-// CONFIG: {"use_widening": false}
 // EXPECT: line=29 rule=store-violations-engine severity=error message=double-free

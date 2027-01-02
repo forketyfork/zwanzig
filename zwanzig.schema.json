@@ -120,7 +120,7 @@
       "description": "Maximum worklist steps of an engine run.",
       "type": "integer",
       "minimum": 1,
-      "default": 200000,
+      "default": 400000,
       "maximum": 9223372036854775807
     },
     "max_states_per_point": {

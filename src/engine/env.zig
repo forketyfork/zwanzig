@@ -1,6 +1,7 @@
 const std = @import("std");
 const ids = @import("../ids.zig");
 const AbstractValue = @import("value.zig").AbstractValue;
+const Unnamed = @import("analysis/scopes.zig").Unnamed;
 pub const VarId = ids.VarId;
 
 /// Environment: mapping from variables to abstract values.
@@ -40,6 +41,23 @@ pub const Environment = struct {
         _ = self.bindings.remove(var_id);
     }
 
+    pub fn mentionsAny(self: *const Environment, unnamed: Unnamed) bool {
+        var var_ids = self.bindings.keyIterator();
+        while (var_ids.next()) |var_id| if (unnamed.contains(var_id.*)) return true;
+        return false;
+    }
+
+    pub fn removeAll(self: *Environment, unnamed: Unnamed) std.mem.Allocator.Error!void {
+        var kept = Environment.init(self.allocator);
+        errdefer kept.deinit();
+        var iter = self.bindings.iterator();
+        while (iter.next()) |entry| {
+            if (!unnamed.contains(entry.key_ptr.*)) try kept.set(entry.key_ptr.*, entry.value_ptr.*);
+        }
+        self.deinit();
+        self.* = kept;
+    }
+
     pub fn size(self: *const Environment) usize {
         return self.bindings.count();
     }
@@ -64,12 +82,7 @@ pub const Environment = struct {
 
         var iter = self.bindings.iterator();
         while (iter.next()) |entry| {
-            var hasher = std.hash.Wyhash.init(0);
-            const key = ids.varIndex(entry.key_ptr.*);
-            hasher.update(std.mem.asBytes(&key));
-            const val_hash = entry.value_ptr.*.hash();
-            hasher.update(std.mem.asBytes(&val_hash));
-            combined_hash ^= hasher.final();
+            combined_hash ^= std.hash.int(entry.value_ptr.*.hash() +% ids.varIndex(entry.key_ptr.*) *% @as(u64, 0x9e3779b97f4a7c15));
         }
 
         return combined_hash;

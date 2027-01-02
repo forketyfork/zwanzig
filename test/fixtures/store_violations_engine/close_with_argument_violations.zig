@@ -37,7 +37,6 @@ fn leak(io: std.Io, dir: std.Io.Dir) !u64 {
     return try file.length(io);
 }
 
-// CONFIG: {"use_widening": false}
 // EXPECT: line=8 rule=store-violations-engine severity=error message=double-close
 // EXPECT: line=14 rule=store-violations-engine severity=error message=double-close
 // EXPECT: line=22 rule=store-violations-engine severity=error message=use after close

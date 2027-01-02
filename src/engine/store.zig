@@ -1,6 +1,7 @@
 const std = @import("std");
 const ids = @import("../ids.zig");
 
+const Unnamed = @import("analysis/scopes.zig").Unnamed;
 const VarId = ids.VarId;
 
 /// The token of the expression that stores a resource in a field, by the id of the field.
@@ -207,6 +208,11 @@ pub const Store = struct {
     }
 
     pub fn computeHash(self: *const Store) u64 {
+        var violations_hash: u64 = 0;
+        for (self.violations.items) |violation| {
+            violations_hash ^= violation.hash();
+        }
+
         var resources_hash: u64 = 0;
 
         var iter = self.resources.iterator();
@@ -216,11 +222,6 @@ pub const Store = struct {
             hasher.update(std.mem.asBytes(&key));
             hasher.update(std.mem.asBytes(&entry.value_ptr.*));
             resources_hash ^= hasher.final();
-        }
-
-        var violations_hash: u64 = 0;
-        for (self.violations.items) |violation| {
-            violations_hash ^= violation.hash();
         }
 
         var aliases_hash: u64 = 0;
@@ -261,11 +262,11 @@ pub const Store = struct {
         const violations_len = self.violations.items.len;
         hasher.update(std.mem.asBytes(&resources_hash));
         hasher.update(std.mem.asBytes(&violations_hash));
+        hasher.update(std.mem.asBytes(&violations_len));
         hasher.update(std.mem.asBytes(&aliases_hash));
         hasher.update(std.mem.asBytes(&pending_hash));
         hasher.update(std.mem.asBytes(&owners_hash));
         hasher.update(std.mem.asBytes(&resources_count));
-        hasher.update(std.mem.asBytes(&violations_len));
         const aliases_count = self.aliases.count();
         const pending_count = self.pending_releases.count();
         const owners_count = self.owners.count();
@@ -285,10 +286,21 @@ pub const Store = struct {
     /// allocator or a borrowed slice, is not owned: a release of the container does not end it.
     pub fn recordOwnership(self: *Store, resource: VarId, container: VarId, how: Owner.How) !void {
         const resource_root = self.canonical(resource);
-        if (!self.isLive(resource_root)) return;
+        // The store knows one level of owners. What `h` owns in `outer = .{ .h = h }` can be released
+        // through either of them.
+        if (!self.isLive(resource_root)) return self.loseTrackOfOwned(resource_root);
         const container_root = self.canonical(container);
         if (resource_root == container_root) return;
         try self.owners.put(resource_root, .{ .container = container_root, .how = how });
+    }
+
+    fn loseTrackOfOwned(self: *Store, container_root: VarId) void {
+        var iter = self.owners.iterator();
+        while (iter.next()) |entry| {
+            if (entry.value_ptr.container != container_root) continue;
+            if (self.resources.getPtr(entry.key_ptr.*)) |state| state.* = .unknown;
+            self.owners.removeByPtr(entry.key_ptr);
+        }
     }
 
     fn isLive(self: *const Store, root: VarId) bool {
@@ -305,6 +317,11 @@ pub const Store = struct {
             if (owner.container == root) return true;
         }
         return false;
+    }
+
+    pub fn isOwnedBy(self: *const Store, resource: VarId, container: VarId) bool {
+        const owner = self.owners.get(self.canonical(resource)) orelse return false;
+        return owner.container == self.canonical(container);
     }
 
     fn removeOwnershipFor(self: *Store, region: VarId) void {
@@ -381,7 +398,6 @@ pub const Store = struct {
             _ = self.aliases.remove(region);
             return;
         }
-        self.removeOwnershipFor(region);
         const root = self.canonical(region);
         var has_alias = false;
         var new_root: VarId = root;
@@ -398,6 +414,7 @@ pub const Store = struct {
         }
 
         if (!has_alias) {
+            self.removeOwnershipFor(root);
             _ = self.resources.remove(root);
             _ = self.pending_releases.remove(root);
             return;
@@ -412,6 +429,17 @@ pub const Store = struct {
         } else {
             _ = self.resources.remove(new_root);
         }
+
+        // After `winner = item;`, `winner` owns what `item` owned.
+        if (self.owners.get(root)) |owner| {
+            _ = self.owners.remove(root);
+            // The removed entry leaves room for this one.
+            self.owners.putAssumeCapacity(new_root, owner);
+        }
+        var owners = self.owners.valueIterator();
+        while (owners.next()) |owner| if (owner.container == root) {
+            owner.container = new_root;
+        };
 
         if (self.pending_releases.get(root)) |action| {
             _ = self.pending_releases.remove(root);
@@ -567,6 +595,10 @@ pub const Store = struct {
         };
     }
 
+    pub fn forgetViolations(self: *Store) void {
+        self.violations.clearRetainingCapacity();
+    }
+
     pub fn violationCount(self: *const Store) usize {
         return self.violations.items.len;
     }
@@ -666,14 +698,68 @@ pub const Store = struct {
         return current;
     }
 
-    /// The variables that are declared between the tokens name no resource of another variable any
-    /// more, because their function has returned.
-    pub fn dropAliasesBetween(self: *Store, first_token: u32, last_token: u32) void {
-        var iter = self.aliases.iterator();
-        while (iter.next()) |entry| {
-            const token = ids.varToken(entry.key_ptr.*) orelse continue;
-            if (first_token <= token and token <= last_token) self.aliases.removeByPtr(entry.key_ptr);
+    /// Whether `forgetVariables` would change something.
+    pub fn hasForgettable(self: *const Store, unnamed: Unnamed, finds_leaks: bool) bool {
+        var aliases = self.aliases.iterator();
+        while (aliases.next()) |entry| {
+            if (unnamed.contains(entry.key_ptr.*) or self.isForgettable(entry.value_ptr.*, unnamed)) return true;
         }
+        var regions = self.resources.keyIterator();
+        while (regions.next()) |region| {
+            if (self.isForgettable(region.*, unnamed) or finds_leaks and self.isLost(region.*, unnamed)) return true;
+        }
+        var pending = self.pending_releases.keyIterator();
+        while (pending.next()) |region| if (self.isForgettable(region.*, unnamed)) return true;
+        return false;
+    }
+
+    /// Nothing can release the live resource any more: it has no other name and no owner. A field or
+    /// an element does not count, because its name can depend on an index that ends before its holder.
+    fn isLost(self: *const Store, region: VarId, unnamed: Unnamed) bool {
+        if (ids.varToken(region) == null or !unnamed.contains(region) or !self.isLive(region)) return false;
+        if (self.owners.get(region)) |owner| {
+            if (!unnamed.contains(owner.container) or self.hasOtherName(owner.container, unnamed)) return false;
+        }
+        return !self.hasOtherName(region, unnamed);
+    }
+
+    fn hasOtherName(self: *const Store, root: VarId, unnamed: Unnamed) bool {
+        var aliases = self.aliases.iterator();
+        while (aliases.next()) |entry| {
+            if (entry.value_ptr.* == root and !unnamed.contains(entry.key_ptr.*)) return true;
+        }
+        return false;
+    }
+
+    /// A live resource stays: it leaks when nothing else releases it.
+    fn isForgettable(self: *const Store, region: VarId, unnamed: Unnamed) bool {
+        return unnamed.contains(region) and !self.isLive(region);
+    }
+
+    /// The variables of `unnamed` name no resource any more. A resource that has another name keeps
+    /// its state under that one. With `finds_leaks`, a resource that is lost is reported here and not
+    /// at the exit of the function, so that the paths with and without it are one again.
+    pub fn forgetVariables(self: *Store, unnamed: Unnamed, finds_leaks: bool) std.mem.Allocator.Error!void {
+        var forgettable: std.ArrayList(VarId) = .empty;
+        defer forgettable.deinit(self.allocator);
+        if (finds_leaks) {
+            var live = self.resources.keyIterator();
+            while (live.next()) |region| if (self.isLost(region.*, unnamed)) try forgettable.append(self.allocator, region.*);
+            for (forgettable.items) |region| {
+                if (!self.hasPendingRelease(region)) try self.recordViolation(region, .resource_leak, ids.varToken(region));
+                _ = self.resources.remove(region);
+            }
+        }
+        var aliases = self.aliases.iterator();
+        while (aliases.next()) |entry| {
+            if (self.isForgettable(entry.value_ptr.*, unnamed)) try forgettable.append(self.allocator, entry.value_ptr.*);
+            if (unnamed.contains(entry.key_ptr.*)) self.aliases.removeByPtr(entry.key_ptr);
+        }
+        var regions = self.resources.keyIterator();
+        while (regions.next()) |region| if (self.isForgettable(region.*, unnamed)) try forgettable.append(self.allocator, region.*);
+        var pending = self.pending_releases.keyIterator();
+        while (pending.next()) |region| if (self.isForgettable(region.*, unnamed)) try forgettable.append(self.allocator, region.*);
+        for (forgettable.items) |region| self.resetRegion(region);
     }
 
     pub fn aliasRegion(self: *Store, alias: VarId, target: VarId) !void {
@@ -786,8 +872,10 @@ pub const Store = struct {
         return result;
     }
 
-    /// Returns true if `self` is at least as general as `other`.
-    /// Missing entries in `self` are treated as unknown/no-info.
+    /// Returns true if `self` is at least as general as `other`, so that the paths behind `other`
+    /// need no analysis of their own. An unknown or a missing resource is not more general than a
+    /// live or a released one: only the path with the live one can leak it, and only the path with
+    /// the released one can release it again.
     pub fn subsumes(self: *const Store, other: *const Store) bool {
         var res_iter = self.resources.iterator();
         while (res_iter.next()) |entry| {
@@ -800,13 +888,12 @@ pub const Store = struct {
             }
         }
 
-        // A release that a deferred statement repeats must not get lost.
         var other_iter = other.resources.iterator();
         while (other_iter.next()) |entry| {
             const region = entry.key_ptr.*;
-            if (!entry.value_ptr.isReleased() or !other.releasesLater(region) or !self.releasesLater(region)) continue;
-            const self_state = self.resources.get(region) orelse return false;
-            if (!self_state.isReleased()) return false;
+            const self_state = self.resources.get(region) orelse ResourceState.unknown;
+            if (other.isLive(region) and self_state != entry.value_ptr.*) return false;
+            if (entry.value_ptr.isReleased() and !self_state.isReleased()) return false;
         }
 
         var alias_iter = self.aliases.iterator();
@@ -1131,20 +1218,47 @@ test "Store subsumes preserves violations" {
     defer specific.deinit();
 
     const region = ids.varId(99);
-    try specific.markAllocated(region);
+    try specific.markFreed(region, 1);
+    try general.markFreed(region, 1);
 
     try testing.expect(general.subsumes(&specific));
 
-    try specific.markFreed(region, 1);
     try specific.markFreed(region, 2);
 
     try testing.expect(!general.subsumes(&specific));
 
-    try general.markAllocated(region);
-    try general.markFreed(region, 1);
     try general.markFreed(region, 2);
 
     try testing.expect(general.subsumes(&specific));
+}
+
+test "a store that does not know a resource does not subsume one that can misuse it" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const region = ids.varId(99);
+
+    var missing = Store.init(allocator);
+    defer missing.deinit();
+    var unknown = Store.init(allocator);
+    defer unknown.deinit();
+    try unknown.markUnknown(region);
+
+    var allocated = Store.init(allocator);
+    defer allocated.deinit();
+    try allocated.markAllocated(region);
+    var opened = Store.init(allocator);
+    defer opened.deinit();
+    try opened.markOpened(region);
+
+    var freed = Store.init(allocator);
+    defer freed.deinit();
+    try freed.markFreed(region, 1);
+
+    for ([_]*const Store{ &allocated, &opened, &freed }) |known| {
+        try testing.expect(!missing.subsumes(known));
+        try testing.expect(!unknown.subsumes(known));
+        try testing.expect(known.subsumes(known));
+    }
 }
 
 test "Store clone copies every component and is independent of the source" {

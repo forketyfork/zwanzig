@@ -50,5 +50,4 @@ fn arrayWithoutElements(allocator: Allocator) void {
     allocator.free(&none);
 }
 
-// CONFIG: {"use_widening": false}
 // EXPECT: none

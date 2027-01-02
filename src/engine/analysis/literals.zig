@@ -1,6 +1,7 @@
 const std = @import("std");
 const AbstractValue = @import("../value.zig").AbstractValue;
 const type_exprs = @import("../../analysis/type_exprs.zig");
+const Expr = @import("../../semantic/types.zig").Expr;
 
 pub fn mixin(comptime _Engine: type) type {
     return struct {
@@ -8,6 +9,7 @@ pub fn mixin(comptime _Engine: type) type {
         /// Returns null if the node is not a literal or cannot be evaluated.
         /// Handles:
         /// - Boolean literals (true/false identifiers)
+        /// - `null`
         /// - Integer literals (number_literal nodes)
         pub fn evaluateLiteral(self: *_Engine, node: u32) ?AbstractValue {
             const src = self.source orelse return null;
@@ -26,7 +28,7 @@ pub fn mixin(comptime _Engine: type) type {
                     if (value_mod.evaluateBoolLiteral(tree, node)) |b| {
                         return .{ .concrete_bool = b };
                     }
-                    return null;
+                    return if (isNullLiteral(self, node)) .null_val else null;
                 },
                 .grouped_expression, .unwrap_optional => {
                     const child = @intFromEnum(tree.nodes.items(.data)[node].node_and_token[0]);
@@ -105,6 +107,18 @@ pub fn mixin(comptime _Engine: type) type {
                 },
                 else => return null,
             }
+        }
+
+        /// The value of a literal that a variable of the type gets. A `null` in an error union or in
+        /// another optional is a value there, and the check of the outer one does not see it.
+        pub fn evaluateLiteralAs(self: *_Engine, node: u32, declared_type: ?Expr) ?AbstractValue {
+            const value = evaluateLiteral(self, node) orelse return null;
+            if (value != .null_val) return value;
+            const var_type = declared_type orelse return value;
+            if (var_type.errorUnionPayload().node != var_type.node) return null;
+            const payload = var_type.optionalChild() orelse return value;
+            const is_wrapped = payload.optionalChild() != null and !isNullLiteral(self, node);
+            return if (is_wrapped) null else value;
         }
 
         pub fn isNullLiteral(self: *_Engine, node: u32) bool {

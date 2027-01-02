@@ -816,7 +816,7 @@ fn goodGuarded(x: i32) i32 {
 
 Limitations:
 - A compound assignment that a loop repeats, such as a counter with `count += 1`, gives a value that the checker does not know. The same holds for a compound assignment to a field, an element or a pointee, and for a variable whose type is an alias or is inferred from a call.
-- Where paths join, only what each of them says about a variable stays. A divisor that is zero on one path and not known on another is not reported, unless `use_widening` is `false` in the config file.
+- From one iteration of a loop to the next, only what each of them says about a variable stays. A divisor that is zero after some iterations and not known after others is not reported, unless `use_widening` is `false` in the config file.
 - A comparison of a value that can be a float, or whose type the file does not show, tells less: `x > 0` says only that `x` is not zero.
 - `+%=`, `-%=`, `*%=`, `<<=` and the saturating forms are computed only for `u0` to `u64`, `i0` to `i64`, and for `usize` and `isize` when the result does not depend on the target.
 

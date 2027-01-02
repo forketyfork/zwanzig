@@ -177,8 +177,10 @@ fn isProvenNonNull(
     return found_other_path or holds_in_doubt;
 }
 
-/// Whether the engine reaches the unwrap in a state where the value is known to be null. A path that
-/// exists only when code changed a checked optional unseen does not count.
+/// Whether a null check shows that the value is null at the unwrap on some path. A path that exists
+/// only when code changed a checked optional unseen does not count. Neither does the null that a
+/// variable starts with: after `var last: ?u8 = null; for (items) |item| last = item;`, only the
+/// path without an iteration keeps it.
 fn isNullOnSomePath(
     engine: *AnalysisEngine,
     cfg_node_idx: ids.CfgNodeId,
@@ -194,17 +196,10 @@ fn isNullOnSomePath(
         var states = try engine.statesAtOperand(&exploded_node.state, path, cfg);
         defer states.deinit();
         for (states.list.items) |*state| {
-            if (!state.needs_unseen_change and isKnownNull(state, var_id)) return true;
+            if (!state.needs_unseen_change and state.hasNullConstraint(var_id)) return true;
         }
     }
     return false;
-}
-
-fn isKnownNull(state: *const ProgramState, var_id: ids.VarId) bool {
-    if (state.getVar(var_id)) |value| {
-        if (value == .null_val) return true;
-    }
-    return state.hasNullConstraint(var_id);
 }
 
 fn holdsNonNull(state: *const ProgramState, var_id: ids.VarId) bool {

@@ -10,6 +10,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The analysis of large functions uses much less memory and time. For a project with a function of 2,100 lines, the peak is 320 MB instead of 1,460 MB, and the run takes half of the time. The reports stay the same, except that in a function with more than 25 optionals whose address is taken, other ones can be reported. (#275)
+- `store-violations-engine`, `divide-by-zero-engine` and `slice-bounds-engine` report defects that only one of several paths has, with the default settings. Before, the paths were merged where they meet, for example at the end of a function with a `try`. So the leak in `const buf = try gpa.alloc(u8, 1); use(buf);` and the possible division by zero in `if (flag) d = 0; return n / d;` were reported only with `"use_widening": false`. (#287)
+- The default of `max_worklist_steps` is 400,000 instead of 200,000, because a step is faster and needs less memory. Larger functions are analyzed completely. (#411)
+
+### Fixed
+
+- `store-violations-engine` reports a resource that leaks on a `break` or a `continue` of a loop, and a second release when both releases are under conditions. (#387)
+- `store-violations-engine` reports a resource that leaks in each round of a `while (true)` loop, and all leaks of a function with many independent ones. (#387)
+- `store-violations-engine` no longer reports the release of a variable that starts with `null` or `undefined` in each round of a loop, such as `var message: ?[*:0]u8 = null; exec(&message); free(message);`, as a second release. (#287)
+- `store-violations-engine` no longer reports a leak when a struct that owns a resource is copied to another variable or put into another struct. (#389)
+- `store-violations-engine` no longer reports a leak of memory from an arena that is in a struct field, such as `self.alloc` or `options.temp`, when code in the same file fills the field with the arena. (#401)
+- `store-violations-engine` no longer reports a leak for `if (buf.len > 0) gpa.free(buf);`, because a slice without elements needs no release. (#287)
+- The engine checkers follow `continue :label 1` into the prong of the number, and not into every prong. (#287)
+- `divide-by-zero-engine` and `slice-bounds-engine` know that a `for` over an array with elements runs, and that two loops over the same slice both run or both do not. `for (items) |x| total += x.size; for (items) |x| use(x.size / total);` is no longer reported. (#391)
+- A function with hundreds of checks on different variables no longer slows down the run. An example with 800 checks takes 0.8 s and 480 MB instead of 2.5 s and 2.2 GB. (#411)
+- The engine checkers know that a variable is `null` after `var x: ?T = null;` and `x = null;`. They no longer report code that cannot run, such as the body of `if (x) |value|`, or a double free of an optional that is set to `null` after the free. (#399)
 
 ## [0.23.0] - 2026-12-31
 

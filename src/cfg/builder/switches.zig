@@ -78,8 +78,9 @@ pub const Dispatch = struct {
         try builder.leave(from, pending, .{ .to = self.redispatch orelse unreachable, .kind = .loop_back });
     }
 
-    /// The prong for an enum literal, or null when the prongs do not tell.
+    /// The prong for a literal, or null when the prongs do not tell.
     fn prongOf(self: *const Dispatch, tree: *const Ast, value: u32) ?CfgNodeId {
+        if (intOf(tree, @enumFromInt(value))) |number| return self.prongOfInt(tree, number);
         if (tree.nodeTag(@enumFromInt(value)) != .enum_literal) return null;
         const name = normalizeName(tree.tokenSlice(tree.nodeMainToken(@enumFromInt(value))));
 
@@ -94,5 +95,40 @@ pub const Dispatch = struct {
             }
         }
         return else_prong;
+    }
+
+    fn prongOfInt(self: *const Dispatch, tree: *const Ast, number: i128) ?CfgNodeId {
+        var else_prong: ?CfgNodeId = null;
+        for (self.cases, self.prongs) |case_node, prong| {
+            const values = (tree.fullSwitchCase(case_node) orelse unreachable).ast.values;
+            if (values.len == 0) else_prong = prong;
+            for (values) |case_value| {
+                const first, const last = if (tree.nodeTag(case_value) == .switch_range)
+                    tree.nodeData(case_value).node_and_node
+                else
+                    .{ case_value, case_value };
+                const min = intOf(tree, first) orelse return null;
+                const max = intOf(tree, last) orelse return null;
+                if (min <= number and number <= max) return prong;
+            }
+        }
+        return else_prong;
+    }
+
+    fn intOf(tree: *const Ast, node: Ast.Node.Index) ?i128 {
+        const text = tree.tokenSlice(tree.nodeMainToken(node));
+        return switch (tree.nodeTag(node)) {
+            .number_literal => switch (std.zig.parseNumberLiteral(text)) {
+                .int => |number| number,
+                .big_int, .float, .failure => null,
+            },
+            .char_literal => switch (std.zig.parseCharLiteral(text)) {
+                .success => |code_point| code_point,
+                .failure => null,
+            },
+            .negation => -(intOf(tree, tree.nodeData(node).node) orelse return null),
+            .grouped_expression => intOf(tree, tree.nodeData(node).node_and_token[0]),
+            else => null,
+        };
     }
 };

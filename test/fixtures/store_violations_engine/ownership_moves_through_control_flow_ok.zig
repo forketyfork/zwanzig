@@ -126,5 +126,4 @@ fn storedAsBytes(allocator: Allocator, slots: *Slots) !void {
     slots.pushBytes(.{ .b = b });
 }
 
-// CONFIG: {"use_widening": false}
 // EXPECT: none

@@ -225,5 +225,4 @@ fn caughtError(allocator: Allocator, r: *std.Io.Reader) ![]u8 {
     return buf;
 }
 
-// CONFIG: {"use_widening": false}
 // EXPECT: none
