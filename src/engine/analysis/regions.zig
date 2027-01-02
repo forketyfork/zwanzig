@@ -17,13 +17,13 @@ pub fn mixin(comptime _Engine: type) type {
         /// The variable gets another value. Aliases keep the resource that it named.
         pub fn rebind(self: *_Engine, state: *ProgramState, var_id: ids.VarId, current_cfg: *const Cfg) EngineError!void {
             try forgetParts(self, state, var_id, current_cfg);
-            state.resetRegion(var_id);
+            try state.resetRegion(var_id);
         }
 
         /// The fields, elements and pointees of the variable get other values.
         pub fn forgetParts(self: *_Engine, state: *ProgramState, var_id: ids.VarId, current_cfg: *const Cfg) EngineError!void {
             const parts = (try _Engine.var_resolution.fieldVarsOf(self, current_cfg)) orelse return;
-            for (parts.of(var_id)) |part| state.resetRegion(part);
+            for (parts.of(var_id)) |part| try state.resetRegion(part);
         }
 
         /// `&buf[i]` and `x.ptr` can lead back to the whole allocation, and the engine does not
@@ -79,7 +79,7 @@ pub fn mixin(comptime _Engine: type) type {
             while (var_resolution_mod.innerExpr(tree, current)) |inner| : (current = inner) {
                 const holder_var = _Engine.var_resolution.resolveResourceVar(self, inner, current_cfg) orelse continue;
                 const parts = (try _Engine.var_resolution.fieldVarsOf(self, current_cfg)) orelse return;
-                for (parts.of(holder_var)) |part| state.resetRegion(part);
+                for (parts.of(holder_var)) |part| try state.resetRegion(part);
                 return;
             }
         }
@@ -88,7 +88,7 @@ pub fn mixin(comptime _Engine: type) type {
         fn forgetAddressTaken(self: *_Engine, state: *ProgramState, target_node: u32, current_cfg: *const Cfg) EngineError!void {
             const var_id = _Engine.var_resolution.resolveResourceVar(self, target_node, current_cfg) orelse return;
             switch (state.getRegionState(var_id) orelse return) {
-                .freed, .closed, .released_on_some_path => state.resetRegion(var_id),
+                .freed, .closed, .released_on_some_path => try state.resetRegion(var_id),
                 .unknown, .allocated, .open, .non_allocated => {},
             }
         }
@@ -146,7 +146,7 @@ pub fn mixin(comptime _Engine: type) type {
                 const parts = (try _Engine.var_resolution.fieldVarsOf(self, visitor.cfg)) orelse return;
                 for (parts.of(var_id)) |part| {
                     switch (visitor.state.getRegionState(part) orelse continue) {
-                        .freed, .closed, .released_on_some_path => visitor.state.resetRegion(part),
+                        .freed, .closed, .released_on_some_path => try visitor.state.resetRegion(part),
                         .unknown, .allocated, .open, .non_allocated => {},
                     }
                 }

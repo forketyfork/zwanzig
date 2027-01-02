@@ -145,7 +145,7 @@ pub fn mixin(comptime _Engine: type) type {
             var addressed = carried.addressed;
             while (true) {
                 if (_Engine.var_resolution.resolveResourceVar(self, node, current_cfg)) |var_id| {
-                    if (when == .unless_pending and state.store.hasPendingRelease(var_id)) return;
+                    if (when == .unless_pending and state.store.get().hasPendingRelease(var_id)) return;
                     const region_state = state.getRegionState(var_id);
                     const stays = (is_part and !addressed and region_state == .allocated) or
                         (carried.receiver_of_std and region_state == .open);
@@ -153,7 +153,7 @@ pub fn mixin(comptime _Engine: type) type {
                         .always => try state.trackEscapeOwned(var_id),
                         .unless_pending => try state.trackEscapeOwnedWithoutDefer(var_id),
                     }
-                    if (!stays) state.trackEscape(var_id);
+                    if (!stays) try state.trackEscape(var_id);
                 }
                 if (tree.nodeTag(@enumFromInt(node)) == .field_access) {
                     const name_token = tree.nodeData(@enumFromInt(node)).node_and_token[1];
@@ -318,7 +318,7 @@ pub fn mixin(comptime _Engine: type) type {
                     const var_id = _Engine.var_resolution.resolveVarIdFromIdentifier(self, expr_node, current_cfg) orelse return;
                     if (seen.contains(var_id)) return;
                     try seen.put(var_id, {});
-                    const defer_scope = state.store.pendingFreeScope(var_id) orelse return;
+                    const defer_scope = state.store.get().pendingFreeScope(var_id) orelse return;
                     // Behind the block, the `defer` has run.
                     if (!ast_walk.isAncestor(defer_scope, expr_node, parent_map)) return;
                     // Same-block locals are safe (defers fire in reverse declaration
@@ -329,8 +329,7 @@ pub fn mixin(comptime _Engine: type) type {
                     // copy idiom upstream, so the remaining append/insert call shapes
                     // store by reference and a dangling escape is a real UAF.
                     if (containerOutlivesDeferScope(self, tree, tags, parent_map, receiver_node, defer_scope, current_cfg)) {
-                        try state.store.recordDeferFreesEscapee(var_id, call_token);
-                        state.invalidateCache();
+                        try state.trackDeferFreesEscapee(var_id, call_token);
                     }
                 },
                 .grouped_expression, .unwrap_optional => {
@@ -442,7 +441,7 @@ pub fn mixin(comptime _Engine: type) type {
                 },
             };
             try checkInsertion(self, state, call_node, current_cfg);
-            if (!state.store.hasLiveResource()) return;
+            if (!state.store.get().hasLiveResource()) return;
 
             var buffer: [1]std.zig.Ast.Node.Index = undefined;
             const full_call = tree.fullCall(&buffer, @enumFromInt(call_node)) orelse return;
@@ -545,7 +544,7 @@ pub fn mixin(comptime _Engine: type) type {
             var current: ?u32 = expr_node;
             while (current) |node| : (current = var_resolution_mod.innerExpr(tree, node)) {
                 const var_id = _Engine.var_resolution.resolveResourceVar(self, node, current_cfg) orelse continue;
-                if (state.store.isOwner(var_id)) return true;
+                if (state.store.get().isOwner(var_id)) return true;
                 switch (state.getRegionState(var_id) orelse continue) {
                     .allocated, .open => return true,
                     .unknown, .freed, .closed, .non_allocated, .released_on_some_path => {},
@@ -640,7 +639,7 @@ pub fn mixin(comptime _Engine: type) type {
         ) EngineError!void {
             if (baseEscapes(self, state, tree, base_node, container_var)) {
                 try state.trackEscapeOwned(resource_var);
-                state.trackEscape(resource_var);
+                try state.trackEscape(resource_var);
             }
         }
 

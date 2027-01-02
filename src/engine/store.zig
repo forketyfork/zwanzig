@@ -117,7 +117,8 @@ pub const Store = struct {
         self.owners.deinit();
     }
 
-    pub fn clone(self: *const Store, allocator: std.mem.Allocator) !Store {
+    pub fn clone(self: *const Store) std.mem.Allocator.Error!Store {
+        const allocator = self.allocator;
         var resources = try cloneMap(&self.resources, allocator);
         errdefer resources.deinit();
         var violations = try self.violations.clone(allocator);
@@ -644,6 +645,17 @@ pub const Store = struct {
         try self.violations.append(self.allocator, violation);
     }
 
+    /// Whether the store has an entry that `resetRegion` or `escapeRegion` would change.
+    pub fn mentions(self: *const Store, region: VarId) bool {
+        if (self.aliases.contains(region) or self.resources.contains(region) or
+            self.pending_releases.contains(region) or self.owners.contains(region)) return true;
+        var owners = self.owners.valueIterator();
+        while (owners.next()) |owner| if (owner.container == region) return true;
+        var targets = self.aliases.valueIterator();
+        while (targets.next()) |target| if (target.* == region) return true;
+        return false;
+    }
+
     fn canonical(self: *const Store, region: VarId) VarId {
         var current = region;
         var next_opt = self.aliases.get(current);
@@ -1157,7 +1169,7 @@ test "Store clone copies every component and is independent of the source" {
     try store.recordOwnership(a, container, .holds);
     try store.aliasRegion(alias, a);
 
-    var copy = try store.clone(allocator);
+    var copy = try store.clone();
     defer copy.deinit();
 
     try testing.expect(store.eql(&copy));

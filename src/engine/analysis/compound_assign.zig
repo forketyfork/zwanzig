@@ -37,7 +37,7 @@ pub fn mixin(comptime _Engine: type) type {
                 return;
             }
             try state.setVar(target_var, new_value);
-            state.dropConstraintsOn(target_var);
+            try state.dropConstraintsOn(target_var);
         }
 
         fn computedValue(

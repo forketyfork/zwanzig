@@ -664,7 +664,7 @@ pub const AnalysisEngine = struct {
                                     if (!try self.returnsPossibleError(cfg_node)) continue;
                                     // Maybe the `errdefer` never runs here, so a release before the
                                     // `return` is no evidence against one in it.
-                                    succ_state.forgetReleased();
+                                    try succ_state.forgetReleased();
                                     succ_state.setErrorState(.error_active);
                                 }
                             },
@@ -953,7 +953,7 @@ pub const AnalysisEngine = struct {
             const argument_var = var_resolution.resolveResourceVar(self, argument.node, caller_cfg) orelse continue;
             if (!try resource_calls.alwaysReleases(self, state, fn_node, param_var)) continue;
             // The use of a released resource is reported at the call, and once is enough.
-            if (state.store.isReleased(argument_var)) continue;
+            if (state.store.get().isReleased(argument_var)) continue;
             try state.trackAlias(param_var, argument_var);
         }
     }
@@ -971,7 +971,7 @@ pub const AnalysisEngine = struct {
         if (try self.sourceTree()) |tree| {
             if (callee_cfg.fn_ast_node) |fn_node| {
                 const node: std.zig.Ast.Node.Index = @enumFromInt(ids.astIndex(fn_node));
-                state.dropAliasesBetween(tree.firstToken(node), tree.lastToken(node));
+                try state.dropAliasesBetween(tree.firstToken(node), tree.lastToken(node));
             }
         }
 
@@ -1045,7 +1045,7 @@ pub const AnalysisEngine = struct {
                     if (init_expr) |init_node| try resource_calls.releaseOrUseValue(self, &new_state, init_node, current_cfg);
                     try regions.rebind(self, &new_state, var_id, current_cfg);
                     // In a loop, the declaration makes a new variable each time.
-                    new_state.dropConstraintsOn(var_id);
+                    try new_state.dropConstraintsOn(var_id);
                     try self.forgetFieldsOf(&new_state, var_id, current_cfg);
                     // Try to evaluate literal value from init expression, fall back to unknown
                     const init_value = if (init_expr) |init_node|
@@ -1099,7 +1099,7 @@ pub const AnalysisEngine = struct {
                             null;
                         const leaves_on_null = if (ir_node.operand2_node) |rhs| self.isOrelseThatLeaves(rhs) else false;
                         try new_state.setVar(var_id, rhs_value orelse if (leaves_on_null) .non_null else .unknown);
-                        new_state.dropConstraintsOn(var_id);
+                        try new_state.dropConstraintsOn(var_id);
                         try self.forgetFieldsOf(&new_state, var_id, current_cfg);
                         if (ir_node.operand2_node) |rhs_node| if (var_resolution.isStaticVar(self, lhs_node)) {
                             // The variable outlives the function and keeps the resource.
@@ -1241,7 +1241,7 @@ pub const AnalysisEngine = struct {
                                 try ownership.markEscapedInExpr(self, &new_state, ret_expr_idx, current_cfg);
                                 // An `errdefer` releases its resource only when the value is an error.
                                 if (!new_state.isErrorPath() and try self.mayBeError(ret_expr_idx, max_error_links)) {
-                                    new_state.forgetErrdeferred();
+                                    try new_state.forgetErrdeferred();
                                 }
                             }
                         }
@@ -1312,7 +1312,7 @@ pub const AnalysisEngine = struct {
         }
         if (!effects.writes_pointee) return;
         try self.scanChangeableVars(current_cfg);
-        state.forgetPointees(&self.pointers);
+        try state.forgetPointees(&self.pointers);
         if (effects.writes_unseen) return state.forgetUnseen(&self.changeable_vars);
         for (effects.written_fields) |name| {
             if (self.changeable_by_field.getPtr(name)) |changed| try state.forgetUnseen(changed);

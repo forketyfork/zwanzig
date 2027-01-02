@@ -110,7 +110,7 @@ pub fn mixin(comptime _Engine: type) type {
 
         fn isKnownResource(self: *_Engine, state: *const ProgramState, expr_node: u32, current_cfg: *const Cfg) bool {
             const var_id = _Engine.var_resolution.resolveResourceVar(self, expr_node, current_cfg) orelse return false;
-            if (state.store.isOwner(var_id)) return true;
+            if (state.store.get().isOwner(var_id)) return true;
             return switch (state.getRegionState(var_id) orelse return false) {
                 .allocated, .open, .freed, .closed, .released_on_some_path => true,
                 .unknown, .non_allocated => false,

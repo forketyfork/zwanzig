@@ -1249,6 +1249,8 @@ pub const ProgramState = struct {
 
 **Operations:** `init`, `clone`, `getVar`, `setVar`, `eql`, `computeHash`.
 
+**Sharing:** most nodes of the graph change one part of the state or none. So the environment, the constraints and the store are `Shared` (`src/engine/shared.zig`): a copy of a state only counts one more owner, and the first change gives the state a part of its own. `get()` reads a part, and `mutable()` gives it for a change. Use the methods of `ProgramState` for a change, because they also reset the cached hash. A change that changes nothing must not call `mutable()`, or the state loses the sharing.
+
 #### Abstract values
 
 Abstract values represent possible runtime values:

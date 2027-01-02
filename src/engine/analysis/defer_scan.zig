@@ -94,14 +94,14 @@ pub fn mixin(comptime _Engine: type) type {
                     if (full_if.payload_token) |tok| {
                         try _Engine.payloads.bindPayloadAlias(self, state, tok, @intFromEnum(full_if.ast.cond_expr), current_cfg);
                         try scanDeferredBody(self, state, @intFromEnum(full_if.ast.then_expr), current_cfg, scope.conditional());
-                        state.resetRegion(_Engine.payloads.payloadVar(self, tok));
+                        try state.resetRegion(_Engine.payloads.payloadVar(self, tok));
                     } else {
                         try scanDeferredBody(self, state, @intFromEnum(full_if.ast.then_expr), current_cfg, scope.conditional());
                     }
                     if (full_if.ast.else_expr.unwrap()) |else_node| {
                         if (full_if.error_token) |tok| try _Engine.payloads.bindPayloadUnknown(self, &in_else, tok, current_cfg);
                         try scanDeferredBody(self, &in_else, @intFromEnum(else_node), current_cfg, scope.conditional());
-                        if (full_if.error_token) |tok| in_else.resetRegion(_Engine.payloads.payloadVar(self, tok));
+                        if (full_if.error_token) |tok| try in_else.resetRegion(_Engine.payloads.payloadVar(self, tok));
                         try state.adoptPendingReleases(&in_else);
                     }
                 },
@@ -110,7 +110,7 @@ pub fn mixin(comptime _Engine: type) type {
                     if (full_while.payload_token) |tok| {
                         try _Engine.payloads.bindPayloadAlias(self, state, tok, @intFromEnum(full_while.ast.cond_expr), current_cfg);
                         try scanDeferredBody(self, state, @intFromEnum(full_while.ast.then_expr), current_cfg, scope.conditional());
-                        state.resetRegion(_Engine.payloads.payloadVar(self, tok));
+                        try state.resetRegion(_Engine.payloads.payloadVar(self, tok));
                     } else {
                         try scanDeferredBody(self, state, @intFromEnum(full_while.ast.then_expr), current_cfg, scope.conditional());
                     }
@@ -118,7 +118,7 @@ pub fn mixin(comptime _Engine: type) type {
                         if (full_while.error_token) |tok| {
                             try _Engine.payloads.bindPayloadUnknown(self, state, tok, current_cfg);
                             try scanDeferredBody(self, state, @intFromEnum(else_node), current_cfg, scope.conditional());
-                            state.resetRegion(_Engine.payloads.payloadVar(self, tok));
+                            try state.resetRegion(_Engine.payloads.payloadVar(self, tok));
                         } else {
                             try scanDeferredBody(self, state, @intFromEnum(else_node), current_cfg, scope.conditional());
                         }

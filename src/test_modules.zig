@@ -47,6 +47,7 @@ test {
     _ = @import("engine/env.zig");
     _ = @import("engine/graph.zig");
     _ = @import("engine/int_arith.zig");
+    _ = @import("engine/shared.zig");
     _ = @import("engine/state.zig");
     _ = @import("engine/store.zig");
     _ = @import("engine/summary.zig");

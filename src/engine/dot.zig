@@ -45,9 +45,9 @@ fn generateExplodedGraph(
 
         var state_copy = node.state;
         const state_hash: u32 = @truncate(state_copy.computeHash());
-        const env_count = node.state.env.size();
-        const constraint_count = node.state.constraints.size();
-        const violations = node.state.store.getViolations();
+        const env_count = node.state.env.get().size();
+        const constraint_count = node.state.constraints.get().size();
+        const violations = node.state.store.get().getViolations();
 
         var fillcolor: []const u8 = "white";
         if (violations.len > 0) {
@@ -118,7 +118,7 @@ fn generateAnnotatedCfg(
 
     for (graph.nodes.items) |node| {
         const cfg_idx = ids.cfgIndex(node.point.node_index);
-        const violations = node.state.store.getViolations();
+        const violations = node.state.store.get().getViolations();
 
         const entry = try states_per_node.getOrPut(cfg_idx);
         if (!entry.found_existing) {
@@ -232,7 +232,7 @@ fn generatePathTraces(
     defer violation_nodes.deinit(allocator);
 
     for (graph.nodes.items) |node| {
-        if (node.state.store.getViolations().len > 0) {
+        if (node.state.store.get().getViolations().len > 0) {
             try violation_nodes.append(allocator, node.index);
         }
     }
@@ -258,7 +258,7 @@ fn generatePathTraces(
 
             try writer.print("  subgraph cluster_path{d} {{\n", .{path_idx});
 
-            const violations = graph.nodes.items[target].state.store.getViolations();
+            const violations = graph.nodes.items[target].state.store.get().getViolations();
             if (violations.len > 0) {
                 try writer.print("    label=\"Path {d}: {s}\";\n", .{ path_idx, @tagName(violations[0].kind) });
             } else {
@@ -272,7 +272,7 @@ fn generatePathTraces(
                 const cfg_node = graph.cfg.getNode(node.point.node_index);
                 const ir_tag = if (cfg_node) |n| @tagName(n.ir_node.tag) else "?";
 
-                const node_violations = node.state.store.getViolations();
+                const node_violations = node.state.store.get().getViolations();
                 var fillcolor: []const u8 = "white";
                 if (node_violations.len > 0) {
                     fillcolor = "lightcoral";
@@ -280,7 +280,7 @@ fn generatePathTraces(
                     fillcolor = "lightgreen";
                 }
 
-                const env_count = node.state.env.size();
+                const env_count = node.state.env.get().size();
                 const err_state = @tagName(node.state.error_state);
 
                 try writer.print(
